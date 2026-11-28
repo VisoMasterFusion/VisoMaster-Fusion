@@ -14,7 +14,6 @@ from PySide6.QtGui import QImage
 from app.helpers import miscellaneous as misc_helpers
 from app.ui.widgets.actions import common_actions as common_widget_actions
 from app.ui.widgets.actions import filter_actions
-from app.ui.widgets.actions import target_videos_list_actions
 from app.ui.widgets.settings_layout_data import CAMERA_BACKENDS
 from app.processors.video_utils.issue_scanner import IssueScanner
 
@@ -28,7 +27,11 @@ class TargetMediaLoaderWorker(qtc.QThread):
         str, QImage, str, str, object
     )  # media path, QImage, file_type, media_id, MediaMetadata|None
     webcam_thumbnail_ready = qtc.Signal(str, QImage, str, str, int, int)
-    finished = qtc.Signal()  # Signal to indicate completion
+    folders_discovered = qtc.Signal(object)  # list[tuple[str, int]]
+    file_skipped = qtc.Signal(str)  # folder_key
+    load_finished = (
+        qtc.Signal()
+    )  # Distinct from QThread.finished to avoid double emission
 
     def __init__(
         self,
@@ -39,145 +42,207 @@ class TargetMediaLoaderWorker(qtc.QThread):
         sort_files_list_by_name=True,
         metadata_enabled=None,
         webcam_mode=False,
+        folders_list: Optional[List[str]] = None,
+        folder_keys: Optional[List[str]] = None,
+        virtual_folder_key: Optional[str] = None,
+        recursive: Optional[bool] = None,
         parent=None,
     ):
         super().__init__(parent)
         self.main_window = main_window
         self.folder_name = folder_name
-        self.files_list = files_list or []
-        self.media_ids = media_ids or []
+        self.folders_list = list(folders_list) if folders_list else []
+        self.files_list = list(files_list) if files_list else []
+        self.media_ids = list(media_ids) if media_ids else []
+        self.folder_keys = list(folder_keys) if folder_keys else []
+        self.virtual_folder_key = virtual_folder_key
         self.sort_files_list_by_name = sort_files_list_by_name
 
-        # Safely fetch UI states once to avoid duplication
-        filter_button = getattr(main_window, "targetVideosFilterMenuButton", None)
-        filter_panel_open = (
-            filter_button.isChecked() if filter_button is not None else False
-        )
-
-        # Check if the search text box contains active text
-        search_box = getattr(main_window, "targetVideosSearchBox", None)
-        search_text_active = bool(search_box.text().strip()) if search_box else False
-
-        sort_needs_metadata = target_videos_list_actions.current_sort_needs_metadata(
-            main_window
-        )
-
-        # Evaluate metadata requirement including the search text state
+        # Always-on lightweight metadata probing by default (cached in v3 thumbnails)
         if metadata_enabled is None:
-            metadata_enabled = (
-                filter_panel_open or search_text_active or sort_needs_metadata
-            )
-
+            metadata_enabled = True
         self.metadata_enabled = bool(metadata_enabled)
-
-        print(
-            f"[INFO] TargetMediaLoaderWorker initialized. Metadata extraction: "
-            f"{self.metadata_enabled} (Filter panel open: {filter_panel_open}, "
-            f"Search active: {search_text_active}, "
-            f"Sorting requires metadata: {sort_needs_metadata})"
-        )
 
         self.webcam_mode = webcam_mode
         self._running = True  # Flag to control the running state
         self.control_snapshot = (
             main_window.control.copy() if getattr(main_window, "control", None) else {}
         )
+        if recursive is not None:
+            self.recursive = bool(recursive)
+        else:
+            self.recursive = bool(
+                self.control_snapshot.get("TargetMediaFolderRecursiveToggle", False)
+            )
+
+        print(
+            f"[INFO] TargetMediaLoaderWorker initialized. Metadata extraction: "
+            f"{self.metadata_enabled}, recursive: {self.recursive}"
+        )
 
     def run(self):
-        if self.folder_name:
-            self.load_videos_and_images_from_folder(self.folder_name)
-        if self.files_list:
-            self.load_videos_and_images_from_files_list(self.files_list)
-        if self.webcam_mode:
-            self.load_webcams()
-        self.finished.emit()
+        try:
+            folders_to_load: List[str] = []
+            if self.folders_list:
+                folders_to_load.extend(self.folders_list)
+            elif self.folder_name and isinstance(self.folder_name, str):
+                folders_to_load.append(self.folder_name)
+
+            if self._running and (folders_to_load or self.files_list):
+                self._load_folders_and_files(folders_to_load, self.files_list)
+            if self._running and self.webcam_mode:
+                self.load_webcams()
+        except Exception as exc:
+            print(f"[ERROR] Error in TargetMediaLoaderWorker: {exc}")
+            traceback.print_exc()
+        finally:
+            self.load_finished.emit()
 
     def _iter_sorted_recursive_media_files(self, folder_name: str):
         for dirpath, dirnames, filenames in os.walk(folder_name, topdown=True):
+            if not self._running:
+                return
             dirnames.sort(key=str.lower)
             for filename in sorted(filenames, key=str.lower):
+                if not self._running:
+                    return
                 media_file_path = os.path.abspath(os.path.join(dirpath, filename))
                 if misc_helpers.get_file_type(media_file_path):
                     yield media_file_path
 
-    def load_videos_and_images_from_folder(self, folder_name: str) -> None:
-        # Initially hide the placeholder text
-        self.main_window.placeholder_update_signal.emit(
-            self.main_window.targetVideosList, True
-        )
-        recursive_toggle = self.control_snapshot.get(
-            "TargetMediaFolderRecursiveToggle", False
-        )
-
-        if recursive_toggle:
-            media_files = list(self._iter_sorted_recursive_media_files(folder_name))
-            media_count = len(media_files)
-        else:
-            video_files = misc_helpers.get_video_files(folder_name, recursive_toggle)
-            image_files = misc_helpers.get_image_files(folder_name, recursive_toggle)
-            media_files = video_files + image_files
-            # Sorting the list
-            media_files.sort(key=lambda x: os.path.basename(str(x)).lower())
-            media_count = len(media_files)
-
-        print(
-            f"[INFO] TargetMediaLoaderWorker: Preparing thumbnails from folder '{folder_name}'. "
-            f"Total media count: {media_count}, Metadata extraction enabled: {self.metadata_enabled}."
-        )
-
-        paired_files_ids = [
-            (
-                os.path.join(folder_name, f),
-                self.media_ids[i] if self.media_ids else str(uuid.uuid1().int),
-            )
-            for i, f in enumerate(media_files)
+    def _scan_single_folder_media(self, folder_name: str) -> List[str]:
+        if self.recursive:
+            return list(self._iter_sorted_recursive_media_files(folder_name))
+        video_files = misc_helpers.get_video_files(folder_name, False)
+        image_files = misc_helpers.get_image_files(folder_name, False)
+        media_files = [
+            os.path.abspath(os.path.join(folder_name, f))
+            for f in (video_files + image_files)
         ]
+        media_files.sort(key=lambda x: os.path.basename(str(x)).lower())
+        return media_files
 
-        self._process_media_concurrently(paired_files_ids)
-        # Show/Hide the placeholder text based on the number of items in ListWidget
-        self.main_window.placeholder_update_signal.emit(
-            self.main_window.targetVideosList, False
-        )
+    def load_videos_and_images_from_folder(self, folder_name: str) -> None:
+        self._load_folders_and_files([folder_name], [])
+
+    def load_videos_and_images_from_folders(self, folders_list: List[str]) -> None:
+        self._load_folders_and_files(folders_list, [])
 
     def load_videos_and_images_from_files_list(self, files_list: List[str]) -> None:
+        self._load_folders_and_files([], files_list)
+
+    def _load_folders_and_files(
+        self, folders_list: List[str], files_list: List[str]
+    ) -> None:
         self.main_window.placeholder_update_signal.emit(
             self.main_window.targetVideosList, True
         )
 
-        # Associate ID and Paths before sorting
-        paired_files_ids = []
+        paired_entries: List[Tuple[str, str, str]] = []
+        folder_counts: Dict[str, int] = {}
+        seen_entries: set[Tuple[str, str]] = set()
+        media_id_idx = 0
+
+        for raw_folder in folders_list:
+            if not self._running:
+                break
+            if not raw_folder or not os.path.isdir(raw_folder):
+                continue
+            media_files = self._scan_single_folder_media(raw_folder)
+            print(
+                f"[INFO] TargetMediaLoaderWorker: Preparing thumbnails from folder '{raw_folder}'. "
+                f"Total media count: {len(media_files)}, Metadata extraction enabled: {self.metadata_enabled}."
+            )
+            for media_path in media_files:
+                if not self._running:
+                    break
+                abs_path = os.path.abspath(str(media_path))
+                folder_key = (
+                    self.virtual_folder_key
+                    if self.virtual_folder_key is not None
+                    else os.path.normpath(os.path.dirname(abs_path))
+                )
+                dedup_key = (
+                    os.path.normcase(folder_key) if folder_key else folder_key,
+                    os.path.normcase(abs_path),
+                )
+                if dedup_key in seen_entries:
+                    continue
+                seen_entries.add(dedup_key)
+                m_id = (
+                    self.media_ids[media_id_idx]
+                    if media_id_idx < len(self.media_ids)
+                    else str(uuid.uuid1().int)
+                )
+                media_id_idx += 1
+                folder_counts[folder_key] = folder_counts.get(folder_key, 0) + 1
+                paired_entries.append((abs_path, m_id, folder_key))
+
+        file_entries: List[Tuple[str, str, str]] = []
         for idx, path in enumerate(files_list):
-            m_id = self.media_ids[idx] if self.media_ids else str(uuid.uuid1().int)
-            paired_files_ids.append((path, m_id))
+            if not self._running:
+                break
+            abs_path = os.path.abspath(str(path))
+            m_id = (
+                self.media_ids[idx]
+                if not folders_list and idx < len(self.media_ids)
+                else str(uuid.uuid1().int)
+            )
+            if idx < len(self.folder_keys) and self.folder_keys[idx] is not None:
+                folder_key = str(self.folder_keys[idx])
+            elif self.virtual_folder_key is not None:
+                folder_key = str(self.virtual_folder_key)
+            else:
+                folder_key = os.path.normpath(os.path.dirname(abs_path))
+            dedup_key = (
+                os.path.normcase(folder_key) if folder_key else folder_key,
+                os.path.normcase(abs_path),
+            )
+            if dedup_key in seen_entries:
+                continue
+            seen_entries.add(dedup_key)
+            folder_counts[folder_key] = folder_counts.get(folder_key, 0) + 1
+            file_entries.append((abs_path, m_id, folder_key))
 
-        # Keep existing behavior by default; allow callers to preserve original order.
-        if self.sort_files_list_by_name:
-            paired_files_ids.sort(key=lambda x: os.path.basename(str(x[0])).lower())
+        if self.sort_files_list_by_name and file_entries:
+            file_entries.sort(key=lambda x: os.path.basename(str(x[0])).lower())
+        paired_entries.extend(file_entries)
 
-        self._process_media_concurrently(paired_files_ids)
+        if self._running and folder_counts:
+            self.folders_discovered.emit(list(folder_counts.items()))
+
+        if self._running and paired_entries:
+            self._process_media_concurrently(paired_entries)
 
         self.main_window.placeholder_update_signal.emit(
             self.main_window.targetVideosList, False
         )
 
     def _process_media_concurrently(
-        self, paired_files_ids: List[Tuple[str, str]]
+        self, paired_entries: List[Tuple[str, str, str]]
     ) -> None:
         """
         Executes media extraction concurrently to maximize I/O throughput.
         Maintains order by using executor.map.
         """
 
+        def _make_error_result(
+            media_file_path: str, media_id: str, folder_key: str
+        ) -> Tuple[str, QImage, str, str, Optional[object], str]:
+            return (media_file_path, QImage(), "error", media_id, None, folder_key)
+
         def extract_task(
-            media_file_path: str, media_id: str
-        ) -> Tuple[str, QImage, str, str, Optional[object]]:
+            media_file_path: str, media_id: str, folder_key: str
+        ) -> Optional[Tuple[str, QImage, str, str, Optional[object], str]]:
+            if not self._running:
+                return None
             # Guarantee a return tuple even on failure to maintain 1:1 progress counts
             if not os.path.exists(media_file_path):
-                return (media_file_path, QImage(), "error", media_id, None)
+                return _make_error_result(media_file_path, media_id, folder_key)
 
             file_type = misc_helpers.get_file_type(media_file_path)
             if not file_type:
-                return (media_file_path, QImage(), "error", media_id, None)
+                return _make_error_result(media_file_path, media_id, folder_key)
 
             thumbnail_result = common_widget_actions.extract_frame_as_image(
                 self.main_window,
@@ -192,23 +257,38 @@ class TargetMediaLoaderWorker(qtc.QThread):
             else:
                 q_image, metadata = thumbnail_result, None
 
-            if q_image:
-                return (media_file_path, q_image, file_type, media_id, metadata)
+            if q_image and not q_image.isNull():
+                q_image.setText("viso_folder_key", folder_key)
+                return (
+                    media_file_path,
+                    q_image,
+                    file_type,
+                    media_id,
+                    metadata,
+                    folder_key,
+                )
 
             # Fallback for extraction failure to prevent UI progress bar hanging
-            return (media_file_path, QImage(), "error", media_id, None)
+            return _make_error_result(media_file_path, media_id, folder_key)
 
         # Determine thread count safely, capping at 16 to avoid OS resource exhaustion
         max_workers = min(16, (os.cpu_count() or 1) + 4)
 
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            for result in executor.map(lambda p: extract_task(*p), paired_files_ids):
+        executor = ThreadPoolExecutor(max_workers=max_workers)
+        try:
+            for result in executor.map(lambda p: extract_task(*p), paired_entries):
                 if not self._running:
-                    executor.shutdown(wait=False, cancel_futures=True)
                     break
-                if result:
+                if not result:
+                    continue
+                media_path, q_img, f_type, m_id, meta, f_key = result
+                if f_type == "error":
+                    self.file_skipped.emit(f_key)
+                else:
                     # Thread-safe signal emission to the main GUI thread
-                    self.thumbnail_ready.emit(*result)
+                    self.thumbnail_ready.emit(media_path, q_img, f_type, m_id, meta)
+        finally:
+            executor.shutdown(wait=self._running, cancel_futures=not self._running)
 
     def load_webcams(self):
         self.main_window.placeholder_update_signal.emit(
@@ -220,6 +300,8 @@ class TargetMediaLoaderWorker(qtc.QThread):
         max_no = int(self.control_snapshot.get("WebcamMaxNoSelection", 1))
 
         for i in range(max_no):
+            if not self._running:
+                break
             try:
                 q_image = common_widget_actions.extract_frame_as_image(
                     self.main_window,
@@ -230,7 +312,7 @@ class TargetMediaLoaderWorker(qtc.QThread):
                 )
                 media_id = str(uuid.uuid1().int)
 
-                if q_image:
+                if q_image and self._running:
                     # Emit the signal to update GUI
                     self.webcam_thumbnail_ready.emit(
                         f"Webcam {i}", q_image, "webcam", media_id, i, camera_backend
@@ -249,6 +331,7 @@ class TargetMediaLoaderWorker(qtc.QThread):
         self.wait(1000)
         if self.isRunning():
             self.terminate()
+            self.wait(1000)
 
 
 class IssueScanWorker(qtc.QThread):
@@ -350,7 +433,11 @@ class IssueScanWorker(qtc.QThread):
 class InputFacesLoaderWorker(qtc.QThread):
     # Define signals to emit when loading is done or if there are updates - Changed to QImage
     thumbnail_ready = qtc.Signal(str, numpy.ndarray, object, QImage, str)
-    finished = qtc.Signal()  # Signal to indicate completion
+    folders_discovered = qtc.Signal(object)  # list[tuple[str, int]]
+    file_skipped = qtc.Signal(str)  # folder_key
+    load_finished = (
+        qtc.Signal()
+    )  # Distinct from QThread.finished to avoid double emission
 
     def __init__(
         self,
@@ -359,27 +446,40 @@ class InputFacesLoaderWorker(qtc.QThread):
         folder_name=False,
         files_list=None,
         face_ids=None,
+        folders_list: Optional[List[str]] = None,
+        folder_keys: Optional[List[str]] = None,
+        virtual_folder_key: Optional[str] = None,
+        recursive: Optional[bool] = None,
         parent=None,
     ):
         super().__init__(parent)
         self.main_window = main_window
         self.folder_name = folder_name
-        self.files_list = files_list or []
-        self.face_ids = face_ids or []
+        self.folders_list = list(folders_list) if folders_list else []
+        self.files_list = list(files_list) if files_list else []
+        self.face_ids = list(face_ids) if face_ids else []
+        self.folder_keys = list(folder_keys) if folder_keys else []
+        self.virtual_folder_key = virtual_folder_key
         self._running = True  # Flag to control the running state
 
         # SNAPSHOT : get parameters in main thread before run()
         self.control_snapshot = (
             main_window.control.copy() if getattr(main_window, "control", None) else {}
         )
+        if recursive is not None:
+            self.recursive = bool(recursive)
+        else:
+            self.recursive = bool(
+                self.control_snapshot.get("InputFacesFolderRecursiveToggle", False)
+            )
 
     def run(self):
         """
         Main worker thread execution. Loads models first, then processes files.
         """
         try:
-            # Proceed with file processing now that models are ready.
-            if self.folder_name or self.files_list:
+            has_work = bool(self.folder_name or self.folders_list or self.files_list)
+            if has_work and self._running:
                 self.main_window.placeholder_update_signal.emit(
                     self.main_window.inputFacesList, True
                 )
@@ -391,58 +491,121 @@ class InputFacesLoaderWorker(qtc.QThread):
             print(f"[ERROR] Error in InputFacesLoaderWorker: {e}")
             traceback.print_exc()
         finally:
-            self.finished.emit()
+            self.load_finished.emit()
 
     def load_faces(
         self, folder_name: bool | str = False, files_list: Optional[List[str]] = None
     ) -> None:
         # Use the snapshot - thread-safe
         control = self.control_snapshot
-        files_list = files_list or []
+        files_list = list(files_list) if files_list else []
 
-        # OPTIMIZED: Pair the file paths with their correct IDs before any processing
-        # This prevents ID shifting if an image fails, and avoids destructive sorting.
-        paired_files_ids: List[Tuple[str, str]] = []
+        # Collect (image_path, face_id, folder_key) tuples across folders and/or files
+        paired_entries: List[Tuple[str, str, str]] = []
+        folder_counts: Dict[str, int] = {}
+        seen_entries: set[Tuple[str, str]] = set()
 
-        if folder_name and isinstance(folder_name, str):
-            image_files = misc_helpers.get_image_files(
-                folder_name,
-                bool(control.get("InputFacesFolderRecursiveToggle", False)),
-            )
-            image_files.sort()  # Safe to sort here, IDs are generated fresh
-            for path in image_files:
-                paired_files_ids.append(
-                    (os.path.join(folder_name, path), str(uuid.uuid1().int))
+        folders_to_scan: List[str] = []
+        if self.folders_list:
+            folders_to_scan.extend(self.folders_list)
+        elif folder_name and isinstance(folder_name, str):
+            folders_to_scan.append(folder_name)
+
+        for raw_folder in folders_to_scan:
+            if not self._running:
+                break
+            if not raw_folder or not os.path.isdir(raw_folder):
+                continue
+            image_files = misc_helpers.get_image_files(raw_folder, self.recursive)
+            image_files.sort(key=lambda x: os.path.basename(str(x)).lower())
+            for rel_or_abs in image_files:
+                if not self._running:
+                    break
+                full_path = os.path.abspath(
+                    rel_or_abs
+                    if os.path.isabs(rel_or_abs)
+                    else os.path.join(raw_folder, rel_or_abs)
                 )
-        elif files_list:
+                folder_key = (
+                    self.virtual_folder_key
+                    if self.virtual_folder_key is not None
+                    else os.path.normpath(os.path.dirname(full_path))
+                )
+                dedup_key = (
+                    os.path.normcase(folder_key) if folder_key else folder_key,
+                    os.path.normcase(full_path),
+                )
+                if dedup_key in seen_entries:
+                    continue
+                seen_entries.add(dedup_key)
+                folder_counts[folder_key] = folder_counts.get(folder_key, 0) + 1
+                paired_entries.append((full_path, str(uuid.uuid1().int), folder_key))
+
+        if files_list and self._running:
             # DO NOT SORT if loading from a workspace, keep original saved order
             for idx, path in enumerate(files_list):
-                f_id = self.face_ids[idx] if self.face_ids else str(uuid.uuid1().int)
-                paired_files_ids.append((path, f_id))
+                if not self._running:
+                    break
+                abs_path = os.path.abspath(str(path))
+                f_id = (
+                    self.face_ids[idx]
+                    if idx < len(self.face_ids)
+                    else str(uuid.uuid1().int)
+                )
+                if idx < len(self.folder_keys) and self.folder_keys[idx] is not None:
+                    folder_key = str(self.folder_keys[idx])
+                elif self.virtual_folder_key is not None:
+                    folder_key = str(self.virtual_folder_key)
+                else:
+                    folder_key = os.path.normpath(os.path.dirname(abs_path))
+                dedup_key = (
+                    os.path.normcase(folder_key) if folder_key else folder_key,
+                    os.path.normcase(abs_path),
+                )
+                if dedup_key in seen_entries:
+                    continue
+                seen_entries.add(dedup_key)
+                folder_counts[folder_key] = folder_counts.get(folder_key, 0) + 1
+                paired_entries.append((abs_path, f_id, folder_key))
+
+        if self._running and folder_counts:
+            self.folders_discovered.emit(list(folder_counts.items()))
+
+        if not self._running or not paired_entries:
+            return
 
         def load_image_task(
-            image_path: str, f_id: str
-        ) -> Tuple[str, str, Optional[numpy.ndarray]]:
+            image_path: str, f_id: str, folder_key: str
+        ) -> Tuple[str, str, str, Optional[numpy.ndarray], int, int]:
             """Background CPU task to read and prepare image bytes."""
+            if not self._running:
+                return image_path, f_id, folder_key, None, 0, 0
             if not misc_helpers.is_image_file(image_path):
-                return image_path, f_id, None
+                return image_path, f_id, folder_key, None, 0, 0
             frame = misc_helpers.read_image_file(image_path)
             if frame is None:
-                return image_path, f_id, None
+                return image_path, f_id, folder_key, None, 0, 0
+            src_h, src_w = int(frame.shape[0]), int(frame.shape[1])
             # Swap channels from BGR to RGB concurrently
-            return image_path, f_id, frame[..., ::-1]
+            return image_path, f_id, folder_key, frame[..., ::-1], src_w, src_h
 
         max_workers = min(16, (os.cpu_count() or 1) + 4)
 
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            for image_file_path, face_id, frame in executor.map(
-                lambda p: load_image_task(*p), paired_files_ids
-            ):
+        executor = ThreadPoolExecutor(max_workers=max_workers)
+        try:
+            for (
+                image_file_path,
+                face_id,
+                folder_key,
+                frame,
+                src_w,
+                src_h,
+            ) in executor.map(lambda p: load_image_task(*p), paired_entries):
                 if not self._running:  # Check if the thread is still running
-                    executor.shutdown(wait=False, cancel_futures=True)
                     break
 
                 if frame is None:
+                    self.file_skipped.emit(folder_key)
                     continue
 
                 # WORKER SAFETY: Wrap the entire GPU image processing in a try/except block.
@@ -477,58 +640,67 @@ class InputFacesLoaderWorker(qtc.QThread):
                     )
 
                     if kpss_5 is None or len(kpss_5) == 0:
+                        self.file_skipped.emit(folder_key)
                         continue
 
                     face_kps = kpss_5[0]
-                    if face_kps.any():
-                        # Calculate embedding ONLY for the selected recognition model
-                        selected_recognition_model = str(
-                            control.get(
-                                "RecognitionModelSelection", "Inswapper128ArcFace"
-                            )
+                    if not face_kps.any():
+                        self.file_skipped.emit(folder_key)
+                        continue
+
+                    # Calculate embedding ONLY for the selected recognition model
+                    selected_recognition_model = str(
+                        control.get("RecognitionModelSelection", "Inswapper128ArcFace")
+                    )
+                    similarity_type = str("Auto")
+                    face_emb, cropped_img = (
+                        self.main_window.function_worker.run_recognize_direct(
+                            img,
+                            face_kps,
+                            similarity_type,
+                            selected_recognition_model,  # Use selected model
                         )
-                        similarity_type = str("Auto")
-                        face_emb, cropped_img = (
-                            self.main_window.function_worker.run_recognize_direct(
-                                img,
-                                face_kps,
-                                similarity_type,
-                                selected_recognition_model,  # Use selected model
-                            )
-                        )
+                    )
 
-                        if face_emb is None:  # Check if recognition failed
-                            continue
+                    if face_emb is None:  # Check if recognition failed
+                        self.file_skipped.emit(folder_key)
+                        continue
 
-                        cropped_img_np = cropped_img.cpu().numpy()
-                        # Swap channels from RGB to BGR for pixmap creation
-                        face_img = numpy.ascontiguousarray(cropped_img_np[..., ::-1])
+                    cropped_img_np = cropped_img.cpu().numpy()
+                    # Swap channels from RGB to BGR for pixmap creation
+                    face_img = numpy.ascontiguousarray(cropped_img_np[..., ::-1])
 
-                        # QIMAGE THREAD-SAFE
-                        height, width, channel = face_img.shape
-                        bytes_per_line = 3 * width
-                        q_image = QImage(
-                            face_img.data,
-                            width,
-                            height,
-                            bytes_per_line,
-                            QImage.Format_BGR888,
-                        ).copy()
+                    # QIMAGE THREAD-SAFE
+                    height, width, channel = face_img.shape
+                    bytes_per_line = 3 * width
+                    q_image = QImage(
+                        face_img.data,
+                        width,
+                        height,
+                        bytes_per_line,
+                        QImage.Format_BGR888,
+                    ).copy()
+                    q_image.setText("viso_folder_key", folder_key)
+                    q_image.setText("viso_src_w", str(src_w))
+                    q_image.setText("viso_src_h", str(src_h))
 
-                        embedding_store: Dict[str, numpy.ndarray] = {
-                            selected_recognition_model: face_emb,
-                            "kps_5": face_kps,
-                        }
+                    embedding_store: Dict[str, numpy.ndarray] = {
+                        selected_recognition_model: face_emb,
+                        "kps_5": face_kps,
+                    }
 
-                        self.thumbnail_ready.emit(
-                            image_file_path, face_img, embedding_store, q_image, face_id
-                        )
+                    self.thumbnail_ready.emit(
+                        image_file_path, face_img, embedding_store, q_image, face_id
+                    )
 
                 except Exception as e:
                     print(
                         f"[ERROR] InputFacesLoaderWorker: Failed to process {image_file_path}. Reason: {e}"
                     )
+                    self.file_skipped.emit(folder_key)
                     continue  # Skip this specific corrupt image and continue the loop
+        finally:
+            executor.shutdown(wait=self._running, cancel_futures=not self._running)
 
     def stop(self):
         # Stop the thread by setting the running flag to False.
@@ -537,6 +709,7 @@ class InputFacesLoaderWorker(qtc.QThread):
         self.wait(1000)
         if self.isRunning():
             self.terminate()
+            self.wait(1000)
 
 
 class FilterWorker(qtc.QThread):

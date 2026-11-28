@@ -353,10 +353,16 @@ class VideoProcessor(QObject):
         return self.media_pipeline.webcam_frames_to_display
 
     def store_frame_to_display(
-        self, frame_number: int, frame: numpy.ndarray | torch.Tensor
+        self,
+        frame_number: int,
+        frame: numpy.ndarray | torch.Tensor,
+        *,
+        from_signal: bool = True,
     ) -> None:
         """Facade: Routes finished frames to the MediaPipeline."""
-        self.media_pipeline.store_frame_to_display(frame_number, frame)
+        self.media_pipeline.store_frame_to_display(
+            frame_number, frame, from_signal=from_signal
+        )
 
     def store_webcam_frame_to_display(self, frame: numpy.ndarray) -> None:
         """Facade: Routes finished webcam frames to the MediaPipeline."""
@@ -433,7 +439,7 @@ class VideoProcessor(QObject):
             != self.worker_pool_manager.active_single_frame_request_generation
         ):
             return
-        self.store_frame_to_display(frame_number, frame)
+        self.store_frame_to_display(frame_number, frame, from_signal=False)
 
     def _get_target_input_height(self) -> Optional[int]:
         """
@@ -1279,6 +1285,10 @@ class VideoProcessor(QObject):
         # 2. Stop utility timers and audio
         self.gpu_memory_update_timer.stop()
         self.preroll_timer.stop()
+        if hasattr(self, "media_pipeline") and hasattr(
+            self.media_pipeline, "reset_playback_buffers_state"
+        ):
+            self.media_pipeline.reset_playback_buffers_state()
         self.stop_live_sound()
         self._stop_recording_ffmpeg_input_stream()
 

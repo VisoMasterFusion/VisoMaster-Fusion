@@ -11,6 +11,7 @@ import time
 
 from PySide6 import QtWidgets, QtGui, QtCore
 from PySide6.QtWidgets import QPushButton
+from shiboken6 import isValid
 import cv2
 import numpy as np
 import torch
@@ -106,6 +107,46 @@ class CardButton(QPushButton):
         self.list_item = None
         self.list_widget = None
         self.popMenu = None
+        self.toggled.connect(self._sync_checked_role)
+
+    def _sync_checked_role(self, checked: bool) -> None:
+        list_item = self.list_item
+        if list_item is not None and hasattr(list_item, "setChecked"):
+            try:
+                desired = bool(checked)
+                if hasattr(list_item, "isChecked") and list_item.isChecked() == desired:
+                    return
+                list_item.setChecked(desired)
+                if self.list_widget is not None and isValid(self.list_widget):
+                    viewport = self.list_widget.viewport()
+                    if viewport is not None:
+                        viewport.update()
+            except RuntimeError:
+                pass
+
+    def setChecked(self, checked: bool) -> None:
+        super().setChecked(checked)
+        self._sync_checked_role(self.isChecked())
+
+    def toggle(self) -> None:
+        super().toggle()
+        self._sync_checked_role(self.isChecked())
+
+    def _get_card_from_item(self, list_item):
+        if list_item is None:
+            return None
+        if hasattr(list_item, "cardButton"):
+            card = list_item.cardButton()
+            if card is not None:
+                return card
+        lw = (
+            list_item.listWidget()
+            if hasattr(list_item, "listWidget")
+            else self.list_widget
+        )
+        if lw is not None:
+            return lw.itemWidget(list_item)
+        return None
 
     def _release_context_menu(self, *action_attrs: str) -> None:
         for attr in action_attrs:
@@ -135,25 +176,33 @@ class CardButton(QPushButton):
     def get_item_position(self):
         if self.list_widget is None or self.list_item is None:
             return None
+        if not isValid(self.list_widget) or not isValid(self.list_item):
+            return None
         # row() is O(1) and stays correct after the list is re-sorted, unlike
         # scanning for the item whose widget is self.
-        row = self.list_widget.row(self.list_item)
+        try:
+            row = self.list_widget.row(self.list_item)
+        except RuntimeError:
+            return None
         return row if row >= 0 else None
 
-    # To find the index of second last selected button by traversing the list
+    # To find the index of the anchor (previous) selected button by traversing the list
     # Mainly used as a helper for Shift Selection of CardButtons
     def get_index_of_second_last_selected_item(self):
+        if self.list_widget is None or not isValid(self.list_widget):
+            return None
         total_items_count = self.list_widget.count()
         if total_items_count < 2:
             return None
-        selected_count = 0
-        for i in range(self.list_widget.count() - 1, -1, -1):
+        for i in range(total_items_count - 1, -1, -1):
             list_item = self.list_widget.item(i)
-            card_button: CardButton = list_item.listWidget().itemWidget(list_item)
+            if list_item is None or list_item.isHidden():
+                continue
+            card_button = self._get_card_from_item(list_item)
+            if card_button is None or card_button is self:
+                continue
             if card_button.isChecked():
-                selected_count += 1
-                if selected_count == 2:
-                    return i
+                return i
         return None
 
     # To find all the selected buttons behind 'item_index' (Only those which are sequentially selected)
@@ -161,10 +210,16 @@ class CardButton(QPushButton):
     def get_sequential_trailing_selected_items(
         self, item_index
     ) -> list[tuple[int, QPushButton]]:
-        selected_items = []
+        selected_items: list[tuple[int, QPushButton]] = []
+        if self.list_widget is None or not isValid(self.list_widget):
+            return selected_items
         for i in range(item_index - 1, -1, -1):
             list_item = self.list_widget.item(i)
-            card_button: CardButton = list_item.listWidget().itemWidget(list_item)
+            if list_item is None or list_item.isHidden():
+                continue
+            card_button = self._get_card_from_item(list_item)
+            if card_button is None:
+                continue
             if card_button.isChecked():
                 selected_items.append((i, card_button))
             else:
@@ -172,9 +227,15 @@ class CardButton(QPushButton):
         return selected_items
 
     def deselect_all_trailing_items(self, item_index):
+        if self.list_widget is None or not isValid(self.list_widget):
+            return
         for i in range(item_index - 1, -1, -1):
             list_item = self.list_widget.item(i)
-            card_button: CardButton = list_item.listWidget().itemWidget(list_item)
+            if list_item is None:
+                continue
+            card_button = self._get_card_from_item(list_item)
+            if card_button is None:
+                continue
             card_button.blockSignals(True)
             card_button.setChecked(False)
             card_button.blockSignals(False)
@@ -182,11 +243,17 @@ class CardButton(QPushButton):
     def select_all_items_between_range(
         self, lower_range, upper_range
     ) -> list[QPushButton]:
-        card_buttons = []
+        card_buttons: list[QPushButton] = []
+        if self.list_widget is None or not isValid(self.list_widget):
+            return card_buttons
         # Include items in the lower_range and upper_range indexes too
         for i in range(lower_range, upper_range + 1):
             list_item = self.list_widget.item(i)
-            card_button: CardButton = list_item.listWidget().itemWidget(list_item)
+            if list_item is None or list_item.isHidden():
+                continue
+            card_button = self._get_card_from_item(list_item)
+            if card_button is None:
+                continue
             card_button.blockSignals(True)
             card_button.setChecked(True)
             card_button.blockSignals(False)
@@ -206,10 +273,12 @@ class TargetMediaCardButton(CardButton):
         *args,
         **kwargs,
     ):
+        use_item_widget = bool(kwargs.pop("use_item_widget", False))
         super().__init__(*args, **kwargs)
         self.media_id = media_id
         self.file_type = file_type
         self.media_path = os.path.normpath(media_path)
+        self.folder_key: str = ""
         self.is_webcam = is_webcam
         self.webcam_index = webcam_index
         self.webcam_backend = webcam_backend
@@ -219,30 +288,34 @@ class TargetMediaCardButton(CardButton):
         self.setText("")
         self.setToolTip(media_path)
 
-        layout = QtWidgets.QVBoxLayout(self)
-        layout.setContentsMargins(3, 3, 3, 2)
-        layout.setSpacing(0)
+        self.thumbnail_label: QtWidgets.QLabel | None = None
+        self.text_label: TwoLineElidedLabel | None = None
+        if use_item_widget:
+            layout = QtWidgets.QVBoxLayout(self)
+            layout.setContentsMargins(3, 3, 3, 2)
+            layout.setSpacing(0)
 
-        self.thumbnail_label = QtWidgets.QLabel(self)
-        self.thumbnail_label.setAlignment(
-            QtCore.Qt.AlignmentFlag.AlignHCenter | QtCore.Qt.AlignmentFlag.AlignBottom
-        )
-        self.thumbnail_label.setAttribute(
-            QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, True
-        )
-        layout.addWidget(self.thumbnail_label, 1)
+            self.thumbnail_label = QtWidgets.QLabel(self)
+            self.thumbnail_label.setAlignment(
+                QtCore.Qt.AlignmentFlag.AlignHCenter
+                | QtCore.Qt.AlignmentFlag.AlignBottom
+            )
+            self.thumbnail_label.setAttribute(
+                QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, True
+            )
+            layout.addWidget(self.thumbnail_label, 1)
 
-        filename = os.path.basename(media_path)
-        self.text_label = TwoLineElidedLabel(filename, self)
-        title_font = self.text_label.font()
-        title_font.setPointSize(9)
-        self.text_label.setFont(title_font)
-        line_spacing = QtGui.QFontMetrics(title_font).lineSpacing()
-        self.text_label.setFixedHeight((line_spacing * 2) + 4)
-        self.text_label.setAttribute(
-            QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, True
-        )
-        layout.addWidget(self.text_label, 0)
+            filename = os.path.basename(media_path)
+            self.text_label = TwoLineElidedLabel(filename, self)
+            title_font = self.text_label.font()
+            title_font.setPointSize(9)
+            self.text_label.setFont(title_font)
+            line_spacing = QtGui.QFontMetrics(title_font).lineSpacing()
+            self.text_label.setFixedHeight((line_spacing * 2) + 4)
+            self.text_label.setAttribute(
+                QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, True
+            )
+            layout.addWidget(self.text_label, 0)
 
         self.clicked.connect(self.load_media)
 
@@ -252,6 +325,8 @@ class TargetMediaCardButton(CardButton):
         self.customContextMenuRequested.connect(self.on_context_menu)
 
     def set_thumbnail_pixmap(self, pixmap: QtGui.QPixmap) -> None:
+        if self.thumbnail_label is None:
+            return
         self._thumbnail_pixmap = pixmap
         self._update_thumbnail_pixmap()
 
@@ -260,6 +335,8 @@ class TargetMediaCardButton(CardButton):
         self._update_thumbnail_pixmap()
 
     def _update_thumbnail_pixmap(self) -> None:
+        if self.thumbnail_label is None:
+            return
         if self._thumbnail_pixmap.isNull():
             self.thumbnail_label.clear()
             return
@@ -279,11 +356,25 @@ class TargetMediaCardButton(CardButton):
         main_window = self.main_window
         # Deselect the currently selected video
         if main_window.selected_video_button:
-            main_window.selected_video_button.toggle()  # Deselect the previous video
-            main_window.selected_video_button = False
+            prev_btn = main_window.selected_video_button
+            if not isinstance(prev_btn, QtCore.QObject) or isValid(prev_btn):
+                if hasattr(prev_btn, "blockSignals") and hasattr(
+                    prev_btn, "setChecked"
+                ):
+                    prev_btn.blockSignals(True)
+                    prev_btn.setChecked(False)
+                    prev_btn.blockSignals(False)
+                elif hasattr(prev_btn, "toggle"):
+                    prev_btn.toggle()
+            main_window.selected_video_button = None
 
         # Stop the current video processing
         main_window.video_processor.stop_processing()
+        media_pipeline = getattr(main_window.video_processor, "media_pipeline", None)
+        if media_pipeline is not None and hasattr(
+            media_pipeline, "release_live_sound_source"
+        ):
+            media_pipeline.release_live_sound_source()
 
     def reset_related_widgets_and_values(self):
         main_window = self.main_window
@@ -345,11 +436,27 @@ class TargetMediaCardButton(CardButton):
 
         # Deselect the currently selected video
         if main_window.selected_video_button:
-            main_window.selected_video_button.toggle()  # Deselect the previous video
-            main_window.selected_video_button = False
+            prev_btn = main_window.selected_video_button
+            if prev_btn is not self and (
+                not isinstance(prev_btn, QtCore.QObject) or isValid(prev_btn)
+            ):
+                if hasattr(prev_btn, "blockSignals") and hasattr(
+                    prev_btn, "setChecked"
+                ):
+                    prev_btn.blockSignals(True)
+                    prev_btn.setChecked(False)
+                    prev_btn.blockSignals(False)
+                elif hasattr(prev_btn, "toggle"):
+                    prev_btn.toggle()
+            main_window.selected_video_button = None
 
-        # Stop the current video processing
+        # Stop the current video processing and unload any previous QMediaPlayer source
         main_window.video_processor.stop_processing()
+        media_pipeline = getattr(main_window.video_processor, "media_pipeline", None)
+        if media_pipeline is not None and hasattr(
+            media_pipeline, "release_live_sound_source"
+        ):
+            media_pipeline.release_live_sound_source()
         main_window.video_processor._clear_single_frame_preview_caches()
 
         if main_window.selected_target_face_id:
@@ -479,6 +586,10 @@ class TargetMediaCardButton(CardButton):
 
         # Append the selected video button to the list
         main_window.selected_video_button = self
+        if hasattr(self, "blockSignals") and hasattr(self, "setChecked"):
+            self.blockSignals(True)
+            self.setChecked(True)
+            self.blockSignals(False)
 
         # Update the graphics frame after the reset
         main_window.graphicsViewFrame.update()
@@ -580,10 +691,69 @@ class TargetMediaCardButton(CardButton):
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
 
-        i = self.get_item_position()
-        if i is not None:
-            main_window.targetVideosList.takeItem(i)
+        target_list = getattr(main_window, "targetVideosList", None)
+        if (
+            target_list is not None
+            and isValid(target_list)
+            and hasattr(target_list, "remove_media_items")
+            and self.list_item is not None
+            and isValid(self.list_item)
+        ):
+            try:
+                target_list.remove_media_items([self.list_item])
+            except RuntimeError:
+                pass
+        else:
+            i = self.get_item_position()
+            if i is not None and target_list is not None and isValid(target_list):
+                try:
+                    target_list.takeItem(i)
+                except RuntimeError:
+                    pass
         main_window.target_videos.pop(self.media_id, None)
+        dropped_paths = getattr(main_window, "_dropped_target_file_paths", None)
+        if isinstance(dropped_paths, list) and self.media_path:
+            norm_path = os.path.normcase(os.path.normpath(self.media_path))
+            main_window._dropped_target_file_paths = [
+                p
+                for p in dropped_paths
+                if os.path.normcase(os.path.normpath(p)) != norm_path
+            ]
+
+        if (
+            self.folder_key
+            and target_list is not None
+            and isValid(target_list)
+            and hasattr(target_list, "media_items_in_folder")
+        ):
+            try:
+                remaining_in_folder = target_list.media_items_in_folder(self.folder_key)
+            except RuntimeError:
+                remaining_in_folder = None
+            if remaining_in_folder == []:
+                loaded = list(
+                    getattr(main_window, "_loaded_target_folder_paths", None) or []
+                )
+                norm_key = os.path.normcase(os.path.normpath(self.folder_key))
+                filtered = [
+                    f
+                    for f in loaded
+                    if os.path.normcase(os.path.normpath(f)) != norm_key
+                ]
+                if len(filtered) != len(loaded):
+                    main_window._loaded_target_folder_paths = filtered
+                    main_window.last_target_media_folder_path = (
+                        filtered[-1] if filtered else ""
+                    )
+                    from app.ui.widgets.actions import (
+                        list_view_actions,
+                        target_videos_list_actions,
+                    )
+
+                    list_view_actions._sync_target_path_line_edit(main_window)
+                    target_videos_list_actions.update_target_folder_button_tooltip(
+                        main_window
+                    )
 
         if not main_window.target_videos:
             main_window.placeholder_update_signal.emit(
@@ -1388,6 +1558,7 @@ class InputFaceCardButton(CardButton):
             embedding_store  # Key: embedding_swap_model, Value: embedding
         )
         self.media_path = media_path
+        self.folder_key: str = ""
         self.kv_map: Dict | None = None
 
         self.setCheckable(True)
@@ -1427,7 +1598,10 @@ class InputFaceCardButton(CardButton):
                 second_last_item_position = (
                     self.get_index_of_second_last_selected_item()
                 )
-                if second_last_item_position is not None:
+                if (
+                    current_item_position is not None
+                    and second_last_item_position is not None
+                ):
                     selected_input_faces = []
                     if current_item_position >= second_last_item_position:
                         trailing_selected_items = (
@@ -1449,12 +1623,19 @@ class InputFaceCardButton(CardButton):
                             )
 
                     else:
-                        for input_face_id in (
+                        for input_face_id in list(
                             cur_selected_target_face_button.assigned_input_faces.keys()
                         ):
-                            input_face_button = main_window.input_faces[input_face_id]
-                            if input_face_button != self:
+                            input_face_button = main_window.input_faces.get(
+                                input_face_id
+                            )
+                            if input_face_button and input_face_button != self:
+                                input_face_button.blockSignals(True)
                                 input_face_button.setChecked(False)
+                                input_face_button.blockSignals(False)
+                        selected_input_faces = self.select_all_items_between_range(
+                            current_item_position, second_last_item_position
+                        )
 
                     cur_selected_target_face_button.assigned_input_faces = {}
                     for input_face in selected_input_faces:
@@ -1466,11 +1647,11 @@ class InputFaceCardButton(CardButton):
                 not QtWidgets.QApplication.keyboardModifiers()
                 == QtCore.Qt.ControlModifier
             ):
-                for (
-                    input_face_id
-                ) in cur_selected_target_face_button.assigned_input_faces.keys():
-                    input_face_button = main_window.input_faces[input_face_id]
-                    if input_face_button != self:
+                for input_face_id in list(
+                    cur_selected_target_face_button.assigned_input_faces.keys()
+                ):
+                    input_face_button = main_window.input_faces.get(input_face_id)
+                    if input_face_button is not None and input_face_button != self:
                         input_face_button.setChecked(False)
                 cur_selected_target_face_button.assigned_input_faces = {}
 
@@ -1486,10 +1667,20 @@ class InputFaceCardButton(CardButton):
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
         else:
-            if (
-                not QtWidgets.QApplication.keyboardModifiers()
-                == QtCore.Qt.ControlModifier
-            ):
+            modifiers = QtWidgets.QApplication.keyboardModifiers()
+            if modifiers == QtCore.Qt.ShiftModifier:
+                current_item_position = self.get_item_position()
+                second_last_item_position = (
+                    self.get_index_of_second_last_selected_item()
+                )
+                if (
+                    current_item_position is not None
+                    and second_last_item_position is not None
+                ):
+                    lo = min(current_item_position, second_last_item_position)
+                    hi = max(current_item_position, second_last_item_position)
+                    self.select_all_items_between_range(lo, hi)
+            elif modifiers != QtCore.Qt.ControlModifier:
                 # If there is no target face selected, uncheck all other input faces
                 for _, input_face_button in main_window.input_faces.items():
                     if input_face_button != self:
@@ -1498,14 +1689,6 @@ class InputFaceCardButton(CardButton):
         common_widget_actions.refresh_frame(main_window)
 
     def remove_kv_data_file(self):
-        if isinstance(self.kv_map, str) and self.kv_map.endswith(".pt"):
-            try:
-                if os.path.exists(self.kv_map):
-                    os.remove(self.kv_map)
-                    print(f"[INFO] Removed K/V data file: {self.kv_map}")
-            except Exception as e:
-                print(f"[ERROR] Error removing K/V data file {self.kv_map}: {e}")
-
         if isinstance(self.kv_map, str) and os.path.exists(self.kv_map):
             try:
                 os.remove(self.kv_map)
@@ -1515,10 +1698,77 @@ class InputFaceCardButton(CardButton):
 
     def _remove_face_from_lists(self):
         main_window = self.main_window
-        i = self.get_item_position()
-        if i is not None:
-            main_window.inputFacesList.takeItem(i)
-            main_window.input_faces.pop(self.face_id)
+        faces_list = getattr(main_window, "inputFacesList", None)
+        removed = False
+        if (
+            faces_list is not None
+            and isValid(faces_list)
+            and hasattr(faces_list, "remove_media_items")
+            and self.list_item is not None
+            and isValid(self.list_item)
+        ):
+            try:
+                if faces_list.row(self.list_item) >= 0:
+                    faces_list.remove_media_items([self.list_item])
+                    removed = True
+            except RuntimeError:
+                pass
+        else:
+            i = self.get_item_position()
+            if i is not None and faces_list is not None and isValid(faces_list):
+                try:
+                    faces_list.takeItem(i)
+                    removed = True
+                except RuntimeError:
+                    pass
+
+        if removed:
+            main_window.input_faces.pop(self.face_id, None)
+            dropped_paths = getattr(main_window, "_dropped_input_face_paths", None)
+            if isinstance(dropped_paths, list) and self.media_path:
+                norm_path = os.path.normcase(os.path.normpath(self.media_path))
+                main_window._dropped_input_face_paths = [
+                    p
+                    for p in dropped_paths
+                    if os.path.normcase(os.path.normpath(p)) != norm_path
+                ]
+            if (
+                self.folder_key
+                and faces_list is not None
+                and isValid(faces_list)
+                and hasattr(faces_list, "media_items_in_folder")
+            ):
+                try:
+                    remaining_in_folder = faces_list.media_items_in_folder(
+                        self.folder_key
+                    )
+                except RuntimeError:
+                    remaining_in_folder = None
+                if remaining_in_folder == []:
+                    loaded = list(
+                        getattr(main_window, "_loaded_input_face_folder_paths", None)
+                        or []
+                    )
+                    norm_key = os.path.normcase(os.path.normpath(self.folder_key))
+                    filtered = [
+                        f
+                        for f in loaded
+                        if os.path.normcase(os.path.normpath(f)) != norm_key
+                    ]
+                    if len(filtered) != len(loaded):
+                        main_window._loaded_input_face_folder_paths = filtered
+                        main_window.last_input_media_folder_path = (
+                            filtered[-1] if filtered else ""
+                        )
+                        from app.ui.widgets.actions import (
+                            input_faces_list_actions,
+                            list_view_actions,
+                        )
+
+                        list_view_actions._sync_input_faces_path_line_edit(main_window)
+                        input_faces_list_actions.update_input_faces_folder_button_tooltip(
+                            main_window
+                        )
             for target_face_id in main_window.target_faces:
                 main_window.target_faces[target_face_id].remove_assigned_input_face(
                     self.face_id
@@ -1702,19 +1952,32 @@ class InputFaceCardButton(CardButton):
                 "clear_all_faces_action",
             )
 
-    def create_embedding_from_selected_faces(self):
+    def create_embedding_from_selected_faces(
+        self, _checked: bool = False, *, faces_override=None
+    ):
         if video_control_actions.block_if_issue_scan_active(
             self.main_window, "create embeddings"
         ):
             return
 
+        # Allow callers passing a sequence positionally while ignoring QAction.triggered(bool)
+        if (
+            faces_override is None
+            and not isinstance(_checked, bool)
+            and _checked is not None
+        ):
+            faces_override = _checked
+
         # Raccogli i bottoni (oggetti) invece che solo gli store.
         # Abbiamo bisogno del 'cropped_face' per estrarre le KV map.
-        selected_faces = [
-            input_face
-            for _, input_face in self.main_window.input_faces.items()
-            if input_face.isChecked()
-        ]
+        if faces_override is not None:
+            selected_faces = list(faces_override)
+        else:
+            selected_faces = [
+                input_face
+                for _, input_face in self.main_window.input_faces.items()
+                if input_face.isChecked()
+            ]
 
         # Controlla se ci sono facce selezionate
         if len(selected_faces) == 0:
@@ -1722,7 +1985,7 @@ class InputFaceCardButton(CardButton):
                 self.main_window,
                 "No Faces Selected!",
                 "You need to select at least one face to create a merged embedding!",
-                self,
+                self.main_window,
             )
         else:
             # Passa i bottoni completi al dialogo

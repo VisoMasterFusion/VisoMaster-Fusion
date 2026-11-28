@@ -1,0 +1,767 @@
+from __future__ import annotations
+
+import os
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import numpy as np
+import pytest
+from PySide6 import QtCore, QtGui, QtWidgets
+
+from app.helpers.miscellaneous import MediaMetadata, ThumbnailManager
+from app.ui.widgets import widget_components
+from app.ui.widgets.actions import (
+    filter_actions,
+    input_faces_list_actions,
+    list_view_actions,
+    target_videos_list_actions,
+)
+from app.ui.widgets.card_manager import (
+    CardLayoutMode,
+    CardManager,
+    CardSizePreset,
+    WIDESCREEN_16_9_PRESETS,
+    SQUARE_1_1_PRESETS,
+)
+from app.ui.widgets.sortable_widgets import (
+    DRAG_DROP_FOLDER_KEY,
+    DRAG_DROP_FOLDER_LABEL,
+    FilterCriteria,
+    InputFacesListWidget,
+    SortableDataRole,
+    SortableImageDimension,
+    SortableListWidgetItem,
+    SortingMode,
+    TargetVideosListWidget,
+)
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    app = QtWidgets.QApplication.instance()
+    if app is None:
+        app = QtWidgets.QApplication([])
+    return app
+
+
+def _make_dummy_pixmap(w: int = 32, h: int = 32, color: str = "#336699") -> QtGui.QPixmap:
+    pm = QtGui.QPixmap(w, h)
+    pm.fill(QtGui.QColor(color))
+    return pm
+
+
+def _make_media_item(
+    path: str,
+    file_type: str = "image",
+    folder_key: str | None = None,
+    width: int = 1920,
+    height: int = 1080,
+    duration: float | None = None,
+) -> SortableListWidgetItem:
+    item = SortableListWidgetItem()
+    item.setFileType(file_type)
+    item.setFileInfo(QtCore.QFileInfo(path))
+    item.setFolderPath(
+        folder_key if folder_key is not None else os.path.dirname(os.path.normpath(path))
+    )
+    meta = MediaMetadata(
+        width=width,
+        height=height,
+        total_frames=int((duration or 0) * 30),
+        frame_rate=30.0 if duration else 0.0,
+    )
+    item.setMediaMetadata(meta)
+    item.setImageDimension(SortableImageDimension(width, height))
+    item.refresh_tooltip()
+    return item
+
+
+# ---------------------------------------------------------------------------
+# 1. ThumbnailManager v3 schema & 320x180 cache
+# ---------------------------------------------------------------------------
+
+
+def test_thumbnail_manager_v3_cache_and_dimensions(tmp_path):
+    tm = ThumbnailManager(max_width=320, max_height=180)
+    src = tmp_path / "photo.png"
+    img = np.zeros((720, 1280, 3), dtype=np.uint8)
+    img[:, :, 2] = 200
+    import cv2
+
+    assert cv2.imwrite(str(src), img)
+
+    meta = MediaMetadata(width=1280, height=720)
+    thumb_path = tm.create_thumbnail(img, str(src), metadata=meta)
+    assert thumb_path and os.path.isfile(thumb_path)
+
+    loaded_meta = tm.get_thumbnail_metadata(thumb_path, str(src))
+    assert loaded_meta is not None
+    assert loaded_meta.width == 1280
+    assert loaded_meta.height == 720
+
+    # Thumbnail should fit inside 320x180
+    thumb_bgr = cv2.imread(thumb_path)
+    assert thumb_bgr is not None
+    th, tw = thumb_bgr.shape[:2]
+    assert tw <= 320 and th <= 180
+    assert tw == 320
+
+
+# ---------------------------------------------------------------------------
+# 2. SortableListWidget folder grouping, progress, skip, filter, sort, remove
+# ---------------------------------------------------------------------------
+
+
+def test_sortable_list_folder_grouping_progress_and_filtering(qapp, tmp_path):
+    lw = TargetVideosListWidget()
+    folder_a = str(tmp_path / "alpha")
+    folder_b = str(tmp_path / "beta")
+
+    lw.initialize_folder_totals([(folder_a, 2), (folder_b, 2), (DRAG_DROP_FOLDER_KEY, 1)])
+    headers = lw.folder_header_items()
+    assert len(headers) == 3
+    # Drag & Drop is pinned first
+    assert headers[0].folderKey() == DRAG_DROP_FOLDER_KEY
+    assert headers[0].displayPath() == DRAG_DROP_FOLDER_LABEL
+    assert headers[0].isLoading() is True
+
+    item_d = _make_media_item(str(tmp_path / "drop1.jpg"), "image", DRAG_DROP_FOLDER_KEY, 800, 600)
+    item_a1 = _make_media_item(os.path.join(folder_a, "b_vid.mp4"), "video", folder_a, 1920, 1080, 12.5)
+    item_a2 = _make_media_item(os.path.join(folder_a, "a_img.png"), "image", folder_a, 640, 480)
+    item_b1 = _make_media_item(os.path.join(folder_b, "portrait.png"), "image", folder_b, 2000, 2000)
+
+    lw.add_streamed_items_batch([item_d, item_a1, item_a2, item_b1])
+    # Simulate one skipped file in folder_b (e.g., 0-face image)
+    lw.record_skipped_in_folder(folder_b)
+    lw.finalize_folder_loading()
+
+    for hdr in lw.folder_header_items():
+        assert hdr.isLoading() is False
+
+    # Sort alphabetically ascending: a_img.png before b_vid.mp4 inside folder_a
+    lw.apply_sort(SortingMode.Alphabetical, QtCore.Qt.SortOrder.AscendingOrder)
+    a_items = lw.media_items_in_folder(folder_a)
+    assert [it.fileName() for it in a_items] == ["a_img.png", "b_vid.mp4"]
+
+    # Collapse folder_a and verify state roundtrip
+    lw.set_folder_expansion_states({folder_a: False})
+    assert lw.folder_expansion_states()[folder_a] is False
+    assert all(it.isHidden() for it in lw.media_items_in_folder(folder_a))
+    lw.set_folder_expansion_states({folder_a: True})
+    assert all(not it.isHidden() for it in lw.media_items_in_folder(folder_a))
+
+    # Filter to images >= 1000px wide: only portrait.png should match
+    lw.apply_filters(
+        FilterCriteria(
+            search_text="",
+            show_images=True,
+            show_videos=False,
+            show_webcams=False,
+            min_width=1000,
+            min_height=0,
+        )
+    )
+    assert item_b1.isHidden() is False
+    assert item_a1.isHidden() is True
+    assert item_a2.isHidden() is True
+    assert item_d.isHidden() is True
+
+    # Reset filters and remove all items from folder_b -> folder_b header auto-removed
+    lw.apply_filters(FilterCriteria())
+    lw.remove_media_items([item_b1])
+    remaining_keys = [h.folderKey() for h in lw.folder_header_items()]
+    assert folder_b not in remaining_keys
+    assert folder_a in remaining_keys
+
+
+# ---------------------------------------------------------------------------
+# 3. CardManager: 16:9 with text, 1:1 without text, presets + Ctrl+Wheel zoom
+# ---------------------------------------------------------------------------
+
+
+def test_card_manager_widescreen_and_square_presets_and_wheel_zoom(qapp):
+    # Target Media: 16:9 WITH 2-line filename text
+    target_list = TargetVideosListWidget()
+    target_combo = QtWidgets.QComboBox()
+    target_combo.addItems(["Small", "Medium", "Large"])
+    target_combo.setCurrentText("Medium")
+    target_mgr = CardManager(
+        target_list,
+        layout_mode=CardLayoutMode.WIDESCREEN_16_9,
+        show_text=True,
+        size_combo=target_combo,
+    )
+
+    assert target_mgr.preset == CardSizePreset.MEDIUM
+    med_spec = WIDESCREEN_16_9_PRESETS[CardSizePreset.MEDIUM]
+    assert target_mgr.thumb_size == QtCore.QSize(med_spec.thumb_width, med_spec.thumb_height)
+    assert target_mgr.card_size.height() > target_mgr.thumb_size.height() + 20  # text reserve
+
+    # Switching via dropdown updates card size
+    target_combo.setCurrentText("Large")
+    assert target_mgr.preset == CardSizePreset.LARGE
+    assert target_mgr.thumb_size.width() == WIDESCREEN_16_9_PRESETS[CardSizePreset.LARGE].thumb_width
+
+    # Smooth Ctrl+Wheel zoom overrides preset width while preserving 16:9 aspect ratio
+    target_mgr.apply_custom_width(180)
+    assert target_mgr.custom_width == 180
+    assert target_mgr.thumb_size.width() == 180
+    assert target_mgr.thumb_size.height() == round(180 * 9 / 16)
+
+    # Re-selecting preset from dropdown clears custom_width
+    target_combo.setCurrentText("Small")
+    assert target_mgr.custom_width is None
+    assert target_mgr.thumb_size.width() == WIDESCREEN_16_9_PRESETS[CardSizePreset.SMALL].thumb_width
+
+    # Input Faces: 1:1 square WITHOUT 2-line filename text
+    faces_list = InputFacesListWidget()
+    faces_combo = QtWidgets.QComboBox()
+    faces_combo.addItems(["Small", "Medium", "Large"])
+    faces_combo.setCurrentText("Medium")
+    faces_mgr = CardManager(
+        faces_list,
+        layout_mode=CardLayoutMode.SQUARE_1_1,
+        show_text=False,
+        size_combo=faces_combo,
+    )
+
+    sq_med = SQUARE_1_1_PRESETS[CardSizePreset.MEDIUM]
+    assert faces_mgr.thumb_size == QtCore.QSize(sq_med.thumb_width, sq_med.thumb_height)
+    # Without 2-line text, card height == thumb height + top/bottom padding only (no text area)
+    assert faces_mgr.card_size.height() == faces_mgr.thumb_size.height() + faces_mgr.padding * 2
+
+    # Smooth zoom keeps 1:1 square aspect
+    faces_mgr.apply_custom_width(112)
+    assert faces_mgr.thumb_size == QtCore.QSize(112, 112)
+
+
+# ---------------------------------------------------------------------------
+# 4. Virtualized cards (no setItemWidget) & CheckedRole sync
+# ---------------------------------------------------------------------------
+
+
+def test_virtualized_card_creation_and_checked_role_sync(qapp, tmp_path):
+    target_list = TargetVideosListWidget()
+    target_mgr = CardManager(
+        target_list,
+        layout_mode=CardLayoutMode.WIDESCREEN_16_9,
+        show_text=True,
+    )
+    mw = SimpleNamespace(
+        targetVideosList=target_list,
+        target_videos={},
+        target_media_card_manager=target_mgr,
+    )
+
+    img_path = str(tmp_path / "sample.jpg")
+    list_view_actions.add_media_thumbnail_button(
+        mw,
+        widget_components.TargetMediaCardButton,
+        target_list,
+        mw.target_videos,
+        _make_dummy_pixmap(),
+        media_path=img_path,
+        file_type="image",
+        media_id="m1",
+        metadata=MediaMetadata(width=1280, height=720),
+    )
+
+    btn = mw.target_videos["m1"]
+    assert isinstance(btn, widget_components.TargetMediaCardButton)
+    assert btn.thumbnail_label is None
+    assert btn.text_label is None
+    assert btn.list_item is not None
+    # Crucial: NO C++ item widget was attached!
+    assert target_list.itemWidget(btn.list_item) is None
+    assert btn.list_item.cardButton() is btn
+
+    # CheckedRole sync works even when signals are blocked
+    btn.blockSignals(True)
+    btn.setChecked(True)
+    btn.blockSignals(False)
+    assert btn.list_item.isChecked() is True
+    assert bool(btn.list_item.data(SortableDataRole.CheckedRole)) is True
+
+    btn.toggle()
+    assert btn.list_item.isChecked() is False
+
+
+# ---------------------------------------------------------------------------
+# 5. InputFaceCardButton multi-check & Shift-selection across folder headers
+# ---------------------------------------------------------------------------
+
+
+def test_input_face_shift_selection_spans_folder_headers(qapp, tmp_path):
+    faces_list = InputFacesListWidget()
+    faces_mgr = CardManager(
+        faces_list,
+        layout_mode=CardLayoutMode.SQUARE_1_1,
+        show_text=False,
+    )
+    mw = SimpleNamespace(
+        inputFacesList=faces_list,
+        input_faces={},
+        target_faces={},
+        cur_selected_target_face_button=None,
+        input_faces_card_manager=faces_mgr,
+    )
+
+    folder1 = str(tmp_path / "f1")
+    folder2 = str(tmp_path / "f2")
+    entries = [
+        ("id1", os.path.join(folder1, "01.png"), folder1),
+        ("id2", os.path.join(folder1, "02.png"), folder1),
+        ("id3", os.path.join(folder2, "03.png"), folder2),
+        ("id4", os.path.join(folder2, "04.png"), folder2),
+    ]
+    for fid, fpath, fkey in entries:
+        list_view_actions.add_media_thumbnail_button(
+            mw,
+            widget_components.InputFaceCardButton,
+            faces_list,
+            mw.input_faces,
+            _make_dummy_pixmap(),
+            media_path=fpath,
+            cropped_face=np.zeros((16, 16, 3), dtype=np.uint8),
+            embedding_store={},
+            face_id=fid,
+            folder_key=fkey,
+        )
+
+    # Verify folder headers exist between items and no itemWidget is set
+    assert len(faces_list.folder_header_items()) == 2
+    for b in mw.input_faces.values():
+        assert faces_list.itemWidget(b.list_item) is None
+
+    # Check first and fourth items across the second folder header via select_all_items_between_range
+    b1 = mw.input_faces["id1"]
+    b4 = mw.input_faces["id4"]
+    r1 = b1.get_item_position()
+    r4 = b4.get_item_position()
+    assert r1 is not None and r4 is not None and r4 > r1 + 2  # header sits in between
+
+    selected = b1.select_all_items_between_range(r1, r4)
+    assert len(selected) == 4
+    assert all(mw.input_faces[k].isChecked() for k in ("id1", "id2", "id3", "id4"))
+    assert all(mw.input_faces[k].list_item.isChecked() for k in ("id1", "id2", "id3", "id4"))
+
+
+# ---------------------------------------------------------------------------
+# 6. Subfolders bidirectional sync & Filter actions
+# ---------------------------------------------------------------------------
+
+
+def test_subfolders_bidirectional_sync(qapp):
+    t_inline = QtWidgets.QCheckBox("Subfolders")
+    t_settings = QtWidgets.QCheckBox("Target Media Include Subfolders")
+    f_inline = QtWidgets.QCheckBox("Subfolders")
+    f_settings = QtWidgets.QCheckBox("Input Faces Include Subfolders")
+
+    mw = SimpleNamespace(
+        control={
+            "TargetMediaFolderRecursiveToggle": False,
+            "InputFacesFolderRecursiveToggle": False,
+        },
+        parameter_widgets={
+            "TargetMediaFolderRecursiveToggle": t_settings,
+            "InputFacesFolderRecursiveToggle": f_settings,
+        },
+        targetVideosSubfoldersCheckBox=t_inline,
+        inputFacesSubfoldersCheckBox=f_inline,
+        _loaded_target_folder_paths=[],
+        _loaded_input_face_folder_paths=[],
+        scan_issue_worker=None,
+    )
+
+    # Toggle from inline -> updates control + settings widget
+    target_videos_list_actions.on_target_subfolders_toggled(mw, True, from_settings=False)
+    assert mw.control["TargetMediaFolderRecursiveToggle"] is True
+    assert t_settings.isChecked() is True
+    assert t_inline.isChecked() is True
+
+    # Toggle from settings -> updates control + inline widget
+    target_videos_list_actions.on_target_subfolders_toggled(mw, False, from_settings=True)
+    assert mw.control["TargetMediaFolderRecursiveToggle"] is False
+    assert t_inline.isChecked() is False
+
+    # Same for Input Faces
+    input_faces_list_actions.on_input_faces_subfolders_toggled(mw, True, from_settings=False)
+    assert mw.control["InputFacesFolderRecursiveToggle"] is True
+    assert f_settings.isChecked() is True
+
+    input_faces_list_actions.on_input_faces_subfolders_toggled(mw, False, from_settings=True)
+    assert mw.control["InputFacesFolderRecursiveToggle"] is False
+    assert f_inline.isChecked() is False
+
+
+def test_synchronous_filter_actions_on_sortable_lists(qapp, tmp_path):
+    t_list = TargetVideosListWidget()
+    i1 = _make_media_item(str(tmp_path / "cat.png"), "image", str(tmp_path), 1920, 1080)
+    i2 = _make_media_item(str(tmp_path / "dog.mp4"), "video", str(tmp_path), 640, 360, 5.0)
+    t_list.add_streamed_items_batch([i1, i2])
+
+    search = QtWidgets.QLineEdit()
+    img_cb = QtWidgets.QCheckBox()
+    img_cb.setChecked(True)
+    vid_cb = QtWidgets.QCheckBox()
+    vid_cb.setChecked(False)
+    cam_cb = QtWidgets.QCheckBox()
+    cam_cb.setChecked(False)
+    w_sl = QtWidgets.QSlider()
+    w_sl.setRange(0, 4000)
+    h_sl = QtWidgets.QSlider()
+    h_sl.setRange(0, 4000)
+
+    mw = SimpleNamespace(
+        _closing=False,
+        targetVideosList=t_list,
+        targetVideosSearchBox=search,
+        targetVideosFilterImagesCheckBox=img_cb,
+        targetVideosFilterVideosCheckBox=vid_cb,
+        targetVideosFilterWebcamsCheckBox=cam_cb,
+        targetVideosWidthSlider=w_sl,
+        targetVideosHeightSlider=h_sl,
+        target_videos_filter_worker=None,
+    )
+
+    filter_actions.filter_target_videos(mw)
+    assert i1.isHidden() is False
+    assert i2.isHidden() is True
+
+    # Enable videos and search "dog"
+    vid_cb.setChecked(True)
+    search.setText("dog")
+    filter_actions.filter_target_videos(mw)
+    assert i1.isHidden() is True
+    assert i2.isHidden() is False
+
+
+# ---------------------------------------------------------------------------
+# 7. Shutdown / closeEvent regression tests (shiboken C++ deletion safety)
+# ---------------------------------------------------------------------------
+
+
+def _make_minimal_saveable_window(tmp_path):
+    from PySide6.QtCore import QByteArray, QRect
+
+    t_list = TargetVideosListWidget()
+    f_list = InputFacesListWidget()
+    t_mgr = CardManager(t_list, layout_mode=CardLayoutMode.WIDESCREEN_16_9, show_text=True)
+    f_mgr = CardManager(f_list, layout_mode=CardLayoutMode.SQUARE_1_1, show_text=False)
+
+    cb_true = QtWidgets.QCheckBox()
+    cb_true.setChecked(True)
+    cb_false = QtWidgets.QCheckBox()
+    cb_false.setChecked(False)
+
+    mw = SimpleNamespace(
+        is_full_screen=False,
+        isMaximized=lambda: False,
+        geometry=lambda: QRect(0, 0, 1280, 720),
+        saveState=lambda: QByteArray(),
+        panel_visibility_state={
+            "target_media": True,
+            "input_faces": True,
+            "jobs": True,
+            "faces": True,
+            "parameters": True,
+        },
+        targetVideosFilterImagesCheckBox=cb_true,
+        targetVideosFilterVideosCheckBox=cb_true,
+        targetVideosFilterWebcamsCheckBox=cb_false,
+        targetVideosFilterMenuButton=cb_false,
+        targetVideosList=t_list,
+        inputFacesList=f_list,
+        target_media_card_manager=t_mgr,
+        input_faces_card_manager=f_mgr,
+        target_videos={},
+        input_faces={},
+        target_faces={},
+        merged_embeddings={},
+        selected_video_button=None,
+        selected_target_face_id=None,
+        cur_selected_target_face_button=None,
+        parameters={},
+        default_parameters=SimpleNamespace(data={}),
+        control={},
+        markers={},
+        job_marker_pairs=[],
+        issue_frames_by_face={},
+        dropped_frames=set(),
+        last_target_media_folder_path="",
+        last_input_media_folder_path="",
+        loaded_embedding_filename="",
+        targetVideosPathLineEdit=QtWidgets.QLineEdit(),
+        inputFacesPathLineEdit=QtWidgets.QLineEdit(),
+        videoSeekSlider=SimpleNamespace(value=lambda: 0),
+        video_processor=SimpleNamespace(
+            stop_processing=MagicMock(),
+            join_and_clear_threads=MagicMock(),
+        ),
+        quit_without_saving=False,
+        last_workspace_path=tmp_path / "last_workspace.json",
+        video_loader_worker=None,
+        input_faces_loader_worker=None,
+        tabWidget=SimpleNamespace(
+            currentIndex=lambda: 0,
+            count=lambda: 0,
+            tabText=lambda _i: "",
+        ),
+        current_widget_parameters={},
+        swapfacesButton=cb_false,
+        editFacesButton=cb_false,
+    )
+    return mw
+
+
+def test_close_event_saves_workspace_after_folder_load_without_shiboken_error(qapp, tmp_path):
+    import json
+    from app.ui import main_ui
+
+    mw = _make_minimal_saveable_window(tmp_path)
+    folder = str(tmp_path / "clips")
+    os.makedirs(folder, exist_ok=True)
+    img_path = os.path.join(folder, "a.png")
+    face_path = os.path.join(folder, "face.png")
+
+    list_view_actions.add_media_thumbnail_button(
+        mw,
+        widget_components.TargetMediaCardButton,
+        mw.targetVideosList,
+        mw.target_videos,
+        _make_dummy_pixmap(),
+        media_path=img_path,
+        file_type="image",
+        media_id="tm1",
+        folder_key=folder,
+    )
+    list_view_actions.add_media_thumbnail_button(
+        mw,
+        widget_components.InputFaceCardButton,
+        mw.inputFacesList,
+        mw.input_faces,
+        _make_dummy_pixmap(),
+        media_path=face_path,
+        cropped_face=np.zeros((16, 16, 3), dtype=np.uint8),
+        embedding_store={},
+        face_id="if1",
+        folder_key=folder,
+    )
+    mw.targetVideosList.set_folder_expansion_states({folder: False})
+
+    # Simulate completed loader workers still referenced on main_window (the exact trigger)
+    dummy_worker = MagicMock()
+    dummy_worker.wait.return_value = True
+    mw.video_loader_worker = dummy_worker
+    mw.input_faces_loader_worker = dummy_worker
+
+    event = QtGui.QCloseEvent()
+    main_ui.MainWindow.closeEvent(mw, event)
+    assert event.isAccepted()
+
+    saved = json.loads(mw.last_workspace_path.read_text(encoding="utf-8"))
+    assert saved["target_medias_data"][0]["folder_key"] == os.path.abspath(folder)
+    assert saved["input_faces_data"]["if1"]["folder_key"] == os.path.abspath(folder)
+    assert saved["window_state_data"]["target_media_panel_state"]["folder_expansion_states"][
+        os.path.abspath(folder)
+    ] is False
+
+
+def test_save_workspace_tolerates_already_deleted_list_items(qapp, tmp_path):
+    import json
+    from app.ui.widgets.actions import save_load_actions
+
+    mw = _make_minimal_saveable_window(tmp_path)
+    folder = str(tmp_path / "deleted_test")
+    img_path = os.path.join(folder, "x.png")
+    face_path = os.path.join(folder, "f.png")
+
+    list_view_actions.add_media_thumbnail_button(
+        mw,
+        widget_components.TargetMediaCardButton,
+        mw.targetVideosList,
+        mw.target_videos,
+        _make_dummy_pixmap(),
+        media_path=img_path,
+        file_type="image",
+        media_id="tm_del",
+        folder_key=folder,
+    )
+    list_view_actions.add_media_thumbnail_button(
+        mw,
+        widget_components.InputFaceCardButton,
+        mw.inputFacesList,
+        mw.input_faces,
+        _make_dummy_pixmap(),
+        media_path=face_path,
+        cropped_face=np.zeros((16, 16, 3), dtype=np.uint8),
+        embedding_store={},
+        face_id="if_del",
+        folder_key=folder,
+    )
+
+    # Explicitly delete all C++ QListWidgetItems before saving
+    mw.targetVideosList.clear()
+    mw.inputFacesList.clear()
+
+    out_file = tmp_path / "last_workspace.json"
+    save_load_actions.save_current_workspace(mw, str(out_file))
+    saved = json.loads(out_file.read_text(encoding="utf-8"))
+    assert saved["target_medias_data"][0]["folder_key"] == os.path.abspath(folder)
+    assert saved["input_faces_data"]["if_del"]["folder_key"] == os.path.abspath(folder)
+
+
+# ---------------------------------------------------------------------------
+# 8. Regression tests for pre-commit audit fixes
+# ---------------------------------------------------------------------------
+
+
+def test_qaction_triggered_bool_does_not_crash_create_embedding(qapp, tmp_path, monkeypatch):
+    faces_list = InputFacesListWidget()
+    faces_mgr = CardManager(
+        faces_list, layout_mode=CardLayoutMode.SQUARE_1_1, show_text=False
+    )
+    mw = SimpleNamespace(
+        inputFacesList=faces_list,
+        input_faces={},
+        target_faces={},
+        cur_selected_target_face_button=None,
+        input_faces_card_manager=faces_mgr,
+        scan_issue_worker=None,
+    )
+    list_view_actions.add_media_thumbnail_button(
+        mw,
+        widget_components.InputFaceCardButton,
+        faces_list,
+        mw.input_faces,
+        _make_dummy_pixmap(),
+        media_path=str(tmp_path / "f1.png"),
+        cropped_face=np.zeros((16, 16, 3), dtype=np.uint8),
+        embedding_store={},
+        face_id="f1",
+    )
+    btn = mw.input_faces["f1"]
+
+    shown_messages = []
+    monkeypatch.setattr(
+        widget_components.common_widget_actions,
+        "create_and_show_messagebox",
+        lambda *args, **kwargs: shown_messages.append(args),
+    )
+
+    action = QtGui.QAction("Create embedding from selected faces")
+    action.triggered.connect(btn.create_embedding_from_selected_faces)
+    action.trigger()  # emits triggered(False)
+    assert len(shown_messages) == 1
+    assert shown_messages[0][3] is mw
+
+
+def test_sortable_list_descending_tie_break_ungroup_and_case_keys(qapp, tmp_path):
+    lw = TargetVideosListWidget()
+    f_upper = str(tmp_path / "Clips")
+    f_lower = f_upper.lower() if os.name == "nt" else f_upper
+
+    # Additive totals should accumulate cleanly without producing loaded > total
+    lw.initialize_folder_totals([(f_upper, 2)], additive=True)
+    i1 = _make_media_item(os.path.join(f_upper, "dup.png"), "image", f_upper, 640, 480)
+    i2 = _make_media_item(os.path.join(f_lower, "dup.png"), "image", f_lower, 640, 480)
+    lw.add_streamed_items_batch([i1, i2])
+    lw.initialize_folder_totals([(f_lower, 1)], additive=True)
+
+    headers = lw.folder_header_items()
+    assert len(headers) == 1
+    assert headers[0].totalCount() == 3
+
+    # Strict weak ordering must hold in descending order for identical keys
+    assert i1.compare_with(i2, SortingMode.FileName, descending=True) is False
+    assert i2.compare_with(i1, SortingMode.FileName, descending=True) is False
+    lw.apply_sort(SortingMode.FileName, QtCore.Qt.SortOrder.DescendingOrder)
+    assert len(lw.folder_header_items()) == 1
+
+    # Disabling grouping removes all headers cleanly; re-enabling restores them without duplication
+    lw.setGroupByFolder(False)
+    assert len(lw.folder_header_items()) == 0
+    assert lw.count() == 2
+
+    lw.setGroupByFolder(True)
+    assert len(lw.folder_header_items()) == 1
+    assert lw.item(0) is lw.folder_header_items()[0]
+    assert lw.count() == 3
+
+
+def test_upward_shift_selection_and_duplicate_prevention(qapp, tmp_path):
+    faces_list = InputFacesListWidget()
+    faces_mgr = CardManager(
+        faces_list, layout_mode=CardLayoutMode.SQUARE_1_1, show_text=False
+    )
+    mw = SimpleNamespace(
+        inputFacesList=faces_list,
+        input_faces={},
+        target_faces={},
+        cur_selected_target_face_button=None,
+        input_faces_card_manager=faces_mgr,
+    )
+    folder = str(tmp_path / "faces")
+    for idx in range(1, 5):
+        fpath = os.path.join(folder, f"f{idx}.png")
+        list_view_actions.add_media_thumbnail_button(
+            mw,
+            widget_components.InputFaceCardButton,
+            faces_list,
+            mw.input_faces,
+            _make_dummy_pixmap(),
+            media_path=fpath,
+            cropped_face=np.zeros((16, 16, 3), dtype=np.uint8),
+            embedding_store={},
+            face_id=f"id{idx}",
+            folder_key=folder,
+        )
+
+    # Duplicate path in the same folder should be skipped
+    list_view_actions.add_media_thumbnail_button(
+        mw,
+        widget_components.InputFaceCardButton,
+        faces_list,
+        mw.input_faces,
+        _make_dummy_pixmap(),
+        media_path=os.path.join(folder, "f1.png"),
+        cropped_face=np.zeros((16, 16, 3), dtype=np.uint8),
+        embedding_store={},
+        face_id="id_dup",
+        folder_key=folder,
+    )
+    assert "id_dup" not in mw.input_faces
+    assert len(faces_list.sortable_items()) == 4
+
+    # Upward anchor detection: item 4 checked, item 1 newly checked -> anchor must be item 4's row
+    b1 = mw.input_faces["id1"]
+    b4 = mw.input_faces["id4"]
+    b4.setChecked(True)
+    b1.setChecked(True)
+    assert b1.get_index_of_second_last_selected_item() == b4.get_item_position()
+
+
+def test_worker_load_finished_emits_exactly_once(qapp):
+    from app.ui.widgets import ui_workers
+
+    mw = SimpleNamespace(
+        control={},
+        targetVideosList=TargetVideosListWidget(),
+        inputFacesList=InputFacesListWidget(),
+        placeholder_update_signal=MagicMock(),
+    )
+    t_worker = ui_workers.TargetMediaLoaderWorker(main_window=mw)
+    f_worker = ui_workers.InputFacesLoaderWorker(main_window=mw)
+    t_hits: list[int] = []
+    f_hits: list[int] = []
+    t_worker.load_finished.connect(lambda: t_hits.append(1))
+    f_worker.load_finished.connect(lambda: f_hits.append(1))
+
+    t_worker.start()
+    assert t_worker.wait(5000)
+    f_worker.start()
+    assert f_worker.wait(5000)
+    qapp.processEvents()
+
+    assert len(t_hits) == 1
+    assert len(f_hits) == 1

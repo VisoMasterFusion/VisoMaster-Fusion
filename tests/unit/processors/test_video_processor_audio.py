@@ -3,6 +3,7 @@ from __future__ import annotations
 import queue
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 import numpy as np
 import torch
 
@@ -697,3 +698,147 @@ def test_finalize_segment_concatenation_autosave_uses_incomplete_output_suffix(
     assert saved_workspaces == [
         str(tmp_path / "output" / "final_output_incomplete.mp4.json")
     ]
+
+
+def _make_store_frame_pipeline(next_frame: int = 5754, max_size: int = 8):
+    import threading
+
+    pipe = MediaPipeline.__new__(MediaPipeline)
+    pipe.state_lock = threading.Lock()
+    pipe.frames_to_display = {}
+    pipe.max_frames_to_display_size = max_size
+    pipe._wrap_frame_target = -1
+    pipe.segment_jumps = {}
+    pipe._pending_display_signals = 0
+    pipe.feeder_thread = None
+    pipe.detector_thread = None
+    pipe.vp = cast(
+        Any,
+        SimpleNamespace(
+            processing=True,
+            is_processing_segments=False,
+            recording=False,
+            file_type="video",
+            next_frame_to_display=next_frame,
+        ),
+    )
+    return pipe
+
+
+def test_store_frame_to_display_never_evicts_future_frames_past_60_frame_burst():
+    """Regression test: a GUI-thread stall (e.g. QMediaPlayer.setSource on video
+    switch) can deliver >60 queued future frames in a burst. Future frames >= curr
+    must never be evicted as stale, or display_next_frame() freezes forever on the
+    evicted frame number (e.g. curr + 60 = 5814)."""
+    pipe = _make_store_frame_pipeline(next_frame=5754, max_size=8)
+
+    # Pre-seed an actually stale frame behind the playhead plus a 75-frame burst.
+    pipe.frames_to_display[5750] = np.zeros((2, 2, 3), dtype=np.uint8)
+    for fn in range(5754, 5829):
+        pipe.mark_frame_signal_queued()
+        pipe.store_frame_to_display(fn, np.full((2, 2, 3), fn % 255, dtype=np.uint8))
+
+    assert pipe._pending_display_signals == 0
+    # Stale frame behind curr was evicted once buffer exceeded soft cap.
+    assert 5750 not in pipe.frames_to_display
+    # Every future frame — including frame 5814 (curr + 60) — MUST remain buffered.
+    for fn in range(5754, 5829):
+        assert fn in pipe.frames_to_display
+
+
+def test_store_frame_to_display_preserves_future_frames_across_loop_wrap():
+    pipe = _make_store_frame_pipeline(next_frame=995, max_size=8)
+    pipe._wrap_frame_target = 999
+    pipe.frames_to_display[900] = np.zeros((2, 2, 3), dtype=np.uint8)
+
+    # Deliver frames up to wrap_target and 70 frames after wrapping back to 0.
+    for fn in list(range(995, 1000)) + list(range(0, 70)):
+        pipe.store_frame_to_display(fn, np.zeros((2, 2, 3), dtype=np.uint8))
+
+    assert 900 not in pipe.frames_to_display
+    for fn in list(range(995, 1000)) + list(range(0, 70)):
+        assert fn in pipe.frames_to_display
+
+
+def test_pending_audio_seek_ignored_after_stop_or_new_session():
+    from PySide6.QtMultimedia import QMediaPlayer
+
+    seek_calls: list[int] = []
+    source_calls: list[object] = []
+
+    class _DummyUrl:
+        def __init__(self, empty: bool = False):
+            self._empty = empty
+
+        def isEmpty(self) -> bool:
+            return self._empty
+
+    class _DummyPlayer:
+        def __init__(self):
+            self._source = _DummyUrl(empty=False)
+            self._status = QMediaPlayer.MediaStatus.LoadingMedia
+            self._state = QMediaPlayer.PlaybackState.PlayingState
+            self.stopped = 0
+
+        def mediaStatus(self):
+            return self._status
+
+        def playbackState(self):
+            return self._state
+
+        def stop(self):
+            self.stopped += 1
+            self._state = QMediaPlayer.PlaybackState.StoppedState
+
+        def setPosition(self, ms: int):
+            seek_calls.append(ms)
+
+        def source(self):
+            return self._source
+
+        def setSource(self, url):
+            source_calls.append(url)
+            self._source = _DummyUrl(empty=True)
+
+    player = _DummyPlayer()
+    pipe = MediaPipeline.__new__(MediaPipeline)
+    pipe.media_player = cast(Any, player)
+    pipe.vp = cast(Any, SimpleNamespace(processing=True))
+    pipe._audio_session_id = 3
+    pipe._pending_audio_seek_ms = 95883
+    pipe._pending_audio_seek_session = 3
+
+    # Stale session ID must not seek.
+    pipe._apply_pending_audio_seek(2)
+    assert seek_calls == []
+
+    # While still LoadingMedia, pending seek stays armed instead of being dropped.
+    pipe._apply_pending_audio_seek(3)
+    assert seek_calls == []
+    assert pipe._pending_audio_seek_ms == 95883
+
+    # LoadedMedia alone does not consume the seek before buffering completes.
+    player._status = QMediaPlayer.MediaStatus.LoadedMedia
+    pipe._on_media_player_status_changed(QMediaPlayer.MediaStatus.LoadedMedia)
+    assert seek_calls == []
+    assert pipe._pending_audio_seek_ms == 95883
+
+    # Once BufferedMedia is reached while playing, pending seek executes once.
+    player._status = QMediaPlayer.MediaStatus.BufferedMedia
+    pipe._on_media_player_status_changed(QMediaPlayer.MediaStatus.BufferedMedia)
+    assert seek_calls == [95883]
+    assert pipe._pending_audio_seek_ms is None
+
+    # Re-arming and stopping invalidates pending seek and increments session ID.
+    pipe._pending_audio_seek_ms = 12345
+    pipe._pending_audio_seek_session = 3
+    pipe.stop_live_sound()
+    assert pipe._pending_audio_seek_ms is None
+    assert pipe._audio_session_id == 4
+    pipe._apply_pending_audio_seek(3)
+    assert seek_calls == [95883]
+
+    # Releasing source unloads the loaded media URL.
+    pipe.release_live_sound_source()
+    assert len(source_calls) == 1
+    assert source_calls[0].isEmpty()

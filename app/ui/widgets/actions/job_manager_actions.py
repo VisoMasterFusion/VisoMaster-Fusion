@@ -258,9 +258,14 @@ def _clear_main_window_state(main_window: "MainWindow"):
     main_window.selected_video_button = None
     main_window.control["AutoSwapToggle"] = False
 
+    list_view_actions._dispose_target_media_buttons(main_window)
     list_view_actions.clear_stop_loading_input_media(main_window)
     list_view_actions.clear_stop_loading_target_media(main_window)
     main_window.target_videos = {}
+    main_window._loaded_target_folder_paths = []
+    main_window._dropped_target_file_paths = []
+    main_window._loaded_input_face_folder_paths = []
+    main_window._dropped_input_face_paths = []
     card_actions.clear_input_faces(main_window)
     card_actions.clear_target_faces(main_window)  # Also clears parameters
     card_actions.clear_merged_embeddings(main_window)
@@ -297,15 +302,29 @@ def _load_job_target_media(main_window: "MainWindow", data: dict):
     if valid_target_medias_data:
         target_medias_files_list = [m["media_path"] for m in valid_target_medias_data]
         target_media_ids = [m["media_id"] for m in valid_target_medias_data]
+        target_folder_keys = [m.get("folder_key") for m in valid_target_medias_data]
     else:
-        target_medias_files_list, target_media_ids = [], []
+        target_medias_files_list, target_media_ids, target_folder_keys = [], [], []
 
     main_window.video_loader_worker = ui_workers.TargetMediaLoaderWorker(
         main_window=main_window,
         folder_name=False,
         files_list=target_medias_files_list,
         media_ids=target_media_ids,
+        folder_keys=(
+            target_folder_keys
+            if any(k is not None for k in target_folder_keys)
+            else None
+        ),
     )
+    if hasattr(main_window.video_loader_worker, "folders_discovered"):
+        main_window.video_loader_worker.folders_discovered.connect(
+            partial(list_view_actions._on_target_folders_discovered, main_window)
+        )
+    if hasattr(main_window.video_loader_worker, "file_skipped"):
+        main_window.video_loader_worker.file_skipped.connect(
+            partial(list_view_actions._on_target_file_skipped, main_window)
+        )
     main_window.video_loader_worker.thumbnail_ready.connect(
         partial(
             list_view_actions.add_media_thumbnail_to_target_videos_list, main_window
@@ -323,6 +342,7 @@ def _load_job_target_media(main_window: "MainWindow", data: dict):
             break
 
     QtWidgets.QApplication.processEvents()
+    list_view_actions._finalize_target_media_loading(main_window)
 
     # Select the previously active media
     selected_media_id = data.get("selected_media_id", False)
@@ -350,8 +370,11 @@ def _load_job_input_faces(main_window: "MainWindow", data: dict):
             f["media_path"] for face_id, f in valid_input_faces_data.items()
         ]
         input_face_ids = list(valid_input_faces_data.keys())
+        input_folder_keys = [
+            f.get("folder_key") for face_id, f in valid_input_faces_data.items()
+        ]
     else:
-        input_media_paths, input_face_ids = [], []
+        input_media_paths, input_face_ids, input_folder_keys = [], [], []
 
     if not input_media_paths:
         main_window.input_faces_loader_worker = None
@@ -363,13 +386,31 @@ def _load_job_input_faces(main_window: "MainWindow", data: dict):
         folder_name=False,
         files_list=input_media_paths,
         face_ids=input_face_ids,
+        folder_keys=(
+            input_folder_keys if any(k is not None for k in input_folder_keys) else None
+        ),
     )
+    if hasattr(main_window.input_faces_loader_worker, "folders_discovered"):
+        main_window.input_faces_loader_worker.folders_discovered.connect(
+            partial(list_view_actions._on_input_faces_folders_discovered, main_window)
+        )
+    if hasattr(main_window.input_faces_loader_worker, "file_skipped"):
+        main_window.input_faces_loader_worker.file_skipped.connect(
+            partial(list_view_actions._on_input_face_file_skipped, main_window)
+        )
     main_window.input_faces_loader_worker.thumbnail_ready.connect(
         partial(list_view_actions.add_media_thumbnail_to_source_faces_list, main_window)
     )
-    main_window.input_faces_loader_worker.finished.connect(
-        partial(common_widget_actions.refresh_frame, main_window)
+    done_sig = getattr(
+        main_window.input_faces_loader_worker,
+        "load_finished",
+        main_window.input_faces_loader_worker.finished,
     )
+    if done_sig is not None:
+        done_sig.connect(
+            partial(list_view_actions._on_input_faces_worker_finished, main_window)
+        )
+        done_sig.connect(partial(common_widget_actions.refresh_frame, main_window))
     # .start() is asynchronous
     main_window.input_faces_loader_worker.start()
 
@@ -1202,7 +1243,11 @@ def _serialize_job_data(main_window: "MainWindow") -> dict:
 
     # Serialize Input Faces
     for face_id, input_face in main_window.input_faces.items():
-        input_faces_data[face_id] = {"media_path": input_face.media_path}
+        entry = {"media_path": input_face.media_path}
+        folder_key = getattr(input_face, "folder_key", None)
+        if isinstance(folder_key, str):
+            entry["folder_key"] = folder_key
+        input_faces_data[face_id] = entry
 
     # Serialize Target Faces and their parameters
     for face_id, target_face in main_window.target_faces.items():
@@ -1258,11 +1303,15 @@ def _serialize_job_data(main_window: "MainWindow") -> dict:
         }
 
     # Serialize Target Media (excluding webcams)
-    target_medias_data = [
-        {"media_id": media_id, "media_path": target_media.media_path}
-        for media_id, target_media in main_window.target_videos.items()
-        if not target_media.is_webcam
-    ]
+    target_medias_data = []
+    for media_id, target_media in main_window.target_videos.items():
+        if target_media.is_webcam:
+            continue
+        tm_entry = {"media_id": media_id, "media_path": target_media.media_path}
+        folder_key = getattr(target_media, "folder_key", None)
+        if isinstance(folder_key, str):
+            tm_entry["folder_key"] = folder_key
+        target_medias_data.append(tm_entry)
 
     # Get selected media ID
     selected_media_id = (

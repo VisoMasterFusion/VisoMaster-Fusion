@@ -1056,7 +1056,12 @@ def _get_issue_scan_mutation_lock_targets(main_window: "MainWindow") -> list:
         "clearTargetFacesButton",
         "buttonTargetVideosPath",
         "buttonInputFacesPath",
+        "targetVideosSubfoldersCheckBox",
+        "targetVideosKeepFoldersCheckBox",
         "targetVideosFilterMenuButton",
+        "inputFacesSubfoldersCheckBox",
+        "inputFacesKeepFoldersCheckBox",
+        "inputFacesFilterMenuButton",
         "openEmbeddingButton",
         "addMarkerButton",
         "removeMarkerButton",
@@ -2738,7 +2743,11 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
     # Iterate through the TargetVideosList to find items
     for i in range(main_window.targetVideosList.count()):
         item = main_window.targetVideosList.item(i)
-        widget = main_window.targetVideosList.itemWidget(item)
+        widget = (
+            item.cardButton()
+            if item is not None and hasattr(item, "cardButton")
+            else None
+        ) or main_window.targetVideosList.itemWidget(item)
         if not widget:
             continue
 

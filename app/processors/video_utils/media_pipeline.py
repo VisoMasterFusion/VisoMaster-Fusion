@@ -91,6 +91,10 @@ class MediaPipeline(QObject):
         self.media_player: Optional[QMediaPlayer] = None
         # Set only when Accurate Audio-Video Sync is enabled for a preview.
         self.live_sound_seek_time: Optional[float] = None
+        self._audio_session_id: int = 0
+        self._pending_audio_seek_ms: Optional[int] = None
+        self._pending_audio_seek_session: int = 0
+        self._metronome_start_session_id: int = 0
 
         # --- Timers (Consumer) ---
         self.preroll_timer = QTimer(self)
@@ -113,6 +117,9 @@ class MediaPipeline(QObject):
         self.max_frames_to_display_size: int = 8
         self._wrap_frame_target: int = -1  # Used to synchronize seamless looping
         self._last_gpu_preview_update_sec: float = 0.0
+        # Counts pool-worker frames emitted via Qt QueuedConnection that have not
+        # yet been delivered to store_frame_to_display() on the GUI thread.
+        self._pending_display_signals: int = 0
 
         # --- Intermediate Stage 1 to Stage 2 Buffer (Decoder to Detector) ---
         dynamic_raw_queue_size: int = max(5, self.vp.num_threads // 2)
@@ -212,10 +219,39 @@ class MediaPipeline(QObject):
         # Clamp between min_required_buffer (prevents stutter) and default_max_buffer (prevents memory bloat)
         return max(min_required_buffer, min(dynamic_cap, default_max_buffer))
 
+    def mark_frame_signal_queued(self) -> None:
+        """Records a pool frame emitted to the Qt event queue for backpressure tracking."""
+        with self.state_lock:
+            self._pending_display_signals += 1
+
+    def unmark_frame_signal_queued(self) -> None:
+        """Rolls back a pending-signal increment if signal emission fails."""
+        with self.state_lock:
+            if self._pending_display_signals > 0:
+                self._pending_display_signals -= 1
+
+    def reset_playback_buffers_state(self) -> None:
+        """Resets transient playback navigation/backpressure state between runs."""
+        with self.state_lock:
+            self._pending_display_signals = 0
+            self._wrap_frame_target = -1
+            self.segment_jumps.clear()
+        self._metronome_start_session_id += 1
+        self.precise_metronome.stop()
+
     def store_frame_to_display(
-        self, frame_number: int, frame: Union[numpy.ndarray, torch.Tensor]
+        self,
+        frame_number: int,
+        frame: Union[numpy.ndarray, torch.Tensor],
+        *,
+        from_signal: bool = True,
     ) -> None:
         """Stores a processed video/image frame from a worker thread into the consumer dictionary."""
+        if from_signal:
+            with self.state_lock:
+                if self._pending_display_signals > 0:
+                    self._pending_display_signals -= 1
+
         if not self.vp.processing and not self.vp.is_processing_segments:
             del frame
             return
@@ -227,68 +263,95 @@ class MediaPipeline(QObject):
 
         draining_tail: bool = self.is_draining_tail()
 
-        # --- PREDICT VALID FUTURE PATH (Lookahead 60 frames) ---
-        # Prevents aggressive buffer eviction during segment loops by explicitly
-        # mapping the playhead's true future path across jumps and seamless loops.
+        # --- STALE-FRAME DETECTION (NEVER EVICT VALID FUTURE FRAMES) ---
+        # In normal linear playback (no pending wrap/segment jumps), every frame
+        # >= curr is a valid future frame that the decoder has already moved past.
+        # Evicting a future frame would permanently stall display_next_frame()
+        # once next_frame_to_display reaches that frame number.
+        curr: int = self.vp.next_frame_to_display
+        has_nonlinear_path: bool = False
         valid_future_path: set[int] = set()
+        linear_tail_start: Optional[int] = None
 
         if self.vp.file_type == "video" and not draining_tail:
             with self.state_lock:
-                curr: int = self.vp.next_frame_to_display
+                curr = self.vp.next_frame_to_display
                 wrap_target: int = self._wrap_frame_target
                 jumps: dict[int, int] = self.segment_jumps.copy()
 
-            # Cache evaluation: only recompute the 60-frame lookahead if the state shifted
-            if (
-                not hasattr(self, "_cached_valid_future_path")
-                or getattr(self, "_cached_path_next_frame", -1) != curr
-                or getattr(self, "_cached_path_wrap", -1) != wrap_target
-                or getattr(self, "_cached_path_jumps", None) != jumps
-            ):
-                new_path: set[int] = set()
-                sim_curr: int = curr
-                for _ in range(60):
-                    new_path.add(sim_curr)
-                    if sim_curr in jumps:
-                        sim_curr = jumps[sim_curr]
-                    elif wrap_target != -1 and sim_curr == wrap_target:
-                        sim_curr = 0
-                    else:
-                        sim_curr += 1
+            has_nonlinear_path = wrap_target != -1 or bool(jumps)
+            if not has_nonlinear_path:
+                # Linear playback: only frames strictly behind the playhead are stale.
+                if frame_number < curr:
+                    del frame
+                    return
+            else:
+                # Non-linear playback (seamless loop wrap or segment jumps):
+                # trace the exact upcoming playhead path with sufficient lookahead
+                # to cover all buffered frames without evicting future ones.
+                lookahead: int = max(120, len(self.frames_to_display) + 64)
+                if (
+                    not hasattr(self, "_cached_valid_future_path")
+                    or getattr(self, "_cached_path_next_frame", -1) != curr
+                    or getattr(self, "_cached_path_wrap", -1) != wrap_target
+                    or getattr(self, "_cached_path_jumps", None) != jumps
+                    or getattr(self, "_cached_path_lookahead", 0) < lookahead
+                ):
+                    new_path: set[int] = set()
+                    sim_curr: int = curr
+                    for _ in range(lookahead):
+                        new_path.add(sim_curr)
+                        if sim_curr in jumps:
+                            sim_curr = jumps[sim_curr]
+                        elif wrap_target != -1 and sim_curr == wrap_target:
+                            sim_curr = 0
+                        else:
+                            sim_curr += 1
 
-                self._cached_valid_future_path = new_path
-                self._cached_path_next_frame = curr
-                self._cached_path_wrap = wrap_target
-                self._cached_path_jumps = jumps
+                    # If no jump or wrap target lies at/ahead of sim_curr, any
+                    # frame >= sim_curr is also on the linear tail of the future path.
+                    has_ahead_branch = (
+                        wrap_target != -1 and wrap_target >= sim_curr
+                    ) or any(jump_src >= sim_curr for jump_src in jumps)
+                    self._cached_valid_future_path = new_path
+                    self._cached_path_next_frame = curr
+                    self._cached_path_wrap = wrap_target
+                    self._cached_path_jumps = jumps
+                    self._cached_path_lookahead = lookahead
+                    self._cached_path_linear_tail = (
+                        None if has_ahead_branch else sim_curr
+                    )
 
-            valid_future_path = self._cached_valid_future_path
+                valid_future_path = self._cached_valid_future_path
+                linear_tail_start = getattr(self, "_cached_path_linear_tail", None)
 
-            # Early discard of stale frames completely outside the upcoming path
-            if frame_number not in valid_future_path and frame_number < curr:
-                del frame
-                return
+                # Early discard of stale frames completely outside the upcoming path
+                if (
+                    frame_number not in valid_future_path
+                    and (linear_tail_start is None or frame_number < linear_tail_start)
+                    and frame_number < curr
+                ):
+                    del frame
+                    return
 
         self.frames_to_display[frame_number] = frame
 
-        # Evict stale frames when the buffer exceeds the soft cap.
+        # Evict only genuinely stale frames when the buffer exceeds the soft cap.
         if (
             len(self.frames_to_display) > self.max_frames_to_display_size
             and not draining_tail
         ):
             # Phase 4c: Compute stale keys ONCE outside the eviction loop to achieve O(N) removal
             stale_keys: list[int] = []
-            if self.vp.file_type == "video":
+            if self.vp.file_type == "video" and has_nonlinear_path:
                 stale_keys = [
                     k
                     for k in self.frames_to_display.keys()
                     if k not in valid_future_path
+                    and (linear_tail_start is None or k < linear_tail_start)
                 ]
             else:
-                stale_keys = [
-                    k
-                    for k in self.frames_to_display.keys()
-                    if k < self.vp.next_frame_to_display
-                ]
+                stale_keys = [k for k in self.frames_to_display.keys() if k < curr]
 
             while (
                 len(self.frames_to_display) > self.max_frames_to_display_size
@@ -297,7 +360,9 @@ class MediaPipeline(QObject):
                 oldest: int = min(stale_keys)
                 stale_keys.remove(oldest)
                 if oldest in self.frames_to_display:
-                    arr: numpy.ndarray = self.frames_to_display.pop(oldest)
+                    arr: Union[numpy.ndarray, torch.Tensor] = (
+                        self.frames_to_display.pop(oldest)
+                    )
                     del arr
 
     def store_webcam_frame_to_display(self, frame: numpy.ndarray) -> None:
@@ -318,6 +383,11 @@ class MediaPipeline(QObject):
         print(
             f"[INFO] Starting feeder pipeline (Mode: {mode}, Recording: {recording})..."
         )
+
+        with self.state_lock:
+            self._pending_display_signals = 0
+            self._wrap_frame_target = -1
+            self.segment_jumps.clear()
 
         if self.vp.file_type == "webcam":
             # Single stage for real-time webcam (I/O bound to sensor framerate)
@@ -746,8 +816,17 @@ class MediaPipeline(QObject):
                     )
 
                 while stop_flag_check():
+                    pending_worker_tasks = (
+                        self.vp._safe_unfinished_tasks()
+                        if hasattr(self.vp, "_safe_unfinished_tasks")
+                        else self.vp.frame_queue.qsize()
+                    )
+                    with self.state_lock:
+                        pending_signals = self._pending_display_signals
                     in_flight_frames: int = (
-                        len(self.frames_to_display) + self.vp.frame_queue.qsize()
+                        len(self.frames_to_display)
+                        + pending_worker_tasks
+                        + pending_signals
                     )
 
                     # Dynamic Enqueue limit (Lightweight integer comparison, checked every 20ms)
@@ -1675,12 +1754,26 @@ class MediaPipeline(QObject):
             self.audio_output = QAudioOutput(self)
             self.media_player = QMediaPlayer(self)
             self.media_player.setAudioOutput(self.audio_output)
+            self.media_player.mediaStatusChanged.connect(
+                self._on_media_player_status_changed
+            )
+
+        self._audio_session_id += 1
+        session_id = self._audio_session_id
 
         # 1. Prevent reloading the same source to keep the media in memory
         media_url = QUrl.fromLocalFile(str(self.vp.media_path))
         is_new_source = self.media_player.source() != media_url
 
+        # Keep pending seek disarmed while calling setSource() so a synchronous
+        # mediaStatusChanged(LoadedMedia) fired before play() never consumes it.
+        self._pending_audio_seek_ms = None
         if is_new_source:
+            if (
+                self.media_player.playbackState()
+                != QMediaPlayer.PlaybackState.StoppedState
+            ):
+                self.media_player.stop()
             self.media_player.setSource(media_url)
 
         # Set volume (Qt handles volume linearly from 0.0 to 1.0)
@@ -1699,16 +1792,52 @@ class MediaPipeline(QObject):
         # 3. Attempt immediate seek
         self.media_player.setPosition(seek_time_ms)
 
-        # 4. ASYNC SAFETY NET FOR FIRST LOAD
+        # 4. ASYNC SAFETY NET FOR FIRST LOAD (armed AFTER play() so synchronous
+        #    LoadedMedia during setSource() cannot clear it prematurely)
         if is_new_source:
-            QTimer.singleShot(40, lambda: self.media_player.setPosition(seek_time_ms))
+            self._pending_audio_seek_ms = seek_time_ms
+            self._pending_audio_seek_session = session_id
+            QTimer.singleShot(
+                40,
+                lambda sid=session_id: self._apply_pending_audio_seek(sid),
+            )
 
         print(
             f"[INFO] Native audio started at {seek_time_ms}ms with {playback_rate:.2f}x speed."
         )
 
+    def _on_media_player_status_changed(self, status: QMediaPlayer.MediaStatus) -> None:
+        """Applies deferred audio seek once a newly loaded source is buffered and playing."""
+        if status == QMediaPlayer.MediaStatus.BufferedMedia:
+            self._apply_pending_audio_seek(self._audio_session_id)
+
+    def _apply_pending_audio_seek(self, session_id: int) -> None:
+        """Seeks QMediaPlayer for an active newly-loaded audio session once ready."""
+        if (
+            self._pending_audio_seek_ms is None
+            or session_id != self._audio_session_id
+            or session_id != self._pending_audio_seek_session
+            or not self.vp.processing
+            or self.media_player is None
+        ):
+            return
+        if self.media_player.mediaStatus() in (
+            QMediaPlayer.MediaStatus.NoMedia,
+            QMediaPlayer.MediaStatus.LoadingMedia,
+        ):
+            # Still probing; leave pending seek armed for mediaStatusChanged(BufferedMedia).
+            return
+        if self.media_player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+            return
+        target_ms = self._pending_audio_seek_ms
+        self._pending_audio_seek_ms = None
+        self.media_player.setPosition(target_ms)
+
     def _start_synchronized_playback(self) -> None:
         """Triggered when the preroll buffer is full. Starts audio and video simultaneously."""
+        self._metronome_start_session_id += 1
+        start_session_id = self._metronome_start_session_id
+
         if self.main_window.liveSoundButton.isChecked() and not self.vp.recording:
             print("[INFO] Starting native audio playback (QMediaPlayer)...")
             self.start_live_sound()
@@ -1721,22 +1850,30 @@ class MediaPipeline(QObject):
 
             QTimer.singleShot(
                 int(AUDIO_STARTUP_LATENCY_MS),
-                self._start_video_metronome_after_audio_delay,
+                lambda sid=start_session_id: (
+                    self._start_video_metronome_after_audio_delay(sid)
+                ),
             )
         else:
             print("[INFO] No audio. Starting video metronome immediately.")
             self.start_metronome(self.vp.fps, is_first_start=True)
 
     @Slot()
-    def _start_video_metronome_after_audio_delay(self) -> None:
+    def _start_video_metronome_after_audio_delay(
+        self, session_id: Optional[int] = None
+    ) -> None:
         """Slot invoked by the QTimer to start the metronome after the audio delay."""
         if not self.vp.processing:
+            return
+        if session_id is not None and session_id != self._metronome_start_session_id:
             return
         print("[INFO] Audio startup delay complete. Starting video metronome.")
         self.start_metronome(self.vp.fps, is_first_start=True)
 
     def stop_live_sound(self) -> None:
         """Stops the native Qt audio playback cleanly without zombie processes."""
+        self._audio_session_id += 1
+        self._pending_audio_seek_ms = None
         if (
             self.media_player
             and self.media_player.playbackState()
@@ -1744,3 +1881,9 @@ class MediaPipeline(QObject):
         ):
             self.media_player.stop()
             print("[INFO] Native audio playback stopped cleanly.")
+
+    def release_live_sound_source(self) -> None:
+        """Releases the loaded QMediaPlayer source when switching or closing media."""
+        self.stop_live_sound()
+        if self.media_player is not None and not self.media_player.source().isEmpty():
+            self.media_player.setSource(QUrl())

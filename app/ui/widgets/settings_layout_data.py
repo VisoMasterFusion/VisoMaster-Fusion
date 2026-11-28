@@ -261,12 +261,15 @@ SETTINGS_LAYOUT_DATA: Any = {
         },
         "nStreamSlider": {
             "level": 1,
-            "label": "Number of Streams (High VRAM usage)",
+            "label": "Number of Streams (High VRAM)",
             "min_value": "1",
-            "max_value": "15",
+            "max_value": "30",
             "default": "1",
             "step": 1,
-            "help": "Set number of Worker Streams while playing and recording. Depends strongly on GPU VRAM. Will be used on new processing task.",
+            "help": (
+                "Set number of Worker Streams while playing and recording. Depends strongly on GPU VRAM. Will be used on new processing task. "
+                "Streams are capped at Thread number (Ex: 6 Threads and 10 Streams = 6 Threads and 6 Streams but 6 Threads and 3 Streams will reduce Stream count to save VRAM)"
+            ),
         },
         "KeepControlsToggle": {
             "level": 1,
@@ -329,7 +332,7 @@ SETTINGS_LAYOUT_DATA: Any = {
     "Video Playback Settings": {
         "PyNvVideoCodecDecodeToggle": {
             "level": 1,
-            "label": "Hardware GPU Video Decoding (PyNvVideoCodec)",
+            "label": "Hardware GPU Video Decoding",
             "default": True,
             "help": "Decode video frames directly into GPU VRAM using optional NVIDIA PyNvVideoCodec (NVDEC), bypassing CPU decoding and PCIe upload. Turn off to force OpenCV CPU decoding. Automatically falls back to OpenCV if PyNvVideoCodec is not installed or on unsupported GPUs, systems, or formats.",
             "exec_function": control_actions.handle_pynv_decode_toggle,
@@ -444,19 +447,19 @@ SETTINGS_LAYOUT_DATA: Any = {
         },
         "PyNvVideoCodecEncodeToggle": {
             "level": 1,
-            "label": "Hardware GPU Video Encoding (PyNvVideoCodec)",
+            "label": "Hardware GPU Video Encoding",
             "default": True,
             "help": "Encode recordings directly from GPU VRAM using optional NVIDIA PyNvVideoCodec (NVENC), bypassing GPU→CPU raw-frame copies and FFmpeg stdin piping. Automatically falls back to FFmpeg if PyNvVideoCodec is not installed, for HDR encoding, or on unsupported GPUs/systems.",
         },
         "HDREncodeToggle": {
             "level": 1,
-            "label": "HDR Encoding - Use on HDR videos only (FFmpeg CPU libx265)",
+            "label": "HDR Encoding (FFmpeg CPU libx265)",
             "default": False,
             "help": "Encode in 10-bit HDR10 (BT.2020 / PQ) using FFmpeg CPU libx265. Automatically falls back to FFmpeg even when PyNvVideoCodec GPU encoding is enabled.",
         },
         "FFMpegOptionsToggle": {
             "level": 1,
-            "label": "Encoder Options (PyNvVideoCodec / FFmpeg)",
+            "label": "Encoder Options",
             "default": False,
             "help": "Show video encoding options for PyNvVideoCodec NVENC and FFmpeg fallback.",
         },
@@ -1063,12 +1066,16 @@ SETTINGS_LAYOUT_DATA: Any = {
             "label": "Target Media Include Subfolders",
             "default": False,
             "help": "Include all files from Subfolders when choosing Target Media Folder",
+            "exec_function": control_actions.handle_target_media_recursive_toggle,
+            "exec_function_args": [],
         },
         "InputFacesFolderRecursiveToggle": {
             "level": 1,
             "label": "Input Faces Include Subfolders",
             "default": False,
             "help": "Include all files from Subfolders when choosing Input Faces Folder",
+            "exec_function": control_actions.handle_input_faces_recursive_toggle,
+            "exec_function_args": [],
         },
         "ImageFormatToggle": {
             "level": 1,

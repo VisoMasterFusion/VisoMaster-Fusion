@@ -1,3 +1,5 @@
+import bisect
+import math
 import cv2
 from typing import TYPE_CHECKING
 from PySide6 import QtWidgets, QtCore, QtGui
@@ -417,14 +419,17 @@ class ThumbnailExtractionWorker(QtCore.QThread):
         frame_intervals,
         target_height,
         rotation_angle: int | None = None,
-        prefer_gpu: bool = True,
+        prefer_gpu: bool = False,
         parent=None,
     ):
         super().__init__(parent)
         self.media_path = media_path
-        self.frame_intervals = frame_intervals
+        self.frame_intervals = list(frame_intervals)
+        self.requested_frames: frozenset[int] = frozenset(self.frame_intervals)
         self.target_height = target_height
         self.rotation_angle = rotation_angle
+        # Seek-bar thumbnails default to CPU OpenCV (prefer_gpu=False) so scrolling,
+        # zooming, and resizing never spin up/tear down GPU NVDEC decoder sessions.
         self.prefer_gpu = bool(prefer_gpu)
         self._is_cancelled = False
 
@@ -450,44 +455,45 @@ class ThumbnailExtractionWorker(QtCore.QThread):
         if not cap.isOpened():
             return
 
-        for frame_num in self.frame_intervals:
-            if self._is_cancelled:
-                break
+        try:
+            for frame_num in self.frame_intervals:
+                if self._is_cancelled:
+                    break
 
-            cap.set(cv2.CAP_PROP_POS_FRAMES, frame_num)
-            if self._is_cancelled:
-                break
-            ret, frame = misc_helpers.read_frame(cap, rotation_angle)
+                cap.set(cv2.CAP_PROP_POS_FRAMES, frame_num)
+                if self._is_cancelled:
+                    break
+                ret, frame = misc_helpers.read_frame(cap, rotation_angle)
 
-            if ret and frame is not None and not self._is_cancelled:
-                # Convert BGR to RGB
-                frame_rgb = frame[..., ::-1]
+                if ret and frame is not None and not self._is_cancelled:
+                    # Convert BGR to RGB
+                    frame_rgb = frame[..., ::-1]
 
-                # Calculate new width maintaining aspect ratio
-                h, w, _ = frame_rgb.shape
-                aspect_ratio = w / max(1, h)
-                target_width = int(self.target_height * aspect_ratio)
+                    # Calculate new width maintaining aspect ratio
+                    h, w, _ = frame_rgb.shape
+                    aspect_ratio = w / max(1, h)
+                    target_width = int(self.target_height * aspect_ratio)
 
-                # Resize using OpenCV (faster in background thread than Qt)
-                resized = cv2.resize(
-                    frame_rgb,
-                    (target_width, self.target_height),
-                    interpolation=cv2.INTER_AREA,
-                )
+                    # Resize using OpenCV (faster in background thread than Qt)
+                    resized = cv2.resize(
+                        frame_rgb,
+                        (target_width, self.target_height),
+                        interpolation=cv2.INTER_AREA,
+                    )
 
-                # Convert to Thread-Safe QImage
-                bytes_per_line = 3 * target_width
-                q_img = QtGui.QImage(
-                    resized.data,
-                    target_width,
-                    self.target_height,
-                    bytes_per_line,
-                    QtGui.QImage.Format_RGB888,
-                ).copy()  # Crucial: .copy() detaches memory from the numpy array
+                    # Convert to Thread-Safe QImage
+                    bytes_per_line = 3 * target_width
+                    q_img = QtGui.QImage(
+                        resized.data,
+                        target_width,
+                        self.target_height,
+                        bytes_per_line,
+                        QtGui.QImage.Format_RGB888,
+                    ).copy()  # Crucial: .copy() detaches memory from the numpy array
 
-                self.thumbnail_ready.emit(frame_num, q_img)
-
-        cap.release()
+                    self.thumbnail_ready.emit(frame_num, q_img)
+        finally:
+            cap.release()
 
 
 class ThumbnailTrackWidget(QtWidgets.QWidget):
@@ -499,15 +505,60 @@ class ThumbnailTrackWidget(QtWidgets.QWidget):
         self.main_window = None
         self.worker: ThumbnailExtractionWorker | None = None
         self._retiring_workers: set[ThumbnailExtractionWorker] = set()
-        self.thumbnail_cache = {}
+        self.thumbnail_cache: dict[int, QtGui.QPixmap] = {}
+        self._cached_frames_sorted: list[int] = []
         self.current_media_path = None
-        self.expected_intervals = []
+        self.expected_intervals: list[int] = []
         self.thumbnail_width = 71
 
         self.resize_timer = QtCore.QTimer(self)
         self.resize_timer.setSingleShot(True)
         self.resize_timer.setInterval(400)
         self.resize_timer.timeout.connect(self.request_thumbnails)
+
+    def _clear_thumbnail_cache(self) -> None:
+        self.thumbnail_cache.clear()
+        self._cached_frames_sorted.clear()
+
+    def _find_nearest_cached_frame(
+        self, target_frame: int, max_distance: float | None = None
+    ) -> int | None:
+        """Returns the cached frame closest to *target_frame*.
+
+        When *max_distance* is given, only returns a match strictly closer than
+        *max_distance* (or an exact hit). Using ``slot_span * 0.5`` guarantees
+        minor width/panel resizes reuse cached thumbnails while preventing two
+        adjacent slots from selecting the same cached frame.
+        """
+        if target_frame in self.thumbnail_cache:
+            return target_frame
+        if not self.thumbnail_cache:
+            return None
+
+        if len(self._cached_frames_sorted) != len(self.thumbnail_cache):
+            self._cached_frames_sorted = sorted(self.thumbnail_cache.keys())
+
+        keys = self._cached_frames_sorted
+        idx = bisect.bisect_left(keys, target_frame)
+
+        best_frame: int | None = None
+        best_dist = float("inf")
+        if idx > 0:
+            left = keys[idx - 1]
+            best_frame = left
+            best_dist = target_frame - left
+        if idx < len(keys):
+            right = keys[idx]
+            right_dist = right - target_frame
+            if right_dist < best_dist:
+                best_frame = right
+                best_dist = right_dist
+
+        if best_frame is None:
+            return None
+        if max_distance is not None and not (best_dist < max_distance):
+            return None
+        return best_frame
 
     def _retire_active_worker(self) -> None:
         """Cancels the current worker asynchronously without blocking the Qt main thread."""
@@ -557,7 +608,7 @@ class ThumbnailTrackWidget(QtWidgets.QWidget):
         # Respect the setting — stop generation and hide when disabled
         if not self.main_window.control.get("ShowSeekBarThumbnailsToggle", True):
             self._retire_active_worker()
-            self.thumbnail_cache.clear()
+            self._clear_thumbnail_cache()
             self.expected_intervals.clear()
             self.setVisible(False)
             self.update()
@@ -568,7 +619,7 @@ class ThumbnailTrackWidget(QtWidgets.QWidget):
         vp = self.main_window.video_processor
         if vp.file_type != "video" or not vp.media_path or vp.max_frame_number <= 0:
             self._retire_active_worker()
-            self.thumbnail_cache.clear()
+            self._clear_thumbnail_cache()
             self.current_media_path = None  # Reset tracker
             self.update()
             return
@@ -576,22 +627,30 @@ class ThumbnailTrackWidget(QtWidgets.QWidget):
         # --- CLEAR CACHE ON VIDEO CHANGE ---
         if self.current_media_path != vp.media_path:
             self._retire_active_worker()
-            self.thumbnail_cache.clear()
+            self._clear_thumbnail_cache()
             self.current_media_path = vp.media_path
             self.expected_intervals.clear()  # Force a full recalculation
 
-        import math
-
         self.thumbnail_width = int(self.height() * 1.777)
         total_thumbnails = math.ceil(self.width() / max(1, self.thumbnail_width))
+        slot_span = (self.thumbnail_width / max(1, self.width())) * vp.max_frame_number
+        reuse_tolerance = slot_span * 0.5
 
-        # 1. Calculate ALL global intervals for the current zoom level
-        # We need this to know where to draw placeholders across the entire widget
+        # 1. Calculate ALL global intervals for the current zoom level, reusing any
+        # cached frame within half a slot so panel resizes don't invalidate the strip.
         all_intervals = []
         for i in range(total_thumbnails):
             x_pos = i * self.thumbnail_width
-            frame_num = int((x_pos / max(1, self.width())) * vp.max_frame_number)
-            all_intervals.append(min(frame_num, vp.max_frame_number))
+            target_frame = min(
+                int((x_pos / max(1, self.width())) * vp.max_frame_number),
+                vp.max_frame_number,
+            )
+            cached_frame = self._find_nearest_cached_frame(
+                target_frame, max_distance=reuse_tolerance
+            )
+            all_intervals.append(
+                cached_frame if cached_frame is not None else target_frame
+            )
 
         self.expected_intervals = all_intervals
 
@@ -621,40 +680,50 @@ class ThumbnailTrackWidget(QtWidgets.QWidget):
             excess = len(self.thumbnail_cache) - max_cache_entries
             for k in stale_keys[:excess]:
                 del self.thumbnail_cache[k]
+            self._cached_frames_sorted = sorted(self.thumbnail_cache.keys())
 
         # 4. Only request extraction for VISIBLE thumbnails we don't have yet
-        missing_visible = [
-            f for f in visible_intervals if f not in self.thumbnail_cache
-        ]
+        seen_missing: set[int] = set()
+        missing_visible = []
+        for f in visible_intervals:
+            if f not in self.thumbnail_cache and f not in seen_missing:
+                seen_missing.add(f)
+                missing_visible.append(f)
 
         if missing_visible:
-            # Cancel any active worker asynchronously without blocking the GUI thread
-            self._retire_active_worker()
+            # Keep an already-running worker if it is already extracting every needed frame
+            if not (
+                self.worker is not None
+                and self.worker.isRunning()
+                and set(missing_visible).issubset(self.worker.requested_frames)
+            ):
+                # Cancel any active worker asynchronously without blocking the GUI thread
+                self._retire_active_worker()
 
-            prefer_gpu = True
-            if self.main_window is not None and hasattr(self.main_window, "control"):
-                prefer_gpu = bool(
-                    self.main_window.control.get("PyNvVideoCodecDecodeToggle", True)
+                worker = ThumbnailExtractionWorker(
+                    vp.media_path,
+                    missing_visible,
+                    self.height(),
+                    rotation_angle=vp.media_rotation,
+                    prefer_gpu=False,
+                    parent=self,
                 )
-            worker = ThumbnailExtractionWorker(
-                vp.media_path,
-                missing_visible,
-                self.height(),
-                rotation_angle=vp.media_rotation,
-                prefer_gpu=prefer_gpu,
-                parent=self,
-            )
-            worker.thumbnail_ready.connect(self.on_thumbnail_ready)
-            worker.finished.connect(lambda w=worker: self._on_worker_finished(w))
-            self.worker = worker
-            worker.start()
+                worker.thumbnail_ready.connect(self.on_thumbnail_ready)
+                worker.finished.connect(lambda w=worker: self._on_worker_finished(w))
+                self.worker = worker
+                worker.start()
+        else:
+            self._retire_active_worker()
 
         self.update()  # Force repaint of visible area
 
     @QtCore.Slot(int, QtGui.QImage)
     def on_thumbnail_ready(self, frame_num, q_image):
         # Convert the thread-safe QImage back to a GUI-friendly QPixmap
+        is_new = frame_num not in self.thumbnail_cache
         self.thumbnail_cache[frame_num] = QtGui.QPixmap.fromImage(q_image)
+        if is_new:
+            bisect.insort(self._cached_frames_sorted, frame_num)
         # We received new data, request a repaint
         self.update()
 
@@ -757,8 +826,15 @@ class ThumbnailTrackWidget(QtWidgets.QWidget):
             frame_num = self.expected_intervals[i]
             x_pos = i * self.thumbnail_width
 
-            if frame_num in self.thumbnail_cache:
-                pixmap = self.thumbnail_cache[frame_num]
+            pixmap = self.thumbnail_cache.get(frame_num)
+            if pixmap is None and self.thumbnail_cache:
+                # Fall back to the nearest already-cached thumbnail while new zoomed-in
+                # frames decode in the background so the track never flashes blank.
+                fallback_frame = self._find_nearest_cached_frame(frame_num)
+                if fallback_frame is not None:
+                    pixmap = self.thumbnail_cache.get(fallback_frame)
+
+            if pixmap is not None:
                 # In case the actual video aspect ratio is wider/narrower, we center it
                 actual_width = pixmap.width()
                 offset = max(0, (self.thumbnail_width - actual_width) // 2)

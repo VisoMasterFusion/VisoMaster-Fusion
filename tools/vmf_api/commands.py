@@ -4147,7 +4147,10 @@ def _batch_media(mw, all_faces: bool) -> tuple[int, int]:
     images = videos = 0
     lst = mw.targetVideosList
     for i in range(lst.count()):
-        widget = lst.itemWidget(lst.item(i))
+        it = lst.item(i)
+        widget = (
+            it.cardButton() if it is not None and hasattr(it, "cardButton") else None
+        ) or lst.itemWidget(it)
         kind = getattr(widget, "file_type", None)
         if kind == "image":
             images += 1

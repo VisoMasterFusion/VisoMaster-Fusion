@@ -489,12 +489,12 @@ def open_video_capture(
     if prefer_gpu and media_path and is_pynv_available():
         try:
             cap = NvVideoCapture(media_path, gpu_id=gpu_id)
-            print(
-                f"[INFO] Opened video with PyNvVideoCodec NVDEC (VRAM): "
-                f"{os.path.basename(media_path)} "
-                f"({int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))}x{int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))} "
-                f"@ {cap.get(cv2.CAP_PROP_FPS):.3f}fps, codec={cap.codec_name})"
-            )
+            # print(
+            #     f"[INFO] Opened video with PyNvVideoCodec NVDEC (VRAM): "
+            #     f"{os.path.basename(media_path)} "
+            #     f"({int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))}x{int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))} "
+            #     f"@ {cap.get(cv2.CAP_PROP_FPS):.3f}fps, codec={cap.codec_name})"
+            # )
             return cap
         except Exception as e:
             print(

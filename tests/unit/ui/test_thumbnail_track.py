@@ -1,0 +1,246 @@
+"""Tests for ThumbnailTrackWidget caching, resize reuse, and CPU decoding."""
+
+from __future__ import annotations
+
+import os
+from types import SimpleNamespace
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6 import QtCore, QtGui, QtWidgets
+
+from app.ui.widgets.actions import video_seek_actions
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    app = QtWidgets.QApplication.instance()
+    if app is None:
+        app = QtWidgets.QApplication([])
+    return app
+
+
+class _DummySignal:
+    def __init__(self):
+        self._slots = []
+
+    def connect(self, fn):
+        self._slots.append(fn)
+
+    def disconnect(self, fn):
+        if fn in self._slots:
+            self._slots.remove(fn)
+
+
+class _FakeWorker:
+    def __init__(
+        self,
+        media_path,
+        frame_intervals,
+        target_height,
+        rotation_angle=None,
+        prefer_gpu=False,
+        parent=None,
+    ):
+        self.media_path = media_path
+        self.frame_intervals = list(frame_intervals)
+        self.requested_frames = frozenset(self.frame_intervals)
+        self.target_height = target_height
+        self.rotation_angle = rotation_angle
+        self.prefer_gpu = bool(prefer_gpu)
+        self.parent = parent
+        self.thumbnail_ready = _DummySignal()
+        self.finished = _DummySignal()
+        self.cancelled = False
+        self.started = False
+        self._running = False
+
+    def start(self):
+        self.started = True
+        self._running = True
+
+    def isRunning(self):
+        return self._running
+
+    def cancel(self):
+        self.cancelled = True
+        self._running = False
+
+
+def _make_window(
+    *,
+    media_path: str = "H:/videos/clip.mp4",
+    max_frame_number: int = 9000,
+    fps: float = 30.0,
+    pynv_enabled: bool = True,
+):
+    vp = SimpleNamespace(
+        file_type="video",
+        media_path=media_path,
+        max_frame_number=max_frame_number,
+        media_rotation=0,
+        fps=fps,
+    )
+    return SimpleNamespace(
+        video_processor=vp,
+        control={
+            "ShowSeekBarThumbnailsToggle": True,
+            "PyNvVideoCodecDecodeToggle": pynv_enabled,
+        },
+        timelineScrollArea=None,
+    )
+
+
+def _populate_cache(track: video_seek_actions.ThumbnailTrackWidget, frames: list[int]):
+    img = QtGui.QImage(71, 40, QtGui.QImage.Format.Format_RGB888)
+    img.fill(QtGui.QColor("#336699"))
+    for f in frames:
+        track.on_thumbnail_ready(f, img)
+
+
+def test_thumbnail_worker_uses_cpu_opencv_even_when_nvdec_enabled(qapp, monkeypatch):
+    spawned: list[_FakeWorker] = []
+
+    def _factory(*args, **kwargs):
+        w = _FakeWorker(*args, **kwargs)
+        spawned.append(w)
+        return w
+
+    monkeypatch.setattr(video_seek_actions, "ThumbnailExtractionWorker", _factory)
+
+    track = video_seek_actions.ThumbnailTrackWidget()
+    track.resize(1000, 40)
+    track.setup(_make_window(pynv_enabled=True))
+
+    track.request_thumbnails()
+
+    assert len(spawned) == 1
+    assert spawned[0].prefer_gpu is False
+    assert spawned[0].started is True
+
+
+def test_panel_resize_reuses_cached_thumbnails_without_respawning_worker(
+    qapp, monkeypatch
+):
+    spawned: list[_FakeWorker] = []
+
+    def _factory(*args, **kwargs):
+        w = _FakeWorker(*args, **kwargs)
+        spawned.append(w)
+        return w
+
+    monkeypatch.setattr(video_seek_actions, "ThumbnailExtractionWorker", _factory)
+
+    track = video_seek_actions.ThumbnailTrackWidget()
+    track.resize(1000, 40)
+    track.setup(_make_window(max_frame_number=9000))
+
+    # Initial population at width=1000
+    track.request_thumbnails()
+    assert len(spawned) == 1
+    initial_frames = list(spawned[0].frame_intervals)
+    _populate_cache(track, initial_frames)
+    spawned[0]._running = False
+
+    # Shrink panel by 180px and widen slightly by 40px: all slots should hit nearby cached frames
+    for new_width in (995, 920, 820, 1020):
+        track.resize(new_width, 40)
+        track.request_thumbnails()
+        assert len(spawned) == 1, f"Unexpected worker respawn at width={new_width}"
+        # No two adjacent slots should reuse the exact same cached frame
+        assert all(
+            a != b
+            for a, b in zip(track.expected_intervals, track.expected_intervals[1:])
+        )
+
+
+def test_zoom_in_reuses_existing_frames_and_only_decodes_intermediate_slots(
+    qapp, monkeypatch
+):
+    spawned: list[_FakeWorker] = []
+
+    def _factory(*args, **kwargs):
+        w = _FakeWorker(*args, **kwargs)
+        spawned.append(w)
+        return w
+
+    monkeypatch.setattr(video_seek_actions, "ThumbnailExtractionWorker", _factory)
+
+    track = video_seek_actions.ThumbnailTrackWidget()
+    track.resize(1000, 40)
+    track.setup(_make_window(max_frame_number=9000))
+
+    track.request_thumbnails()
+    assert len(spawned) == 1
+    initial_frames = set(spawned[0].frame_intervals)
+    _populate_cache(track, sorted(initial_frames))
+    spawned[0]._running = False
+
+    # Zoom in 2x: existing frames should be reused; only intermediate frames requested
+    track.resize(2000, 40)
+    track.request_thumbnails()
+
+    assert len(spawned) == 2
+    newly_requested = set(spawned[1].frame_intervals)
+    assert newly_requested
+    assert newly_requested.isdisjoint(initial_frames)
+    # Existing cached frames should still appear in expected_intervals
+    assert len(initial_frames.intersection(track.expected_intervals)) >= len(
+        initial_frames
+    ) - 1
+
+
+def test_does_not_restart_running_worker_when_same_frames_still_pending(
+    qapp, monkeypatch
+):
+    spawned: list[_FakeWorker] = []
+
+    def _factory(*args, **kwargs):
+        w = _FakeWorker(*args, **kwargs)
+        spawned.append(w)
+        return w
+
+    monkeypatch.setattr(video_seek_actions, "ThumbnailExtractionWorker", _factory)
+
+    track = video_seek_actions.ThumbnailTrackWidget()
+    track.resize(1000, 40)
+    track.setup(_make_window(max_frame_number=9000))
+
+    track.request_thumbnails()
+    assert len(spawned) == 1
+    first_worker = spawned[0]
+    assert first_worker.isRunning()
+
+    # Simulate partial arrival followed by debounced resizeEvent firing
+    _populate_cache(track, first_worker.frame_intervals[:3])
+    track.request_thumbnails()
+
+    assert len(spawned) == 1
+    assert first_worker.cancelled is False
+
+
+def test_paint_event_uses_nearest_cached_fallback_without_blank_flicker(
+    qapp, monkeypatch
+):
+    monkeypatch.setattr(video_seek_actions, "ThumbnailExtractionWorker", _FakeWorker)
+
+    track = video_seek_actions.ThumbnailTrackWidget()
+    track.resize(200, 40)
+    track.setup(_make_window(max_frame_number=1000))
+
+    # Populate only frame 0, then ask to paint intervals containing an uncached frame 500
+    img = QtGui.QImage(71, 40, QtGui.QImage.Format.Format_RGB888)
+    img.fill(QtGui.QColor("#22aa44"))
+    track.on_thumbnail_ready(0, img)
+    track.expected_intervals = [0, 500]
+
+    rendered = QtGui.QImage(200, 40, QtGui.QImage.Format.Format_RGB32)
+    rendered.fill(QtGui.QColor("#000000"))
+    track.render(rendered)
+
+    # Pixel inside slot 1 (x=71..141, y=5 above the 14px timestamp bar) should show
+    # the fallback green thumbnail rather than the dark #1e1e1e background.
+    sample = rendered.pixelColor(90, 5)
+    assert sample == QtGui.QColor("#22aa44")

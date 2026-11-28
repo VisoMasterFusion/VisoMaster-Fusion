@@ -342,7 +342,7 @@ def reset_selected_face_parameters(
 # Keep a parameter row container and its child widgets in sync when hiding/showing
 # dependency-driven controls.
 def set_parameter_row_visibility(current_widget, visible: bool):
-    visible = visible and not getattr(current_widget, "_layout_hidden", False)
+    visible = visible and getattr(current_widget, "_layout_hidden", False) is not True
     if hasattr(current_widget, "row_widget") and current_widget.row_widget:
         current_widget.row_widget.setVisible(visible)
     else:
@@ -638,7 +638,10 @@ def extract_frame_as_image(
     webcam_index=False,
     webcam_backend=False,
     cache_thumbnail=True,
-    scale: tuple[int, int] | None = (70, 70),
+    scale: tuple[int, int] | None = (
+        misc_helpers.DEFAULT_THUMB_MAX_WIDTH,
+        misc_helpers.DEFAULT_THUMB_MAX_HEIGHT,
+    ),
     return_metadata=False,
 ):
     """
@@ -663,7 +666,11 @@ def extract_frame_as_image(
             # .scaled() would otherwise have done for us.
             return q_img.copy()
         # .scaled() returns a deep copy, completely decoupling from the numpy array memory!
-        return q_img.scaled(*scale, QtCore.Qt.AspectRatioMode.KeepAspectRatio)
+        return q_img.scaled(
+            *scale,
+            QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+            QtCore.Qt.TransformationMode.SmoothTransformation,
+        )
 
     # For images and videos, first check for a cached thumbnail.
     if file_type in ["image", "video"]:
@@ -688,27 +695,21 @@ def extract_frame_as_image(
                 pass  # source file missing — fall through to regeneration
 
         if thumbnail_path:
-            frame = misc_helpers.read_image_file(thumbnail_path)
-            if frame is not None:
-                q_image = convert_frame_to_image(frame)
-                if return_metadata:
-                    metadata = main_window.thumbnail_manager.get_thumbnail_metadata(
-                        thumbnail_path, media_file_path
-                    )
-                    if metadata is not None:
-                        return q_image, metadata
-                    if file_type == "image":
-                        metadata = misc_helpers.probe_media_metadata(
-                            media_file_path, file_type
-                        )
-                        if metadata is not None:
-                            main_window.thumbnail_manager.create_thumbnail(
-                                frame, media_file_path, metadata=metadata
-                            )
-                            return q_image, metadata
-                    thumbnail_path = None
-                else:
-                    return q_image
+            if return_metadata:
+                metadata = main_window.thumbnail_manager.get_thumbnail_metadata(
+                    thumbnail_path, media_file_path
+                )
+                if metadata is not None:
+                    frame = misc_helpers.read_image_file(thumbnail_path)
+                    if frame is not None:
+                        return convert_frame_to_image(frame), metadata
+                # Schema mismatch (e.g. legacy 140px v1 cache) or stale metadata:
+                # fall through to regenerate a crisp 320x180 v3 thumbnail + metadata.
+                thumbnail_path = None
+            else:
+                frame = misc_helpers.read_image_file(thumbnail_path)
+                if frame is not None:
+                    return convert_frame_to_image(frame)
 
     # If no cache is found, or for webcams, generate the frame from source.
     frame = None
@@ -914,15 +915,19 @@ def update_placeholder_visibility(
     if default_hide:
         is_visible = False
     else:
-        is_visible = list_widget.count() == 0
-    list_widget.placeholder_label.setVisible(is_visible)
-    # Set Cursor on the List Widget
+        if hasattr(list_widget, "sortable_items") and callable(
+            list_widget.sortable_items
+        ):
+            is_visible = len(list_widget.sortable_items()) == 0
+        else:
+            is_visible = list_widget.count() == 0
+    placeholder_label = getattr(list_widget, "placeholder_label", None)
+    if placeholder_label is not None:
+        placeholder_label.setVisible(is_visible)
     if is_visible:
         list_widget.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
     else:
         list_widget.setCursor(QtCore.Qt.CursorShape.ArrowCursor)
-    # print("SetVisible", is_visible)
-    # print("targetVideosList.count()", list_widget.count())
 
 
 @QtCore.Slot()

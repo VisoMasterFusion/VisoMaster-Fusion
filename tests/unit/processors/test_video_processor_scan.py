@@ -21,8 +21,10 @@ MARKER_DATA_PATH = (
     "app.processors.video_utils.issue_scanner"
     ".video_control_actions._get_marker_data_for_position"
 )
-VIDEO_CAPTURE_PATH = "app.processors.video_utils.issue_scanner.cv2.VideoCapture"
-READ_FRAME_PATH = "app.processors.video_utils.issue_scanner.misc_helpers.read_frame"
+VIDEO_CAPTURE_PATH = (
+    "app.processors.video_utils.issue_scanner.misc_helpers.open_video_capture"
+)
+READ_FRAME_PATH = "app.processors.video_utils.issue_scanner.misc_helpers.read_frame_gpu"
 SEEK_FRAME_PATH = "app.processors.video_utils.issue_scanner.misc_helpers.seek_frame"
 RELEASE_CAPTURE_PATH = (
     "app.processors.video_utils.issue_scanner.misc_helpers.release_capture"

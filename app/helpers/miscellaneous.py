@@ -58,6 +58,10 @@ video_extensions = (
     ".gif",
 )
 
+# High-resolution thumbnail bounds (16:9 widescreen master with high-DPI headroom)
+DEFAULT_THUMB_MAX_WIDTH: int = 320
+DEFAULT_THUMB_MAX_HEIGHT: int = 180
+
 # --- Class Definitions ---
 
 
@@ -71,18 +75,29 @@ class ThumbnailManager:
     """
 
     _METADATA_KEY = "VisoMasterMediaMetadata"
+    _METADATA_SCHEMA_VERSION = 3
     _JPEG_USER_COMMENT_TAG = 0x9286
     _JPEG_USER_COMMENT_PREFIX = b"ASCII\x00\x00\x00"
 
-    def __init__(self, thumbnail_dir: str = ".thumbnails"):
+    def __init__(
+        self,
+        thumbnail_dir: str | Path = ".thumbnails",
+        max_width: int = DEFAULT_THUMB_MAX_WIDTH,
+        max_height: int = DEFAULT_THUMB_MAX_HEIGHT,
+    ):
         """
         Initializes the ThumbnailManager.
 
         Args:
-            thumbnail_dir (str): The name of the directory to store thumbnails,
-                                 created in the current working directory.
+            thumbnail_dir (str | Path): The directory to store thumbnails.
+            max_width (int): Maximum cached thumbnail width in pixels.
+            max_height (int): Maximum cached thumbnail height in pixels.
         """
-        self.thumbnail_dir = os.path.join(os.getcwd(), thumbnail_dir)
+        self.thumbnail_dir = os.path.abspath(
+            os.path.join(os.getcwd(), str(thumbnail_dir))
+        )
+        self.max_width = int(max_width)
+        self.max_height = int(max_height)
         self._lock = threading.Lock()
         self._ensure_directory()
 
@@ -151,7 +166,7 @@ class ThumbnailManager:
             return None
 
         payload = {
-            "version": 1,
+            "version": self._METADATA_SCHEMA_VERSION,
             "source_size": int(stat.st_size),
             "source_mtime_ns": int(stat.st_mtime_ns),
             "media": {
@@ -170,9 +185,11 @@ class ThumbnailManager:
         except OSError:
             return False
 
-        return int(payload.get("source_size", -1)) == int(stat.st_size) and int(
-            payload.get("source_mtime_ns", -1)
-        ) == int(stat.st_mtime_ns)
+        return (
+            int(payload.get("version", -1)) == self._METADATA_SCHEMA_VERSION
+            and int(payload.get("source_size", -1)) == int(stat.st_size)
+            and int(payload.get("source_mtime_ns", -1)) == int(stat.st_mtime_ns)
+        )
 
     def _metadata_from_payload(self, payload: dict, file_path: str):
         if not self._metadata_payload_is_current(payload, file_path):
@@ -221,8 +238,8 @@ class ThumbnailManager:
         return self._metadata_from_payload(payload, file_path)
 
     def create_thumbnail(
-        self, frame: np.ndarray, file_path: str, metadata=None
-    ) -> None:
+        self, frame: np.ndarray, file_path: str | Path, metadata=None
+    ) -> Optional[str]:
         """
         Saves a given frame as an optimized thumbnail image.
 
@@ -231,9 +248,13 @@ class ThumbnailManager:
 
         Args:
             frame (np.ndarray): The image frame (from OpenCV) to save.
-            file_path (str): The path of the *original media file* to generate the thumbnail name.
+            file_path (str | Path): The path of the *original media file* to generate the thumbnail name.
+
+        Returns:
+            Optional[str]: The written thumbnail file path.
         """
-        png_path, jpg_path = self.get_thumbnail_path(file_path)
+        file_str = str(file_path)
+        png_path, jpg_path = self.get_thumbnail_path(file_str)
 
         # Color format conversion to avoid errors
         if len(frame.shape) == 2:
@@ -243,7 +264,10 @@ class ThumbnailManager:
 
         height, width, _ = frame.shape
         width, height = get_scaled_resolution(
-            media_width=width, media_height=height, max_height=140, max_width=140
+            media_width=width,
+            media_height=height,
+            max_height=self.max_height,
+            max_width=self.max_width,
         )
 
         width, height = max(1, width), max(1, height)
@@ -251,7 +275,8 @@ class ThumbnailManager:
             frame, (width, height), interpolation=cv2.INTER_LANCZOS4
         )
 
-        metadata_payload = self._build_metadata_payload(file_path, metadata)
+        metadata_payload = self._build_metadata_payload(file_str, metadata)
+        max_png_bytes = 80 * 1024
 
         if not metadata_payload:
             try:
@@ -262,15 +287,16 @@ class ThumbnailManager:
                 # PermissionError on a thumbnail that is being deleted underneath it.
                 with self._lock:
                     cv2.imwrite(png_path, resized_frame)
-                    if os.path.getsize(png_path) > 30 * 1024:  # If PNG is > 30KB
+                    if os.path.getsize(png_path) > max_png_bytes:
                         os.remove(png_path)
                         raise Exception("PNG file too large, falling back to JPEG.")
                     if os.path.exists(jpg_path):
                         os.remove(jpg_path)
+                return png_path
             except Exception:
                 jpeg_params = [
                     cv2.IMWRITE_JPEG_QUALITY,
-                    98,
+                    95,
                     cv2.IMWRITE_JPEG_OPTIMIZE,
                     1,
                     cv2.IMWRITE_JPEG_PROGRESSIVE,
@@ -282,7 +308,7 @@ class ThumbnailManager:
                     cv2.imwrite(jpg_path, resized_frame, jpeg_params)
                     if os.path.exists(png_path):
                         os.remove(png_path)
-            return
+                return jpg_path
 
         rgb_frame = cv2.cvtColor(resized_frame, cv2.COLOR_BGR2RGB)
         image = Image.fromarray(rgb_frame)
@@ -294,11 +320,12 @@ class ThumbnailManager:
             # size verdict and cleanup must not be observable half-done.
             with self._lock:
                 image.save(png_path, format="PNG", optimize=True, pnginfo=pnginfo)
-                if os.path.getsize(png_path) > 30 * 1024:  # If PNG is > 30KB
+                if os.path.getsize(png_path) > max_png_bytes:
                     os.remove(png_path)
                     raise Exception("PNG file too large, falling back to JPEG.")
                 if os.path.exists(jpg_path):
                     os.remove(jpg_path)
+            return png_path
         except Exception:
             exif = Image.Exif()
             exif[self._JPEG_USER_COMMENT_TAG] = (
@@ -309,13 +336,65 @@ class ThumbnailManager:
                 image.save(
                     jpg_path,
                     format="JPEG",
-                    quality=98,
+                    quality=95,
                     optimize=True,
                     progressive=True,
                     exif=exif_bytes,
                 )
                 if os.path.exists(png_path):
                     os.remove(png_path)
+            return jpg_path
+
+    def ensure_thumbnail_and_metadata(
+        self, file_path: str | Path
+    ) -> Tuple[Optional[str], Optional["MediaMetadata"]]:
+        """Fast-path: return cached thumbnail + embedded metadata, or generate both."""
+        file_str = str(file_path)
+        file_type = get_file_type(file_str)
+        if not file_type:
+            return None, None
+
+        existing_thumb = self.find_existing_thumbnail(file_str)
+        if existing_thumb:
+            cached_meta = self.get_thumbnail_metadata(existing_thumb, file_str)
+            if cached_meta is not None:
+                return existing_thumb, cached_meta
+
+        metadata = probe_media_metadata(file_str, file_type)
+        frame: Optional[np.ndarray] = None
+        if file_type == "image":
+            frame = read_image_file(file_str)
+        elif file_type == "video":
+            cap = cv2.VideoCapture(file_str)
+            try:
+                if cap.isOpened():
+                    if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
+                        cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
+                    total_frames = (
+                        metadata.total_frames
+                        if (metadata is not None and metadata.total_frames > 0)
+                        else int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+                    )
+                    target_frame = max(0, total_frames // 2) if total_frames > 1 else 0
+                    rotation_angle = get_video_rotation(file_str)
+                    if target_frame > 0:
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, float(target_frame))
+                        ret, decoded = read_frame(cap, rotation_angle)
+                        if ret and decoded is not None:
+                            frame = decoded
+                    if frame is None:
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, 0.0)
+                        ret, decoded = read_frame(cap, rotation_angle)
+                        if ret and decoded is not None:
+                            frame = decoded
+            finally:
+                cap.release()
+
+        if frame is not None:
+            thumb_path = self.create_thumbnail(frame, file_str, metadata=metadata)
+            return thumb_path, metadata
+
+        return existing_thumb, metadata
 
 
 class DFMModelManager:

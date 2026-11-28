@@ -194,13 +194,19 @@ def update_screenshot_indicator(main_window: "MainWindow") -> None:
         else:
             indicator.setToolTip("No session screenshot captured.")
 
-    # Updated for the new menu actions
+    # Updated for the new menu actions (and keep hidden compatibility buttons in sync)
     show_action = getattr(main_window, "showScreenshotAction", None)
     save_action = getattr(main_window, "saveScreenshotAction", None)
     if show_action is not None:
         show_action.setEnabled(has_screenshot)
     if save_action is not None:
         save_action.setEnabled(has_screenshot)
+    show_button = getattr(main_window, "showScreenshotButton", None)
+    save_button = getattr(main_window, "saveScreenshotButton", None)
+    if show_button is not None:
+        show_button.setEnabled(has_screenshot)
+    if save_button is not None:
+        save_button.setEnabled(has_screenshot)
 
 
 def take_screenshot(main_window: "MainWindow") -> bool:

@@ -584,9 +584,25 @@ class FrameWorker(threading.Thread):
             if self.video_processor.file_type == "webcam" and not self.is_single_frame:
                 self.video_processor.webcam_frame_processed_signal.emit(self.frame)
             elif not self.is_single_frame:
-                self.video_processor.frame_processed_signal.emit(
-                    self.frame_number, self.frame
-                )
+                media_pipeline = getattr(self.video_processor, "media_pipeline", None)
+                marked = False
+                if media_pipeline is not None and hasattr(
+                    media_pipeline, "mark_frame_signal_queued"
+                ):
+                    media_pipeline.mark_frame_signal_queued()
+                    marked = True
+                try:
+                    self.video_processor.frame_processed_signal.emit(
+                        self.frame_number, self.frame
+                    )
+                except Exception:
+                    if (
+                        marked
+                        and media_pipeline is not None
+                        and hasattr(media_pipeline, "unmark_frame_signal_queued")
+                    ):
+                        media_pipeline.unmark_frame_signal_queued()
+                    raise
             else:  # Single frame processing (image or paused video)
                 self.video_processor.single_frame_processed_signal.emit(
                     getattr(self, "preview_generation", 0),
@@ -654,9 +670,29 @@ class FrameWorker(threading.Thread):
                             fallback_bgr
                         )
                     else:
-                        self.video_processor.frame_processed_signal.emit(
-                            self.frame_number, fallback_bgr
+                        media_pipeline = getattr(
+                            self.video_processor, "media_pipeline", None
                         )
+                        marked = False
+                        if media_pipeline is not None and hasattr(
+                            media_pipeline, "mark_frame_signal_queued"
+                        ):
+                            media_pipeline.mark_frame_signal_queued()
+                            marked = True
+                        try:
+                            self.video_processor.frame_processed_signal.emit(
+                                self.frame_number, fallback_bgr
+                            )
+                        except Exception:
+                            if (
+                                marked
+                                and media_pipeline is not None
+                                and hasattr(
+                                    media_pipeline, "unmark_frame_signal_queued"
+                                )
+                            ):
+                                media_pipeline.unmark_frame_signal_queued()
+                            raise
                 except Exception as fb_err:
                     print(
                         f"[WARN] Fallback emit also failed for frame "

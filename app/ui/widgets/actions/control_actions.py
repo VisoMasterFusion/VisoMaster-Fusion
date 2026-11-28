@@ -238,6 +238,34 @@ def change_theme(main_window: "MainWindow", new_theme):
     main_window._vram_high_style_active = None
     common_widget_actions.update_gpu_memory_progressbar(main_window)
     main_window.update()
+    theme_signal = getattr(main_window, "theme_changed", None)
+    if theme_signal is not None:
+        try:
+            theme_signal.emit(str(new_theme))
+        except Exception:
+            pass
+
+
+def handle_target_media_recursive_toggle(
+    main_window: "MainWindow", enabled: bool
+) -> None:
+    """Sync Settings -> Target Media Include Subfolders with the panel checkbox."""
+    from app.ui.widgets.actions import target_videos_list_actions
+
+    target_videos_list_actions.on_target_subfolders_toggled(
+        main_window, bool(enabled), from_settings=True
+    )
+
+
+def handle_input_faces_recursive_toggle(
+    main_window: "MainWindow", enabled: bool
+) -> None:
+    """Sync Settings -> Input Faces Include Subfolders with the panel checkbox."""
+    from app.ui.widgets.actions import input_faces_list_actions
+
+    input_faces_list_actions.on_input_faces_subfolders_toggled(
+        main_window, bool(enabled), from_settings=True
+    )
 
 
 def set_video_playback_fps(main_window: "MainWindow", set_video_fps=False):

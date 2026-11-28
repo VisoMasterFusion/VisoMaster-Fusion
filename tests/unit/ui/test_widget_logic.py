@@ -57,10 +57,16 @@ for _s in _STUBS:
         sys.modules[_s] = _stub(_s)
 
 # Force-clear any stale common_actions entry that a sibling test file may have
-# injected as a MagicMock stub, so we import the real module here.
-sys.modules.pop("app.ui.widgets.actions.common_actions", None)
-# Also clear settings_layout_data so it re-imports cleanly with our control_actions stub.
-sys.modules.pop("app.ui.widgets.settings_layout_data", None)
+# injected as a MagicMock stub, without evicting an already-loaded real module.
+for _mod_name in (
+    "app.ui.widgets.actions.common_actions",
+    "app.ui.widgets.settings_layout_data",
+):
+    _existing = sys.modules.get(_mod_name)
+    if _existing is not None and (
+        isinstance(_existing, MagicMock) or not getattr(_existing, "__file__", None)
+    ):
+        sys.modules.pop(_mod_name, None)
 
 from app.ui.widgets.actions.common_actions import show_hide_related_widgets  # noqa: E402
 from app.helpers.miscellaneous import DFMModelManager  # noqa: E402
