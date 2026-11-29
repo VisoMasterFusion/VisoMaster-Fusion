@@ -751,6 +751,9 @@ class ThumbnailTrackWidget(QtWidgets.QWidget):
 
     @QtCore.Slot(int, QtGui.QImage)
     def on_thumbnail_ready(self, frame_num, q_image):
+        sender = self.sender()
+        if sender is not None and sender is not self.worker:
+            return
         # Convert the thread-safe QImage back to a GUI-friendly QPixmap
         is_new = frame_num not in self.thumbnail_cache
         self.thumbnail_cache[frame_num] = QtGui.QPixmap.fromImage(q_image)

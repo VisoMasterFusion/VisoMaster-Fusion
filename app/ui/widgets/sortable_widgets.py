@@ -1149,9 +1149,10 @@ class SortableListWidget(QtWidgets.QListWidget):
                 if f_str not in folder_append_rows:
                     header = self.ensure_folder_header(f_str)
                     hdr_row = self.row(header)
-                    # Shift cached append rows for headers that sit at/after the new header
+                    # Shift cached append rows for folders strictly after the new header
+                    # (the preceding folder's append row equals hdr_row and must stay before it).
                     for k, ar in folder_append_rows.items():
-                        if ar >= hdr_row:
+                        if ar > hdr_row:
                             folder_append_rows[k] = ar + 1
                     folder_append_rows[f_str] = hdr_row + 1
                 insert_row = folder_append_rows[f_str]

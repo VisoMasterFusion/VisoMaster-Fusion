@@ -286,3 +286,26 @@ def test_stop_workers_cancels_and_waits_on_active_and_retiring_workers(
     assert first.cancelled is True
     assert second.cancelled is True
     assert wait_calls == [1500, 1500]
+
+
+def test_on_thumbnail_ready_ignores_stale_worker_sender(qapp, monkeypatch):
+    """Regression: queued thumbnail_ready from a retiring worker is ignored."""
+    from PySide6 import QtCore
+
+    class _SignalingWorker(QtCore.QObject):
+        thumbnail_ready = QtCore.Signal(int, QtGui.QImage)
+
+    track = video_seek_actions.ThumbnailTrackWidget()
+    stale_worker = _SignalingWorker()
+    active_worker = _SignalingWorker()
+    track.worker = active_worker
+
+    stale_worker.thumbnail_ready.connect(track.on_thumbnail_ready)
+    active_worker.thumbnail_ready.connect(track.on_thumbnail_ready)
+
+    img = QtGui.QImage(10, 10, QtGui.QImage.Format.Format_RGB888)
+    stale_worker.thumbnail_ready.emit(5, img)
+    assert 5 not in track.thumbnail_cache
+
+    active_worker.thumbnail_ready.emit(10, img)
+    assert 10 in track.thumbnail_cache

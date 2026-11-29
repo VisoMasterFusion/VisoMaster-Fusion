@@ -778,6 +778,7 @@ class NvVideoEncoder:
                 self._stream = torch.cuda.Stream(device=resolved_gpu_id)
 
                 enc_kwargs: dict[str, Any] = {
+                    "gpu_id": int(resolved_gpu_id),
                     "cudastream": self._stream.cuda_stream,
                     "codec": codec,
                     "preset": preset_raw,

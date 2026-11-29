@@ -906,3 +906,133 @@ def test_card_theme_tokens_selector_priority():
     )
     assert "#112233" in block
     assert "#445566" not in block
+
+
+def test_add_streamed_items_batch_new_folder_preserves_preceding_folder_order(
+    qapp, tmp_path
+):
+    """Regression: inserting a new folder header must not shift the preceding folder's append row."""
+    from app.ui.widgets.sortable_widgets import FolderHeaderListWidgetItem
+
+    folder_a = str(tmp_path / "folderA")
+    folder_b = str(tmp_path / "folderB")
+
+    lst = TargetVideosListWidget()
+    lst.setGroupByFolder(True)
+
+    # First item creates folder A, second creates folder B, third belongs to folder A again.
+    it_a1 = _make_media_item(os.path.join(folder_a, "a1.mp4"), "video", folder_a)
+    it_b1 = _make_media_item(os.path.join(folder_b, "b1.mp4"), "video", folder_b)
+    it_a2 = _make_media_item(os.path.join(folder_a, "a2.mp4"), "video", folder_a)
+    lst.add_streamed_items_batch([it_a1, it_b1, it_a2])
+
+    rows = []
+    for r in range(lst.count()):
+        it = lst.item(r)
+        if isinstance(it, FolderHeaderListWidgetItem):
+            rows.append(("HDR", it.folderKey()))
+        else:
+            rows.append(("ITEM", it.fileName()))
+
+    assert rows == [
+        ("HDR", folder_a),
+        ("ITEM", "a1.mp4"),
+        ("ITEM", "a2.mp4"),
+        ("HDR", folder_b),
+        ("ITEM", "b1.mp4"),
+    ]
+
+
+def test_remove_target_items_releases_capture_before_send2trash(
+    qapp, tmp_path, monkeypatch
+):
+    """Regression: deselect/cap.release must run before send2trash to avoid Windows file locks."""
+    from app.ui.widgets.actions import target_videos_list_actions
+
+    events: list[str] = []
+    media_file = tmp_path / "open_video.mp4"
+    media_file.write_bytes(b"fake")
+
+    mw = QtWidgets.QWidget()
+    mw.control = {"SkipClearConfirmationToggle": True}
+    mw.targetVideosList = TargetVideosListWidget()
+    mw.target_videos = {}
+    mw.placeholder_update_signal = MagicMock()
+
+    btn = MagicMock()
+    btn.is_webcam = False
+    btn.media_path = str(media_file)
+    btn.media_id = "vid_1"
+    btn.folder_key = ""
+    btn.media_capture = MagicMock()
+    btn.deselect_currently_selected_video.side_effect = lambda _mw: events.append(
+        "deselect"
+    )
+    mw.selected_video_button = btn
+    mw.target_videos["vid_1"] = btn
+
+    item = _make_media_item(str(media_file), "video", "")
+    item.setCardButton(btn)
+    mw.targetVideosList.addItem(item)
+
+    monkeypatch.setattr(
+        target_videos_list_actions,
+        "send2trash",
+        lambda path: events.append(f"trash:{path}"),
+    )
+    monkeypatch.setattr(
+        target_videos_list_actions,
+        "refresh_target_dimension_slider_bounds",
+        lambda _mw: None,
+    )
+    monkeypatch.setattr(
+        target_videos_list_actions,
+        "update_target_folder_button_tooltip",
+        lambda _mw: None,
+    )
+
+    target_videos_list_actions._remove_target_items(mw, [item], to_trash=True)
+    assert events == ["deselect", f"trash:{media_file}"]
+
+
+def test_retire_loader_worker_cleans_up_when_finished_fires(qapp):
+    """Regression: _retire_loader_worker must not block QThread.finished so cleanup fires."""
+
+    class _SlowWorker(QtCore.QObject):
+        thumbnail_ready = QtCore.Signal(str)
+        finished = QtCore.Signal()
+
+        def __init__(self):
+            super().__init__()
+            self._running = True
+            self._still_running = True
+            self.deleted = False
+
+        def quit(self):
+            pass
+
+        def wait(self, _ms):
+            return False
+
+        def isRunning(self):
+            return self._still_running
+
+        def deleteLater(self):
+            self.deleted = True
+
+    mw = QtWidgets.QWidget()
+    stale_calls: list[str] = []
+    worker = _SlowWorker()
+    worker.thumbnail_ready.connect(stale_calls.append)
+
+    list_view_actions._retire_loader_worker(mw, worker)
+    assert worker in mw._retiring_loader_workers
+
+    # App-facing signals are disconnected, while finished remains unblocked for cleanup.
+    worker.thumbnail_ready.emit("stale")
+    assert stale_calls == []
+
+    worker._still_running = False
+    worker.finished.emit()
+    assert worker not in mw._retiring_loader_workers
+    assert worker.deleted is True

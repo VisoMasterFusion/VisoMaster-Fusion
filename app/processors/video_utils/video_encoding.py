@@ -776,6 +776,7 @@ class FFmpegPostProcessor:
         source_video: str,
         output_video: str,
         nv_codec: Optional[str] = None,
+        hvc1_tag: bool = False,
     ) -> bool:
         """Fallback writer: produce a playable video-only output when audio handling fails."""
         if not source_video or not os.path.exists(source_video):
@@ -806,6 +807,8 @@ class FFmpegPostProcessor:
                 args.extend(["-bsf:v", bsf])
             if nv_codec == "hevc":
                 args.extend(["-tag:v", "hvc1"])
+        elif hvc1_tag:
+            args.extend(["-tag:v", "hvc1"])
         args.extend(
             [
                 "-an",

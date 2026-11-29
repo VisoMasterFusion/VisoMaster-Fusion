@@ -1142,10 +1142,28 @@ def _retire_loader_worker(main_window: "MainWindow", worker) -> None:
     """Stops a loader QThread cooperatively without ever calling QThread.terminate()."""
     if worker is None:
         return
-    try:
-        worker.blockSignals(True)
-    except RuntimeError:
-        return
+    # Disconnect worker signals rather than leaving blockSignals(True), because
+    # QObject.blockSignals(True) suppresses QThread.finished and would prevent
+    # _cleanup_retired from ever running.
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        for sig_name in (
+            "placeholder_update",
+            "folders_discovered",
+            "file_skipped",
+            "thumbnail_ready",
+            "webcam_thumbnail_ready",
+            "load_finished",
+            "finished",
+        ):
+            sig = getattr(worker, sig_name, None)
+            if sig is not None and hasattr(sig, "disconnect"):
+                try:
+                    sig.disconnect()
+                except (RuntimeError, TypeError):
+                    pass
     worker._running = False
     try:
         worker.quit()

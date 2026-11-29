@@ -335,6 +335,18 @@ def _remove_target_items(
         btn = item.cardButton()
         if btn is None:
             continue
+        # Release any open video capture / deselect before trashing on Windows so
+        # open file handles do not cause a sharing violation in send2trash.
+        if main_window.selected_video_button is btn:
+            btn.deselect_currently_selected_video(main_window)
+        else:
+            cap = getattr(btn, "media_capture", None)
+            if cap is not None and cap is not False:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+                btn.media_capture = False
         if to_trash:
             if (
                 not getattr(btn, "is_webcam", False)
@@ -347,16 +359,6 @@ def _remove_target_items(
                 except Exception as exc:
                     print(f"[ERROR] Failed to trash {btn.media_path}: {exc}")
         if use_batch:
-            if main_window.selected_video_button is btn:
-                btn.deselect_currently_selected_video(main_window)
-            else:
-                cap = getattr(btn, "media_capture", None)
-                if cap is not None and cap is not False:
-                    try:
-                        cap.release()
-                    except Exception:
-                        pass
-                    btn.media_capture = False
             main_window.target_videos.pop(btn.media_id, None)
             if (
                 btn.folder_key == sortable_widgets.DRAG_DROP_FOLDER_KEY
@@ -370,7 +372,6 @@ def _remove_target_items(
             items_to_remove.append(item)
         else:
             if to_trash:
-                btn.deselect_currently_selected_video(main_window)
                 btn.deleteLater()
             else:
                 btn.remove_target_media_from_list()

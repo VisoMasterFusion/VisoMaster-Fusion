@@ -2782,10 +2782,27 @@ class VideoProcessor(QObject):
                         print(
                             "[WARN] Falling back to video-only output for default-style recording."
                         )
+                        fallback_nv_codec = getattr(self.encoder, "last_nv_codec", None)
+                        fallback_hvc1 = (
+                            not fallback_nv_codec
+                            and not self.main_window.control.get("HDREncodeToggle")
+                            and (
+                                str(
+                                    self.main_window.control.get(
+                                        "NvEncCodecSelection", "hevc"
+                                    )
+                                    or "hevc"
+                                )
+                                .strip()
+                                .lower()
+                                == "hevc"
+                            )
+                        )
                         if FFmpegPostProcessor.write_video_only_output(
                             source_video=self.temp_file,
                             output_video=final_file_path,
-                            nv_codec=getattr(self.encoder, "last_nv_codec", None),
+                            nv_codec=fallback_nv_codec,
+                            hvc1_tag=fallback_hvc1,
                         ):
                             print(
                                 f"[INFO] --- Video-only fallback succeeded: {final_file_path} ---"

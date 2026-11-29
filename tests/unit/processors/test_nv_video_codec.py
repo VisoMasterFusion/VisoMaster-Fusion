@@ -762,3 +762,60 @@ def test_portrait_rotation_matches_opencv_orientation_auto(tmp_path):
         )
         assert abs(int(cv_ry) - int(gpu_ry)) <= 8
         assert abs(int(cv_rx) - int(gpu_rx)) <= 8
+
+
+def test_nv_video_encoder_passes_gpu_id_to_create_encoder(monkeypatch, tmp_path):
+    """M4 regression: NvVideoEncoder.start passes resolved gpu_id to nvc.CreateEncoder."""
+    import types
+
+    from app.processors.video_utils import nv_video_codec
+
+    captured_kwargs: dict = {}
+
+    class _FakeEncoder:
+        def GetNumBFrames(self):
+            return 0
+
+        def GetSequenceParams(self):
+            return b""
+
+        def EndEncode(self):
+            return b""
+
+    def _fake_create_encoder(w, h, fmt, use_cpu, **kwargs):
+        captured_kwargs.update(kwargs)
+        return _FakeEncoder()
+
+    def _stop_after_create(*args, **kwargs):
+        raise RuntimeError("stop-after-create")
+
+    class _FakeStream:
+        cuda_stream = 12345
+
+        def __init__(self, device=None):
+            self.device = device
+
+    fake_nvc = types.SimpleNamespace(
+        CreateEncoder=_fake_create_encoder,
+        FFmpegMuxer=_stop_after_create,
+        MEDIA_FORMAT=types.SimpleNamespace(MP4=0),
+    )
+    monkeypatch.setattr(nv_video_codec, "_PYNV_AVAILABLE", True)
+    monkeypatch.setattr(nv_video_codec, "_PYNV_MODULE", fake_nvc)
+    monkeypatch.setattr(nv_video_codec, "is_pynv_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "init", lambda: None)
+    monkeypatch.setattr(torch.cuda, "Stream", _FakeStream)
+
+    out_path = str(tmp_path / "out.mp4")
+    enc = nv_video_codec.NvVideoEncoder()
+    ok = enc.start(
+        output_filename=out_path,
+        out_width=64,
+        out_height=64,
+        fps=30.0,
+        control={"PyNvVideoCodecEncodeToggle": True, "NvEncCodecSelection": "h264"},
+        ffquality=18,
+        gpu_id=2,
+    )
+    assert ok is False
+    assert captured_kwargs.get("gpu_id") == 2
