@@ -457,6 +457,9 @@ class FrameWorker(threading.Thread):
             self.pipeline_processor._kernel_lap = None
             self.pipeline_processor._kernel_sobel_x = None
             self.pipeline_processor._kernel_sobel_y = None
+        if hasattr(self, "vr_processor"):
+            self.vr_processor._vr_converter = None
+            self.vr_processor._vr_p2e_converter = None
         if hasattr(self, "_resize_cache"):
             self._resize_cache.clear()
         self.frame = None
@@ -839,11 +842,15 @@ class FrameWorker(threading.Thread):
 
         # Full-frame GPU path (zero-copy when decoded via PyNvVideoCodec NVDEC!)
         if input_is_gpu_tensor:
-            processed_tensor_rgb_uint8 = input_frame
-            if processed_tensor_rgb_uint8.device != self.models_processor.device:
-                processed_tensor_rgb_uint8 = processed_tensor_rgb_uint8.to(
-                    self.models_processor.device, non_blocking=True
+            target_device = torch.device(self.models_processor.device)
+            if input_frame.device != target_device:
+                processed_tensor_rgb_uint8 = input_frame.to(
+                    target_device, non_blocking=True
                 )
+            else:
+                # Clone so in-place swap_core mutations never corrupt _fallback_frame_rgb
+                # (self.frame) if an exception occurs mid-frame.
+                processed_tensor_rgb_uint8 = input_frame.clone()
         else:
             assert img_numpy_rgb_uint8 is not None
             # Preserve pinned host DMA transfer instead of copying via CPU transpose.

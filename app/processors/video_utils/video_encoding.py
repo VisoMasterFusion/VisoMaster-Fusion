@@ -6,7 +6,10 @@ from typing import Dict, Any, Optional, Mapping, Tuple, List, Union
 import numpy
 import torch
 
-from app.processors.video_utils.nv_video_codec import NvVideoEncoder
+from app.processors.video_utils.nv_video_codec import (
+    NvVideoEncoder,
+    bt709_vui_bsf_for_codec,
+)
 
 
 class FFmpegEncoder:
@@ -18,6 +21,7 @@ class FFmpegEncoder:
     def __init__(self) -> None:
         self.recording_sp: Optional[subprocess.Popen] = None
         self._nv_encoder: Optional[NvVideoEncoder] = None
+        self._last_nv_codec: Optional[str] = None
         self.frames_written: int = 0
         self._source_metrics_cache: Dict[str, Dict[str, Any]] = {}
 
@@ -25,6 +29,11 @@ class FFmpegEncoder:
     def is_gpu_encoder(self) -> bool:
         """True when active encoding consumes CUDA tensors directly from VRAM."""
         return self._nv_encoder is not None and self._nv_encoder.is_running()
+
+    @property
+    def last_nv_codec(self) -> Optional[str]:
+        """Codec name used by the most recent NVENC session, or None if FFmpeg was used."""
+        return self._last_nv_codec
 
     @staticmethod
     def _parse_ffprobe_fps(rate_text: Any) -> Optional[float]:
@@ -223,6 +232,7 @@ class FFmpegEncoder:
         media_path: Optional[str] = None,
         start_time_sec: float = 0.0,
         end_time_sec: float = 0.0,
+        gpu_id: Optional[int] = None,
     ) -> bool:
         """
         Builds the FFmpeg command and opens the subprocess.
@@ -277,7 +287,8 @@ class FFmpegEncoder:
         )
 
         # Ensure any previous encoder session is cleanly closed
-        self.close_process()
+        self.close_process(abort=True)
+        self._last_nv_codec = None
 
         # Primary path: encode directly from GPU VRAM using optional PyNvVideoCodec NVENC.
         # Automatically declines when disabled in Settings, for HDR (CPU libx265),
@@ -296,8 +307,10 @@ class FFmpegEncoder:
                 media_path=media_path,
                 start_time_sec=start_time_sec,
                 end_time_sec=end_time_sec,
+                gpu_id=gpu_id,
             ):
                 self._nv_encoder = nv_enc
+                self._last_nv_codec = nv_enc.codec
                 self.recording_sp = None
                 self.frames_written = 0
                 return True
@@ -496,11 +509,17 @@ class FFmpegEncoder:
                 return False
         return False
 
-    def close_process(self, timeout: int = 120) -> None:
+    def close_process(
+        self,
+        timeout: int = 120,
+        *,
+        abort: bool = False,
+        skip_vui_remux: bool = False,
+    ) -> None:
         """Flushes and closes the active NVENC or FFmpeg encoder session."""
         if self._nv_encoder is not None:
             try:
-                self._nv_encoder.close()
+                self._nv_encoder.close(abort=abort, skip_vui_remux=skip_vui_remux)
             except Exception as e:
                 print(f"[ERROR] Error closing PyNvVideoCodec encoder: {e}")
             self._nv_encoder = None
@@ -753,7 +772,11 @@ class FFmpegPostProcessor:
             return None
 
     @staticmethod
-    def write_video_only_output(source_video: str, output_video: str) -> bool:
+    def write_video_only_output(
+        source_video: str,
+        output_video: str,
+        nv_codec: Optional[str] = None,
+    ) -> bool:
         """Fallback writer: produce a playable video-only output when audio handling fails."""
         if not source_video or not os.path.exists(source_video):
             print(f"[ERROR] Video-only fallback source missing: {source_video}")
@@ -776,10 +799,20 @@ class FFmpegPostProcessor:
             "0:v:0",
             "-c:v",
             "copy",
-            "-an",
-            "-y",
-            output_video,
         ]
+        if nv_codec:
+            bsf = bt709_vui_bsf_for_codec(nv_codec)
+            if bsf:
+                args.extend(["-bsf:v", bsf])
+            if nv_codec == "hevc":
+                args.extend(["-tag:v", "hvc1"])
+        args.extend(
+            [
+                "-an",
+                "-y",
+                output_video,
+            ]
+        )
 
         try:
             subprocess.run(args, check=True)

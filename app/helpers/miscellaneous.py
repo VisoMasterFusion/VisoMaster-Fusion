@@ -1163,7 +1163,7 @@ def _get_capture_lock(capture_obj: Any) -> threading.Lock:
 def open_video_capture(
     media_path: str,
     prefer_gpu: bool = True,
-    gpu_id: int = 0,
+    gpu_id: Optional[int] = None,
 ) -> Any:
     """Opens a video capture using optional PyNvVideoCodec NVDEC with OpenCV fallback."""
     from app.processors.video_utils.nv_video_codec import (
@@ -1304,6 +1304,8 @@ def seek_frame(capture_obj: cv2.VideoCapture, frame_number: int) -> bool:
     Returns:
         bool: The result of capture_obj.set().
     """
+    if capture_obj is None:
+        return False
     capture_lock = _get_capture_lock(capture_obj)
     with capture_lock:
         return capture_obj.set(cv2.CAP_PROP_POS_FRAMES, frame_number)

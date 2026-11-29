@@ -296,11 +296,23 @@ def handle_pynv_decode_toggle(main_window: "MainWindow", enabled: bool) -> None:
         )
         return
 
+    cap = getattr(vp, "media_capture", None)
+    if cap is not None and hasattr(cap, "isOpened") and cap.isOpened():
+        current_is_gpu = bool(getattr(cap, "is_gpu_backed", False))
+        if current_is_gpu == prefer_gpu:
+            return
+        if prefer_gpu:
+            from app.processors.video_utils.nv_video_codec import is_pynv_available
+
+            if not is_pynv_available():
+                return
+
     target_frame = max(0, int(getattr(vp, "current_frame_number", 0) or 0))
     if vp._reopen_video_capture(target_frame):
-        # Clear cached CPU raw frame so next refresh uses the newly selected backend cleanly.
+        # Clear cached CPU/seek frames so next refresh uses the newly selected backend cleanly.
         vp._cached_raw_frame_bgr = None
         vp._cached_raw_frame_number = None
+        vp._seek_cached_frame = None
         backend = (
             "PyNvVideoCodec NVDEC (VRAM)"
             if getattr(vp.media_capture, "is_gpu_backed", False)

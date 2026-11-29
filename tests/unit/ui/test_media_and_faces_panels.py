@@ -6,6 +6,9 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from app.helpers.miscellaneous import MediaMetadata, ThumbnailManager
@@ -44,7 +47,9 @@ def qapp():
     return app
 
 
-def _make_dummy_pixmap(w: int = 32, h: int = 32, color: str = "#336699") -> QtGui.QPixmap:
+def _make_dummy_pixmap(
+    w: int = 32, h: int = 32, color: str = "#336699"
+) -> QtGui.QPixmap:
     pm = QtGui.QPixmap(w, h)
     pm.fill(QtGui.QColor(color))
     return pm
@@ -62,7 +67,9 @@ def _make_media_item(
     item.setFileType(file_type)
     item.setFileInfo(QtCore.QFileInfo(path))
     item.setFolderPath(
-        folder_key if folder_key is not None else os.path.dirname(os.path.normpath(path))
+        folder_key
+        if folder_key is not None
+        else os.path.dirname(os.path.normpath(path))
     )
     meta = MediaMetadata(
         width=width,
@@ -82,7 +89,9 @@ def _make_media_item(
 
 
 def test_thumbnail_manager_v3_cache_and_dimensions(tmp_path):
-    tm = ThumbnailManager(max_width=320, max_height=180)
+    tm = ThumbnailManager(
+        thumbnail_dir=tmp_path / ".thumbnails", max_width=320, max_height=180
+    )
     src = tmp_path / "photo.png"
     img = np.zeros((720, 1280, 3), dtype=np.uint8)
     img[:, :, 2] = 200
@@ -117,7 +126,9 @@ def test_sortable_list_folder_grouping_progress_and_filtering(qapp, tmp_path):
     folder_a = str(tmp_path / "alpha")
     folder_b = str(tmp_path / "beta")
 
-    lw.initialize_folder_totals([(folder_a, 2), (folder_b, 2), (DRAG_DROP_FOLDER_KEY, 1)])
+    lw.initialize_folder_totals(
+        [(folder_a, 2), (folder_b, 2), (DRAG_DROP_FOLDER_KEY, 1)]
+    )
     headers = lw.folder_header_items()
     assert len(headers) == 3
     # Drag & Drop is pinned first
@@ -125,10 +136,18 @@ def test_sortable_list_folder_grouping_progress_and_filtering(qapp, tmp_path):
     assert headers[0].displayPath() == DRAG_DROP_FOLDER_LABEL
     assert headers[0].isLoading() is True
 
-    item_d = _make_media_item(str(tmp_path / "drop1.jpg"), "image", DRAG_DROP_FOLDER_KEY, 800, 600)
-    item_a1 = _make_media_item(os.path.join(folder_a, "b_vid.mp4"), "video", folder_a, 1920, 1080, 12.5)
-    item_a2 = _make_media_item(os.path.join(folder_a, "a_img.png"), "image", folder_a, 640, 480)
-    item_b1 = _make_media_item(os.path.join(folder_b, "portrait.png"), "image", folder_b, 2000, 2000)
+    item_d = _make_media_item(
+        str(tmp_path / "drop1.jpg"), "image", DRAG_DROP_FOLDER_KEY, 800, 600
+    )
+    item_a1 = _make_media_item(
+        os.path.join(folder_a, "b_vid.mp4"), "video", folder_a, 1920, 1080, 12.5
+    )
+    item_a2 = _make_media_item(
+        os.path.join(folder_a, "a_img.png"), "image", folder_a, 640, 480
+    )
+    item_b1 = _make_media_item(
+        os.path.join(folder_b, "portrait.png"), "image", folder_b, 2000, 2000
+    )
 
     lw.add_streamed_items_batch([item_d, item_a1, item_a2, item_b1])
     # Simulate one skipped file in folder_b (e.g., 0-face image)
@@ -194,13 +213,20 @@ def test_card_manager_widescreen_and_square_presets_and_wheel_zoom(qapp):
 
     assert target_mgr.preset == CardSizePreset.MEDIUM
     med_spec = WIDESCREEN_16_9_PRESETS[CardSizePreset.MEDIUM]
-    assert target_mgr.thumb_size == QtCore.QSize(med_spec.thumb_width, med_spec.thumb_height)
-    assert target_mgr.card_size.height() > target_mgr.thumb_size.height() + 20  # text reserve
+    assert target_mgr.thumb_size == QtCore.QSize(
+        med_spec.thumb_width, med_spec.thumb_height
+    )
+    assert (
+        target_mgr.card_size.height() > target_mgr.thumb_size.height() + 20
+    )  # text reserve
 
     # Switching via dropdown updates card size
     target_combo.setCurrentText("Large")
     assert target_mgr.preset == CardSizePreset.LARGE
-    assert target_mgr.thumb_size.width() == WIDESCREEN_16_9_PRESETS[CardSizePreset.LARGE].thumb_width
+    assert (
+        target_mgr.thumb_size.width()
+        == WIDESCREEN_16_9_PRESETS[CardSizePreset.LARGE].thumb_width
+    )
 
     # Smooth Ctrl+Wheel zoom overrides preset width while preserving 16:9 aspect ratio
     target_mgr.apply_custom_width(180)
@@ -211,7 +237,10 @@ def test_card_manager_widescreen_and_square_presets_and_wheel_zoom(qapp):
     # Re-selecting preset from dropdown clears custom_width
     target_combo.setCurrentText("Small")
     assert target_mgr.custom_width is None
-    assert target_mgr.thumb_size.width() == WIDESCREEN_16_9_PRESETS[CardSizePreset.SMALL].thumb_width
+    assert (
+        target_mgr.thumb_size.width()
+        == WIDESCREEN_16_9_PRESETS[CardSizePreset.SMALL].thumb_width
+    )
 
     # Input Faces: 1:1 square WITHOUT 2-line filename text
     faces_list = InputFacesListWidget()
@@ -228,7 +257,10 @@ def test_card_manager_widescreen_and_square_presets_and_wheel_zoom(qapp):
     sq_med = SQUARE_1_1_PRESETS[CardSizePreset.MEDIUM]
     assert faces_mgr.thumb_size == QtCore.QSize(sq_med.thumb_width, sq_med.thumb_height)
     # Without 2-line text, card height == thumb height + top/bottom padding only (no text area)
-    assert faces_mgr.card_size.height() == faces_mgr.thumb_size.height() + faces_mgr.padding * 2
+    assert (
+        faces_mgr.card_size.height()
+        == faces_mgr.thumb_size.height() + faces_mgr.padding * 2
+    )
 
     # Smooth zoom keeps 1:1 square aspect
     faces_mgr.apply_custom_width(112)
@@ -343,7 +375,9 @@ def test_input_face_shift_selection_spans_folder_headers(qapp, tmp_path):
     selected = b1.select_all_items_between_range(r1, r4)
     assert len(selected) == 4
     assert all(mw.input_faces[k].isChecked() for k in ("id1", "id2", "id3", "id4"))
-    assert all(mw.input_faces[k].list_item.isChecked() for k in ("id1", "id2", "id3", "id4"))
+    assert all(
+        mw.input_faces[k].list_item.isChecked() for k in ("id1", "id2", "id3", "id4")
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -374,22 +408,30 @@ def test_subfolders_bidirectional_sync(qapp):
     )
 
     # Toggle from inline -> updates control + settings widget
-    target_videos_list_actions.on_target_subfolders_toggled(mw, True, from_settings=False)
+    target_videos_list_actions.on_target_subfolders_toggled(
+        mw, True, from_settings=False
+    )
     assert mw.control["TargetMediaFolderRecursiveToggle"] is True
     assert t_settings.isChecked() is True
     assert t_inline.isChecked() is True
 
     # Toggle from settings -> updates control + inline widget
-    target_videos_list_actions.on_target_subfolders_toggled(mw, False, from_settings=True)
+    target_videos_list_actions.on_target_subfolders_toggled(
+        mw, False, from_settings=True
+    )
     assert mw.control["TargetMediaFolderRecursiveToggle"] is False
     assert t_inline.isChecked() is False
 
     # Same for Input Faces
-    input_faces_list_actions.on_input_faces_subfolders_toggled(mw, True, from_settings=False)
+    input_faces_list_actions.on_input_faces_subfolders_toggled(
+        mw, True, from_settings=False
+    )
     assert mw.control["InputFacesFolderRecursiveToggle"] is True
     assert f_settings.isChecked() is True
 
-    input_faces_list_actions.on_input_faces_subfolders_toggled(mw, False, from_settings=True)
+    input_faces_list_actions.on_input_faces_subfolders_toggled(
+        mw, False, from_settings=True
+    )
     assert mw.control["InputFacesFolderRecursiveToggle"] is False
     assert f_inline.isChecked() is False
 
@@ -397,7 +439,9 @@ def test_subfolders_bidirectional_sync(qapp):
 def test_synchronous_filter_actions_on_sortable_lists(qapp, tmp_path):
     t_list = TargetVideosListWidget()
     i1 = _make_media_item(str(tmp_path / "cat.png"), "image", str(tmp_path), 1920, 1080)
-    i2 = _make_media_item(str(tmp_path / "dog.mp4"), "video", str(tmp_path), 640, 360, 5.0)
+    i2 = _make_media_item(
+        str(tmp_path / "dog.mp4"), "video", str(tmp_path), 640, 360, 5.0
+    )
     t_list.add_streamed_items_batch([i1, i2])
 
     search = QtWidgets.QLineEdit()
@@ -446,7 +490,9 @@ def _make_minimal_saveable_window(tmp_path):
 
     t_list = TargetVideosListWidget()
     f_list = InputFacesListWidget()
-    t_mgr = CardManager(t_list, layout_mode=CardLayoutMode.WIDESCREEN_16_9, show_text=True)
+    t_mgr = CardManager(
+        t_list, layout_mode=CardLayoutMode.WIDESCREEN_16_9, show_text=True
+    )
     f_mgr = CardManager(f_list, layout_mode=CardLayoutMode.SQUARE_1_1, show_text=False)
 
     cb_true = QtWidgets.QCheckBox()
@@ -514,7 +560,9 @@ def _make_minimal_saveable_window(tmp_path):
     return mw
 
 
-def test_close_event_saves_workspace_after_folder_load_without_shiboken_error(qapp, tmp_path):
+def test_close_event_saves_workspace_after_folder_load_without_shiboken_error(
+    qapp, tmp_path
+):
     import json
     from app.ui import main_ui
 
@@ -562,9 +610,12 @@ def test_close_event_saves_workspace_after_folder_load_without_shiboken_error(qa
     saved = json.loads(mw.last_workspace_path.read_text(encoding="utf-8"))
     assert saved["target_medias_data"][0]["folder_key"] == os.path.abspath(folder)
     assert saved["input_faces_data"]["if1"]["folder_key"] == os.path.abspath(folder)
-    assert saved["window_state_data"]["target_media_panel_state"]["folder_expansion_states"][
-        os.path.abspath(folder)
-    ] is False
+    assert (
+        saved["window_state_data"]["target_media_panel_state"][
+            "folder_expansion_states"
+        ][os.path.abspath(folder)]
+        is False
+    )
 
 
 def test_save_workspace_tolerates_already_deleted_list_items(qapp, tmp_path):
@@ -616,7 +667,9 @@ def test_save_workspace_tolerates_already_deleted_list_items(qapp, tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_qaction_triggered_bool_does_not_crash_create_embedding(qapp, tmp_path, monkeypatch):
+def test_qaction_triggered_bool_does_not_crash_create_embedding(
+    qapp, tmp_path, monkeypatch
+):
     faces_list = InputFacesListWidget()
     faces_mgr = CardManager(
         faces_list, layout_mode=CardLayoutMode.SQUARE_1_1, show_text=False
@@ -765,3 +818,91 @@ def test_worker_load_finished_emits_exactly_once(qapp):
 
     assert len(t_hits) == 1
     assert len(f_hits) == 1
+
+
+def test_thumbnail_batch_drain_stops_timer_without_hanging(qapp, tmp_path):
+    """C1 regression: draining pending thumbnails must stop active QTimers cleanly."""
+    t_list = TargetVideosListWidget()
+    f_list = InputFacesListWidget()
+    t_mgr = CardManager(
+        t_list, layout_mode=CardLayoutMode.WIDESCREEN_16_9, show_text=True
+    )
+    f_mgr = CardManager(f_list, layout_mode=CardLayoutMode.SQUARE_1_1, show_text=False)
+
+    mw = QtWidgets.QWidget()
+    mw.targetVideosList = t_list
+    mw.inputFacesList = f_list
+    mw.target_media_card_manager = t_mgr
+    mw.input_faces_card_manager = f_mgr
+    mw.target_videos = {}
+    mw.input_faces = {}
+    mw.control = {}
+    mw.placeholder_update_signal = MagicMock()
+
+    img = QtGui.QImage(32, 18, QtGui.QImage.Format.Format_RGB888)
+    img.fill(QtGui.QColor("#336699"))
+    list_view_actions._queue_target_media_thumbnail(
+        mw, str(tmp_path / "a.png"), img, "image", "m1", None
+    )
+    assert mw._target_media_batch_timer.isActive() is True
+
+    list_view_actions._drain_target_media_thumbnails(mw)
+    assert not mw._pending_target_media_thumbnails
+    assert mw._target_media_batch_timer.isActive() is False
+    assert list_view_actions._has_pending_target_media_thumbnail_work(mw) is False
+
+    list_view_actions._queue_input_face_thumbnail(
+        mw, str(tmp_path / "f.png"), np.zeros((8, 8, 3), dtype=np.uint8), {}, img, "f1"
+    )
+    assert mw._input_face_batch_timer.isActive() is True
+
+    list_view_actions._drain_input_face_thumbnails(mw)
+    assert not mw._pending_input_face_thumbnails
+    assert mw._input_face_batch_timer.isActive() is False
+    assert list_view_actions._has_pending_input_face_thumbnail_work(mw) is False
+
+    # H9 regression: virtualized buttons are parented to the list (not top-level leaks)
+    assert mw.target_videos["m1"].parent() is t_list
+    assert mw.input_faces["f1"].parent() is f_list
+    t_list.clear()
+    f_list.clear()
+
+
+def test_stale_worker_generation_signals_are_ignored(qapp, tmp_path):
+    """H7 regression: stale thumbnail_ready signals from old generations are dropped."""
+    mw = QtWidgets.QWidget()
+    mw.targetVideosList = TargetVideosListWidget()
+    mw.inputFacesList = InputFacesListWidget()
+    mw.target_videos = {}
+    mw.input_faces = {}
+    mw.placeholder_update_signal = MagicMock()
+
+    gen1 = list_view_actions._next_target_worker_gen(mw)
+    gen2 = list_view_actions._next_target_worker_gen(mw)
+    assert gen2 > gen1
+
+    img = QtGui.QImage(16, 16, QtGui.QImage.Format.Format_RGB888)
+    list_view_actions.add_media_thumbnail_to_target_videos_list(
+        mw, str(tmp_path / "stale.png"), img, "image", "stale_id", None, generation=gen1
+    )
+    assert not getattr(mw, "_pending_target_media_thumbnails", None)
+
+    list_view_actions._on_target_placeholder_update(
+        mw, mw.targetVideosList, True, generation=gen1
+    )
+    mw.placeholder_update_signal.emit.assert_not_called()
+
+
+def test_card_theme_tokens_selector_priority():
+    """M14 regression: first matching selector must win in _extract_qss_block."""
+    from app.ui.widgets.card_manager import CardThemeTokens
+
+    qss = """
+    InputFaceCardButton { background-color: #112233; }
+    TargetMediaCardButton { background-color: #445566; }
+    """
+    block = CardThemeTokens._extract_qss_block(
+        qss, ("InputFaceCardButton", "TargetMediaCardButton")
+    )
+    assert "#112233" in block
+    assert "#445566" not in block

@@ -202,6 +202,10 @@ def test_nv_vram_encode_and_decode_roundtrip(tmp_path):
         )
         stream = probe["streams"][0]
         assert stream["codec_name"] == "hevc"
+        assert stream.get("codec_tag_string") == "hvc1"
+        assert stream.get("color_space") == "bt709"
+        assert stream.get("color_transfer") == "bt709"
+        assert stream.get("color_primaries") == "bt709"
         assert int(stream["nb_read_frames"]) == num_frames
         assert stream["avg_frame_rate"] == "30000/1001"
 
@@ -477,6 +481,7 @@ def test_nv_encoder_codecs_and_tuning_modes(tmp_path, codec, tuning):
 
 
 def test_handle_pynv_decode_toggle_switches_capture_live():
+    import app.ui.widgets.actions.common_actions  # noqa: F401
     from app.ui.widgets.actions.control_actions import handle_pynv_decode_toggle
 
     reopen_calls = []
@@ -487,12 +492,16 @@ def test_handle_pynv_decode_toggle_switches_capture_live():
         processing = False
         is_processing_segments = False
         current_frame_number = 42
-        media_capture = SimpleNamespace(is_gpu_backed=False)
+        media_capture = SimpleNamespace(is_gpu_backed=True, isOpened=lambda: True)
         _cached_raw_frame_bgr = np.zeros((10, 10, 3), dtype=np.uint8)
         _cached_raw_frame_number = 42
+        _seek_cached_frame = (42, np.zeros((10, 10, 3), dtype=np.uint8))
 
         def _reopen_video_capture(self, frame_idx: int) -> bool:
             reopen_calls.append(frame_idx)
+            self.media_capture = SimpleNamespace(
+                is_gpu_backed=False, isOpened=lambda: True
+            )
             return True
 
     vp = DummyVP()
@@ -504,6 +513,11 @@ def test_handle_pynv_decode_toggle_switches_capture_live():
     assert mw.control["PyNvVideoCodecDecodeToggle"] is False
     assert reopen_calls == [42]
     assert vp._cached_raw_frame_bgr is None
+    assert vp._seek_cached_frame is None
+
+    # Calling again when capture already matches requested backend skips redundant reopen (M11)
+    handle_pynv_decode_toggle(mw, False)
+    assert reopen_calls == [42]
     assert vp._cached_raw_frame_number is None
 
 
@@ -647,3 +661,104 @@ def test_vr_converters_accept_gpu_tensor_directly():
 
     p2e = PerspectiveConverter(eq_gpu, device=device)
     assert p2e.orig_height == 360 and p2e.orig_width == 720 and p2e.orig_channels == 3
+
+
+def test_auto_mouth_handles_chw_tensor_frame(monkeypatch):
+    """C2 regression: _detect_mouth_action_score must support CHW torch.Tensor frames."""
+    from app.processors.mouth_action_detector import MouthActionDetector
+    from app.processors.workers.frame_worker_pipeline import PipelineProcessor
+
+    captured_shapes: list[tuple[int, ...]] = []
+
+    class _DummyDetector:
+        available = True
+        load_error = None
+
+        def score(self, img_chw_np):
+            assert isinstance(img_chw_np, np.ndarray)
+            assert img_chw_np.dtype == np.uint8
+            captured_shapes.append(img_chw_np.shape)
+            return 0.75
+
+    monkeypatch.setattr(
+        MouthActionDetector, "get", staticmethod(lambda: _DummyDetector())
+    )
+
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    frame_chw = torch.full((3, 720, 1280), 123, dtype=torch.uint8, device=dev)
+    worker = SimpleNamespace(frame=frame_chw)
+    proc = PipelineProcessor.__new__(PipelineProcessor)
+    proc.worker = worker
+    proc._mouth_action_detector_warned = False
+
+    # Cropped bbox path
+    score = proc._detect_mouth_action_score(
+        face_bbox=np.array([100.0, 100.0, 300.0, 300.0], dtype=np.float32)
+    )
+    assert score == pytest.approx(0.75)
+    assert captured_shapes[-1][0] == 3 and captured_shapes[-1][1] > 100
+
+    # Full-frame fallback path
+    score_full = proc._detect_mouth_action_score(face_bbox=None)
+    assert score_full == pytest.approx(0.75)
+    assert captured_shapes[-1] == (3, 720, 1280)
+
+
+def test_portrait_rotation_matches_opencv_orientation_auto(tmp_path):
+    """H1 regression: probe_video_rotation_ffprobe + apply_gpu_rotation matches OpenCV."""
+    if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+        pytest.skip("ffmpeg/ffprobe required for rotation parity test")
+    from app.processors.video_utils.nv_video_codec import probe_video_rotation_ffprobe
+
+    src = str(tmp_path / "rot_src.mp4")
+    w = cv2.VideoWriter(src, cv2.VideoWriter_fourcc(*"mp4v"), 25.0, (64, 32))
+    img = np.zeros((32, 64, 3), dtype=np.uint8)
+    img[:8, :8] = (0, 0, 255)  # Red block at top-left
+    img[:8, -8:] = (0, 255, 0)  # Green block at top-right
+    for _ in range(4):
+        w.write(img)
+    w.release()
+
+    for disp_rot in (-90, 90, 180):
+        rot_mp4 = str(tmp_path / f"rot_{disp_rot}.mp4")
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-display_rotation",
+                str(disp_rot),
+                "-i",
+                src,
+                "-c",
+                "copy",
+                rot_mp4,
+            ],
+            check=True,
+        )
+        cap = cv2.VideoCapture(rot_mp4)
+        if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
+            cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
+        ok, frame_cv = cap.read()
+        cap.release()
+        assert ok and frame_cv is not None
+
+        cw_angle = probe_video_rotation_ffprobe(rot_mp4)
+        tensor_rgb = torch.from_numpy(img[:, :, ::-1].copy()).permute(2, 0, 1)
+        rot_bgr = (
+            apply_gpu_rotation(tensor_rgb, cw_angle)
+            .permute(1, 2, 0)
+            .numpy()[:, :, ::-1]
+        )
+        assert rot_bgr.shape == frame_cv.shape
+        # Red and green quadrant centers must match OpenCV's auto-oriented frame
+        cv_ry, cv_rx = np.unravel_index(
+            np.argmax(frame_cv[:, :, 2]), frame_cv.shape[:2]
+        )
+        gpu_ry, gpu_rx = np.unravel_index(
+            np.argmax(rot_bgr[:, :, 2]), rot_bgr.shape[:2]
+        )
+        assert abs(int(cv_ry) - int(gpu_ry)) <= 8
+        assert abs(int(cv_rx) - int(gpu_rx)) <= 8

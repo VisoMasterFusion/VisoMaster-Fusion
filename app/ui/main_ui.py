@@ -1720,8 +1720,17 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
         list_view_actions.stop_filter_workers(self)
         self.video_processor.stop_processing()
+        thumb_track = getattr(self, "thumbnailTrack", None)
+        if thumb_track is None:
+            tl = getattr(self, "timelineContainer", None)
+            thumb_track = (
+                getattr(tl, "thumbnail_track", None) if tl is not None else None
+            )
+        if thumb_track is not None and hasattr(thumb_track, "stop_workers"):
+            thumb_track.stop_workers()
         list_view_actions.clear_stop_loading_input_media(self, clear_list=False)
         list_view_actions.clear_stop_loading_target_media(self, clear_list=False)
+        list_view_actions.wait_for_retiring_loader_workers(self)
 
         if self.quit_without_saving:
             print("[INFO] MainWindow: quitting without saving the workspace.")

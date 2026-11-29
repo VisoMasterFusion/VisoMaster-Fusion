@@ -1,10 +1,11 @@
 import uuid
-from typing import TYPE_CHECKING, Dict, List, Tuple, Optional
+from collections import deque
+from typing import TYPE_CHECKING, Dict, List, Tuple, Optional, Set
 import traceback
 import os
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 
 import torch
 import numpy
@@ -14,11 +15,48 @@ from PySide6.QtGui import QImage
 from app.helpers import miscellaneous as misc_helpers
 from app.ui.widgets.actions import common_actions as common_widget_actions
 from app.ui.widgets.actions import filter_actions
-from app.ui.widgets.settings_layout_data import CAMERA_BACKENDS
 from app.processors.video_utils.issue_scanner import IssueScanner
 
 if TYPE_CHECKING:
     from app.ui.main_ui import MainWindow
+
+
+def _iter_bounded_futures(
+    executor: ThreadPoolExecutor,
+    fn,
+    entries: List[Tuple[str, str, str]],
+    *,
+    max_in_flight: int,
+    is_running,
+):
+    """Yields results in input order with bounded submission and responsive cancellation."""
+    pending: deque = deque()
+    it = iter(entries)
+
+    def _fill() -> None:
+        while len(pending) < max_in_flight and is_running():
+            try:
+                entry = next(it)
+            except StopIteration:
+                break
+            pending.append(executor.submit(fn, *entry))
+
+    try:
+        _fill()
+        while pending and is_running():
+            head = pending[0]
+            while not head.done():
+                if not is_running():
+                    return
+                wait({head}, timeout=0.05)
+            pending.popleft()
+            if not is_running():
+                return
+            yield head.result()
+            _fill()
+    finally:
+        for fut in pending:
+            fut.cancel()
 
 
 class TargetMediaLoaderWorker(qtc.QThread):
@@ -29,6 +67,7 @@ class TargetMediaLoaderWorker(qtc.QThread):
     webcam_thumbnail_ready = qtc.Signal(str, QImage, str, str, int, int)
     folders_discovered = qtc.Signal(object)  # list[tuple[str, int]]
     file_skipped = qtc.Signal(str)  # folder_key
+    placeholder_update = qtc.Signal(object, bool)  # list_widget, active
     load_finished = (
         qtc.Signal()
     )  # Distinct from QThread.finished to avoid double emission
@@ -46,6 +85,7 @@ class TargetMediaLoaderWorker(qtc.QThread):
         folder_keys: Optional[List[str]] = None,
         virtual_folder_key: Optional[str] = None,
         recursive: Optional[bool] = None,
+        existing_keys: Optional[Set[Tuple[str, str]]] = None,
         parent=None,
     ):
         super().__init__(parent)
@@ -57,6 +97,9 @@ class TargetMediaLoaderWorker(qtc.QThread):
         self.folder_keys = list(folder_keys) if folder_keys else []
         self.virtual_folder_key = virtual_folder_key
         self.sort_files_list_by_name = sort_files_list_by_name
+        self.existing_keys: Set[Tuple[str, str]] = (
+            set(existing_keys) if existing_keys else set()
+        )
 
         # Always-on lightweight metadata probing by default (cached in v3 thumbnails)
         if metadata_enabled is None:
@@ -134,13 +177,11 @@ class TargetMediaLoaderWorker(qtc.QThread):
     def _load_folders_and_files(
         self, folders_list: List[str], files_list: List[str]
     ) -> None:
-        self.main_window.placeholder_update_signal.emit(
-            self.main_window.targetVideosList, True
-        )
+        self.placeholder_update.emit(self.main_window.targetVideosList, True)
 
         paired_entries: List[Tuple[str, str, str]] = []
         folder_counts: Dict[str, int] = {}
-        seen_entries: set[Tuple[str, str]] = set()
+        seen_entries: set[Tuple[str, str]] = set(self.existing_keys)
         media_id_idx = 0
 
         for raw_folder in folders_list:
@@ -162,8 +203,13 @@ class TargetMediaLoaderWorker(qtc.QThread):
                     if self.virtual_folder_key is not None
                     else os.path.normpath(os.path.dirname(abs_path))
                 )
+                norm_folder = (
+                    os.path.normcase(os.path.abspath(folder_key))
+                    if folder_key and folder_key != "__drag_and_drop__"
+                    else folder_key
+                )
                 dedup_key = (
-                    os.path.normcase(folder_key) if folder_key else folder_key,
+                    norm_folder,
                     os.path.normcase(abs_path),
                 )
                 if dedup_key in seen_entries:
@@ -194,8 +240,13 @@ class TargetMediaLoaderWorker(qtc.QThread):
                 folder_key = str(self.virtual_folder_key)
             else:
                 folder_key = os.path.normpath(os.path.dirname(abs_path))
+            norm_folder = (
+                os.path.normcase(os.path.abspath(folder_key))
+                if folder_key and folder_key != "__drag_and_drop__"
+                else folder_key
+            )
             dedup_key = (
-                os.path.normcase(folder_key) if folder_key else folder_key,
+                norm_folder,
                 os.path.normcase(abs_path),
             )
             if dedup_key in seen_entries:
@@ -214,9 +265,8 @@ class TargetMediaLoaderWorker(qtc.QThread):
         if self._running and paired_entries:
             self._process_media_concurrently(paired_entries)
 
-        self.main_window.placeholder_update_signal.emit(
-            self.main_window.targetVideosList, False
-        )
+        if self._running:
+            self.placeholder_update.emit(self.main_window.targetVideosList, False)
 
     def _process_media_concurrently(
         self, paired_entries: List[Tuple[str, str, str]]
@@ -276,7 +326,13 @@ class TargetMediaLoaderWorker(qtc.QThread):
 
         executor = ThreadPoolExecutor(max_workers=max_workers)
         try:
-            for result in executor.map(lambda p: extract_task(*p), paired_entries):
+            for result in _iter_bounded_futures(
+                executor,
+                extract_task,
+                paired_entries,
+                max_in_flight=max_workers * 2,
+                is_running=lambda: self._running,
+            ):
                 if not self._running:
                     break
                 if not result:
@@ -291,9 +347,9 @@ class TargetMediaLoaderWorker(qtc.QThread):
             executor.shutdown(wait=self._running, cancel_futures=not self._running)
 
     def load_webcams(self):
-        self.main_window.placeholder_update_signal.emit(
-            self.main_window.targetVideosList, True
-        )
+        from app.ui.widgets.settings_layout_data import CAMERA_BACKENDS
+
+        self.placeholder_update.emit(self.main_window.targetVideosList, True)
         camera_backend = CAMERA_BACKENDS[
             self.control_snapshot.get("WebcamBackendSelection", "DirectShow")
         ]
@@ -320,18 +376,15 @@ class TargetMediaLoaderWorker(qtc.QThread):
             except Exception:
                 traceback.print_exc()
 
-        self.main_window.placeholder_update_signal.emit(
-            self.main_window.targetVideosList, False
-        )
+        if self._running:
+            self.placeholder_update.emit(self.main_window.targetVideosList, False)
 
     def stop(self):
-        # Stop the thread by setting the running flag to False.
+        # Stop the thread cooperatively (never call QThread.terminate(), which can
+        # leave Python/GIL/CUDA locks deadlocked).
         self._running = False
         self.quit()
         self.wait(1000)
-        if self.isRunning():
-            self.terminate()
-            self.wait(1000)
 
 
 class IssueScanWorker(qtc.QThread):
@@ -435,6 +488,7 @@ class InputFacesLoaderWorker(qtc.QThread):
     thumbnail_ready = qtc.Signal(str, numpy.ndarray, object, QImage, str)
     folders_discovered = qtc.Signal(object)  # list[tuple[str, int]]
     file_skipped = qtc.Signal(str)  # folder_key
+    placeholder_update = qtc.Signal(object, bool)  # list_widget, active
     load_finished = (
         qtc.Signal()
     )  # Distinct from QThread.finished to avoid double emission
@@ -450,6 +504,7 @@ class InputFacesLoaderWorker(qtc.QThread):
         folder_keys: Optional[List[str]] = None,
         virtual_folder_key: Optional[str] = None,
         recursive: Optional[bool] = None,
+        existing_keys: Optional[Set[Tuple[str, str]]] = None,
         parent=None,
     ):
         super().__init__(parent)
@@ -460,6 +515,9 @@ class InputFacesLoaderWorker(qtc.QThread):
         self.face_ids = list(face_ids) if face_ids else []
         self.folder_keys = list(folder_keys) if folder_keys else []
         self.virtual_folder_key = virtual_folder_key
+        self.existing_keys: Set[Tuple[str, str]] = (
+            set(existing_keys) if existing_keys else set()
+        )
         self._running = True  # Flag to control the running state
 
         # SNAPSHOT : get parameters in main thread before run()
@@ -480,13 +538,10 @@ class InputFacesLoaderWorker(qtc.QThread):
         try:
             has_work = bool(self.folder_name or self.folders_list or self.files_list)
             if has_work and self._running:
-                self.main_window.placeholder_update_signal.emit(
-                    self.main_window.inputFacesList, True
-                )
+                self.placeholder_update.emit(self.main_window.inputFacesList, True)
                 self.load_faces(self.folder_name, self.files_list)
-                self.main_window.placeholder_update_signal.emit(
-                    self.main_window.inputFacesList, False
-                )
+                if self._running:
+                    self.placeholder_update.emit(self.main_window.inputFacesList, False)
         except Exception as e:
             print(f"[ERROR] Error in InputFacesLoaderWorker: {e}")
             traceback.print_exc()
@@ -503,7 +558,7 @@ class InputFacesLoaderWorker(qtc.QThread):
         # Collect (image_path, face_id, folder_key) tuples across folders and/or files
         paired_entries: List[Tuple[str, str, str]] = []
         folder_counts: Dict[str, int] = {}
-        seen_entries: set[Tuple[str, str]] = set()
+        seen_entries: set[Tuple[str, str]] = set(self.existing_keys)
 
         folders_to_scan: List[str] = []
         if self.folders_list:
@@ -531,8 +586,13 @@ class InputFacesLoaderWorker(qtc.QThread):
                     if self.virtual_folder_key is not None
                     else os.path.normpath(os.path.dirname(full_path))
                 )
+                norm_folder = (
+                    os.path.normcase(os.path.abspath(folder_key))
+                    if folder_key and folder_key != "__drag_and_drop__"
+                    else folder_key
+                )
                 dedup_key = (
-                    os.path.normcase(folder_key) if folder_key else folder_key,
+                    norm_folder,
                     os.path.normcase(full_path),
                 )
                 if dedup_key in seen_entries:
@@ -558,8 +618,13 @@ class InputFacesLoaderWorker(qtc.QThread):
                     folder_key = str(self.virtual_folder_key)
                 else:
                     folder_key = os.path.normpath(os.path.dirname(abs_path))
+                norm_folder = (
+                    os.path.normcase(os.path.abspath(folder_key))
+                    if folder_key and folder_key != "__drag_and_drop__"
+                    else folder_key
+                )
                 dedup_key = (
-                    os.path.normcase(folder_key) if folder_key else folder_key,
+                    norm_folder,
                     os.path.normcase(abs_path),
                 )
                 if dedup_key in seen_entries:
@@ -600,7 +665,13 @@ class InputFacesLoaderWorker(qtc.QThread):
                 frame,
                 src_w,
                 src_h,
-            ) in executor.map(lambda p: load_image_task(*p), paired_entries):
+            ) in _iter_bounded_futures(
+                executor,
+                load_image_task,
+                paired_entries,
+                max_in_flight=max_workers * 2,
+                is_running=lambda: self._running,
+            ):
                 if not self._running:  # Check if the thread is still running
                     break
 
@@ -703,13 +774,11 @@ class InputFacesLoaderWorker(qtc.QThread):
             executor.shutdown(wait=self._running, cancel_futures=not self._running)
 
     def stop(self):
-        # Stop the thread by setting the running flag to False.
+        # Stop the thread cooperatively (never call QThread.terminate(), which can
+        # leave Python/GIL/CUDA locks deadlocked).
         self._running = False
         self.quit()
         self.wait(1000)
-        if self.isRunning():
-            self.terminate()
-            self.wait(1000)
 
 
 class FilterWorker(qtc.QThread):

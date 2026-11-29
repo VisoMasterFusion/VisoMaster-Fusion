@@ -774,6 +774,56 @@ class SortableListWidget(QtWidgets.QListWidget):
         """O(1) check whether a file is already present in `folder_key`."""
         return self._make_dedup_key(folder_key, file_path) in self._known_item_keys
 
+    def known_item_keys(self) -> set[tuple[str, str]]:
+        """Returns a snapshot of canonical (folder_key, file_path) keys currently in the list."""
+        return set(self._known_item_keys)
+
+    def has_any_items_under_folder(self, root_folder: str) -> bool:
+        """Returns True if any remaining media item resides in `root_folder` or any subfolder."""
+        if not root_folder:
+            return False
+        if root_folder == DRAG_DROP_FOLDER_KEY:
+            return bool(self.items_in_folder(DRAG_DROP_FOLDER_KEY))
+        norm_root = os.path.normcase(os.path.abspath(root_folder))
+        root_prefix = norm_root.rstrip("\\/") + os.sep
+        for row in range(self.count()):
+            it = self.item(row)
+            if not isinstance(it, SortableListWidgetItem):
+                continue
+            f_path = it.folderPath()
+            if not f_path or f_path == DRAG_DROP_FOLDER_KEY:
+                continue
+            norm_f = os.path.normcase(os.path.abspath(f_path))
+            if norm_f == norm_root or norm_f.startswith(root_prefix):
+                return True
+        return False
+
+    def _detach_and_dispose_card_button(
+        self, item: QtWidgets.QListWidgetItem, *, delete_button: bool = True
+    ) -> None:
+        """Breaks the item <-> cardButton cycle and disposes virtualized buttons."""
+        if not isinstance(item, SortableListWidgetItem):
+            return
+        btn = item.cardButton()
+        if btn is None:
+            return
+        item.setCardButton(None)
+        is_item_widget = False
+        try:
+            is_item_widget = self.itemWidget(item) is btn
+        except RuntimeError:
+            pass
+        try:
+            btn.list_item = None
+            btn.list_widget = None
+        except RuntimeError:
+            pass
+        if delete_button and not is_item_widget:
+            try:
+                btn.deleteLater()
+            except RuntimeError:
+                pass
+
     def _register_item_key(self, item: SortableListWidgetItem) -> None:
         self._known_item_keys.add(self._item_dedup_key(item))
 
@@ -849,6 +899,10 @@ class SortableListWidget(QtWidgets.QListWidget):
             self.apply_filters()
 
     def clear(self) -> None:
+        for row in range(self.count()):
+            it = self.item(row)
+            if it is not None:
+                self._detach_and_dispose_card_button(it, delete_button=True)
         self._root_folder_path = None
         self._folder_headers.clear()
         self._folder_expanded.clear()
@@ -1054,6 +1108,27 @@ class SortableListWidget(QtWidgets.QListWidget):
         self.setUpdatesEnabled(False)
         self.blockSignals(True)
         try:
+            # Build O(N) folder append-row map once per batch instead of scanning
+            # _find_folder_append_row() per item (avoids O(N^2) insertion stalls).
+            folder_append_rows: dict[str, int] = {}
+            if self._group_by_folder:
+                header_positions: list[tuple[int, str]] = []
+                for r in range(self.count()):
+                    existing_it = self.item(r)
+                    if isinstance(existing_it, FolderHeaderListWidgetItem):
+                        f_key = self._resolve_folder_key(
+                            existing_it.folderPath(), register=True
+                        )
+                        header_positions.append((r, f_key))
+                total_rows = self.count()
+                for idx_h, (hdr_r, f_key) in enumerate(header_positions):
+                    next_hdr_r = (
+                        header_positions[idx_h + 1][0]
+                        if idx_h + 1 < len(header_positions)
+                        else total_rows
+                    )
+                    folder_append_rows[f_key] = next_hdr_r
+
             for item in items:
                 if self.row(item) >= 0:
                     continue
@@ -1071,9 +1146,19 @@ class SortableListWidget(QtWidgets.QListWidget):
                 if item.folderPath() != f_str:
                     item.setFolderPath(f_str)
                 self._register_item_key(item)
-                self.ensure_folder_header(f_str)
-                insert_row = self._find_folder_append_row(f_str)
+                if f_str not in folder_append_rows:
+                    header = self.ensure_folder_header(f_str)
+                    hdr_row = self.row(header)
+                    # Shift cached append rows for headers that sit at/after the new header
+                    for k, ar in folder_append_rows.items():
+                        if ar >= hdr_row:
+                            folder_append_rows[k] = ar + 1
+                    folder_append_rows[f_str] = hdr_row + 1
+                insert_row = folder_append_rows[f_str]
                 super().insertItem(insert_row, item)
+                for k, ar in folder_append_rows.items():
+                    if ar >= insert_row:
+                        folder_append_rows[k] = ar + 1
 
                 is_expanded = self._folder_expanded.get(f_str, True)
                 item.setHidden(not (is_match and is_expanded))
@@ -1089,19 +1174,19 @@ class SortableListWidget(QtWidgets.QListWidget):
 
             # Update folder header roles only once per folder in the batch
             for f_str in touched_folders:
-                header = self._folder_headers.get(f_str)
-                if header is None:
+                touched_header = self._folder_headers.get(f_str)
+                if touched_header is None:
                     continue
                 loaded = self._folder_loaded_counts.get(f_str, 0)
                 vis = self._folder_visible_counts.get(f_str, 0)
                 expected_total = max(
                     loaded, self._folder_expected_totals.get(f_str, loaded)
                 )
-                header.setCounts(vis, expected_total)
-                header.setProgress(
+                touched_header.setCounts(vis, expected_total)
+                touched_header.setProgress(
                     loaded / expected_total if loaded < expected_total else -1.0
                 )
-                header.setHidden(False)
+                touched_header.setHidden(False)
         finally:
             self.blockSignals(False)
             self.setUpdatesEnabled(True)
@@ -1195,18 +1280,26 @@ class SortableListWidget(QtWidgets.QListWidget):
             return
         self.setUpdatesEnabled(False)
         try:
+            # Remove in descending row order in one pass to avoid repeated row shifts.
+            rows_and_items: list[tuple[int, SortableListWidgetItem]] = []
+            seen_rows: set[int] = set()
             for item in items:
                 row = self.row(item)
-                if row >= 0:
-                    f_str = self._resolve_folder_key(item.folderPath())
-                    self._unregister_item_key(item)
-                    self.takeItem(row)
-                    if f_str in self._folder_expected_totals:
-                        new_exp = self._folder_expected_totals[f_str] - 1
-                        if new_exp <= 0:
-                            self._folder_expected_totals.pop(f_str, None)
-                        else:
-                            self._folder_expected_totals[f_str] = new_exp
+                if row >= 0 and row not in seen_rows:
+                    seen_rows.add(row)
+                    rows_and_items.append((row, item))
+            rows_and_items.sort(key=lambda pair: pair[0], reverse=True)
+            for row, item in rows_and_items:
+                f_str = self._resolve_folder_key(item.folderPath())
+                self._unregister_item_key(item)
+                self._detach_and_dispose_card_button(item, delete_button=True)
+                self.takeItem(row)
+                if f_str in self._folder_expected_totals:
+                    new_exp = self._folder_expected_totals[f_str] - 1
+                    if new_exp <= 0:
+                        self._folder_expected_totals.pop(f_str, None)
+                    else:
+                        self._folder_expected_totals[f_str] = new_exp
             self._cleanup_empty_folder_headers()
             visible_count = self._recalculate_visibility_and_counts()
         finally:
@@ -1233,6 +1326,7 @@ class SortableListWidget(QtWidgets.QListWidget):
                     == target_canon
                 ):
                     self._unregister_item_key(it)
+                    self._detach_and_dispose_card_button(it, delete_button=True)
                     taken = self.takeItem(row)
                     if isinstance(taken, SortableListWidgetItem):
                         removed_items.append(taken)

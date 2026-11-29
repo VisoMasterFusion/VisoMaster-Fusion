@@ -9,7 +9,7 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6 import QtCore, QtGui, QtWidgets
+from PySide6 import QtGui, QtWidgets
 
 from app.ui.widgets.actions import video_seek_actions
 
@@ -187,9 +187,10 @@ def test_zoom_in_reuses_existing_frames_and_only_decodes_intermediate_slots(
     assert newly_requested
     assert newly_requested.isdisjoint(initial_frames)
     # Existing cached frames should still appear in expected_intervals
-    assert len(initial_frames.intersection(track.expected_intervals)) >= len(
-        initial_frames
-    ) - 1
+    assert (
+        len(initial_frames.intersection(track.expected_intervals))
+        >= len(initial_frames) - 1
+    )
 
 
 def test_does_not_restart_running_worker_when_same_frames_still_pending(
@@ -244,3 +245,44 @@ def test_paint_event_uses_nearest_cached_fallback_without_blank_flicker(
     # the fallback green thumbnail rather than the dark #1e1e1e background.
     sample = rendered.pixelColor(90, 5)
     assert sample == QtGui.QColor("#22aa44")
+
+
+def test_stop_workers_cancels_and_waits_on_active_and_retiring_workers(
+    qapp, monkeypatch
+):
+    """H6 regression: stop_workers() cancels and waits on active & retiring QThreads."""
+    wait_calls: list[int] = []
+
+    class _TrackingWorker(_FakeWorker):
+        def cancel(self):
+            self.cancelled = True
+
+        def wait(self, ms=0):
+            wait_calls.append(ms)
+            self._running = False
+            return True
+
+    monkeypatch.setattr(
+        video_seek_actions, "ThumbnailExtractionWorker", _TrackingWorker
+    )
+
+    track = video_seek_actions.ThumbnailTrackWidget()
+    track.resize(200, 40)
+    track.setup(_make_window(max_frame_number=100))
+
+    track.request_thumbnails()
+    first = track.worker
+    assert first is not None
+    # Retire first worker, then spawn a second
+    track._retire_active_worker()
+    assert first in track._retiring_workers
+    track.request_thumbnails()
+    second = track.worker
+    assert second is not None and second is not first
+
+    track.stop_workers(timeout_ms=1500)
+    assert track.worker is None
+    assert not track._retiring_workers
+    assert first.cancelled is True
+    assert second.cancelled is True
+    assert wait_calls == [1500, 1500]

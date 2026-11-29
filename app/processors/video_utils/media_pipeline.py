@@ -919,7 +919,17 @@ class MediaPipeline(QObject):
                                 local_params_for_worker[face_id] = face_data
 
                 if is_gpu_frame:
-                    # Zero-copy VRAM path: frame_raw is already a [3, H, W] RGB uint8 CUDA tensor.
+                    # Zero-copy VRAM path: ensure frame tensor lives on models_processor.device
+                    # so multi-GPU setups never hit cross-device errors in SequentialDetector.
+                    mp = getattr(self.main_window, "models_processor", None)
+                    mp_device = getattr(mp, "device", None)
+                    if mp_device is not None:
+                        try:
+                            target_dev = torch.device(mp_device)
+                            if frame_raw.device != target_dev:
+                                frame_raw = frame_raw.to(target_dev, non_blocking=True)
+                        except Exception:
+                            pass
                     frame_for_worker: Union[numpy.ndarray, torch.Tensor] = frame_raw
                     frame_rgb_cpu: Optional[numpy.ndarray] = None
                     frame_tensor_gpu: Optional[torch.Tensor] = frame_raw

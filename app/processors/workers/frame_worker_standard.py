@@ -1150,6 +1150,10 @@ class StandardProcessor:
         if pts is None or not isinstance(pts, np.ndarray) or pts.size == 0:
             return pts
         shifted = pts.astype(np.float32, copy=True)
+        # Preserve all-zero landmark sentinels so downstream `not np.all(kps == 0)`
+        # checks do not mistake shifted (-ux1, -uy1) coordinates for valid landmarks.
+        if np.all(shifted == 0):
+            return shifted
         shifted[..., 0] += dx
         shifted[..., 1] += dy
         return shifted
@@ -1451,7 +1455,11 @@ class StandardProcessor:
                             kps_203_local = self._shift_points(
                                 np.asarray(lm_203, dtype=np.float32), rx1, ry1
                             )
-                            if landmark_mode == "203" and len(lm_203_5) > 0:
+                            if (
+                                landmark_mode == "203"
+                                and len(lm_203_5) > 0
+                                and (not use_landmark or from_points)
+                            ):
                                 kpss_5[idx] = self._shift_points(
                                     np.asarray(lm_203_5, dtype=np.float32), rx1, ry1
                                 )
@@ -1646,19 +1654,28 @@ class StandardProcessor:
                 face_bbox=fface["bbox"],
             )
 
-            kps_for_makeup = (
-                fface.get("kps_203")
-                if fface.get("kps_203") is not None
-                else fface.get("kps_5")
+            raw_kps_203 = fface.get("kps_203")
+            has_valid_kps_203 = (
+                raw_kps_203 is not None
+                and isinstance(raw_kps_203, np.ndarray)
+                and raw_kps_203.size > 0
+                and not np.all(raw_kps_203 == 0)
             )
-            union_roi = self._compute_swap_union_roi(
-                img_h,
-                img_w,
-                fface["kps_5"],
-                _params_for_swap,
-                edit_button_is_checked_global,
-                kps_for_makeup,
-            )
+            kps_for_makeup = raw_kps_203 if has_valid_kps_203 else fface.get("kps_5")
+            try:
+                union_roi = self._compute_swap_union_roi(
+                    img_h,
+                    img_w,
+                    fface["kps_5"],
+                    _params_for_swap,
+                    edit_button_is_checked_global,
+                    kps_for_makeup,
+                )
+            except Exception as e:
+                print(
+                    f"[WARN] Standard ROI mode skipping face with degenerate geometry: {e}"
+                )
+                return
             if union_roi is None:
                 return
 
@@ -1669,7 +1686,7 @@ class StandardProcessor:
             roi_gpu = self._upload_cpu_roi(out_rgb, ux1, uy1, ux2, uy2, device)
             kps_5_local = self._shift_points(fface["kps_5"], -ux1, -uy1)
             kps_all_local = self._shift_points(fface.get("kps_all"), -ux1, -uy1)
-            kps_203_local = self._shift_points(fface.get("kps_203"), -ux1, -uy1)
+            kps_203_local = self._shift_points(raw_kps_203, -ux1, -uy1)
 
             try:
                 roi_gpu, fface["original_face"], fface["swap_mask"] = (
@@ -1696,9 +1713,7 @@ class StandardProcessor:
                         "LipsMakeupEnableToggle",
                     )
                 ):
-                    mk_kps_local = (
-                        kps_203_local if kps_203_local is not None else kps_5_local
-                    )
+                    mk_kps_local = kps_203_local if has_valid_kps_203 else kps_5_local
                     roi_gpu = self.worker.function_worker.swap_edit_face_core_makeup(
                         roi_gpu, mk_kps_local, params.data, control
                     )

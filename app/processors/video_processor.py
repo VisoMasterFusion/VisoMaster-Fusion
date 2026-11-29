@@ -886,6 +886,8 @@ class VideoProcessor(QObject):
 
             frame_height, frame_width, _ = self.current_frame.shape
 
+            mp = getattr(self.main_window, "models_processor", None)
+            gpu_id = getattr(mp, "gpu_id", None) if mp is not None else None
             success = self.encoder.start_process(
                 output_filename=self.temp_file,
                 frame_width=frame_width,
@@ -894,6 +896,7 @@ class VideoProcessor(QObject):
                 control=self.main_window.control,
                 is_segment=False,
                 media_path=self.media_path,
+                gpu_id=gpu_id,
             )
 
             if not success:
@@ -1348,22 +1351,29 @@ class VideoProcessor(QObject):
         self.join_and_clear_threads()
         print("[INFO] Worker threads joined.")
 
-        # Release page-locked ring buffers now that producer & worker threads have exited.
-        if hasattr(self, "media_pipeline") and hasattr(
-            self.media_pipeline, "release_pinned_ring_buffers"
-        ):
-            self.media_pipeline.release_pinned_ring_buffers()
+        wpm = getattr(self, "worker_pool_manager", None)
+        if not (wpm is not None and getattr(wpm, "worker_threads", None)):
+            # Release page-locked ring buffers now that producer & worker threads have exited.
+            if hasattr(self, "media_pipeline") and hasattr(
+                self.media_pipeline, "release_pinned_ring_buffers"
+            ):
+                self.media_pipeline.release_pinned_ring_buffers()
 
-        # Execute deferred model unloads ONLY AFTER all worker threads have stopped
-        # so live TensorRT/ORT sessions are never destroyed mid-inference.
-        models_processor = getattr(self.main_window, "models_processor", None)
-        if models_processor is not None:
-            models_processor.execute_all_deferred_unloads()
+            # Execute deferred model unloads ONLY AFTER all worker threads have stopped
+            # so live TensorRT/ORT sessions are never destroyed mid-inference.
+            models_processor = getattr(self.main_window, "models_processor", None)
+            if models_processor is not None:
+                models_processor.execute_all_deferred_unloads()
+        else:
+            print(
+                "[WARN] Skipping ring-buffer release and deferred model unloads "
+                "because worker threads did not finish cleanly."
+            )
 
         # 5. Stop and cleanup FFmpeg encoder
         if self.encoder.is_running():
             print("[INFO] Closing and waiting for active FFmpeg encoder...")
-            self.encoder.close_process()
+            self.encoder.close_process(abort=True)
 
         # 6. Cleanup temp files based on stopped mode.
         if was_processing_segments:
@@ -1574,9 +1584,12 @@ class VideoProcessor(QObject):
                     misc_helpers.release_capture(self.media_capture)
                     self.media_capture = None
 
+                mp = getattr(self.main_window, "models_processor", None)
+                gpu_id = getattr(mp, "gpu_id", None) if mp is not None else None
                 self.media_capture = misc_helpers.open_video_capture(
                     self.media_path,
                     prefer_gpu=self._prefer_gpu_decode(),
+                    gpu_id=gpu_id,
                 )
                 # Explicitly enable auto-rotation to let capture handle metadata natively
                 if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
@@ -2422,13 +2435,20 @@ class VideoProcessor(QObject):
             print("[INFO] Waiting for final worker threads...")
             self.join_and_clear_threads()
             print("[INFO] Worker threads joined.")
-            if hasattr(self, "media_pipeline") and hasattr(
-                self.media_pipeline, "release_pinned_ring_buffers"
-            ):
-                self.media_pipeline.release_pinned_ring_buffers()
-            models_processor = getattr(self.main_window, "models_processor", None)
-            if models_processor is not None:
-                models_processor.execute_all_deferred_unloads()
+            wpm = getattr(self, "worker_pool_manager", None)
+            if not (wpm is not None and getattr(wpm, "worker_threads", None)):
+                if hasattr(self, "media_pipeline") and hasattr(
+                    self.media_pipeline, "release_pinned_ring_buffers"
+                ):
+                    self.media_pipeline.release_pinned_ring_buffers()
+                models_processor = getattr(self.main_window, "models_processor", None)
+                if models_processor is not None:
+                    models_processor.execute_all_deferred_unloads()
+            else:
+                print(
+                    "[WARN] Skipping ring-buffer release and deferred model unloads "
+                    "during finalization because worker threads did not finish cleanly."
+                )
 
             # 5. Finalize FFmpeg (close stdin, wait for file to be written)
             if self.encoder.is_running():
@@ -2437,7 +2457,11 @@ class VideoProcessor(QObject):
                 self.recording = False
 
                 # Safely close the pipe and wait for the file to finalize
-                self.encoder.close_process()
+                # (skip standalone VUI remux here because audio mux immediately remuxes temp_file).
+                try:
+                    self.encoder.close_process(skip_vui_remux=True)
+                except TypeError:
+                    self.encoder.close_process()
 
                 # VP-HEVC-INFO: Notify the user about Windows Explorer thumbnail
                 # support for HEVC outputs. Default codec is hevc_nvenc / libx265.
@@ -2634,6 +2658,32 @@ class VideoProcessor(QObject):
                         if not final_audio_path:
                             raise RuntimeError("failed to concatenate segmented audio")
 
+                        from app.processors.video_utils.nv_video_codec import (
+                            bt709_vui_bsf_for_codec,
+                        )
+
+                        nv_codec = getattr(self.encoder, "last_nv_codec", None)
+                        v_copy_extra: list[str] = []
+                        if nv_codec:
+                            bsf = bt709_vui_bsf_for_codec(nv_codec)
+                            if bsf:
+                                v_copy_extra.extend(["-bsf:v", bsf])
+                            if nv_codec == "hevc":
+                                v_copy_extra.extend(["-tag:v", "hvc1"])
+                        elif not self.main_window.control.get("HDREncodeToggle"):
+                            sdr_codec = (
+                                str(
+                                    self.main_window.control.get(
+                                        "NvEncCodecSelection", "hevc"
+                                    )
+                                    or "hevc"
+                                )
+                                .strip()
+                                .lower()
+                            )
+                            if sdr_codec == "hevc":
+                                v_copy_extra.extend(["-tag:v", "hvc1"])
+
                         args = [
                             "ffmpeg",
                             "-hide_banner",
@@ -2645,6 +2695,7 @@ class VideoProcessor(QObject):
                             final_audio_path,
                             "-c:v",
                             "copy",
+                            *v_copy_extra,
                             "-c:a",
                             "copy",
                             "-map",
@@ -2655,6 +2706,32 @@ class VideoProcessor(QObject):
                             final_file_path,
                         ]
                     else:
+                        from app.processors.video_utils.nv_video_codec import (
+                            bt709_vui_bsf_for_codec,
+                        )
+
+                        nv_codec = getattr(self.encoder, "last_nv_codec", None)
+                        v_copy_extra = []
+                        if nv_codec:
+                            bsf = bt709_vui_bsf_for_codec(nv_codec)
+                            if bsf:
+                                v_copy_extra.extend(["-bsf:v", bsf])
+                            if nv_codec == "hevc":
+                                v_copy_extra.extend(["-tag:v", "hvc1"])
+                        elif not self.main_window.control.get("HDREncodeToggle"):
+                            sdr_codec = (
+                                str(
+                                    self.main_window.control.get(
+                                        "NvEncCodecSelection", "hevc"
+                                    )
+                                    or "hevc"
+                                )
+                                .strip()
+                                .lower()
+                            )
+                            if sdr_codec == "hevc":
+                                v_copy_extra.extend(["-tag:v", "hvc1"])
+
                         args = [
                             "ffmpeg",
                             "-hide_banner",
@@ -2670,6 +2747,7 @@ class VideoProcessor(QObject):
                             self.media_path,
                             "-c:v",
                             "copy",
+                            *v_copy_extra,
                             "-c:a",
                             "aac",
                             "-map",
@@ -2705,7 +2783,9 @@ class VideoProcessor(QObject):
                             "[WARN] Falling back to video-only output for default-style recording."
                         )
                         if FFmpegPostProcessor.write_video_only_output(
-                            source_video=self.temp_file, output_video=final_file_path
+                            source_video=self.temp_file,
+                            output_video=final_file_path,
+                            nv_codec=getattr(self.encoder, "last_nv_codec", None),
                         ):
                             print(
                                 f"[INFO] --- Video-only fallback succeeded: {final_file_path} ---"
@@ -3081,6 +3161,8 @@ class VideoProcessor(QObject):
         start_time_sec = start_frame / self.fps if self.fps > 0 else 0.0
         end_time_sec = end_frame / self.fps if self.fps > 0 else 0.0
 
+        mp = getattr(self.main_window, "models_processor", None)
+        gpu_id = getattr(mp, "gpu_id", None) if mp is not None else None
         success = self.encoder.start_process(
             output_filename=temp_segment_path,
             frame_width=frame_width,
@@ -3091,6 +3173,7 @@ class VideoProcessor(QObject):
             media_path=self.media_path,
             start_time_sec=start_time_sec,
             end_time_sec=end_time_sec,
+            gpu_id=gpu_id,
         )
 
         if not success:

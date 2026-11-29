@@ -730,7 +730,10 @@ def load_saved_workspace(
             main_window._dropped_target_file_paths = []
             main_window._loaded_input_face_folder_paths = []
             main_window._dropped_input_face_paths = []
-            for search_attr in ("targetVideosSearchBox", "inputFacesSearchBox"):
+            for search_attr, reset_attr in (
+                ("targetVideosSearchBox", "targetVideosSearchResetButton"),
+                ("inputFacesSearchBox", "inputFacesSearchResetButton"),
+            ):
                 s_box = getattr(main_window, search_attr, None)
                 if s_box is not None and hasattr(s_box, "setText"):
                     if hasattr(s_box, "blockSignals"):
@@ -741,6 +744,9 @@ def load_saved_workspace(
                             s_box.blockSignals(prev_b)
                     else:
                         s_box.setText("")
+                reset_btn = getattr(main_window, reset_attr, None)
+                if reset_btn is not None and hasattr(reset_btn, "setEnabled"):
+                    reset_btn.setEnabled(False)
             card_actions.clear_input_faces(main_window)
             card_actions.clear_target_faces(main_window)
             list_view_actions.reset_embedding_tabs(main_window)
@@ -812,11 +818,9 @@ def load_saved_workspace(
 
             # OPTIMIZED: Force PySide6 to process the pending 'thumbnail_ready' signals
             # before continuing, ensuring UI elements are fully instantiated.
-            while list_view_actions._has_pending_target_media_thumbnail_work(
-                main_window
-            ):
-                list_view_actions._flush_target_media_thumbnail_batch(main_window)
-                QtWidgets.QApplication.processEvents()
+            QtWidgets.QApplication.processEvents()
+            list_view_actions._drain_target_media_thumbnails(main_window)
+            QtWidgets.QApplication.processEvents()
             list_view_actions._finalize_target_media_loading(main_window)
 
             # Select target media (Secured with .get to prevent KeyError on older workspaces)
@@ -869,15 +873,9 @@ def load_saved_workspace(
                     main_window,
                 )
             )
-            done_sig = getattr(
-                main_window.input_faces_loader_worker,
-                "load_finished",
-                main_window.input_faces_loader_worker.finished,
-            )
-            if done_sig is not None:
-                done_sig.connect(
-                    partial(common_widget_actions.refresh_frame, main_window)
-                )
+            # Note: run() executes synchronously on the GUI thread here; do not connect
+            # load_finished -> refresh_frame before kv_map, target_faces, and controls
+            # are restored below (load_saved_workspace refreshes the frame at the end).
             main_window.input_faces_loader_worker.run()
 
             # Force PySide6 event loop to flush the queue.
@@ -885,9 +883,8 @@ def load_saved_workspace(
             QtWidgets.QApplication.processEvents()
 
             # Drain remaining input-face batches, then finalize folder groups & placeholder
-            while getattr(main_window, "_pending_input_face_thumbnails", None):
-                list_view_actions._flush_input_face_thumbnail_batch(main_window)
-                QtWidgets.QApplication.processEvents()
+            list_view_actions._drain_input_face_thumbnails(main_window)
+            QtWidgets.QApplication.processEvents()
             list_view_actions._finalize_input_faces_loading(main_window)
 
             for face_id, input_face_data in data.get("input_faces_data", {}).items():
@@ -1330,7 +1327,9 @@ def load_saved_workspace(
                 main_window.targetVideosFilterMenuButton,
                 window_state.get("targetVideosFilterMenuExpanded", False),
             )
-            target_videos_list_actions.toggle_target_video_filters_sorting(main_window)
+            target_videos_list_actions.toggle_target_video_filters_sorting(
+                main_window, apply_filter=False
+            )
 
             # Sync inline Subfolders checkboxes from restored control dict
             target_sub_cb = getattr(main_window, "targetVideosSubfoldersCheckBox", None)
@@ -1460,8 +1459,9 @@ def load_saved_workspace(
                 t_list.set_folder_expansion_states(tm_dict["folder_expansion_states"])
             if main_window._loaded_target_folder_paths:
                 list_view_actions._sync_target_path_line_edit(main_window)
-            if isinstance(tm_state, dict):
-                target_videos_list_actions.sort_target_videos(main_window)
+            target_videos_list_actions.sort_target_videos(
+                main_window, apply_filter=False
+            )
             target_videos_list_actions.update_target_folder_button_tooltip(main_window)
             list_view_actions.set_target_folder_auto_watch(
                 main_window,

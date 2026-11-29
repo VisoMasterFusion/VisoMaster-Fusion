@@ -1030,11 +1030,11 @@ class ModelsProcessor(QtCore.QObject):
                         )
                         self.models_pending_build.add(canonical_name)
 
-                self.models[canonical_name] = model_instance
                 if is_tensorrt_load and model_trt_options.get(
                     "trt_context_memory_sharing_enable", False
                 ):
                     self.trt_shared_context_sessions.add(id(model_instance))
+                self.models[canonical_name] = model_instance
                 print(
                     f"[INFO] Loading model: {canonical_name} with provider: {self.provider_name}"
                 )
@@ -1291,15 +1291,24 @@ class ModelsProcessor(QtCore.QObject):
                 if model_instance is not None:
                     print(f"[INFO] Unloading ONNX model: {canonical_name}")
                     session_id = id(model_instance)
+                    uses_shared_trt = session_id in self.trt_shared_context_sessions
+                    # MP-06: unpublish first so no new caller can grab this session
+                    self.models[canonical_name] = None
+                    # Synchronize against any in-flight inference holding session/shared locks
+                    # before removing tracking or freeing the session.
+                    fw = getattr(self.main_window, "function_worker", None)
+                    if fw is not None and hasattr(
+                        fw, "synchronize_and_release_session"
+                    ):
+                        fw.synchronize_and_release_session(
+                            session_id, uses_shared_trt_context=uses_shared_trt
+                        )
+                    elif fw is not None and hasattr(fw, "release_session_tracking"):
+                        fw.release_session_tracking(session_id)
+                    self.trt_shared_context_sessions.discard(session_id)
                     # Ensure in-flight GPU work finishes before destroying the session
                     if torch.cuda.is_available() and torch.cuda.is_initialized():
                         torch.cuda.synchronize()
-                    # MP-06: set dict entry to None first, then del the instance
-                    self.models[canonical_name] = None
-                    self.trt_shared_context_sessions.discard(session_id)
-                    fw = getattr(self.main_window, "function_worker", None)
-                    if fw is not None and hasattr(fw, "release_session_tracking"):
-                        fw.release_session_tracking(session_id)
                     # Explicitly delete the object to trigger its __del__ method
                     del model_instance
                     unloaded = True
@@ -1383,10 +1392,13 @@ class ModelsProcessor(QtCore.QObject):
                     is_loaded = self.models.get(canonical_name) is not None
 
                 if is_loaded and not self.is_model_active_in_ui(canonical_name):
+                    vp = getattr(self.main_window, "video_processor", None)
+                    is_playing = bool(vp and getattr(vp, "processing", False))
                     print(
-                        f"[INFO] Restorer '{canonical_name}' is no longer active in UI. Purging from VRAM."
+                        f"[INFO] Restorer '{canonical_name}' is no longer active in UI. "
+                        f"{'Deferring purge until playback stops.' if is_playing else 'Purging from VRAM.'}"
                     )
-                    self.unload_model(canonical_name, force_immediate=True)
+                    self.unload_model(canonical_name, force_immediate=not is_playing)
 
     def is_model_active_in_ui(
         self, model_name: str | tuple[str, ...] | list[str]

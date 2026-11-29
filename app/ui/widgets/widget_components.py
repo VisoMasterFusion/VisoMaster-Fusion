@@ -711,49 +711,49 @@ class TargetMediaCardButton(CardButton):
                 except RuntimeError:
                     pass
         main_window.target_videos.pop(self.media_id, None)
-        dropped_paths = getattr(main_window, "_dropped_target_file_paths", None)
-        if isinstance(dropped_paths, list) and self.media_path:
-            norm_path = os.path.normcase(os.path.normpath(self.media_path))
-            main_window._dropped_target_file_paths = [
-                p
-                for p in dropped_paths
-                if os.path.normcase(os.path.normpath(p)) != norm_path
-            ]
+        from app.ui.widgets import sortable_widgets
+
+        if self.folder_key == sortable_widgets.DRAG_DROP_FOLDER_KEY and self.media_path:
+            dropped_paths = getattr(main_window, "_dropped_target_file_paths", None)
+            if isinstance(dropped_paths, list):
+                norm_path = os.path.normcase(os.path.normpath(self.media_path))
+                main_window._dropped_target_file_paths = [
+                    p
+                    for p in dropped_paths
+                    if os.path.normcase(os.path.normpath(p)) != norm_path
+                ]
 
         if (
             self.folder_key
+            and self.folder_key != sortable_widgets.DRAG_DROP_FOLDER_KEY
             and target_list is not None
             and isValid(target_list)
-            and hasattr(target_list, "media_items_in_folder")
+            and hasattr(target_list, "has_any_items_under_folder")
         ):
             try:
-                remaining_in_folder = target_list.media_items_in_folder(self.folder_key)
-            except RuntimeError:
-                remaining_in_folder = None
-            if remaining_in_folder == []:
                 loaded = list(
                     getattr(main_window, "_loaded_target_folder_paths", None) or []
                 )
-                norm_key = os.path.normcase(os.path.normpath(self.folder_key))
                 filtered = [
-                    f
-                    for f in loaded
-                    if os.path.normcase(os.path.normpath(f)) != norm_key
+                    f for f in loaded if target_list.has_any_items_under_folder(f)
                 ]
-                if len(filtered) != len(loaded):
-                    main_window._loaded_target_folder_paths = filtered
-                    main_window.last_target_media_folder_path = (
-                        filtered[-1] if filtered else ""
-                    )
-                    from app.ui.widgets.actions import (
-                        list_view_actions,
-                        target_videos_list_actions,
-                    )
+            except RuntimeError:
+                loaded = []
+                filtered = []
+            if len(filtered) != len(loaded):
+                main_window._loaded_target_folder_paths = filtered
+                main_window.last_target_media_folder_path = (
+                    filtered[-1] if filtered else ""
+                )
+                from app.ui.widgets.actions import (
+                    list_view_actions,
+                    target_videos_list_actions,
+                )
 
-                    list_view_actions._sync_target_path_line_edit(main_window)
-                    target_videos_list_actions.update_target_folder_button_tooltip(
-                        main_window
-                    )
+                list_view_actions._sync_target_path_line_edit(main_window)
+                target_videos_list_actions.update_target_folder_button_tooltip(
+                    main_window
+                )
 
         if not main_window.target_videos:
             main_window.placeholder_update_signal.emit(
@@ -1724,51 +1724,52 @@ class InputFaceCardButton(CardButton):
 
         if removed:
             main_window.input_faces.pop(self.face_id, None)
-            dropped_paths = getattr(main_window, "_dropped_input_face_paths", None)
-            if isinstance(dropped_paths, list) and self.media_path:
-                norm_path = os.path.normcase(os.path.normpath(self.media_path))
-                main_window._dropped_input_face_paths = [
-                    p
-                    for p in dropped_paths
-                    if os.path.normcase(os.path.normpath(p)) != norm_path
-                ]
+            from app.ui.widgets import sortable_widgets
+
+            if (
+                self.folder_key == sortable_widgets.DRAG_DROP_FOLDER_KEY
+                and self.media_path
+            ):
+                dropped_paths = getattr(main_window, "_dropped_input_face_paths", None)
+                if isinstance(dropped_paths, list):
+                    norm_path = os.path.normcase(os.path.normpath(self.media_path))
+                    main_window._dropped_input_face_paths = [
+                        p
+                        for p in dropped_paths
+                        if os.path.normcase(os.path.normpath(p)) != norm_path
+                    ]
             if (
                 self.folder_key
+                and self.folder_key != sortable_widgets.DRAG_DROP_FOLDER_KEY
                 and faces_list is not None
                 and isValid(faces_list)
-                and hasattr(faces_list, "media_items_in_folder")
+                and hasattr(faces_list, "has_any_items_under_folder")
             ):
                 try:
-                    remaining_in_folder = faces_list.media_items_in_folder(
-                        self.folder_key
-                    )
-                except RuntimeError:
-                    remaining_in_folder = None
-                if remaining_in_folder == []:
                     loaded = list(
                         getattr(main_window, "_loaded_input_face_folder_paths", None)
                         or []
                     )
-                    norm_key = os.path.normcase(os.path.normpath(self.folder_key))
                     filtered = [
-                        f
-                        for f in loaded
-                        if os.path.normcase(os.path.normpath(f)) != norm_key
+                        f for f in loaded if faces_list.has_any_items_under_folder(f)
                     ]
-                    if len(filtered) != len(loaded):
-                        main_window._loaded_input_face_folder_paths = filtered
-                        main_window.last_input_media_folder_path = (
-                            filtered[-1] if filtered else ""
-                        )
-                        from app.ui.widgets.actions import (
-                            input_faces_list_actions,
-                            list_view_actions,
-                        )
+                except RuntimeError:
+                    loaded = []
+                    filtered = []
+                if len(filtered) != len(loaded):
+                    main_window._loaded_input_face_folder_paths = filtered
+                    main_window.last_input_media_folder_path = (
+                        filtered[-1] if filtered else ""
+                    )
+                    from app.ui.widgets.actions import (
+                        input_faces_list_actions,
+                        list_view_actions,
+                    )
 
-                        list_view_actions._sync_input_faces_path_line_edit(main_window)
-                        input_faces_list_actions.update_input_faces_folder_button_tooltip(
-                            main_window
-                        )
+                    list_view_actions._sync_input_faces_path_line_edit(main_window)
+                    input_faces_list_actions.update_input_faces_folder_button_tooltip(
+                        main_window
+                    )
             for target_face_id in main_window.target_faces:
                 main_window.target_faces[target_face_id].remove_assigned_input_face(
                     self.face_id

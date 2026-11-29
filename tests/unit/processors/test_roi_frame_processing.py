@@ -428,3 +428,16 @@ def test_frame_worker_process_frame_routes_to_cpu_roi_or_full_gpu_fallback():
         w_fb.process_frame(ctl, threading.Event())
         w_fb.standard_processor.process_standard_frame_roi_cpu.assert_not_called()
         w_fb.standard_processor.process_standard_frame.assert_called_once()
+
+
+def test_shift_points_preserves_all_zero_landmark_sentinels():
+    """H4 regression: all-zero landmark sentinels must stay all-zero after ROI shift."""
+    zeros_203 = np.zeros((203, 2), dtype=np.float32)
+    shifted = StandardProcessor._shift_points(zeros_203, -240.0, -120.0)
+    assert shifted is not None
+    assert np.all(shifted == 0)
+
+    valid = np.array([[300.0, 200.0], [350.0, 210.0]], dtype=np.float32)
+    shifted_valid = StandardProcessor._shift_points(valid, -240.0, -120.0)
+    assert shifted_valid is not None
+    assert np.allclose(shifted_valid, np.array([[60.0, 80.0], [110.0, 90.0]]))

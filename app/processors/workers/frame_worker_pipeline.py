@@ -1500,13 +1500,21 @@ class PipelineProcessor:
         if vr_crop_chw is not None:
             # VR perspective crop — already CHW, convert to numpy if needed
             if isinstance(vr_crop_chw, torch.Tensor):
-                img_chw_np = vr_crop_chw.cpu().numpy().astype(np.uint8)
+                img_chw_np = vr_crop_chw.contiguous().cpu().numpy().astype(np.uint8)
             else:
                 img_chw_np = np.asarray(vr_crop_chw, dtype=np.uint8)
         elif face_bbox is not None and self.worker.frame is not None:
-            # Standard mode — crop self.frame (HWC) at 2× scale around the face bbox
-            frame_hwc = self.worker.frame  # HWC uint8 RGB numpy
-            fh, fw = frame_hwc.shape[:2]
+            # Standard mode — crop self.frame at 2× scale around the face bbox.
+            # self.worker.frame may be an HWC uint8 numpy array (OpenCV) or a
+            # CHW (3, H, W) uint8 CUDA tensor (PyNvVideoCodec NVDEC).
+            frame = self.worker.frame
+            is_chw_tensor = isinstance(frame, torch.Tensor)
+            if is_chw_tensor:
+                if frame.ndim != 3:
+                    return None
+                _, fh, fw = frame.shape
+            else:
+                fh, fw = frame.shape[:2]
             x1, y1, x2, y2 = (
                 float(face_bbox[0]),
                 float(face_bbox[1]),
@@ -1516,7 +1524,7 @@ class PipelineProcessor:
 
             # FW-MOUTH-1: For sub-512px input frames, _process_frame_standard
             # upscales the working tensor and scales the bboxes UP to match.
-            # `self.frame` is the ORIGINAL (un-upscaled) numpy frame. Using
+            # `self.frame` is the ORIGINAL (un-upscaled) frame. Using
             # upscaled-space bbox coordinates against the original frame produces
             # an out-of-bounds crop → mouth-action detector returns None →
             # auto-mouth never fires for low-resolution videos.
@@ -1539,13 +1547,29 @@ class PipelineProcessor:
             half_w, half_h = x2 - x1, y2 - y1
             crop_x1, crop_y1 = max(0, int(cx - half_w)), max(0, int(cy - half_h))
             crop_x2, crop_y2 = min(fw, int(cx + half_w)), min(fh, int(cy + half_h))
-            crop_hwc = frame_hwc[crop_y1:crop_y2, crop_x1:crop_x2]
-            if crop_hwc.size == 0:
-                return None
-            img_chw_np = np.transpose(crop_hwc, (2, 0, 1))
-        else:
+            if is_chw_tensor:
+                crop_chw = frame[:, crop_y1:crop_y2, crop_x1:crop_x2]
+                if crop_chw.numel() == 0:
+                    return None
+                img_chw_np = crop_chw.contiguous().cpu().numpy().astype(np.uint8)
+            else:
+                crop_hwc = frame[crop_y1:crop_y2, crop_x1:crop_x2]
+                if crop_hwc.size == 0:
+                    return None
+                img_chw_np = np.transpose(crop_hwc, (2, 0, 1))
+        elif self.worker.frame is not None:
             # Fallback — full frame
-            img_chw_np = np.transpose(self.worker.frame, (2, 0, 1))
+            frame = self.worker.frame
+            if isinstance(frame, torch.Tensor):
+                if frame.numel() == 0:
+                    return None
+                img_chw_np = frame.contiguous().cpu().numpy().astype(np.uint8)
+            else:
+                if frame.size == 0:
+                    return None
+                img_chw_np = np.transpose(frame, (2, 0, 1))
+        else:
+            return None
 
         raw_score = detector.score(img_chw_np)
         # Return None on no detection so the state machine uses the occlusion grace period

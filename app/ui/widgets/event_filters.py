@@ -1,3 +1,4 @@
+import os
 from typing import TYPE_CHECKING
 
 from PySide6 import QtWidgets, QtGui, QtCore
@@ -110,7 +111,11 @@ class DockDropEventFilter(QtCore.QObject):
         elif ev_type == QtCore.QEvent.Type.Drop:
             mime = event.mimeData()
             if mime is not None and mime.hasUrls():
-                paths = [u.toLocalFile() for u in mime.urls() if u.isLocalFile()]
+                paths = [
+                    p
+                    for u in mime.urls()
+                    if u.isLocalFile() and (p := u.toLocalFile()) and os.path.exists(p)
+                ]
                 if paths:
                     self._on_paths_dropped(paths)
                     event.acceptProposedAction()

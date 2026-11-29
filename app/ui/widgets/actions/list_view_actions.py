@@ -102,6 +102,7 @@ def _build_target_media_card_and_item(
         list_widget.record_skipped_in_folder(folder_key)
         return None
 
+    parent_widget = list_widget if isinstance(list_widget, QtWidgets.QWidget) else None
     if is_webcam:
         button = widget_components.TargetMediaCardButton(
             media_path,
@@ -112,6 +113,7 @@ def _build_target_media_card_and_item(
             webcam_backend,
             use_item_widget=False,
             main_window=main_window,
+            parent=parent_widget,
         )
     else:
         button = widget_components.TargetMediaCardButton(
@@ -120,7 +122,9 @@ def _build_target_media_card_and_item(
             media_id,
             use_item_widget=False,
             main_window=main_window,
+            parent=parent_widget,
         )
+    button.hide()
     button.setCheckable(True)
 
     pixmap = (
@@ -130,7 +134,6 @@ def _build_target_media_card_and_item(
     )
     if pixmap is None:
         pixmap = QtGui.QPixmap()
-    button.set_thumbnail_pixmap(pixmap)
     target_dict = (
         buttons_list if buttons_list is not None else main_window.target_videos
     )
@@ -204,13 +207,16 @@ def _build_input_face_card_and_item(
         list_widget.record_skipped_in_folder(folder_key)
         return None
 
+    parent_widget = list_widget if isinstance(list_widget, QtWidgets.QWidget) else None
     button = widget_components.InputFaceCardButton(
         media_path,
         cropped_face,
         embedding_store,
         face_id,
         main_window=main_window,
+        parent=parent_widget,
     )
+    button.hide()
     button.setCheckable(True)
 
     pixmap = (
@@ -292,6 +298,9 @@ def _finalize_input_faces_loading(main_window: "MainWindow") -> None:
 
 
 def _flush_target_media_thumbnail_batch(main_window: "MainWindow") -> None:
+    timer = getattr(main_window, "_target_media_batch_timer", None)
+    if timer is not None and timer.isActive():
+        timer.stop()
     pending_items = getattr(main_window, "_pending_target_media_thumbnails", None)
     if not pending_items:
         return
@@ -407,6 +416,28 @@ def _reset_target_media_progress(main_window: "MainWindow") -> None:
     bar.reset()
 
 
+def _drain_target_media_thumbnails(main_window: "MainWindow") -> None:
+    timer = getattr(main_window, "_target_media_batch_timer", None)
+    if timer is not None and timer.isActive():
+        timer.stop()
+    while _has_pending_target_media_thumbnail_work(main_window):
+        _flush_target_media_thumbnail_batch(main_window)
+        timer = getattr(main_window, "_target_media_batch_timer", None)
+        if timer is not None and timer.isActive():
+            timer.stop()
+
+
+def _drain_input_face_thumbnails(main_window: "MainWindow") -> None:
+    timer = getattr(main_window, "_input_face_batch_timer", None)
+    if timer is not None and timer.isActive():
+        timer.stop()
+    while _has_pending_input_face_thumbnail_work(main_window):
+        _flush_input_face_thumbnail_batch(main_window)
+        timer = getattr(main_window, "_input_face_batch_timer", None)
+        if timer is not None and timer.isActive():
+            timer.stop()
+
+
 def _has_pending_target_media_thumbnail_work(main_window: "MainWindow") -> bool:
     timer = getattr(main_window, "_target_media_batch_timer", None)
     pending_items = getattr(main_window, "_pending_target_media_thumbnails", None)
@@ -439,6 +470,9 @@ def _flush_input_face_thumbnail_batch(main_window: "MainWindow") -> None:
     Processes a batch of pending input face thumbnails.
     Disables UI updates during processing to eliminate flickering and reduce main thread load.
     """
+    timer = getattr(main_window, "_input_face_batch_timer", None)
+    if timer is not None and timer.isActive():
+        timer.stop()
     pending_items = getattr(main_window, "_pending_input_face_thumbnails", None)
     if not pending_items:
         return
@@ -524,8 +558,17 @@ def _queue_input_face_thumbnail(
 # Functions to add Buttons with thumbnail for selecting videos/images and faces
 @QtCore.Slot(str, QtGui.QImage, str, str, object)
 def add_media_thumbnail_to_target_videos_list(
-    main_window: "MainWindow", media_path, q_image, file_type, media_id, metadata=None
+    main_window: "MainWindow",
+    media_path,
+    q_image,
+    file_type,
+    media_id,
+    metadata=None,
+    *,
+    generation: int | None = None,
 ):
+    if not _is_current_target_worker_gen(main_window, generation):
+        return
     _queue_target_media_thumbnail(
         main_window, media_path, q_image, file_type, media_id, metadata
     )
@@ -541,7 +584,11 @@ def add_webcam_thumbnail_to_target_videos_list(
     media_id,
     webcam_index,
     webcam_backend,
+    *,
+    generation: int | None = None,
 ):
+    if not _is_current_webcam_worker_gen(main_window, generation):
+        return
     add_media_thumbnail_button(
         main_window,
         widget_components.TargetMediaCardButton,
@@ -581,7 +628,11 @@ def add_media_thumbnail_to_source_faces_list(
     embedding_store,
     q_image,
     face_id,
+    *,
+    generation: int | None = None,
 ):
+    if not _is_current_input_faces_worker_gen(main_window, generation):
+        return
     # Route the incoming data to the queue instead of instantiating the UI widget immediately.
     # This delegates the heavy lifting to the batching system, preventing UI freezing and flickering.
     _queue_input_face_thumbnail(
@@ -1015,6 +1066,146 @@ def _is_current_input_faces_worker_gen(
     return int(getattr(main_window, "_input_faces_loader_generation", 0)) == generation
 
 
+def _next_webcam_worker_gen(main_window: "MainWindow") -> int:
+    gen = int(getattr(main_window, "_webcam_loader_generation", 0)) + 1
+    main_window._webcam_loader_generation = gen
+    return gen
+
+
+def _is_current_webcam_worker_gen(
+    main_window: "MainWindow", generation: int | None
+) -> bool:
+    if generation is None:
+        return True
+    return int(getattr(main_window, "_webcam_loader_generation", 0)) == generation
+
+
+def _on_target_placeholder_update(
+    main_window: "MainWindow",
+    list_widget,
+    active: bool,
+    *,
+    generation: int | None = None,
+) -> None:
+    if not _is_current_target_worker_gen(main_window, generation):
+        return
+    sig = getattr(main_window, "placeholder_update_signal", None)
+    if sig is not None:
+        sig.emit(list_widget, active)
+
+
+def _on_webcam_placeholder_update(
+    main_window: "MainWindow",
+    list_widget,
+    active: bool,
+    *,
+    generation: int | None = None,
+) -> None:
+    if not _is_current_webcam_worker_gen(main_window, generation):
+        return
+    sig = getattr(main_window, "placeholder_update_signal", None)
+    if sig is not None:
+        sig.emit(list_widget, active)
+
+
+def _on_webcam_worker_finished(
+    main_window: "MainWindow", *, generation: int | None = None
+) -> None:
+    if not _is_current_webcam_worker_gen(main_window, generation):
+        return
+    _finalize_target_media_loading(main_window)
+
+
+def _on_input_faces_placeholder_update(
+    main_window: "MainWindow",
+    list_widget,
+    active: bool,
+    *,
+    generation: int | None = None,
+) -> None:
+    if not _is_current_input_faces_worker_gen(main_window, generation):
+        return
+    sig = getattr(main_window, "placeholder_update_signal", None)
+    if sig is not None:
+        sig.emit(list_widget, active)
+
+
+def _refresh_frame_if_current_input_faces_gen(
+    main_window: "MainWindow", *, generation: int | None = None
+) -> None:
+    if not _is_current_input_faces_worker_gen(main_window, generation):
+        return
+    common_widget_actions.refresh_frame(main_window)
+
+
+def _retire_loader_worker(main_window: "MainWindow", worker) -> None:
+    """Stops a loader QThread cooperatively without ever calling QThread.terminate()."""
+    if worker is None:
+        return
+    try:
+        worker.blockSignals(True)
+    except RuntimeError:
+        return
+    worker._running = False
+    try:
+        worker.quit()
+        finished_cleanly = bool(worker.wait(_WORKER_STOP_TIMEOUT_MS))
+    except RuntimeError:
+        return
+    if finished_cleanly:
+        try:
+            worker.deleteLater()
+        except RuntimeError:
+            pass
+        return
+
+    # Worker is still finishing a blocking I/O or GPU step; keep a Python reference
+    # until its `finished` signal fires so Qt never destroys a running QThread.
+    retiring = getattr(main_window, "_retiring_loader_workers", None)
+    if retiring is None:
+        retiring = set()
+        main_window._retiring_loader_workers = retiring
+    retiring.add(worker)
+
+    def _cleanup_retired(w=worker, pool=retiring) -> None:
+        pool.discard(w)
+        try:
+            w.deleteLater()
+        except RuntimeError:
+            pass
+
+    try:
+        worker.finished.connect(_cleanup_retired)
+    except (RuntimeError, TypeError, AttributeError):
+        pass
+    try:
+        if not worker.isRunning():
+            _cleanup_retired()
+    except RuntimeError:
+        retiring.discard(worker)
+
+
+def wait_for_retiring_loader_workers(
+    main_window: "MainWindow", timeout_ms: int = 5000
+) -> None:
+    """Waits for any retired loader QThreads during application shutdown."""
+    retiring = getattr(main_window, "_retiring_loader_workers", None)
+    if not retiring:
+        return
+    for worker in list(retiring):
+        try:
+            worker._running = False
+            if worker.isRunning():
+                worker.wait(timeout_ms)
+        except RuntimeError:
+            pass
+        retiring.discard(worker)
+        try:
+            worker.deleteLater()
+        except RuntimeError:
+            pass
+
+
 def _dispose_target_media_buttons(main_window: "MainWindow") -> None:
     for btn in list((getattr(main_window, "target_videos", None) or {}).values()):
         cap = getattr(btn, "media_capture", None)
@@ -1035,6 +1226,7 @@ def _dispose_target_media_buttons(main_window: "MainWindow") -> None:
 
 def clear_stop_loading_target_media(main_window: "MainWindow", clear_list: bool = True):
     _next_target_worker_gen(main_window)
+    _next_webcam_worker_gen(main_window)
     batch_timer = getattr(main_window, "_target_media_batch_timer", None)
     if batch_timer is not None:
         batch_timer.stop()
@@ -1043,23 +1235,13 @@ def clear_stop_loading_target_media(main_window: "MainWindow", clear_list: bool 
 
     if main_window.video_loader_worker is not None:
         worker = main_window.video_loader_worker
-        worker.blockSignals(True)
-        worker._running = False
-        worker.quit()
-        if not worker.wait(_WORKER_STOP_TIMEOUT_MS):
-            worker.terminate()
-            worker.wait(_WORKER_STOP_TIMEOUT_MS)
         main_window.video_loader_worker = None
+        _retire_loader_worker(main_window, worker)
 
     webcam_worker = getattr(main_window, "_webcam_loader_worker", None)
     if webcam_worker is not None:
-        webcam_worker.blockSignals(True)
-        webcam_worker._running = False
-        webcam_worker.quit()
-        if not webcam_worker.wait(_WORKER_STOP_TIMEOUT_MS):
-            webcam_worker.terminate()
-            webcam_worker.wait(_WORKER_STOP_TIMEOUT_MS)
         main_window._webcam_loader_worker = None
+        _retire_loader_worker(main_window, webcam_worker)
 
     if clear_list:
         t_list = getattr(main_window, "targetVideosList", None)
@@ -1178,6 +1360,13 @@ def _start_target_media_worker(
     sort_files_list_by_name=True,
 ) -> None:
     gen = _next_target_worker_gen(main_window)
+    t_list = getattr(main_window, "targetVideosList", None)
+    existing_keys = (
+        t_list.known_item_keys()
+        if isinstance(t_list, sortable_widgets.SortableListWidget)
+        and hasattr(t_list, "known_item_keys")
+        else None
+    )
     worker = ui_workers.TargetMediaLoaderWorker(
         main_window=main_window,
         folder_name=folder_name,
@@ -1186,8 +1375,13 @@ def _start_target_media_worker(
         folder_keys=folder_keys,
         virtual_folder_key=virtual_folder_key,
         sort_files_list_by_name=sort_files_list_by_name,
+        existing_keys=existing_keys,
     )
     main_window.video_loader_worker = worker
+    if hasattr(worker, "placeholder_update"):
+        worker.placeholder_update.connect(
+            partial(_on_target_placeholder_update, main_window, generation=gen)
+        )
     if hasattr(worker, "folders_discovered"):
         worker.folders_discovered.connect(
             partial(_on_target_folders_discovered, main_window, generation=gen)
@@ -1197,7 +1391,7 @@ def _start_target_media_worker(
             partial(_on_target_file_skipped, main_window, generation=gen)
         )
     worker.thumbnail_ready.connect(
-        partial(add_media_thumbnail_to_target_videos_list, main_window)
+        partial(add_media_thumbnail_to_target_videos_list, main_window, generation=gen)
     )
     done_sig = getattr(worker, "load_finished", None) or getattr(
         worker, "finished", None
@@ -1217,6 +1411,13 @@ def _start_input_faces_worker(
     virtual_folder_key=None,
 ) -> None:
     gen = _next_input_faces_worker_gen(main_window)
+    f_list = getattr(main_window, "inputFacesList", None)
+    existing_keys = (
+        f_list.known_item_keys()
+        if isinstance(f_list, sortable_widgets.SortableListWidget)
+        and hasattr(f_list, "known_item_keys")
+        else None
+    )
     worker = ui_workers.InputFacesLoaderWorker(
         main_window=main_window,
         folder_name=folder_name,
@@ -1224,8 +1425,13 @@ def _start_input_faces_worker(
         files_list=files_list,
         folder_keys=folder_keys,
         virtual_folder_key=virtual_folder_key,
+        existing_keys=existing_keys,
     )
     main_window.input_faces_loader_worker = worker
+    if hasattr(worker, "placeholder_update"):
+        worker.placeholder_update.connect(
+            partial(_on_input_faces_placeholder_update, main_window, generation=gen)
+        )
     if hasattr(worker, "folders_discovered"):
         worker.folders_discovered.connect(
             partial(_on_input_faces_folders_discovered, main_window, generation=gen)
@@ -1235,7 +1441,7 @@ def _start_input_faces_worker(
             partial(_on_input_face_file_skipped, main_window, generation=gen)
         )
     worker.thumbnail_ready.connect(
-        partial(add_media_thumbnail_to_source_faces_list, main_window)
+        partial(add_media_thumbnail_to_source_faces_list, main_window, generation=gen)
     )
     done_sig = getattr(worker, "load_finished", None) or getattr(
         worker, "finished", None
@@ -1302,8 +1508,7 @@ def select_target_medias(
         dropped_files = []
     else:
         # Finish draining any pending UI items before stopping the previous worker
-        while _has_pending_target_media_thumbnail_work(main_window):
-            _flush_target_media_thumbnail_batch(main_window)
+        _drain_target_media_thumbnails(main_window)
         clear_stop_loading_target_media(main_window, clear_list=False)
 
     if folder_name and isinstance(folder_name, str):
@@ -1378,8 +1583,7 @@ def load_dropped_target_media(
     if not dropped_folders and not new_dropped_files:
         return
 
-    while _has_pending_target_media_thumbnail_work(main_window):
-        _flush_target_media_thumbnail_batch(main_window)
+    _drain_target_media_thumbnails(main_window)
     clear_stop_loading_target_media(main_window, clear_list=False)
     drop_keys = [sortable_widgets.DRAG_DROP_FOLDER_KEY] * len(new_dropped_files)
     _start_target_media_worker(
@@ -1474,29 +1678,36 @@ def load_target_webcams(main_window: "MainWindow", *args, **kwargs):
                 return
             prev_cam_worker.blockSignals(True)
             main_window._webcam_loader_worker = None
+        cam_gen = _next_webcam_worker_gen(main_window)
         cam_worker = ui_workers.TargetMediaLoaderWorker(
             main_window=main_window, webcam_mode=True
         )
         main_window._webcam_loader_worker = cam_worker
+        if hasattr(cam_worker, "placeholder_update"):
+            cam_worker.placeholder_update.connect(
+                partial(_on_webcam_placeholder_update, main_window, generation=cam_gen)
+            )
         cam_worker.webcam_thumbnail_ready.connect(
-            partial(add_webcam_thumbnail_to_target_videos_list, main_window)
+            partial(
+                add_webcam_thumbnail_to_target_videos_list,
+                main_window,
+                generation=cam_gen,
+            )
         )
         done_sig = getattr(cam_worker, "load_finished", None) or getattr(
             cam_worker, "finished", None
         )
         if done_sig is not None:
-            done_sig.connect(partial(_finalize_target_media_loading, main_window))
+            done_sig.connect(
+                partial(_on_webcam_worker_finished, main_window, generation=cam_gen)
+            )
         cam_worker.start()
     else:
+        _next_webcam_worker_gen(main_window)
         prev_cam_worker = getattr(main_window, "_webcam_loader_worker", None)
         if prev_cam_worker is not None:
-            prev_cam_worker.blockSignals(True)
-            prev_cam_worker._running = False
-            prev_cam_worker.quit()
-            if not prev_cam_worker.wait(_WORKER_STOP_TIMEOUT_MS):
-                prev_cam_worker.terminate()
-                prev_cam_worker.wait(_WORKER_STOP_TIMEOUT_MS)
             main_window._webcam_loader_worker = None
+            _retire_loader_worker(main_window, prev_cam_worker)
         main_window.placeholder_update_signal.emit(main_window.targetVideosList, True)
         for (
             _,
@@ -1518,13 +1729,8 @@ def clear_stop_loading_input_media(main_window: "MainWindow", clear_list: bool =
     main_window._pending_input_face_thumbnails = deque()
     if main_window.input_faces_loader_worker is not None:
         worker = main_window.input_faces_loader_worker
-        worker.blockSignals(True)
-        worker._running = False
-        worker.quit()
-        if not worker.wait(_WORKER_STOP_TIMEOUT_MS):
-            worker.terminate()
-            worker.wait(_WORKER_STOP_TIMEOUT_MS)
         main_window.input_faces_loader_worker = None
+        _retire_loader_worker(main_window, worker)
     if clear_list:
         f_list = getattr(main_window, "inputFacesList", None)
         if f_list is not None and hasattr(f_list, "clear"):
@@ -2030,8 +2236,7 @@ def select_input_face_images(
         loaded_folders = []
         dropped_files = []
     else:
-        while _has_pending_input_face_thumbnail_work(main_window):
-            _flush_input_face_thumbnail_batch(main_window)
+        _drain_input_face_thumbnails(main_window)
         clear_stop_loading_input_media(main_window, clear_list=False)
 
     if folder_name and isinstance(folder_name, str):
@@ -2100,8 +2305,7 @@ def load_dropped_input_faces(
     if not dropped_folders and not new_dropped_files:
         return
 
-    while _has_pending_input_face_thumbnail_work(main_window):
-        _flush_input_face_thumbnail_batch(main_window)
+    _drain_input_face_thumbnails(main_window)
     clear_stop_loading_input_media(main_window, clear_list=False)
     drop_keys = [sortable_widgets.DRAG_DROP_FOLDER_KEY] * len(new_dropped_files)
     _start_input_faces_worker(

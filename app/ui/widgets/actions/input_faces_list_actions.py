@@ -253,18 +253,88 @@ def _remove_input_face_buttons(
             ):
                 return
 
+    faces_list = getattr(main_window, "inputFacesList", None)
     was_removed = False
-    for btn in list(buttons):
-        btn.remove_kv_data_file()
-        media_path = getattr(btn, "media_path", None)
-        if btn._remove_face_from_lists():
-            was_removed = True
-        if to_trash and media_path and os.path.exists(media_path):
-            try:
-                send2trash(media_path)
-                print(f"[INFO] {media_path} has been sent to the trash.")
-            except Exception as exc:
-                print(f"[ERROR] Failed to trash {media_path}: {exc}")
+    if isinstance(faces_list, sortable_widgets.SortableListWidget):
+        items_to_remove: list[sortable_widgets.SortableListWidgetItem] = []
+        removed_face_ids: list[str] = []
+        dropped_norms_to_remove: set[str] = set()
+        touched_folder_keys: set[str] = set()
+        for btn in list(buttons):
+            btn.remove_kv_data_file()
+            media_path = getattr(btn, "media_path", None)
+            list_item = getattr(btn, "list_item", None)
+            if (
+                isinstance(list_item, sortable_widgets.SortableListWidgetItem)
+                and faces_list.row(list_item) >= 0
+            ):
+                items_to_remove.append(list_item)
+                removed_face_ids.append(btn.face_id)
+                main_window.input_faces.pop(btn.face_id, None)
+                if (
+                    getattr(btn, "folder_key", "")
+                    == sortable_widgets.DRAG_DROP_FOLDER_KEY
+                    and media_path
+                ):
+                    dropped_norms_to_remove.add(
+                        os.path.normcase(os.path.normpath(media_path))
+                    )
+                elif getattr(btn, "folder_key", ""):
+                    touched_folder_keys.add(btn.folder_key)
+                was_removed = True
+            if to_trash and media_path and os.path.exists(media_path):
+                try:
+                    send2trash(media_path)
+                    print(f"[INFO] {media_path} has been sent to the trash.")
+                except Exception as exc:
+                    print(f"[ERROR] Failed to trash {media_path}: {exc}")
+
+        if items_to_remove:
+            faces_list.remove_media_items(items_to_remove)
+        if dropped_norms_to_remove:
+            dropped_paths = getattr(main_window, "_dropped_input_face_paths", None)
+            if isinstance(dropped_paths, list):
+                main_window._dropped_input_face_paths = [
+                    p
+                    for p in dropped_paths
+                    if os.path.normcase(os.path.normpath(p))
+                    not in dropped_norms_to_remove
+                ]
+        if touched_folder_keys:
+            loaded = list(
+                getattr(main_window, "_loaded_input_face_folder_paths", None) or []
+            )
+            remaining_folders = [
+                f for f in loaded if faces_list.has_any_items_under_folder(f)
+            ]
+            if len(remaining_folders) != len(loaded):
+                main_window._loaded_input_face_folder_paths = remaining_folders
+                main_window.last_input_media_folder_path = (
+                    remaining_folders[-1] if remaining_folders else ""
+                )
+                list_view_actions._sync_input_faces_path_line_edit(main_window)
+        if removed_face_ids:
+            for target_face in (
+                getattr(main_window, "target_faces", None) or {}
+            ).values():
+                changed = False
+                for fid in removed_face_ids:
+                    if target_face.assigned_input_faces.pop(fid, None) is not None:
+                        changed = True
+                if changed:
+                    target_face.calculate_assigned_input_embedding()
+    else:
+        for btn in list(buttons):
+            btn.remove_kv_data_file()
+            media_path = getattr(btn, "media_path", None)
+            if btn._remove_face_from_lists():
+                was_removed = True
+            if to_trash and media_path and os.path.exists(media_path):
+                try:
+                    send2trash(media_path)
+                    print(f"[INFO] {media_path} has been sent to the trash.")
+                except Exception as exc:
+                    print(f"[ERROR] Failed to trash {media_path}: {exc}")
 
     if was_removed:
         common_widget_actions.refresh_frame(main_window)
@@ -285,9 +355,7 @@ def _remove_input_face_folder_group(
     if not isinstance(list_widget, sortable_widgets.SortableListWidget):
         return
     group_items = list_widget.media_items_in_folder(folder_key)
-    group_buttons = [
-        it.cardButton() for it in group_items if it.cardButton() is not None
-    ]
+    group_buttons = [btn for it in group_items if (btn := it.cardButton()) is not None]
     _remove_input_face_buttons(main_window, group_buttons, to_trash=to_trash)
 
     remaining = list_widget.media_items_in_folder(folder_key)
@@ -296,12 +364,11 @@ def _remove_input_face_folder_group(
         if folder_key == sortable_widgets.DRAG_DROP_FOLDER_KEY:
             main_window._dropped_input_face_paths = []
         else:
-            norm_key = os.path.normcase(os.path.normpath(folder_key))
             loaded = list(
                 getattr(main_window, "_loaded_input_face_folder_paths", None) or []
             )
             remaining_folders = [
-                f for f in loaded if os.path.normcase(os.path.normpath(f)) != norm_key
+                f for f in loaded if list_widget.has_any_items_under_folder(f)
             ]
             main_window._loaded_input_face_folder_paths = remaining_folders
             main_window.last_input_media_folder_path = (
@@ -329,7 +396,7 @@ def show_input_faces_context_menu(
             else []
         )
         group_buttons = [
-            it.cardButton() for it in group_items if it.cardButton() is not None
+            btn for it in group_items if (btn := it.cardButton()) is not None
         ]
 
         if group_buttons:
@@ -345,9 +412,8 @@ def show_input_faces_context_menu(
             )
             menu.addAction(embed_group_action)
 
-        if (
-            folder_key != sortable_widgets.DRAG_DROP_FOLDER_KEY
-            and os.path.isdir(folder_key)
+        if folder_key != sortable_widgets.DRAG_DROP_FOLDER_KEY and os.path.isdir(
+            folder_key
         ):
             open_folder_action = QtGui.QAction("Open folder in file explorer", menu)
             open_folder_action.triggered.connect(

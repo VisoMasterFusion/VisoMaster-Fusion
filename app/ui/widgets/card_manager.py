@@ -1,7 +1,9 @@
 # app/ui/widgets/card_manager.py
 from __future__ import annotations
 
+import itertools
 import re
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -17,7 +19,7 @@ class CardLayoutMode(str, Enum):
     """Layout aspect ratio mode for thumbnail cards."""
 
     WIDESCREEN_16_9 = "16:9"  # For Target Media (videos, photos)
-    SQUARE_1_1 = "1:1"        # For Face Panels (input faces)
+    SQUARE_1_1 = "1:1"  # For Face Panels (input faces)
 
 
 class CardSizePreset(str, Enum):
@@ -121,8 +123,11 @@ SQUARE_1_1_PRESETS: Dict[CardSizePreset, CardDimensions] = {
     ),
 }
 
-# Custom data role storing the raw high-res QPixmap
+# Custom data role storing compressed thumbnail bytes (or raw QPixmap for legacy callers)
 RAW_THUMBNAIL_PIXMAP_ROLE: int = int(Qt.ItemDataRole.UserRole) + 50
+# Monotonic unique cache key so LRU cache entries never collide after item deletion/reload
+RAW_THUMBNAIL_KEY_ROLE: int = int(Qt.ItemDataRole.UserRole) + 51
+_THUMBNAIL_KEY_COUNTER = itertools.count(1)
 
 
 @dataclass(frozen=True)
@@ -134,7 +139,9 @@ class CardThemeTokens:
     bg_selected: QtGui.QColor = field(default_factory=lambda: QtGui.QColor("#274d57"))
     border_normal: QtGui.QColor = field(default_factory=lambda: QtGui.QColor("#363636"))
     border_hover: QtGui.QColor = field(default_factory=lambda: QtGui.QColor("#4090a3"))
-    border_selected: QtGui.QColor = field(default_factory=lambda: QtGui.QColor("#4090a3"))
+    border_selected: QtGui.QColor = field(
+        default_factory=lambda: QtGui.QColor("#4090a3")
+    )
     text_normal: QtGui.QColor = field(default_factory=lambda: QtGui.QColor("#f0f0f0"))
     text_selected: QtGui.QColor = field(default_factory=lambda: QtGui.QColor("#ffffff"))
     border_radius: float = 5.0
@@ -155,7 +162,9 @@ class CardThemeTokens:
             bg_hint = cls._extract_qss_block(
                 qss, ("TargetMediaCardButton", "InputFaceCardButton"), pseudo=""
             )
-            parsed_bg = cls._parse_prop(bg_hint, "background-color") if bg_hint else None
+            parsed_bg = (
+                cls._parse_prop(bg_hint, "background-color") if bg_hint else None
+            )
             if parsed_bg:
                 c = QtGui.QColor(parsed_bg)
                 if c.isValid() and c.lightness() > 160:
@@ -183,7 +192,9 @@ class CardThemeTokens:
         if qss:
             normal_block = cls._extract_qss_block(qss, button_selectors, pseudo="")
             if normal_block:
-                bg_normal = cls._parse_prop(normal_block, "background-color") or bg_normal
+                bg_normal = (
+                    cls._parse_prop(normal_block, "background-color") or bg_normal
+                )
                 text_normal = cls._parse_prop(normal_block, "color") or text_normal
                 b_w, b_col = cls._parse_border(normal_block)
                 if b_col:
@@ -203,7 +214,9 @@ class CardThemeTokens:
 
             sel_block = cls._extract_qss_block(qss, button_selectors, pseudo=":checked")
             if sel_block:
-                bg_selected = cls._parse_prop(sel_block, "background-color") or bg_selected
+                bg_selected = (
+                    cls._parse_prop(sel_block, "background-color") or bg_selected
+                )
                 text_selected = cls._parse_prop(sel_block, "color") or text_selected
                 b_w, b_col = cls._parse_border(sel_block)
                 if b_col:
@@ -229,20 +242,20 @@ class CardThemeTokens:
     def _extract_qss_block(
         qss: str, selectors: tuple[str, ...], pseudo: str = ""
     ) -> str:
-        matched_body = ""
         for raw_sel in selectors:
             if not raw_sel:
                 continue
             target = f"{raw_sel}{pseudo}"
             pattern = re.compile(
-                r"(?:^|[\s,}])"
-                + re.escape(target)
-                + r"(?=\s*[,{])[^{]*\{([^}]*)\}",
+                r"(?:^|[\s,}])" + re.escape(target) + r"(?=\s*[,{])[^{]*\{([^}]*)\}",
                 re.IGNORECASE | re.MULTILINE,
             )
+            matched_body = ""
             for match in pattern.finditer(qss):
                 matched_body = match.group(1)
-        return matched_body
+            if matched_body:
+                return matched_body
+        return ""
 
     @staticmethod
     def _parse_prop(block: str, prop_name: str) -> Optional[str]:
@@ -279,6 +292,7 @@ class MediaCardDelegate(QtWidgets.QStyledItemDelegate):
     """
 
     FOLDER_HEADER_HEIGHT: int = 30
+    MAX_SCALED_PIXMAP_CACHE: int = 512
 
     def __init__(
         self,
@@ -291,9 +305,80 @@ class MediaCardDelegate(QtWidgets.QStyledItemDelegate):
         self._dims = dimensions
         self._tokens = tokens
         self._show_text = show_text
+        self._scaled_pixmap_cache: OrderedDict[tuple[int, int, int], QtGui.QPixmap] = (
+            OrderedDict()
+        )
 
     def set_dimensions(self, dimensions: CardDimensions) -> None:
+        if (
+            dimensions.icon_width != self._dims.icon_width
+            or dimensions.icon_height != self._dims.icon_height
+        ):
+            self._scaled_pixmap_cache.clear()
         self._dims = dimensions
+
+    def clear_pixmap_cache(self) -> None:
+        self._scaled_pixmap_cache.clear()
+
+    def _get_scaled_pixmap(
+        self,
+        raw_data,
+        icon_w: int,
+        icon_h: int,
+        thumb_key: Optional[int] = None,
+    ) -> Optional[QtGui.QPixmap]:
+        """Decodes/scales thumbnail data once and serves repaints from a bounded LRU cache."""
+        if isinstance(raw_data, (bytes, bytearray, memoryview, QtCore.QByteArray)):
+            key_id = (
+                int(thumb_key)
+                if isinstance(thumb_key, int) and thumb_key > 0
+                else hash((len(raw_data), bytes(raw_data[:64])))
+            )
+            cache_key = (key_id, icon_w, icon_h)
+            cached = self._scaled_pixmap_cache.get(cache_key)
+            if cached is not None:
+                self._scaled_pixmap_cache.move_to_end(cache_key)
+                return cached
+            pm = QtGui.QPixmap()
+            if not pm.loadFromData(bytes(raw_data)):
+                return None
+            scaled = (
+                pm
+                if (pm.width() <= icon_w and pm.height() <= icon_h)
+                else pm.scaled(
+                    icon_w,
+                    icon_h,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+            self._scaled_pixmap_cache[cache_key] = scaled
+            while len(self._scaled_pixmap_cache) > self.MAX_SCALED_PIXMAP_CACHE:
+                self._scaled_pixmap_cache.popitem(last=False)
+            return scaled
+
+        if isinstance(raw_data, QtGui.QPixmap) and not raw_data.isNull():
+            cache_key = (int(raw_data.cacheKey()), icon_w, icon_h)
+            cached = self._scaled_pixmap_cache.get(cache_key)
+            if cached is not None:
+                self._scaled_pixmap_cache.move_to_end(cache_key)
+                return cached
+            scaled = (
+                raw_data
+                if (raw_data.width() == icon_w and raw_data.height() == icon_h)
+                else raw_data.scaled(
+                    icon_w,
+                    icon_h,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+            self._scaled_pixmap_cache[cache_key] = scaled
+            while len(self._scaled_pixmap_cache) > self.MAX_SCALED_PIXMAP_CACHE:
+                self._scaled_pixmap_cache.popitem(last=False)
+            return scaled
+
+        return None
 
     def set_theme_tokens(self, tokens: CardThemeTokens) -> None:
         self._tokens = tokens
@@ -368,18 +453,17 @@ class MediaCardDelegate(QtWidgets.QStyledItemDelegate):
         )
         icon_rect = QtCore.QRect(icon_x, icon_y, icon_w, icon_h)
 
-        pixmap = index.data(RAW_THUMBNAIL_PIXMAP_ROLE)
-        if not isinstance(pixmap, QtGui.QPixmap) or pixmap.isNull():
+        raw_thumb = index.data(RAW_THUMBNAIL_PIXMAP_ROLE)
+        thumb_key = index.data(RAW_THUMBNAIL_KEY_ROLE)
+        scaled = self._get_scaled_pixmap(raw_thumb, icon_w, icon_h, thumb_key)
+        if scaled is None:
             icon = index.data(Qt.ItemDataRole.DecorationRole)
             if isinstance(icon, QtGui.QIcon) and not icon.isNull():
-                pixmap = icon.pixmap(icon_w, icon_h)
+                scaled = self._get_scaled_pixmap(
+                    icon.pixmap(icon_w, icon_h), icon_w, icon_h
+                )
 
-        if isinstance(pixmap, QtGui.QPixmap) and not pixmap.isNull():
-            scaled = pixmap.scaled(
-                icon_rect.size(),
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
+        if scaled is not None and not scaled.isNull():
             px = icon_rect.x() + (icon_rect.width() - scaled.width()) // 2
             py = icon_rect.y() + (icon_rect.height() - scaled.height()) // 2
             painter.drawPixmap(px, py, scaled)
@@ -641,7 +725,7 @@ class CardManager(QtCore.QObject):
 
     # Master canvas resolutions for crisp high-DPI thumbnails
     WIDESCREEN_CANVAS: tuple[int, int] = (320, 180)  # 16:9
-    SQUARE_CANVAS: tuple[int, int] = (180, 180)      # 1:1
+    SQUARE_CANVAS: tuple[int, int] = (180, 180)  # 1:1
 
     # Continuous Ctrl+Wheel zoom bounds & step sizes
     WIDESCREEN_MIN_WIDTH: int = 80
@@ -713,9 +797,7 @@ class CardManager(QtCore.QObject):
         lw.setWordWrap(True)
         lw.setTextElideMode(Qt.TextElideMode.ElideRight)
         lw.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        lw.setVerticalScrollMode(
-            QtWidgets.QAbstractItemView.ScrollMode.ScrollPerPixel
-        )
+        lw.setVerticalScrollMode(QtWidgets.QAbstractItemView.ScrollMode.ScrollPerPixel)
         lw.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
         lw.setLayoutMode(QtWidgets.QListView.LayoutMode.SinglePass)
         lw.viewport().setAttribute(Qt.WidgetAttribute.WA_Hover, True)
@@ -765,7 +847,10 @@ class CardManager(QtCore.QObject):
             delta = event.angleDelta().y() or event.angleDelta().x()
             if delta:
                 current_w = self._current_dims.icon_width
-                if self._wheel_width_f is None or round(self._wheel_width_f) != current_w:
+                if (
+                    self._wheel_width_f is None
+                    or round(self._wheel_width_f) != current_w
+                ):
                     self._wheel_width_f = float(current_w)
                 if self._layout_mode == CardLayoutMode.WIDESCREEN_16_9:
                     min_w, max_w, step = (
@@ -794,9 +879,11 @@ class CardManager(QtCore.QObject):
     def refresh_theme(self, theme_name: str = "") -> None:
         if theme_name:
             self._current_theme_name = theme_name
-        tokens = CardThemeTokens.from_active_theme(
-            self._list_widget.objectName(), self._current_theme_name
-        )
+        try:
+            list_name = self._list_widget.objectName()
+        except RuntimeError:
+            return
+        tokens = CardThemeTokens.from_active_theme(list_name, self._current_theme_name)
         self._delegate.set_theme_tokens(tokens)
         try:
             self._list_widget.style().unpolish(self._list_widget)
@@ -859,31 +946,36 @@ class CardManager(QtCore.QObject):
     def _apply_dimensions(self, dims: CardDimensions) -> None:
         self._current_dims = dims
         self._delegate.set_dimensions(dims)
+        lw = self._list_widget
+        try:
+            list_name = lw.objectName()
+        except RuntimeError:
+            return
         self._delegate.set_theme_tokens(
-            CardThemeTokens.from_active_theme(
-                self._list_widget.objectName(), self._current_theme_name
-            )
+            CardThemeTokens.from_active_theme(list_name, self._current_theme_name)
         )
 
-        lw = self._list_widget
-        grouped = isinstance(lw, SortableListWidget) and lw.groupByFolder()
-        lw.setSpacing(dims.spacing)
-        lw.setIconSize(dims.icon_qsize)
+        try:
+            grouped = isinstance(lw, SortableListWidget) and lw.groupByFolder()
+            lw.setSpacing(dims.spacing)
+            lw.setIconSize(dims.icon_qsize)
 
-        if grouped:
-            lw.setUniformItemSizes(False)
-            lw.setGridSize(QtCore.QSize())
-        else:
-            lw.setUniformItemSizes(True)
-            if self._show_text:
-                lw.setGridSize(dims.grid_qsize)
+            if grouped:
+                lw.setUniformItemSizes(False)
+                lw.setGridSize(QtCore.QSize())
             else:
-                width = dims.icon_width + (dims.padding_x * 2)
-                height = dims.icon_height + (dims.padding_top * 2)
-                lw.setGridSize(QtCore.QSize(width, height))
+                lw.setUniformItemSizes(True)
+                if self._show_text:
+                    lw.setGridSize(dims.grid_qsize)
+                else:
+                    width = dims.icon_width + (dims.padding_x * 2)
+                    height = dims.icon_height + (dims.padding_top * 2)
+                    lw.setGridSize(QtCore.QSize(width, height))
 
-        lw.scheduleDelayedItemsLayout()
-        lw.viewport().update()
+            lw.scheduleDelayedItemsLayout()
+            lw.viewport().update()
+        except RuntimeError:
+            return
         self.dimensionsChanged.emit()
 
     def apply_size_preset(self, preset: CardSizePreset) -> None:
@@ -905,7 +997,9 @@ class CardManager(QtCore.QObject):
     def apply_custom_width(self, width_px: int) -> None:
         """Apply continuous Ctrl+Wheel zoom width while preserving aspect ratio."""
         if self._layout_mode == CardLayoutMode.WIDESCREEN_16_9:
-            w = max(self.WIDESCREEN_MIN_WIDTH, min(self.WIDESCREEN_MAX_WIDTH, int(width_px)))
+            w = max(
+                self.WIDESCREEN_MIN_WIDTH, min(self.WIDESCREEN_MAX_WIDTH, int(width_px))
+            )
             h = max(45, int(round(w * 9.0 / 16.0)))
             dims = CardDimensions(
                 label="Custom",
@@ -998,6 +1092,48 @@ class CardManager(QtCore.QObject):
             return canvas
 
     @classmethod
+    def _compress_card_pixmap(
+        cls,
+        raw_pixmap: QtGui.QPixmap,
+        layout_mode: CardLayoutMode = CardLayoutMode.WIDESCREEN_16_9,
+        crop_to_fill: bool = False,
+    ) -> bytes:
+        """Compresses a card thumbnail into compact JPEG/PNG bytes to cap RAM at scale."""
+        if raw_pixmap.isNull():
+            return b""
+
+        canvas_w, canvas_h = (
+            cls.WIDESCREEN_CANVAS
+            if layout_mode == CardLayoutMode.WIDESCREEN_16_9
+            else cls.SQUARE_CANVAS
+        )
+        if crop_to_fill:
+            target = cls.create_card_pixmap(
+                raw_pixmap, layout_mode=layout_mode, crop_to_fill=True
+            )
+        else:
+            # MediaCardDelegate centers the aspect-preserved thumbnail inside icon_rect,
+            # so avoid transparent letterboxing when opaque (enables compact JPEG storage).
+            if raw_pixmap.width() > canvas_w or raw_pixmap.height() > canvas_h:
+                target = raw_pixmap.scaled(
+                    canvas_w,
+                    canvas_h,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            else:
+                target = raw_pixmap
+
+        qba = QtCore.QByteArray()
+        buf = QtCore.QBuffer(qba)
+        buf.open(QtCore.QIODevice.OpenModeFlag.WriteOnly)
+        fmt = "PNG" if target.hasAlphaChannel() else "JPG"
+        quality = -1 if fmt == "PNG" else 88
+        ok = target.save(buf, fmt, quality)
+        buf.close()
+        return bytes(qba) if ok and not qba.isEmpty() else b""
+
+    @classmethod
     def prepare_list_item(
         cls,
         item: QtWidgets.QListWidgetItem,
@@ -1007,14 +1143,23 @@ class CardManager(QtCore.QObject):
         layout_mode: CardLayoutMode = CardLayoutMode.WIDESCREEN_16_9,
         crop_to_fill: bool = False,
     ) -> None:
-        """Attach the adapted card pixmap, clean filename, and tooltip to an item."""
-        card_pixmap = cls.create_card_pixmap(
+        """Attach compressed card thumbnail bytes, clean filename, and tooltip to an item."""
+        compressed = cls._compress_card_pixmap(
             raw_pixmap=raw_pixmap,
             layout_mode=layout_mode,
             crop_to_fill=crop_to_fill,
         )
-        item.setData(RAW_THUMBNAIL_PIXMAP_ROLE, card_pixmap)
-        item.setIcon(QtGui.QIcon(card_pixmap))
+        if compressed:
+            item.setData(RAW_THUMBNAIL_PIXMAP_ROLE, compressed)
+            item.setData(RAW_THUMBNAIL_KEY_ROLE, next(_THUMBNAIL_KEY_COUNTER))
+        else:
+            card_pixmap = cls.create_card_pixmap(
+                raw_pixmap=raw_pixmap,
+                layout_mode=layout_mode,
+                crop_to_fill=crop_to_fill,
+            )
+            item.setData(RAW_THUMBNAIL_PIXMAP_ROLE, card_pixmap)
+            item.setData(RAW_THUMBNAIL_KEY_ROLE, None)
 
         if display_name is None and file_path is not None:
             display_name = Path(file_path).name

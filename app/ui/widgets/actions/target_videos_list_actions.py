@@ -53,20 +53,23 @@ def update_target_videos_search_reset(main_window: "MainWindow", text: str) -> N
         reset_btn.setEnabled(bool(text and text.strip()))
 
 
-def toggle_target_video_filters_sorting(main_window: "MainWindow") -> None:
+def toggle_target_video_filters_sorting(
+    main_window: "MainWindow", *, apply_filter: bool = True
+) -> None:
     filter_btn = getattr(main_window, "targetVideosFilterMenuButton", None)
     checked = bool(filter_btn.isChecked()) if filter_btn is not None else False
     container = getattr(main_window, "targetVideosFilterContainer", None)
     if container is not None:
         container.setVisible(checked)
     else:
-        if hasattr(main_window, "horizontalLayout_9a"):
-            _set_layout_widgets_visible(main_window.horizontalLayout_9a, checked)
-        if hasattr(main_window, "horizontalLayout_9b_gridLayout_3"):
-            _set_layout_widgets_visible(
-                main_window.horizontalLayout_9b_gridLayout_3, checked
-            )
-    filter_actions.filter_target_videos(main_window)
+        layout_a = getattr(main_window, "horizontalLayout_9a", None)
+        if layout_a is not None:
+            _set_layout_widgets_visible(layout_a, checked)
+        layout_b = getattr(main_window, "horizontalLayout_9b_gridLayout_3", None)
+        if layout_b is not None:
+            _set_layout_widgets_visible(layout_b, checked)
+    if apply_filter:
+        filter_actions.filter_target_videos(main_window)
 
     dock = getattr(main_window, "input_Target_DockWidget", None)
     if dock is not None:
@@ -88,7 +91,9 @@ def current_sort_needs_metadata(main_window: "MainWindow") -> bool:
     }
 
 
-def sort_target_videos(main_window: "MainWindow", *args, **kwargs) -> None:
+def sort_target_videos(
+    main_window: "MainWindow", *args, apply_filter: bool = True, **kwargs
+) -> None:
     """Re-apply the current filters and sort order to the target media list."""
     list_widget = getattr(main_window, "targetVideosList", None)
     if list_widget is None:
@@ -129,7 +134,8 @@ def sort_target_videos(main_window: "MainWindow", *args, **kwargs) -> None:
             list_widget.setSortingMode(sort_mode)
         list_widget.sortItems(sort_order)
 
-    filter_actions.filter_target_videos(main_window)
+    if apply_filter:
+        filter_actions.filter_target_videos(main_window)
 
     selected = getattr(main_window, "selected_video_button", None)
     selected_item = getattr(selected, "list_item", None) if selected else None
@@ -319,12 +325,17 @@ def _remove_target_items(
             ):
                 return
 
+    list_widget = getattr(main_window, "targetVideosList", None)
+    use_batch = isinstance(list_widget, sortable_widgets.SortableListWidget)
+    items_to_remove: list[sortable_widgets.SortableListWidgetItem] = []
+    dropped_norms_to_remove: set[str] = set()
+    touched_folder_keys: set[str] = set()
+
     for item in list(items):
         btn = item.cardButton()
         if btn is None:
             continue
         if to_trash:
-            btn.deselect_currently_selected_video(main_window)
             if (
                 not getattr(btn, "is_webcam", False)
                 and btn.media_path
@@ -335,9 +346,61 @@ def _remove_target_items(
                     print(f"[INFO] {btn.media_path} has been sent to the trash.")
                 except Exception as exc:
                     print(f"[ERROR] Failed to trash {btn.media_path}: {exc}")
-            btn.deleteLater()
+        if use_batch:
+            if main_window.selected_video_button is btn:
+                btn.deselect_currently_selected_video(main_window)
+            else:
+                cap = getattr(btn, "media_capture", None)
+                if cap is not None and cap is not False:
+                    try:
+                        cap.release()
+                    except Exception:
+                        pass
+                    btn.media_capture = False
+            main_window.target_videos.pop(btn.media_id, None)
+            if (
+                btn.folder_key == sortable_widgets.DRAG_DROP_FOLDER_KEY
+                and btn.media_path
+            ):
+                dropped_norms_to_remove.add(
+                    os.path.normcase(os.path.normpath(btn.media_path))
+                )
+            elif btn.folder_key:
+                touched_folder_keys.add(btn.folder_key)
+            items_to_remove.append(item)
         else:
-            btn.remove_target_media_from_list()
+            if to_trash:
+                btn.deselect_currently_selected_video(main_window)
+                btn.deleteLater()
+            else:
+                btn.remove_target_media_from_list()
+
+    if isinstance(list_widget, sortable_widgets.SortableListWidget) and items_to_remove:
+        list_widget.remove_media_items(items_to_remove)
+        if dropped_norms_to_remove:
+            dropped_paths = getattr(main_window, "_dropped_target_file_paths", None)
+            if isinstance(dropped_paths, list):
+                main_window._dropped_target_file_paths = [
+                    p
+                    for p in dropped_paths
+                    if os.path.normcase(os.path.normpath(p))
+                    not in dropped_norms_to_remove
+                ]
+        if touched_folder_keys:
+            loaded = list(
+                getattr(main_window, "_loaded_target_folder_paths", None) or []
+            )
+            remaining_folders = [
+                f for f in loaded if list_widget.has_any_items_under_folder(f)
+            ]
+            if len(remaining_folders) != len(loaded):
+                main_window._loaded_target_folder_paths = remaining_folders
+                main_window.last_target_media_folder_path = (
+                    remaining_folders[-1] if remaining_folders else ""
+                )
+                list_view_actions._sync_target_path_line_edit(main_window)
+        if not main_window.target_videos:
+            main_window.placeholder_update_signal.emit(list_widget, False)
 
     refresh_target_dimension_slider_bounds(main_window)
     update_target_folder_button_tooltip(main_window)
@@ -361,12 +424,11 @@ def _remove_target_folder_group(
         if folder_key == sortable_widgets.DRAG_DROP_FOLDER_KEY:
             main_window._dropped_target_file_paths = []
         else:
-            norm_key = os.path.normcase(os.path.normpath(folder_key))
             loaded = list(
                 getattr(main_window, "_loaded_target_folder_paths", None) or []
             )
             remaining_folders = [
-                f for f in loaded if os.path.normcase(os.path.normpath(f)) != norm_key
+                f for f in loaded if list_widget.has_any_items_under_folder(f)
             ]
             main_window._loaded_target_folder_paths = remaining_folders
             main_window.last_target_media_folder_path = (

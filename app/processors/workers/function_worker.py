@@ -96,6 +96,25 @@ class FunctionWorker:
             self._session_locks.pop(session_id, None)
             self._ort_shrunk_generation.pop(session_id, None)
 
+    def synchronize_and_release_session(
+        self, session_id: int, uses_shared_trt_context: bool = False
+    ) -> None:
+        """Waits for any in-flight inference on ``session_id`` before releasing its tracking."""
+        with self._session_locks_mutex:
+            session_lock = self._session_locks.get(session_id)
+
+        if uses_shared_trt_context:
+            with self._trt_shared_context_lock:
+                if session_lock is not None:
+                    with session_lock:
+                        pass
+                self.release_session_tracking(session_id)
+        else:
+            if session_lock is not None:
+                with session_lock:
+                    pass
+            self.release_session_tracking(session_id)
+
     def request_ort_arena_shrink(self) -> None:
         """Asks each CUDA ORT session to release its unused GPU arena memory on its next run.
 

@@ -584,6 +584,26 @@ class ThumbnailTrackWidget(QtWidgets.QWidget):
         except RuntimeError:
             pass
 
+    def stop_workers(self, timeout_ms: int = 3000) -> None:
+        """Cancels and waits on active and retiring thumbnail workers before shutdown."""
+        if hasattr(self, "resize_timer") and self.resize_timer is not None:
+            self.resize_timer.stop()
+        self._retire_active_worker()
+        for worker in list(self._retiring_workers):
+            worker.cancel()
+            try:
+                worker.thumbnail_ready.disconnect(self.on_thumbnail_ready)
+            except (RuntimeError, TypeError):
+                pass
+            if worker.isRunning():
+                worker.wait(timeout_ms)
+            self._retiring_workers.discard(worker)
+            if hasattr(worker, "deleteLater"):
+                try:
+                    worker.deleteLater()
+                except RuntimeError:
+                    pass
+
     def setup(self, main_window):
         self.main_window = main_window
         # Connect the scrollbar to our debounce timer so scrolling loads new thumbnails
@@ -680,6 +700,18 @@ class ThumbnailTrackWidget(QtWidgets.QWidget):
             excess = len(self.thumbnail_cache) - max_cache_entries
             for k in stale_keys[:excess]:
                 del self.thumbnail_cache[k]
+            # When deeply zoomed in, all_intervals can exceed max_cache_entries so
+            # stale_keys may be empty; evict entries farthest from visible_intervals.
+            remaining_excess = len(self.thumbnail_cache) - max_cache_entries
+            if remaining_excess > 0 and visible_intervals:
+                visible_set = set(visible_intervals)
+                center_frame = (visible_intervals[0] + visible_intervals[-1]) * 0.5
+                evictable = [
+                    k for k in self.thumbnail_cache.keys() if k not in visible_set
+                ]
+                evictable.sort(key=lambda k: abs(k - center_frame), reverse=True)
+                for k in evictable[:remaining_excess]:
+                    del self.thumbnail_cache[k]
             self._cached_frames_sorted = sorted(self.thumbnail_cache.keys())
 
         # 4. Only request extraction for VISIBLE thumbnails we don't have yet

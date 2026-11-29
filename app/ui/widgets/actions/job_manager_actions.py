@@ -381,7 +381,8 @@ def _load_job_input_faces(main_window: "MainWindow", data: dict):
         return
 
     # Create the worker and run it to load the faces.
-    main_window.input_faces_loader_worker = ui_workers.InputFacesLoaderWorker(
+    gen = list_view_actions._next_input_faces_worker_gen(main_window)
+    worker = ui_workers.InputFacesLoaderWorker(
         main_window=main_window,
         folder_name=False,
         files_list=input_media_paths,
@@ -390,29 +391,56 @@ def _load_job_input_faces(main_window: "MainWindow", data: dict):
             input_folder_keys if any(k is not None for k in input_folder_keys) else None
         ),
     )
-    if hasattr(main_window.input_faces_loader_worker, "folders_discovered"):
-        main_window.input_faces_loader_worker.folders_discovered.connect(
-            partial(list_view_actions._on_input_faces_folders_discovered, main_window)
+    main_window.input_faces_loader_worker = worker
+    if hasattr(worker, "placeholder_update"):
+        worker.placeholder_update.connect(
+            partial(
+                list_view_actions._on_input_faces_placeholder_update,
+                main_window,
+                generation=gen,
+            )
         )
-    if hasattr(main_window.input_faces_loader_worker, "file_skipped"):
-        main_window.input_faces_loader_worker.file_skipped.connect(
-            partial(list_view_actions._on_input_face_file_skipped, main_window)
+    if hasattr(worker, "folders_discovered"):
+        worker.folders_discovered.connect(
+            partial(
+                list_view_actions._on_input_faces_folders_discovered,
+                main_window,
+                generation=gen,
+            )
         )
-    main_window.input_faces_loader_worker.thumbnail_ready.connect(
-        partial(list_view_actions.add_media_thumbnail_to_source_faces_list, main_window)
+    if hasattr(worker, "file_skipped"):
+        worker.file_skipped.connect(
+            partial(
+                list_view_actions._on_input_face_file_skipped,
+                main_window,
+                generation=gen,
+            )
+        )
+    worker.thumbnail_ready.connect(
+        partial(
+            list_view_actions.add_media_thumbnail_to_source_faces_list,
+            main_window,
+            generation=gen,
+        )
     )
-    done_sig = getattr(
-        main_window.input_faces_loader_worker,
-        "load_finished",
-        main_window.input_faces_loader_worker.finished,
-    )
+    done_sig = getattr(worker, "load_finished", worker.finished)
     if done_sig is not None:
         done_sig.connect(
-            partial(list_view_actions._on_input_faces_worker_finished, main_window)
+            partial(
+                list_view_actions._on_input_faces_worker_finished,
+                main_window,
+                generation=gen,
+            )
         )
-        done_sig.connect(partial(common_widget_actions.refresh_frame, main_window))
+        done_sig.connect(
+            partial(
+                list_view_actions._refresh_frame_if_current_input_faces_gen,
+                main_window,
+                generation=gen,
+            )
+        )
     # .start() is asynchronous
-    main_window.input_faces_loader_worker.start()
+    worker.start()
 
 
 def _load_job_embeddings(main_window: "MainWindow", data: dict):
