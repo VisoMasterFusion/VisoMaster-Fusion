@@ -45,7 +45,7 @@ def download_multipart_zip_model(
             part["local_path"],
             part["hash"],
             part["url"],
-            skip_hash_check=skip_hash_check,
+            skip_hash_check=False,
         )
         if not ok:
             return False

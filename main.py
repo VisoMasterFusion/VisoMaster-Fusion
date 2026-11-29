@@ -14,10 +14,6 @@ from pathlib import Path
 # rebuild, e.g. PYTORCH_CUDA_ALLOC_CONF="max_split_size_mb:512,garbage_collection_threshold:0.8"
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "garbage_collection_threshold:0.8")
 
-import torch
-
-torch.set_grad_enabled(False)
-
 
 def _write_crash_log(exc: BaseException) -> Path:
     """Persist a full traceback to disk so the diagnostic survives even if the
@@ -48,6 +44,10 @@ def _run_app() -> None:
     """Boot the Qt app. Imports are inside the function so any startup error is
     captured by the outer try/except (otherwise a top-level import error would
     bypass the crash-log writer)."""
+    import torch
+
+    torch.set_grad_enabled(False)
+
     from app.ui import main_ui
     from PySide6 import QtWidgets
 
@@ -63,9 +63,10 @@ def _run_app() -> None:
     )
     args, remaining = parser.parse_known_args()
 
-    app = QtWidgets.QApplication(remaining)
+    app = QtWidgets.QApplication([sys.argv[0], *remaining])
     app.setStyle(ProxyStyle())
-    with open("app/ui/styles/true_dark_styles.qss", "r") as f:
+    qss_path = Path(__file__).resolve().parent / "app/ui/styles/true_dark_styles.qss"
+    with open(qss_path, "r", encoding="utf-8") as f:
         _style = f.read()
         _style = (
             qdarktheme.load_stylesheet(

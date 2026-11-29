@@ -1,3 +1,4 @@
+import sys
 from pathlib import Path
 from app.helpers.downloader import download_file
 from app.helpers.multipart_zip_downloader import download_multipart_zip_model
@@ -14,15 +15,31 @@ if _cfg_path.is_file():
             _skip_hash = True
             break
 
-for model_data in models_list:
-    if model_data.get("multipart_zip"):
-        download_multipart_zip_model(model_data, skip_hash_check=_skip_hash)
-        continue
 
-    download_file(
-        model_data["model_name"],
-        model_data["local_path"],
-        model_data["hash"],
-        model_data["url"],
-        skip_hash_check=_skip_hash,
-    )
+def main() -> int:
+    failed_models: list[str] = []
+    for model_data in models_list:
+        if model_data.get("multipart_zip"):
+            ok = download_multipart_zip_model(model_data, skip_hash_check=_skip_hash)
+        else:
+            ok = download_file(
+                model_data["model_name"],
+                model_data["local_path"],
+                model_data["hash"],
+                model_data["url"],
+                skip_hash_check=_skip_hash,
+            )
+        if not ok:
+            failed_models.append(model_data["model_name"])
+
+    if failed_models:
+        print(
+            f"\n[ERROR] Failed to download {len(failed_models)} model(s): "
+            f"{', '.join(failed_models)}"
+        )
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -180,13 +180,49 @@ def compute_file_sha256(path: Path) -> str | None:
 
 
 def compute_models_sha256(models_list: Sequence[dict[str, Any] | str]) -> str | None:
-    """Return SHA256 of the serialized models list for consistency tracking."""
+    """Return SHA256 of the serialized models list (normalized with relative paths)."""
     try:
-        # Normalize and sort models list for deterministic hashing
+        app_dir = Path(PATHS["APP_DIR"]).resolve()
+
+        def _normalize_path(raw: Any) -> Any:
+            if not isinstance(raw, str):
+                return raw
+            p = Path(raw)
+            if p.is_absolute():
+                try:
+                    return p.resolve().relative_to(app_dir).as_posix()
+                except ValueError:
+                    return p.as_posix()
+            return p.as_posix()
+
+        def _normalize_entry(entry: dict[str, Any]) -> dict[str, Any]:
+            out: dict[str, Any] = {}
+            for k in sorted(entry.keys()):
+                v = entry[k]
+                if k == "local_path":
+                    out[k] = _normalize_path(v)
+                elif k == "multipart_zip" and isinstance(v, dict):
+                    mz = dict(v)
+                    if isinstance(mz.get("parts"), list):
+                        mz["parts"] = [
+                            _normalize_entry(part) if isinstance(part, dict) else part
+                            for part in mz["parts"]
+                        ]
+                    out[k] = mz
+                else:
+                    out[k] = v
+            return out
+
         normalized: list[Dict[str, Any] | str] = []
         for item in models_list:
             if isinstance(item, dict):
-                normalized.append({k: item[k] for k in sorted(item.keys())})
+                normalized.append(_normalize_entry(item))
+            elif isinstance(item, str):
+                normalized.append(_normalize_path(item))
+
+        normalized.sort(
+            key=lambda x: json.dumps(x, sort_keys=True, separators=(",", ":"))
+        )
         payload = json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode(
             "utf-8"
         )
