@@ -1386,25 +1386,29 @@ class KVExtractor:
             image_rgb = image.convert("RGB")
             # OPTIMIZED: Avoid allocating slow float32 numpy arrays on CPU.
             img_tensor = torch.from_numpy(np.array(image_rgb)).permute(2, 0, 1).float()
+            img_tensor.div_(127.5).sub_(1.0)
         elif isinstance(image, torch.Tensor):
             if image.shape[1:] != (512, 512):
                 # OPTIMIZED: Functional resize avoids object instantiation
-                img_tensor = v2.functional.resize(
-                    image, [512, 512], antialias=True
-                ).float()
+                img_tensor = v2.functional.resize(image, [512, 512], antialias=True)
             else:
-                img_tensor = image.float()
-            # R-02: tensor inputs must be in [0, 1]; values in [0, 255] will produce
-            # wildly out-of-range latents. Assert here to catch callers that forget to normalize.
-            assert img_tensor.max() <= 1.0 + 1e-5, (
-                f"_normalize_image expects [0,1] input for Tensor, got max={img_tensor.max().item():.4f}. "
-                "Divide by 255.0 before passing a float tensor."
-            )
+                img_tensor = image.clone()
+
+            if img_tensor.dtype == torch.uint8:
+                img_tensor = img_tensor.float().div_(255.0)
+            else:
+                img_tensor = img_tensor.float()
+                # R-02: float tensor inputs must be in [0, 1]; values in [0, 255] will produce
+                # wildly out-of-range latents. Assert here to catch callers that forget to normalize.
+                assert img_tensor.max() <= 1.0 + 1e-5, (
+                    f"_normalize_image expects [0,1] input for Tensor, got max={img_tensor.max().item():.4f}. "
+                    "Divide by 255.0 before passing a float tensor."
+                )
+
+            img_tensor.mul_(2.0).sub_(1.0)
         else:
             raise TypeError(f"Unsupported image type: {type(image)}")
 
-        # OPTIMIZED: In-place mathematical operations to save VRAM and CPU overhead
-        img_tensor.div_(127.5).sub_(1.0)
         return img_tensor.unsqueeze(0)
 
     @torch.no_grad()
@@ -1446,6 +1450,7 @@ class KVExtractor:
 
             # Match color of 'image' to 'color_match_image'
             image = faceutil.histogram_matching(color_match_image, image_tensor, 100)
+            image = image.float().div_(255.0)
 
         ref_tensor: torch.Tensor = self._normalize_image(image).to(self.device)
         extracted_kv_map: Dict[str, Dict[str, torch.Tensor]] = {}

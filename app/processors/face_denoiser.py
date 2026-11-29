@@ -544,14 +544,18 @@ class FaceDenoiser:
             if torch.cuda.is_available():
                 platform_support.blocking_stream_sync()
 
-            self.function_worker.run_ref_ldm_unet(
-                x_noisy_plus_lq_latent=unet_input_16_channel,
-                timesteps_tensor=timesteps_tensor_unet,
-                is_ref_flag_tensor=is_ref_flag_tensor_for_unet,
-                use_reference_exclusive_path_globally_tensor=actual_use_exclusive_path_tensor_for_unet,
-                kv_tensor_map=kv_tensor_map_for_this_run,
-                output_unet_tensor=predicted_noise_from_unet,
-            )
+            if (
+                self.function_worker.run_ref_ldm_unet(
+                    x_noisy_plus_lq_latent=unet_input_16_channel,
+                    timesteps_tensor=timesteps_tensor_unet,
+                    is_ref_flag_tensor=is_ref_flag_tensor_for_unet,
+                    use_reference_exclusive_path_globally_tensor=actual_use_exclusive_path_tensor_for_unet,
+                    kv_tensor_map=kv_tensor_map_for_this_run,
+                    output_unet_tensor=predicted_noise_from_unet,
+                )
+                is False
+            ):
+                return image_cxhxw_uint8
 
             predicted_noise_sanitized: torch.Tensor = torch.nan_to_num(
                 predicted_noise_from_unet, nan=0.0, posinf=4.0, neginf=-4.0
@@ -690,28 +694,36 @@ class FaceDenoiser:
                 if torch.cuda.is_available():
                     platform_support.blocking_stream_sync()
 
-                self.function_worker.run_ref_ldm_unet(
-                    x_noisy_plus_lq_latent=ddim_unet_input_16_channel,
-                    timesteps_tensor=ts_unet,
-                    is_ref_flag_tensor=is_ref_flag_tensor_for_unet,
-                    use_reference_exclusive_path_globally_tensor=actual_use_exclusive_path_tensor_for_unet,
-                    kv_tensor_map=kv_tensor_map_for_this_run,
-                    output_unet_tensor=e_t_cond,
-                )
+                if (
+                    self.function_worker.run_ref_ldm_unet(
+                        x_noisy_plus_lq_latent=ddim_unet_input_16_channel,
+                        timesteps_tensor=ts_unet,
+                        is_ref_flag_tensor=is_ref_flag_tensor_for_unet,
+                        use_reference_exclusive_path_globally_tensor=actual_use_exclusive_path_tensor_for_unet,
+                        kv_tensor_map=kv_tensor_map_for_this_run,
+                        output_unet_tensor=e_t_cond,
+                    )
+                    is False
+                ):
+                    return image_cxhxw_uint8
 
                 if denoiser_cfg_scale != 1.0 and e_t_uncond is not None:
                     if torch.cuda.is_available():
                         platform_support.blocking_stream_sync()
 
                     # We re-use ddim_unet_input_16_channel directly.
-                    self.function_worker.run_ref_ldm_unet(
-                        x_noisy_plus_lq_latent=ddim_unet_input_16_channel,
-                        timesteps_tensor=ts_unet,
-                        is_ref_flag_tensor=is_ref_flag_tensor_for_unet,
-                        use_reference_exclusive_path_globally_tensor=false_tensor_for_unet,
-                        kv_tensor_map=None,
-                        output_unet_tensor=e_t_uncond,
-                    )
+                    if (
+                        self.function_worker.run_ref_ldm_unet(
+                            x_noisy_plus_lq_latent=ddim_unet_input_16_channel,
+                            timesteps_tensor=ts_unet,
+                            is_ref_flag_tensor=is_ref_flag_tensor_for_unet,
+                            use_reference_exclusive_path_globally_tensor=false_tensor_for_unet,
+                            kv_tensor_map=None,
+                            output_unet_tensor=e_t_uncond,
+                        )
+                        is False
+                    ):
+                        return image_cxhxw_uint8
 
                     # Sanitized CFG delta calculation to prevent contrast runaway
                     cond_clean = torch.nan_to_num(

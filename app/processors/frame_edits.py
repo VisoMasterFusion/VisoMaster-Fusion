@@ -1,3 +1,4 @@
+import threading
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -50,8 +51,11 @@ class FrameEdits:
         # Persistent VRAM cache for Recast feather masks to avoid per-frame allocation
         self._recast_feather_masks: dict = {}
 
-        # Cache for Face Shaping GPU to prevent recreating meshgrids
-        self._shaping_cache: dict[str, Any] | None = None
+        # Thread-safe caches for lip array and Face Shaping GPU grids (keyed by device)
+        self._lp_lip_cache_lock = threading.Lock()
+        self._cached_lp_lip_tensor: dict[str, torch.Tensor] = {}
+        self._shaping_cache_lock = threading.Lock()
+        self._shaping_cache: dict[tuple[int, int, str], dict[str, Any]] = {}
 
     def set_transforms(self, t256_face, interpolation_expression_faceeditor_back):
         """
@@ -153,7 +157,7 @@ class FrameEdits:
 
         with stream_context, torch.inference_mode():
             # --- CONFIGURATION ---
-            use_mean_eyes = parameters.get("LandmarkMeanEyesToggle", False)
+            use_mean_eyes = control.get("LandmarkMeanEyesToggle", False)
             # Sanitized Mode Selection
             mode_raw = parameters.get("FaceExpressionModeSelection", "Advanced")
             mode = mode_raw.strip() if isinstance(mode_raw, str) else "Advanced"
@@ -170,7 +174,9 @@ class FrameEdits:
             else:
                 _, driving_lmk_crop, _ = self.function_worker.run_detect_landmark(
                     driving,
-                    bbox=np.array([0, 0, 512, 512]),
+                    bbox=np.array(
+                        [0, 0, driving.shape[-1], driving.shape[-2]], dtype=np.float32
+                    ),
                     det_kpss=[],
                     detect_mode="203",
                     score=0.5,
@@ -222,7 +228,9 @@ class FrameEdits:
             # Always run detection on the target face to get the landmarks for warping
             _, source_lmk, _ = self.function_worker.run_detect_landmark(
                 target,
-                bbox=np.array([0, 0, 512, 512], dtype=np.float32),
+                bbox=np.array(
+                    [0, 0, target.shape[-1], target.shape[-2]], dtype=np.float32
+                ),
                 det_kpss=None,
                 detect_mode="203",
                 score=0.5,
@@ -299,12 +307,23 @@ class FrameEdits:
             t_anchor[..., 2].fill_(0)
             scale_anchor = x_s_info["scale"]
 
-            # Only send to GPU once by checking if it's already a tensor in the central processor.
-            if not hasattr(self, "_cached_lp_lip_tensor"):
-                self._cached_lp_lip_tensor = torch.from_numpy(
-                    self.function_worker.face_editors.lp_lip_array
-                ).to(dtype=torch.float32, device=self.models_processor.device)
-            lp_lip_array = self._cached_lp_lip_tensor
+            # Thread-safe, device-keyed cache for lp_lip_array (guarded if asset is missing)
+            dev_key = str(self.models_processor.device)
+            with self._lp_lip_cache_lock:
+                lp_lip_array = self._cached_lp_lip_tensor.get(dev_key)
+                if lp_lip_array is None:
+                    raw_lip_array = self.function_worker.face_editors.lp_lip_array
+                    if raw_lip_array is not None:
+                        lp_lip_array = torch.from_numpy(raw_lip_array).to(
+                            dtype=torch.float32, device=self.models_processor.device
+                        )
+                        self._cached_lp_lip_tensor[dev_key] = lp_lip_array
+                    else:
+                        lp_lip_array = torch.zeros(
+                            (1, 21, 3),
+                            dtype=torch.float32,
+                            device=self.models_processor.device,
+                        )
 
             # --- SHARED HELPER FUNCTION ---
             def get_component_motion(
@@ -967,7 +986,7 @@ class FrameEdits:
         self.function_worker.perform_recast_prewarm()
 
         with stream_context, torch.inference_mode():
-            use_mean_eyes = parameters.get("LandmarkMeanEyesToggle", False)
+            use_mean_eyes = control.get("LandmarkMeanEyesToggle", False)
 
             mode = parameters.get("RecastModeSelection", "Enhancement")
             if isinstance(mode, str):
@@ -1190,7 +1209,7 @@ class FrameEdits:
         Returns:
             torch.Tensor: The manipulated face image.
         """
-        use_mean_eyes = parameters.get("LandmarkMeanEyesToggle", False)
+        use_mean_eyes = control.get("LandmarkMeanEyesToggle", False)
         interp_mode = (
             self.interpolation_expression_faceeditor_back
             if self.interpolation_expression_faceeditor_back is not None
@@ -1210,20 +1229,32 @@ class FrameEdits:
                 else contextlib.nullcontext()
             )
 
-            with stream_context, torch.inference_mode():
+            with stream_context, torch.no_grad():
                 init_source_eye_ratio = 0.0
                 init_source_lip_ratio = 0.0
 
                 # Detection
                 _, lmk_crop, _ = self.function_worker.run_detect_landmark(
                     swap_restorecalc,
-                    bbox=np.array([0, 0, 512, 512]),
+                    bbox=np.array(
+                        [
+                            0,
+                            0,
+                            swap_restorecalc.shape[-1],
+                            swap_restorecalc.shape[-2],
+                        ],
+                        dtype=np.float32,
+                    ),
                     det_kpss=[],
                     detect_mode="203",
                     score=0.5,
                     from_points=False,
                     use_mean_eyes=use_mean_eyes,
                 )
+                if lmk_crop is None or (
+                    hasattr(lmk_crop, "__len__") and len(lmk_crop) == 0
+                ):
+                    return img
                 source_eye_ratio = faceutil.calc_eye_close_ratio(lmk_crop[None])
                 source_lip_ratio = faceutil.calc_lip_close_ratio(lmk_crop[None])
                 init_source_eye_ratio = round(float(source_eye_ratio.mean()), 2)
@@ -1439,9 +1470,14 @@ class FrameEdits:
                 out = self._apply_kornia_warp(out, M_c2o, dsize)
                 out = out.mul_(255.0).clamp_(0, 255)
 
-                # 3. Composite over the original img to preserve the background
+                # 3. Composite over the original img to preserve the background and restore input dtype
+                orig_dtype = img.dtype
                 img_float = img.type(torch.float32)
                 img = out * warp_mask + img_float * (1.0 - warp_mask)
+                if orig_dtype == torch.uint8:
+                    img = torch.clamp(img, 0, 255).to(torch.uint8)
+                else:
+                    img = img.to(orig_dtype)
 
         return img
 
@@ -1548,45 +1584,53 @@ class FrameEdits:
         device = img.device
         C, H, W = img.shape
 
-        # 1. Thread-safe Coordinate Grid Caching (Massive FPS Optimization)
-        if self._shaping_cache is None or self._shaping_cache["shape"] != (H, W):
-            y, x = torch.meshgrid(
-                torch.arange(H, device=device, dtype=torch.float32),
-                torch.arange(W, device=device, dtype=torch.float32),
-                indexing="ij",
-            )
+        # 1. Thread-safe, device-keyed Coordinate Grid Caching (Massive FPS Optimization)
+        cache_key = (H, W, str(device))
+        with self._shaping_cache_lock:
+            cache_entry = self._shaping_cache.get(cache_key)
+            if cache_entry is None:
+                y, x = torch.meshgrid(
+                    torch.arange(H, device=device, dtype=torch.float32),
+                    torch.arange(W, device=device, dtype=torch.float32),
+                    indexing="ij",
+                )
 
-            face_center_x = float(W / 2.0)
-            face_center_y = float(H / 2.0)
+                face_center_x = float(W / 2.0)
+                face_center_y = float(H / 2.0)
 
-            # Static distances from center
-            x_diff = x - face_center_x
-            y_diff = y - face_center_y
+                # Static distances from center
+                x_diff = x - face_center_x
+                y_diff = y - face_center_y
 
-            # Edge Falloff Mask: Pre-computed 10% bounding box margin.
-            # Protects the 512x512 borders for a seamless paste-back while freeing the forehead/chin.
-            margin_x = float(W * 0.10)
-            margin_y = float(H * 0.10)
-            x_dist = torch.min(x, W - 1.0 - x) / margin_x
-            y_dist = torch.min(y, H - 1.0 - y) / margin_y
-            edge_mask = torch.clamp(x_dist, 0.0, 1.0) * torch.clamp(y_dist, 0.0, 1.0)
-            edge_mask = edge_mask * edge_mask * (3.0 - 2.0 * edge_mask)  # Smoothstep
+                # Edge Falloff Mask: Pre-computed 10% bounding box margin.
+                # Protects the 512x512 borders for a seamless paste-back while freeing the forehead/chin.
+                margin_x = float(W * 0.10)
+                margin_y = float(H * 0.10)
+                x_dist = torch.min(x, W - 1.0 - x) / margin_x
+                y_dist = torch.min(y, H - 1.0 - y) / margin_y
+                edge_mask = torch.clamp(x_dist, 0.0, 1.0) * torch.clamp(
+                    y_dist, 0.0, 1.0
+                )
+                edge_mask = (
+                    edge_mask * edge_mask * (3.0 - 2.0 * edge_mask)
+                )  # Smoothstep
 
-            self._shaping_cache = {
-                "shape": (H, W),
-                "x": x,
-                "y": y,
-                "x_diff": x_diff,
-                "y_diff": y_diff,
-                "edge_mask": edge_mask,
-            }
+                cache_entry = {
+                    "shape": (H, W),
+                    "x": x,
+                    "y": y,
+                    "x_diff": x_diff,
+                    "y_diff": y_diff,
+                    "edge_mask": edge_mask,
+                }
+                self._shaping_cache[cache_key] = cache_entry
 
         # Initialize mutable maps and static references
-        static_x = self._shaping_cache["x"]
-        static_y = self._shaping_cache["y"]
-        x_diff = self._shaping_cache["x_diff"]
-        y_diff = self._shaping_cache["y_diff"]
-        edge_mask = self._shaping_cache["edge_mask"]
+        static_x = cache_entry["x"]
+        static_y = cache_entry["y"]
+        x_diff = cache_entry["x_diff"]
+        y_diff = cache_entry["y_diff"]
+        edge_mask = cache_entry["edge_mask"]
 
         map_x = static_x.clone()
         map_y = static_y.clone()

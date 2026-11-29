@@ -60,9 +60,9 @@ class FaceRestorers:
             else:
                 self.models_processor.unload_model(restorer_name)
 
-        self.active_model_slot1 = None
-        self.active_model_slot2 = None
         with self._slot_lock:
+            self.active_model_slot1 = None
+            self.active_model_slot2 = None
             self._active_extra_slots.clear()
         self._osdface_timestep = None
         self._osdface_alpha = None
@@ -194,29 +194,20 @@ class FaceRestorers:
                     "[WARN] OSDFace scheduler metadata contains an invalid 'alphas_cumprod' schedule."
                 )
                 return None
-            self._osdface_alphas_cumprod = [float(a) for a in alphas_cumprod]
+            self._osdface_alphas_cumprod = tuple(float(a) for a in alphas_cumprod)
             return self._osdface_alphas_cumprod
         except Exception as exc:
             print(f"[WARN] Failed to read OSDFace scheduler metadata: {exc}")
             return None
 
     def _get_osdface_alpha(self, timestep_value: int) -> Optional[Tuple[int, float]]:
-        """Returns the bounded timestep index and precomputed alpha from memory."""
-        if (
-            self._osdface_timestep is not None
-            and self._osdface_alpha is not None
-            and self._osdface_timestep == timestep_value
-        ):
-            return self._osdface_timestep, self._osdface_alpha
-
+        """Returns the bounded timestep index and alpha from the immutable schedule."""
         alphas_cumprod = self._ensure_osdface_scheduler_loaded()
         if alphas_cumprod is None:
             return None
 
         timestep: int = max(0, min(int(timestep_value), len(alphas_cumprod) - 1))
         alpha: float = alphas_cumprod[timestep]
-        self._osdface_timestep = timestep
-        self._osdface_alpha = alpha
         return timestep, alpha
 
     @torch.no_grad()
@@ -329,11 +320,9 @@ class FaceRestorers:
                 antialias=False,
             )
             temp.clamp_(0.0, 1.0)
-        elif restorer_type == "OSDFace" and (temp.shape[-2], temp.shape[-1]) != (
-            512,
-            512,
-        ):
-            # OSDFace UNet strictly requires 64x64 latent -> 512x512 spatial input
+        elif (temp.shape[-2], temp.shape[-1]) != (512, 512):
+            # All 512-input restorers (GFPGAN-v1.4, GFPGAN-1024, CodeFormer,
+            # GPEN-512, RestoreFormer++, VQFR-v2, OSDFace) expect 512x512 input
             temp = v2.functional.resize(
                 temp,
                 [512, 512],
@@ -488,7 +477,7 @@ class FaceRestorers:
                 align_corners=True,
             ).squeeze(0)
 
-        elif restorer_type == "OSDFace" and (outpred.shape[-2], outpred.shape[-1]) != (
+        elif (outpred.shape[-2], outpred.shape[-1]) != (
             swapped_face_upscaled.shape[-2],
             swapped_face_upscaled.shape[-1],
         ):
@@ -499,6 +488,7 @@ class FaceRestorers:
                 interpolation=v2.InterpolationMode.BILINEAR,
                 antialias=True,
             )
+            outpred.clamp_(0.0, 255.0)
 
         return outpred
 
@@ -784,7 +774,7 @@ class FaceRestorers:
         use_reference_exclusive_path_globally_tensor: torch.Tensor,
         kv_tensor_map: Optional[Dict[str, Dict[str, torch.Tensor]]],
         output_unet_tensor: torch.Tensor,
-    ) -> None:
+    ) -> bool:
         """Runs the UNet denoiser model with external K/V inputs."""
         model_name = self.models_processor.main_window.fixed_unet_model_name
         ort_session = self.models_processor.models.get(model_name)
@@ -793,7 +783,7 @@ class FaceRestorers:
             print(
                 f"[ERROR] UNet model '{model_name}' not loaded when run_ref_ldm_unet was called."
             )
-            return
+            return False
 
         onnx_output_name = "unet_output"
         io_binding = ort_session.io_binding()
@@ -910,6 +900,7 @@ class FaceRestorers:
 
         # Run the model with lazy build handling
         self._run_model_with_lazy_build_check(model_name, ort_session, io_binding)
+        return True
 
     def run_GFPGAN(self, image: torch.Tensor, output: torch.Tensor) -> bool:
         model_name = "GFPGANv1.4"

@@ -224,7 +224,8 @@ class FaceSwappers:
         # --- NORMALIZATION & PRE-PROCESSING ---
         cropped_image = img.permute(1, 2, 0).clone()  # Store for display/debug (H,W,3)
 
-        if img.dtype == torch.uint8:
+        was_uint8 = img.dtype == torch.uint8
+        if was_uint8:
             img = img.float()
 
         # CLONE: Prevent race conditions if Kornia passed a reference
@@ -232,8 +233,8 @@ class FaceSwappers:
 
         # OPTIMIZED: In-Place math operations (.sub_ and .div_)
         if arcface_model == "Inswapper128ArcFace":
-            if img.max() <= 1.0:
-                img = img * 255.0
+            if not was_uint8 and img.max() <= 1.0:
+                img.mul_(255.0)
             img.sub_(127.5).div_(127.5)
 
         elif arcface_model == "SimSwapArcFace":
@@ -428,8 +429,8 @@ class FaceSwappers:
             image = image.contiguous()
         if not embedding.is_contiguous():
             embedding = embedding.contiguous()
-        if not output.is_contiguous():
-            output = output.contiguous()
+        caller_output = output
+        out_buf = output if output.is_contiguous() else output.contiguous()
 
         io_binding = model.io_binding()
 
@@ -460,10 +461,12 @@ class FaceSwappers:
             device_id=self.models_processor.binding_device_id,
             element_type=np.float32,
             shape=(1, 3, 256, 256),
-            buffer_ptr=output.data_ptr(),
+            buffer_ptr=out_buf.data_ptr(),
         )
 
         self._run_model_with_lazy_build_check(model_name, model, io_binding)
+        if out_buf is not caller_output:
+            caller_output.copy_(out_buf)
 
     def _calc_emap_latent(self, source_embedding: np.ndarray) -> np.ndarray:
         """FS-PERF-05: shared emap-based latent computation extracted from
@@ -551,7 +554,8 @@ class FaceSwappers:
 
         image = image.contiguous()
         embedding = embedding.contiguous()
-        output = output.contiguous()
+        caller_output = output
+        out_buf = output if output.is_contiguous() else output.contiguous()
 
         io_binding = model.io_binding()
         io_binding.clear_binding_inputs()
@@ -578,10 +582,12 @@ class FaceSwappers:
             device_id=self.models_processor.binding_device_id,
             element_type=np.float32,
             shape=(1, 3, 256, 256),
-            buffer_ptr=output.data_ptr(),
+            buffer_ptr=out_buf.data_ptr(),
         )
 
         self._run_model_with_lazy_build_check(model_name, model, io_binding)
+        if out_buf is not caller_output:
+            caller_output.copy_(out_buf)
 
     @torch.no_grad()
     def run_swapper_alphaface_batched(
@@ -603,8 +609,8 @@ class FaceSwappers:
             images = images.contiguous()
         if not embedding.is_contiguous():
             embedding = embedding.contiguous()
-        if not output.is_contiguous():
-            output = output.contiguous()
+        caller_output = output
+        out_buf = output if output.is_contiguous() else output.contiguous()
 
         batch_size: int = images.shape[0]
         device_type: str = self.models_processor.device_type
@@ -614,7 +620,7 @@ class FaceSwappers:
 
         for idx in range(batch_size):
             img_tile: torch.Tensor = images[idx : idx + 1]
-            out_tile: torch.Tensor = output[idx : idx + 1]
+            out_tile: torch.Tensor = out_buf[idx : idx + 1]
 
             io_binding.clear_binding_inputs()
             io_binding.clear_binding_outputs()
@@ -646,6 +652,9 @@ class FaceSwappers:
 
             self._run_model_with_lazy_build_check(model_name, model, io_binding)
 
+        if out_buf is not caller_output:
+            caller_output.copy_(out_buf)
+
     @torch.no_grad()
     def run_inswapper(
         self, image: torch.Tensor, embedding: torch.Tensor, output: torch.Tensor
@@ -664,8 +673,8 @@ class FaceSwappers:
             image = image.contiguous()
         if not embedding.is_contiguous():
             embedding = embedding.contiguous()
-        if not output.is_contiguous():
-            output = output.contiguous()
+        caller_output = output
+        out_buf = output if output.is_contiguous() else output.contiguous()
 
         io_binding = model.io_binding()
 
@@ -695,11 +704,13 @@ class FaceSwappers:
             device_id=self.models_processor.binding_device_id,
             element_type=np.float32,
             shape=(1, 3, 128, 128),
-            buffer_ptr=output.data_ptr(),
+            buffer_ptr=out_buf.data_ptr(),
         )
 
         # Run the model with lazy build handling
         self._run_model_with_lazy_build_check(model_name, model, io_binding)
+        if out_buf is not caller_output:
+            caller_output.copy_(out_buf)
 
     @torch.no_grad()
     def run_inswapper_batched(
@@ -721,8 +732,8 @@ class FaceSwappers:
             images = images.contiguous()
         if not embedding.is_contiguous():
             embedding = embedding.contiguous()
-        if not output.is_contiguous():
-            output = output.contiguous()
+        caller_output = output
+        out_buf = output if output.is_contiguous() else output.contiguous()
 
         batch_size: int = images.shape[0]
         device_type: str = self.models_processor.device_type
@@ -733,7 +744,7 @@ class FaceSwappers:
 
         for idx in range(batch_size):
             img_tile: torch.Tensor = images[idx : idx + 1]
-            out_tile: torch.Tensor = output[idx : idx + 1]
+            out_tile: torch.Tensor = out_buf[idx : idx + 1]
 
             io_binding.clear_binding_inputs()
             io_binding.clear_binding_outputs()
@@ -764,6 +775,9 @@ class FaceSwappers:
             )
 
             self._run_model_with_lazy_build_check(model_name, model, io_binding)
+
+        if out_buf is not caller_output:
+            caller_output.copy_(out_buf)
 
     def calc_swapper_latent_ghost(self, source_embedding: np.ndarray) -> np.ndarray:
         latent = source_embedding.reshape((1, -1))

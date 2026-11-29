@@ -44,7 +44,7 @@ class FaceEditors:
         """
         self.models_processor = models_processor
         self.function_worker = function_worker
-        self.editor_lock = threading.Lock()
+        self.editor_lock = threading.RLock()
         self.current_face_editor_type: str | None = None
         self.editor_models: Dict[str, list[str]] = {
             "Human-Face": [
@@ -114,11 +114,14 @@ class FaceEditors:
         return pickle.loads(file_bytes)
 
     def unload_models(self):
-        if self.current_face_editor_type:
-            models_to_unload = self.editor_models.get(self.current_face_editor_type, [])
-            for model_name in models_to_unload:
-                self.models_processor.unload_model(model_name)
-            self.current_face_editor_type = None
+        with self.editor_lock:
+            if self.current_face_editor_type:
+                models_to_unload = self.editor_models.get(
+                    self.current_face_editor_type, []
+                )
+                for model_name in models_to_unload:
+                    self.models_processor.unload_model(model_name)
+                self.current_face_editor_type = None
 
     def _manage_editor_models(self, face_editor_type: str):
         """
@@ -758,8 +761,6 @@ class FaceEditors:
             1: parameters.get("FaceMakeupEnableToggle", False),
             2: parameters.get("EyeBrowsMakeupEnableToggle", False),
             3: parameters.get("EyeBrowsMakeupEnableToggle", False),
-            4: parameters.get("EyesMakeupEnableToggle", False),
-            5: parameters.get("EyesMakeupEnableToggle", False),
             7: parameters.get("FaceMakeupEnableToggle", False),
             8: parameters.get("FaceMakeupEnableToggle", False),
             10: parameters.get("FaceMakeupEnableToggle", False),
