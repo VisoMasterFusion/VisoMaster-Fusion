@@ -1,11 +1,9 @@
+import os
 from typing import TYPE_CHECKING
-from functools import partial
 
 from PySide6 import QtWidgets, QtGui, QtCore
 from app.ui.widgets.actions import list_view_actions
 from app.ui.widgets.actions import video_control_actions
-from app.ui.widgets import ui_workers
-import app.helpers.miscellaneous as misc_helpers
 
 if TYPE_CHECKING:
     from app.ui.main_ui import MainWindow
@@ -92,7 +90,42 @@ class VideoSeekSliderEventFilter(QtCore.QObject):
         return super().eventFilter(slider, event)
 
 
+class DockDropEventFilter(QtCore.QObject):
+    """Forwards file/folder drag-and-drop onto an entire dock widget."""
+
+    def __init__(self, on_paths_dropped, parent=None):
+        super().__init__(parent)
+        self._on_paths_dropped = on_paths_dropped
+
+    def eventFilter(self, watched, event):
+        ev_type = event.type()
+        if ev_type in (
+            QtCore.QEvent.Type.DragEnter,
+            QtCore.QEvent.Type.DragMove,
+        ):
+            mime = event.mimeData()
+            if mime is not None and mime.hasUrls():
+                if any(u.isLocalFile() for u in mime.urls()):
+                    event.acceptProposedAction()
+                    return True
+        elif ev_type == QtCore.QEvent.Type.Drop:
+            mime = event.mimeData()
+            if mime is not None and mime.hasUrls():
+                paths = [
+                    p
+                    for u in mime.urls()
+                    if u.isLocalFile() and (p := u.toLocalFile()) and os.path.exists(p)
+                ]
+                if paths:
+                    self._on_paths_dropped(paths)
+                    event.acceptProposedAction()
+                    return True
+        return False
+
+
 class ListWidgetEventFilter(QtCore.QObject):
+    """Handles empty-list click-to-browse fallback when legacy lists are used."""
+
     def __init__(self, main_window: "MainWindow", parent=None):
         super().__init__(parent)
         self.main_window = main_window
@@ -105,8 +138,6 @@ class ListWidgetEventFilter(QtCore.QObject):
         # During application shutdown, Qt deletes the C++ widgets before the
         # Python wrappers; events may still fire on this filter while the
         # underlying QListWidget / its viewport have already been destroyed.
-        # Touching them then raises shiboken's "Internal C++ object … already
-        # deleted." Bail out cleanly so the atexit traceback stops appearing.
         try:
             target_videos_list = self.main_window.targetVideosList
             target_videos_viewport = target_videos_list.viewport()
@@ -115,107 +146,25 @@ class ListWidgetEventFilter(QtCore.QObject):
         except RuntimeError:
             return False
 
+        # Drag-and-drop on SortableListWidget is handled directly by
+        # SortableListWidget.pathsDropped and DockDropEventFilter.
         if list_widget == target_videos_list or list_widget == target_videos_viewport:
             if event.type() == QtCore.QEvent.Type.MouseButtonPress:
                 if (
                     event.button() == QtCore.Qt.MouseButton.LeftButton
                     and not self.main_window.target_videos
+                    and target_videos_list.count() == 0
                 ):
                     list_view_actions.select_target_medias(self.main_window, "folder")
-
-            elif event.type() == QtCore.QEvent.Type.DragEnter:
-                # Accept drag events with URLs
-                if event.mimeData().hasUrls():
-                    urls = event.mimeData().urls()
-                    print("[INFO] DragEnter: URLS", len(urls))
-                    event.acceptProposedAction()
-                    return True
-            # Handle the drop event
-            elif event.type() == QtCore.QEvent.Type.Drop:
-                if event.mimeData().hasUrls():
-                    if video_control_actions.block_if_issue_scan_active(
-                        self.main_window, "change target media"
-                    ):
-                        event.ignore()
-                        return True
-                    # Extract file paths
-                    file_paths = []
-                    for url in event.mimeData().urls():
-                        url = url.toLocalFile()
-                        if misc_helpers.is_image_file(
-                            url
-                        ) or misc_helpers.is_video_file(url):
-                            file_paths.append(url)
-                        else:
-                            print(f"[ERROR] Drop: {url} is not a Video or Image file")
-                    # print("Drop: URLS", [url.toLocalFile() for url in urls])
-                    if file_paths:
-                        self.main_window.video_loader_worker = (
-                            ui_workers.TargetMediaLoaderWorker(
-                                main_window=self.main_window,
-                                folder_name=False,
-                                files_list=file_paths,
-                            )
-                        )
-                        self.main_window.video_loader_worker.thumbnail_ready.connect(
-                            partial(
-                                list_view_actions.add_media_thumbnail_to_target_videos_list,
-                                self.main_window,
-                            )
-                        )
-                        self.main_window.video_loader_worker.start()
-                    event.acceptProposedAction()
-                    return True
 
         elif list_widget == input_faces_list or list_widget == input_faces_viewport:
             if event.type() == QtCore.QEvent.Type.MouseButtonPress:
                 if (
                     event.button() == QtCore.Qt.MouseButton.LeftButton
                     and not self.main_window.input_faces
+                    and input_faces_list.count() == 0
                 ):
                     list_view_actions.select_input_face_images(
                         self.main_window, "folder"
                     )
-
-            elif event.type() == QtCore.QEvent.Type.DragEnter:
-                # Accept drag events with URLs
-                if event.mimeData().hasUrls():
-                    urls = event.mimeData().urls()
-                    print("[INFO] DragEnter: URLS", len(urls))
-                    event.acceptProposedAction()
-                    return True
-            # Handle the drop event
-            elif event.type() == QtCore.QEvent.Type.Drop:
-                if event.mimeData().hasUrls():
-                    if video_control_actions.block_if_issue_scan_active(
-                        self.main_window, "load input faces"
-                    ):
-                        event.ignore()
-                        return True
-                    # Extract file paths
-                    file_paths = []
-                    for url in event.mimeData().urls():
-                        url = url.toLocalFile()
-                        if misc_helpers.is_image_file(url):
-                            file_paths.append(url)
-                        else:
-                            print(f"[ERROR] Drop: {url} is not an Image file")
-                    # print("Drop: URLS", [url.toLocalFile() for url in urls])
-                    if file_paths:
-                        self.main_window.input_faces_loader_worker = (
-                            ui_workers.InputFacesLoaderWorker(
-                                main_window=self.main_window,
-                                folder_name=False,
-                                files_list=file_paths,
-                            )
-                        )
-                        self.main_window.input_faces_loader_worker.thumbnail_ready.connect(
-                            partial(
-                                list_view_actions.add_media_thumbnail_to_source_faces_list,
-                                self.main_window,
-                            )
-                        )
-                        self.main_window.input_faces_loader_worker.start()
-                    event.acceptProposedAction()
-                    return True
         return super().eventFilter(list_widget, event)

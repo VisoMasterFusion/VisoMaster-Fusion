@@ -1,6 +1,6 @@
 from collections import deque
 from functools import partial
-from typing import TYPE_CHECKING, Dict, Type
+from typing import TYPE_CHECKING, Dict, Type, cast
 from pathlib import Path
 import sys
 import os
@@ -19,6 +19,7 @@ from app.ui.widgets import ui_workers
 from app.ui.widgets import sortable_widgets
 
 if TYPE_CHECKING:
+    from app.helpers.typing_helper import FacesParametersTypes
     from app.ui.main_ui import MainWindow
 
 _WORKER_STOP_TIMEOUT_MS = 1000
@@ -56,7 +57,250 @@ def _ensure_target_media_batch_timer(main_window: "MainWindow") -> QtCore.QTimer
     return timer
 
 
+def _build_target_media_card_and_item(
+    main_window: "MainWindow",
+    list_widget: QtWidgets.QListWidget,
+    q_image,
+    *,
+    media_path: str,
+    file_type: str,
+    media_id: str,
+    metadata=None,
+    is_webcam: bool = False,
+    webcam_index: int = -1,
+    webcam_backend: int = -1,
+    folder_key: str | None = None,
+    buttons_list: Dict | None = None,
+) -> "sortable_widgets.SortableListWidgetItem | None":
+    if folder_key is None and isinstance(q_image, QtGui.QImage):
+        tagged_key = q_image.text("viso_folder_key")
+        if tagged_key:
+            folder_key = tagged_key
+
+    if file_type == "error":
+        if (
+            isinstance(list_widget, sortable_widgets.SortableListWidget)
+            and folder_key is not None
+        ):
+            list_widget.record_skipped_in_folder(folder_key)
+        return None
+
+    if folder_key is None:
+        if is_webcam:
+            folder_key = ""
+        elif media_path:
+            folder_key = os.path.normpath(os.path.dirname(os.path.abspath(media_path)))
+        else:
+            folder_key = ""
+
+    if (
+        isinstance(list_widget, sortable_widgets.SortableListWidget)
+        and not is_webcam
+        and media_path
+        and list_widget.has_media_item(folder_key, media_path)
+    ):
+        list_widget.record_skipped_in_folder(folder_key)
+        return None
+
+    parent_widget = list_widget if isinstance(list_widget, QtWidgets.QWidget) else None
+    if is_webcam:
+        button = widget_components.TargetMediaCardButton(
+            media_path,
+            file_type,
+            media_id,
+            is_webcam,
+            webcam_index,
+            webcam_backend,
+            use_item_widget=False,
+            main_window=main_window,
+            parent=parent_widget,
+        )
+    else:
+        button = widget_components.TargetMediaCardButton(
+            media_path,
+            file_type,
+            media_id,
+            use_item_widget=False,
+            main_window=main_window,
+            parent=parent_widget,
+        )
+    button.hide()
+    button.setCheckable(True)
+
+    pixmap = (
+        QtGui.QPixmap.fromImage(q_image)
+        if isinstance(q_image, QtGui.QImage)
+        else q_image
+    )
+    if pixmap is None:
+        pixmap = QtGui.QPixmap()
+    target_dict = (
+        buttons_list if buttons_list is not None else main_window.target_videos
+    )
+    target_dict[button.media_id] = button
+
+    list_item = sortable_widgets.SortableListWidgetItem()
+    list_item.setFolderPath(folder_key)
+    button.folder_key = list_item.folderPath()
+    _apply_target_media_item_data(list_item, button, metadata)
+    button.list_item = list_item
+    button.list_widget = list_widget
+    list_item.setCardButton(button)
+
+    display_text = (
+        str(media_path) if is_webcam else os.path.basename(str(media_path or ""))
+    )
+    card_mgr = getattr(main_window, "target_media_card_manager", None)
+    if card_mgr is not None:
+        card_mgr.prepare_list_item(
+            list_item,
+            pixmap,
+            display_text,
+            layout_mode=card_mgr.layout_mode,
+        )
+    else:
+        button_size = QtCore.QSize(*_get_target_button_size(main_window))
+        list_item.setSizeHint(button_size)
+        list_item.setText(display_text)
+        list_item.setIcon(QtGui.QIcon(pixmap))
+
+    return list_item
+
+
+def _build_input_face_card_and_item(
+    main_window: "MainWindow",
+    list_widget: QtWidgets.QListWidget,
+    q_image,
+    *,
+    media_path: str,
+    cropped_face,
+    embedding_store,
+    face_id: str,
+    folder_key: str | None = None,
+    buttons_list: Dict | None = None,
+) -> "sortable_widgets.SortableListWidgetItem | None":
+    src_w = 0
+    src_h = 0
+    if isinstance(q_image, QtGui.QImage):
+        if folder_key is None:
+            tagged_key = q_image.text("viso_folder_key")
+            if tagged_key:
+                folder_key = tagged_key
+        try:
+            src_w = int(q_image.text("viso_src_w") or 0)
+            src_h = int(q_image.text("viso_src_h") or 0)
+        except ValueError:
+            src_w, src_h = 0, 0
+
+    if folder_key is None:
+        folder_key = (
+            os.path.normpath(os.path.dirname(os.path.abspath(media_path)))
+            if media_path
+            else ""
+        )
+
+    if (
+        isinstance(list_widget, sortable_widgets.SortableListWidget)
+        and media_path
+        and list_widget.has_media_item(folder_key, media_path)
+    ):
+        list_widget.record_skipped_in_folder(folder_key)
+        return None
+
+    parent_widget = list_widget if isinstance(list_widget, QtWidgets.QWidget) else None
+    button = widget_components.InputFaceCardButton(
+        media_path,
+        cropped_face,
+        embedding_store,
+        face_id,
+        main_window=main_window,
+        parent=parent_widget,
+    )
+    button.hide()
+    button.setCheckable(True)
+
+    pixmap = (
+        QtGui.QPixmap.fromImage(q_image)
+        if isinstance(q_image, QtGui.QImage)
+        else q_image
+    )
+    if pixmap is None:
+        pixmap = QtGui.QPixmap()
+    faces_dict = buttons_list if buttons_list is not None else main_window.input_faces
+    faces_dict[button.face_id] = button
+
+    list_item = sortable_widgets.SortableListWidgetItem()
+    list_item.setFileType("image")
+    list_item.setFolderPath(folder_key)
+    button.folder_key = list_item.folderPath()
+    if media_path:
+        list_item.setFileInfo(QtCore.QFileInfo(str(media_path)))
+    if src_w > 0 and src_h > 0:
+        meta = misc_helpers.MediaMetadata(width=src_w, height=src_h)
+        list_item.setMediaMetadata(meta)
+        list_item.setImageDimension(
+            sortable_widgets.SortableImageDimension(src_w, src_h)
+        )
+    list_item.refresh_tooltip()
+    tooltip = list_item.to_tooltip()
+    if tooltip:
+        button.setToolTip(tooltip)
+
+    button.list_item = list_item
+    button.list_widget = list_widget
+    list_item.setCardButton(button)
+
+    card_mgr = getattr(main_window, "input_faces_card_manager", None)
+    if card_mgr is not None:
+        # Input faces keep no 2-line label underneath; hover tooltip suffices
+        card_mgr.prepare_list_item(
+            list_item,
+            pixmap,
+            "",
+            layout_mode=card_mgr.layout_mode,
+        )
+    else:
+        button_size = QtCore.QSize(*_get_face_button_size(main_window))
+        list_item.setSizeHint(button_size)
+        list_item.setIcon(QtGui.QIcon(pixmap))
+
+    return list_item
+
+
+def _finalize_target_media_loading(main_window: "MainWindow") -> None:
+    from app.ui.widgets.actions import target_videos_list_actions
+
+    list_widget = getattr(main_window, "targetVideosList", None)
+    if isinstance(list_widget, sortable_widgets.SortableListWidget):
+        list_widget.finalize_folder_loading()
+        target_videos_list_actions.refresh_target_dimension_slider_bounds(main_window)
+        target_videos_list_actions.sort_target_videos(main_window)
+        target_videos_list_actions.update_target_folder_button_tooltip(main_window)
+    sig = getattr(main_window, "placeholder_update_signal", None)
+    if list_widget is not None and sig is not None:
+        sig.emit(list_widget, False)
+
+
+def _finalize_input_faces_loading(main_window: "MainWindow") -> None:
+    from app.ui.widgets.actions import input_faces_list_actions
+
+    list_widget = getattr(main_window, "inputFacesList", None)
+    if isinstance(list_widget, sortable_widgets.SortableListWidget):
+        list_widget.finalize_folder_loading()
+        input_faces_list_actions.refresh_input_faces_dimension_slider_bounds(
+            main_window
+        )
+        input_faces_list_actions.sort_input_faces(main_window)
+        input_faces_list_actions.update_input_faces_folder_button_tooltip(main_window)
+    sig = getattr(main_window, "placeholder_update_signal", None)
+    if list_widget is not None and sig is not None:
+        sig.emit(list_widget, False)
+
+
 def _flush_target_media_thumbnail_batch(main_window: "MainWindow") -> None:
+    timer = getattr(main_window, "_target_media_batch_timer", None)
+    if timer is not None and timer.isActive():
+        timer.stop()
     pending_items = getattr(main_window, "_pending_target_media_thumbnails", None)
     if not pending_items:
         return
@@ -65,25 +309,51 @@ def _flush_target_media_thumbnail_batch(main_window: "MainWindow") -> None:
     pending_before = len(pending_items)
     adaptive_batch_size = _get_target_media_batch_size(pending_before)
     batch_size = min(adaptive_batch_size, pending_before)
-    list_widget.setUpdatesEnabled(False)
-    try:
+    use_virtualized = (
+        isinstance(list_widget, sortable_widgets.SortableListWidget)
+        and getattr(main_window, "target_media_card_manager", None) is not None
+    )
+
+    if use_virtualized:
+        batch_list_items: list[sortable_widgets.SortableListWidgetItem] = []
         for _ in range(batch_size):
             media_path, q_image, file_type, media_id, metadata = pending_items.popleft()
-            add_media_thumbnail_button(
+            item = _build_target_media_card_and_item(
                 main_window,
-                widget_components.TargetMediaCardButton,
                 list_widget,
-                main_window.target_videos,
                 q_image,
                 media_path=media_path,
                 file_type=file_type,
                 media_id=media_id,
                 metadata=metadata,
             )
-    finally:
-        list_widget.setUpdatesEnabled(True)
-        list_widget.viewport().update()
+            if item is not None:
+                batch_list_items.append(item)
+        if batch_list_items:
+            list_widget.add_streamed_items_batch(batch_list_items)
         _advance_target_media_progress(main_window, batch_size)
+    else:
+        list_widget.setUpdatesEnabled(False)
+        try:
+            for _ in range(batch_size):
+                media_path, q_image, file_type, media_id, metadata = (
+                    pending_items.popleft()
+                )
+                add_media_thumbnail_button(
+                    main_window,
+                    widget_components.TargetMediaCardButton,
+                    list_widget,
+                    main_window.target_videos,
+                    q_image,
+                    media_path=media_path,
+                    file_type=file_type,
+                    media_id=media_id,
+                    metadata=metadata,
+                )
+        finally:
+            list_widget.setUpdatesEnabled(True)
+            list_widget.viewport().update()
+            _advance_target_media_progress(main_window, batch_size)
 
     if pending_items:
         _ensure_target_media_batch_timer(main_window).start(
@@ -108,6 +378,8 @@ def _queue_target_media_thumbnail(
 
 def _add_target_media_progress_total(main_window: "MainWindow", n: int) -> None:
     """Grow the loading progress bar's total.  GUI thread only."""
+    if getattr(main_window, "target_media_card_manager", None) is not None:
+        return
     bar = getattr(main_window, "targetVideosListProgressBar", None)
     if bar is None or n <= 0:
         return
@@ -117,6 +389,8 @@ def _add_target_media_progress_total(main_window: "MainWindow", n: int) -> None:
 
 def _advance_target_media_progress(main_window: "MainWindow", n: int) -> None:
     """Advance the loading progress bar, hiding it once the queue has drained."""
+    if getattr(main_window, "target_media_card_manager", None) is not None:
+        return
     bar = getattr(main_window, "targetVideosListProgressBar", None)
     if bar is None:
         return
@@ -126,7 +400,6 @@ def _advance_target_media_progress(main_window: "MainWindow", n: int) -> None:
     # We must clamp current_value to 0, otherwise the first advancement eats +1,
     # causing the permanent off-by-one hang (e.g., 1/2 or 20/21).
     current_value = max(0, bar.value())
-
     bar.setValue(min(current_value + n, bar.maximum()))
 
     if bar.value() >= bar.maximum():
@@ -143,9 +416,37 @@ def _reset_target_media_progress(main_window: "MainWindow") -> None:
     bar.reset()
 
 
+def _drain_target_media_thumbnails(main_window: "MainWindow") -> None:
+    timer = getattr(main_window, "_target_media_batch_timer", None)
+    if timer is not None and timer.isActive():
+        timer.stop()
+    while _has_pending_target_media_thumbnail_work(main_window):
+        _flush_target_media_thumbnail_batch(main_window)
+        timer = getattr(main_window, "_target_media_batch_timer", None)
+        if timer is not None and timer.isActive():
+            timer.stop()
+
+
+def _drain_input_face_thumbnails(main_window: "MainWindow") -> None:
+    timer = getattr(main_window, "_input_face_batch_timer", None)
+    if timer is not None and timer.isActive():
+        timer.stop()
+    while _has_pending_input_face_thumbnail_work(main_window):
+        _flush_input_face_thumbnail_batch(main_window)
+        timer = getattr(main_window, "_input_face_batch_timer", None)
+        if timer is not None and timer.isActive():
+            timer.stop()
+
+
 def _has_pending_target_media_thumbnail_work(main_window: "MainWindow") -> bool:
     timer = getattr(main_window, "_target_media_batch_timer", None)
     pending_items = getattr(main_window, "_pending_target_media_thumbnails", None)
+    return bool(pending_items) or bool(timer and timer.isActive())
+
+
+def _has_pending_input_face_thumbnail_work(main_window: "MainWindow") -> bool:
+    timer = getattr(main_window, "_input_face_batch_timer", None)
+    pending_items = getattr(main_window, "_pending_input_face_thumbnails", None)
     return bool(pending_items) or bool(timer and timer.isActive())
 
 
@@ -169,38 +470,61 @@ def _flush_input_face_thumbnail_batch(main_window: "MainWindow") -> None:
     Processes a batch of pending input face thumbnails.
     Disables UI updates during processing to eliminate flickering and reduce main thread load.
     """
+    timer = getattr(main_window, "_input_face_batch_timer", None)
+    if timer is not None and timer.isActive():
+        timer.stop()
     pending_items = getattr(main_window, "_pending_input_face_thumbnails", None)
     if not pending_items:
         return
 
     list_widget = main_window.inputFacesList
     pending_before = len(pending_items)
+    batch_size = min(24, pending_before)
+    use_virtualized = (
+        isinstance(list_widget, sortable_widgets.SortableListWidget)
+        and getattr(main_window, "input_faces_card_manager", None) is not None
+    )
 
-    # Block rendering to prevent UI flickering (Critical for performance)
-    list_widget.setUpdatesEnabled(False)
-    try:
-        # Conservative batch size (24) to avoid saturating the main thread
-        # with heavy PyTorch Tensors and K/V dictionary injections.
-        batch_size = min(24, pending_before)
+    if use_virtualized:
+        batch_list_items: list[sortable_widgets.SortableListWidgetItem] = []
         for _ in range(batch_size):
             media_path, cropped_face, embedding_store, q_image, face_id = (
                 pending_items.popleft()
             )
-            add_media_thumbnail_button(
+            item = _build_input_face_card_and_item(
                 main_window,
-                widget_components.InputFaceCardButton,
                 list_widget,
-                main_window.input_faces,
                 q_image,
                 media_path=media_path,
                 cropped_face=cropped_face,
                 embedding_store=embedding_store,
                 face_id=face_id,
             )
-    finally:
-        # Re-enable and force a single paint event
-        list_widget.setUpdatesEnabled(True)
-        list_widget.viewport().update()
+            if item is not None:
+                batch_list_items.append(item)
+        if batch_list_items:
+            list_widget.add_streamed_items_batch(batch_list_items)
+    else:
+        list_widget.setUpdatesEnabled(False)
+        try:
+            for _ in range(batch_size):
+                media_path, cropped_face, embedding_store, q_image, face_id = (
+                    pending_items.popleft()
+                )
+                add_media_thumbnail_button(
+                    main_window,
+                    widget_components.InputFaceCardButton,
+                    list_widget,
+                    main_window.input_faces,
+                    q_image,
+                    media_path=media_path,
+                    cropped_face=cropped_face,
+                    embedding_store=embedding_store,
+                    face_id=face_id,
+                )
+        finally:
+            list_widget.setUpdatesEnabled(True)
+            list_widget.viewport().update()
 
     # If items remain in the queue, restart the timer for the next batch
     if pending_items:
@@ -234,8 +558,17 @@ def _queue_input_face_thumbnail(
 # Functions to add Buttons with thumbnail for selecting videos/images and faces
 @QtCore.Slot(str, QtGui.QImage, str, str, object)
 def add_media_thumbnail_to_target_videos_list(
-    main_window: "MainWindow", media_path, q_image, file_type, media_id, metadata=None
+    main_window: "MainWindow",
+    media_path,
+    q_image,
+    file_type,
+    media_id,
+    metadata=None,
+    *,
+    generation: int | None = None,
 ):
+    if not _is_current_target_worker_gen(main_window, generation):
+        return
     _queue_target_media_thumbnail(
         main_window, media_path, q_image, file_type, media_id, metadata
     )
@@ -251,7 +584,11 @@ def add_webcam_thumbnail_to_target_videos_list(
     media_id,
     webcam_index,
     webcam_backend,
+    *,
+    generation: int | None = None,
 ):
+    if not _is_current_webcam_worker_gen(main_window, generation):
+        return
     add_media_thumbnail_button(
         main_window,
         widget_components.TargetMediaCardButton,
@@ -291,7 +628,11 @@ def add_media_thumbnail_to_source_faces_list(
     embedding_store,
     q_image,
     face_id,
+    *,
+    generation: int | None = None,
 ):
+    if not _is_current_input_faces_worker_gen(main_window, generation):
+        return
     # Route the incoming data to the queue instead of instantiating the UI widget immediately.
     # This delegates the heavy lifting to the batching system, preventing UI freezing and flickering.
     _queue_input_face_thumbnail(
@@ -307,7 +648,57 @@ def add_media_thumbnail_button(
     image_data,  # Accepts QImage (from workers) or QPixmap (from main thread)
     **kwargs,
 ):
+    # Virtualized delegate path for Target Media and Input Faces (no setItemWidget!)
+    if (
+        buttonClass == widget_components.TargetMediaCardButton
+        and isinstance(listWidget, sortable_widgets.SortableListWidget)
+        and getattr(main_window, "target_media_card_manager", None) is not None
+    ):
+        item = _build_target_media_card_and_item(
+            main_window,
+            listWidget,
+            image_data,
+            media_path=kwargs.get("media_path", ""),
+            file_type=kwargs.get("file_type", ""),
+            media_id=kwargs.get("media_id", ""),
+            metadata=kwargs.get("metadata"),
+            is_webcam=bool(kwargs.get("is_webcam", False)),
+            webcam_index=int(kwargs.get("webcam_index", -1)),
+            webcam_backend=int(kwargs.get("webcam_backend", -1)),
+            folder_key=kwargs.get("folder_key"),
+            buttons_list=buttons_list,
+        )
+        if item is not None:
+            listWidget.add_streamed_items_batch([item])
+        return
+
+    if (
+        buttonClass == widget_components.InputFaceCardButton
+        and isinstance(listWidget, sortable_widgets.SortableListWidget)
+        and getattr(main_window, "input_faces_card_manager", None) is not None
+    ):
+        item = _build_input_face_card_and_item(
+            main_window,
+            listWidget,
+            image_data,
+            media_path=kwargs.get("media_path", ""),
+            cropped_face=kwargs.get("cropped_face"),
+            embedding_store=kwargs.get("embedding_store"),
+            face_id=kwargs.get("face_id", ""),
+            folder_key=kwargs.get("folder_key"),
+            buttons_list=buttons_list,
+        )
+        if item is not None:
+            listWidget.add_streamed_items_batch([item])
+        return
+
+    if kwargs.get("file_type") == "error":
+        return
+
+    # Standard setItemWidget path (TargetFaceCardButton + legacy test mocks)
+    extra_kwargs = {}
     if buttonClass == widget_components.TargetMediaCardButton:
+        extra_kwargs["use_item_widget"] = True
         constructor_args = [
             kwargs.get("media_path"),
             kwargs.get("file_type"),
@@ -338,7 +729,7 @@ def add_media_thumbnail_button(
         button_size = QtCore.QSize(*_get_face_button_size(main_window))
 
     button: widget_components.CardButton = buttonClass(
-        *constructor_args, main_window=main_window
+        *constructor_args, main_window=main_window, **extra_kwargs
     )
 
     # --- Main thread conversion ---
@@ -412,6 +803,7 @@ def _apply_target_media_item_data(
         if imgdim is not None:
             list_item.setImageDimension(imgdim)
 
+    list_item.refresh_tooltip()
     tooltip = list_item.to_tooltip()
     if tooltip:
         button.setToolTip(tooltip)
@@ -440,10 +832,20 @@ def apply_target_thumbnail_size(
 
     New cards are created at this size too (see add_media_thumbnail_button).
     """
+    card_mgr = getattr(main_window, "target_media_card_manager", None)
+    if card_mgr is not None:
+        side = max(
+            card_mgr.WIDESCREEN_MIN_WIDTH,
+            min(card_mgr.WIDESCREEN_MAX_WIDTH, int(button_size_tuple[0])),
+        )
+        main_window.target_thumbnail_button_size = (side, side)
+        card_mgr.apply_custom_width(side)
+        return
+
     side = max(_TARGET_BUTTON_MIN, min(_TARGET_BUTTON_MAX, int(button_size_tuple[0])))
-    button_size = QtCore.QSize(side, side)
     main_window.target_thumbnail_button_size = (side, side)
 
+    button_size = QtCore.QSize(side, side)
     listWidget = main_window.targetVideosList
     listWidget.setUpdatesEnabled(False)
     try:
@@ -479,7 +881,12 @@ def apply_face_thumbnail_size(
     button_size = QtCore.QSize(*button_size_tuple)
     grid_size_with_padding = button_size + QtCore.QSize(4, 4)
 
-    for listWidget in (main_window.targetFacesList, main_window.inputFacesList):
+    # Target Faces strip uses setItemWidget; Input Faces uses input_faces_card_manager when present.
+    lists_to_resize = [main_window.targetFacesList]
+    if getattr(main_window, "input_faces_card_manager", None) is None:
+        lists_to_resize.append(main_window.inputFacesList)
+
+    for listWidget in lists_to_resize:
         listWidget.setGridSize(grid_size_with_padding)
         for i in range(listWidget.count()):
             list_item = listWidget.item(i)
@@ -502,11 +909,20 @@ def initialize_media_list_widgets(main_window: "MainWindow"):
     if not hasattr(main_window, "target_thumbnail_button_size"):
         main_window.target_thumbnail_button_size = _TARGET_BUTTON_SIZE
 
-    for listWidget, button_size_tuple in [
-        (main_window.targetVideosList, _get_target_button_size(main_window)),
-        (main_window.targetFacesList, _get_face_button_size(main_window)),
-        (main_window.inputFacesList, _get_face_button_size(main_window)),
-    ]:
+    has_target_mgr = getattr(main_window, "target_media_card_manager", None) is not None
+    has_faces_mgr = getattr(main_window, "input_faces_card_manager", None) is not None
+
+    legacy_lists = [(main_window.targetFacesList, _get_face_button_size(main_window))]
+    if not has_target_mgr:
+        legacy_lists.append(
+            (main_window.targetVideosList, _get_target_button_size(main_window))
+        )
+    if not has_faces_mgr:
+        legacy_lists.append(
+            (main_window.inputFacesList, _get_face_button_size(main_window))
+        )
+
+    for listWidget, button_size_tuple in legacy_lists:
         button_size = QtCore.QSize(*button_size_tuple)
         grid_size_with_padding = button_size + QtCore.QSize(4, 4)
         listWidget.setGridSize(grid_size_with_padding)
@@ -516,7 +932,6 @@ def initialize_media_list_widgets(main_window: "MainWindow"):
         listWidget.setMovement(QtWidgets.QListView.Static)
         listWidget.setResizeMode(QtWidgets.QListView.Adjust)
         listWidget.setUniformItemSizes(True)
-        # MODIFIED: Both target and input media now use explicit Python queue batchers.
         if listWidget in (main_window.targetVideosList, main_window.inputFacesList):
             listWidget.setLayoutMode(QtWidgets.QListView.SinglePass)
         else:
@@ -525,10 +940,14 @@ def initialize_media_list_widgets(main_window: "MainWindow"):
         listWidget.setVerticalScrollMode(QtWidgets.QAbstractItemView.ScrollPerPixel)
         listWidget.setHorizontalScrollMode(QtWidgets.QAbstractItemView.ScrollPerPixel)
 
-    _set_up_panel_context_menu(
-        main_window, main_window.targetVideosList, "target_media"
-    )
-    _set_up_panel_context_menu(main_window, main_window.inputFacesList, "input_faces")
+    if not has_target_mgr:
+        _set_up_panel_context_menu(
+            main_window, main_window.targetVideosList, "target_media"
+        )
+    if not has_faces_mgr:
+        _set_up_panel_context_menu(
+            main_window, main_window.inputFacesList, "input_faces"
+        )
 
 
 def initialize_embeddings_list_widget(main_window: "MainWindow"):
@@ -619,7 +1038,213 @@ def create_and_add_embed_button_to_list(
     sort_embeddings_list_az(main_window)
 
 
+def _next_target_worker_gen(main_window: "MainWindow") -> int:
+    gen = int(getattr(main_window, "_target_loader_generation", 0)) + 1
+    main_window._target_loader_generation = gen
+    return gen
+
+
+def _is_current_target_worker_gen(
+    main_window: "MainWindow", generation: int | None
+) -> bool:
+    if generation is None:
+        return True
+    return int(getattr(main_window, "_target_loader_generation", 0)) == generation
+
+
+def _next_input_faces_worker_gen(main_window: "MainWindow") -> int:
+    gen = int(getattr(main_window, "_input_faces_loader_generation", 0)) + 1
+    main_window._input_faces_loader_generation = gen
+    return gen
+
+
+def _is_current_input_faces_worker_gen(
+    main_window: "MainWindow", generation: int | None
+) -> bool:
+    if generation is None:
+        return True
+    return int(getattr(main_window, "_input_faces_loader_generation", 0)) == generation
+
+
+def _next_webcam_worker_gen(main_window: "MainWindow") -> int:
+    gen = int(getattr(main_window, "_webcam_loader_generation", 0)) + 1
+    main_window._webcam_loader_generation = gen
+    return gen
+
+
+def _is_current_webcam_worker_gen(
+    main_window: "MainWindow", generation: int | None
+) -> bool:
+    if generation is None:
+        return True
+    return int(getattr(main_window, "_webcam_loader_generation", 0)) == generation
+
+
+def _on_target_placeholder_update(
+    main_window: "MainWindow",
+    list_widget,
+    active: bool,
+    *,
+    generation: int | None = None,
+) -> None:
+    if not _is_current_target_worker_gen(main_window, generation):
+        return
+    sig = getattr(main_window, "placeholder_update_signal", None)
+    if sig is not None:
+        sig.emit(list_widget, active)
+
+
+def _on_webcam_placeholder_update(
+    main_window: "MainWindow",
+    list_widget,
+    active: bool,
+    *,
+    generation: int | None = None,
+) -> None:
+    if not _is_current_webcam_worker_gen(main_window, generation):
+        return
+    sig = getattr(main_window, "placeholder_update_signal", None)
+    if sig is not None:
+        sig.emit(list_widget, active)
+
+
+def _on_webcam_worker_finished(
+    main_window: "MainWindow", *, generation: int | None = None
+) -> None:
+    if not _is_current_webcam_worker_gen(main_window, generation):
+        return
+    _finalize_target_media_loading(main_window)
+
+
+def _on_input_faces_placeholder_update(
+    main_window: "MainWindow",
+    list_widget,
+    active: bool,
+    *,
+    generation: int | None = None,
+) -> None:
+    if not _is_current_input_faces_worker_gen(main_window, generation):
+        return
+    sig = getattr(main_window, "placeholder_update_signal", None)
+    if sig is not None:
+        sig.emit(list_widget, active)
+
+
+def _refresh_frame_if_current_input_faces_gen(
+    main_window: "MainWindow", *, generation: int | None = None
+) -> None:
+    if not _is_current_input_faces_worker_gen(main_window, generation):
+        return
+    common_widget_actions.refresh_frame(main_window)
+
+
+def _retire_loader_worker(main_window: "MainWindow", worker) -> None:
+    """Stops a loader QThread cooperatively without ever calling QThread.terminate()."""
+    if worker is None:
+        return
+    # Disconnect worker signals rather than leaving blockSignals(True), because
+    # QObject.blockSignals(True) suppresses QThread.finished and would prevent
+    # _cleanup_retired from ever running.
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        for sig_name in (
+            "placeholder_update",
+            "folders_discovered",
+            "file_skipped",
+            "thumbnail_ready",
+            "webcam_thumbnail_ready",
+            "load_finished",
+            "finished",
+        ):
+            sig = getattr(worker, sig_name, None)
+            if sig is not None and hasattr(sig, "disconnect"):
+                try:
+                    sig.disconnect()
+                except (RuntimeError, TypeError):
+                    pass
+    worker._running = False
+    try:
+        worker.quit()
+        finished_cleanly = bool(worker.wait(_WORKER_STOP_TIMEOUT_MS))
+    except RuntimeError:
+        return
+    if finished_cleanly:
+        try:
+            worker.deleteLater()
+        except RuntimeError:
+            pass
+        return
+
+    # Worker is still finishing a blocking I/O or GPU step; keep a Python reference
+    # until its `finished` signal fires so Qt never destroys a running QThread.
+    retiring = getattr(main_window, "_retiring_loader_workers", None)
+    if retiring is None:
+        retiring = set()
+        main_window._retiring_loader_workers = retiring
+    retiring.add(worker)
+
+    def _cleanup_retired(w=worker, pool=retiring) -> None:
+        pool.discard(w)
+        try:
+            w.deleteLater()
+        except RuntimeError:
+            pass
+
+    try:
+        worker.finished.connect(_cleanup_retired)
+    except (RuntimeError, TypeError, AttributeError):
+        pass
+    try:
+        if not worker.isRunning():
+            _cleanup_retired()
+    except RuntimeError:
+        retiring.discard(worker)
+
+
+def wait_for_retiring_loader_workers(
+    main_window: "MainWindow", timeout_ms: int = 5000
+) -> None:
+    """Waits for any retired loader QThreads during application shutdown."""
+    retiring = getattr(main_window, "_retiring_loader_workers", None)
+    if not retiring:
+        return
+    for worker in list(retiring):
+        try:
+            worker._running = False
+            if worker.isRunning():
+                worker.wait(timeout_ms)
+        except RuntimeError:
+            pass
+        retiring.discard(worker)
+        try:
+            worker.deleteLater()
+        except RuntimeError:
+            pass
+
+
+def _dispose_target_media_buttons(main_window: "MainWindow") -> None:
+    for btn in list((getattr(main_window, "target_videos", None) or {}).values()):
+        cap = getattr(btn, "media_capture", None)
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                pass
+            try:
+                btn.media_capture = None
+            except Exception:
+                pass
+        try:
+            btn.deleteLater()
+        except Exception:
+            pass
+
+
 def clear_stop_loading_target_media(main_window: "MainWindow", clear_list: bool = True):
+    _next_target_worker_gen(main_window)
+    _next_webcam_worker_gen(main_window)
     batch_timer = getattr(main_window, "_target_media_batch_timer", None)
     if batch_timer is not None:
         batch_timer.stop()
@@ -628,29 +1253,236 @@ def clear_stop_loading_target_media(main_window: "MainWindow", clear_list: bool 
 
     if main_window.video_loader_worker is not None:
         worker = main_window.video_loader_worker
-        worker.blockSignals(True)
-        worker._running = False
-        worker.quit()
-        if not worker.wait(_WORKER_STOP_TIMEOUT_MS):
-            worker.terminate()
-            worker.wait()
         main_window.video_loader_worker = None
-        if clear_list:
-            main_window.targetVideosList.clear()
+        _retire_loader_worker(main_window, worker)
+
+    webcam_worker = getattr(main_window, "_webcam_loader_worker", None)
+    if webcam_worker is not None:
+        main_window._webcam_loader_worker = None
+        _retire_loader_worker(main_window, webcam_worker)
+
+    if clear_list:
+        t_list = getattr(main_window, "targetVideosList", None)
+        if t_list is not None and hasattr(t_list, "clear"):
+            t_list.clear()
+
+
+def _sync_target_path_line_edit(main_window: "MainWindow") -> None:
+    line = getattr(main_window, "targetVideosPathLineEdit", None)
+    folders = list(getattr(main_window, "_loaded_target_folder_paths", None) or [])
+    text = folders[-1] if folders else ""
+    if line is not None:
+        line.setText(text)
+        line.setToolTip(text)
+
+
+def _sync_input_faces_path_line_edit(main_window: "MainWindow") -> None:
+    line = getattr(main_window, "inputFacesPathLineEdit", None)
+    folders = list(getattr(main_window, "_loaded_input_face_folder_paths", None) or [])
+    text = folders[-1] if folders else ""
+    if line is not None:
+        line.setText(text)
+        line.setToolTip(text)
+
+
+def _on_target_folders_discovered(
+    main_window: "MainWindow",
+    folder_totals: list[tuple[str, int]],
+    *,
+    generation: int | None = None,
+) -> None:
+    if not _is_current_target_worker_gen(main_window, generation):
+        return
+    list_widget = getattr(main_window, "targetVideosList", None)
+    if isinstance(list_widget, sortable_widgets.SortableListWidget):
+        list_widget.initialize_folder_totals(folder_totals, additive=True)
+
+
+def _on_target_file_skipped(
+    main_window: "MainWindow",
+    folder_key: str,
+    *,
+    generation: int | None = None,
+) -> None:
+    if not _is_current_target_worker_gen(main_window, generation):
+        return
+    list_widget = getattr(main_window, "targetVideosList", None)
+    if (
+        isinstance(list_widget, sortable_widgets.SortableListWidget)
+        and folder_key is not None
+    ):
+        list_widget.record_skipped_in_folder(folder_key)
+
+
+def _on_input_faces_folders_discovered(
+    main_window: "MainWindow",
+    folder_totals: list[tuple[str, int]],
+    *,
+    generation: int | None = None,
+) -> None:
+    if not _is_current_input_faces_worker_gen(main_window, generation):
+        return
+    list_widget = getattr(main_window, "inputFacesList", None)
+    if isinstance(list_widget, sortable_widgets.SortableListWidget):
+        list_widget.initialize_folder_totals(folder_totals, additive=True)
+
+
+def _on_input_face_file_skipped(
+    main_window: "MainWindow",
+    folder_key: str,
+    *,
+    generation: int | None = None,
+) -> None:
+    if not _is_current_input_faces_worker_gen(main_window, generation):
+        return
+    list_widget = getattr(main_window, "inputFacesList", None)
+    if (
+        isinstance(list_widget, sortable_widgets.SortableListWidget)
+        and folder_key is not None
+    ):
+        list_widget.record_skipped_in_folder(folder_key)
+
+
+def _on_input_faces_worker_finished(
+    main_window: "MainWindow", *, generation: int | None = None
+) -> None:
+    if not _is_current_input_faces_worker_gen(main_window, generation):
+        return
+    if _has_pending_input_face_thumbnail_work(main_window):
+        QtCore.QTimer.singleShot(
+            10,
+            partial(
+                _on_input_faces_worker_finished, main_window, generation=generation
+            ),
+        )
+        return
+    _finalize_input_faces_loading(main_window)
+
+
+def _add_unique_folder(folder_list: list[str], folder_path: str) -> None:
+    norm_new = os.path.normcase(os.path.normpath(folder_path))
+    for existing in folder_list:
+        if os.path.normcase(os.path.normpath(existing)) == norm_new:
+            return
+    folder_list.append(os.path.normpath(folder_path))
+
+
+def _start_target_media_worker(
+    main_window: "MainWindow",
+    *,
+    folder_name=False,
+    folders_list=None,
+    files_list=None,
+    folder_keys=None,
+    virtual_folder_key=None,
+    sort_files_list_by_name=True,
+) -> None:
+    gen = _next_target_worker_gen(main_window)
+    t_list = getattr(main_window, "targetVideosList", None)
+    existing_keys = (
+        t_list.known_item_keys()
+        if isinstance(t_list, sortable_widgets.SortableListWidget)
+        and hasattr(t_list, "known_item_keys")
+        else None
+    )
+    worker = ui_workers.TargetMediaLoaderWorker(
+        main_window=main_window,
+        folder_name=folder_name,
+        folders_list=folders_list,
+        files_list=files_list,
+        folder_keys=folder_keys,
+        virtual_folder_key=virtual_folder_key,
+        sort_files_list_by_name=sort_files_list_by_name,
+        existing_keys=existing_keys,
+    )
+    main_window.video_loader_worker = worker
+    if hasattr(worker, "placeholder_update"):
+        worker.placeholder_update.connect(
+            partial(_on_target_placeholder_update, main_window, generation=gen)
+        )
+    if hasattr(worker, "folders_discovered"):
+        worker.folders_discovered.connect(
+            partial(_on_target_folders_discovered, main_window, generation=gen)
+        )
+    if hasattr(worker, "file_skipped"):
+        worker.file_skipped.connect(
+            partial(_on_target_file_skipped, main_window, generation=gen)
+        )
+    worker.thumbnail_ready.connect(
+        partial(add_media_thumbnail_to_target_videos_list, main_window, generation=gen)
+    )
+    done_sig = getattr(worker, "load_finished", None) or getattr(
+        worker, "finished", None
+    )
+    if done_sig is not None:
+        done_sig.connect(partial(filter_target_videos, main_window, generation=gen))
+    worker.start()
+
+
+def _start_input_faces_worker(
+    main_window: "MainWindow",
+    *,
+    folder_name=False,
+    folders_list=None,
+    files_list=None,
+    folder_keys=None,
+    virtual_folder_key=None,
+) -> None:
+    gen = _next_input_faces_worker_gen(main_window)
+    f_list = getattr(main_window, "inputFacesList", None)
+    existing_keys = (
+        f_list.known_item_keys()
+        if isinstance(f_list, sortable_widgets.SortableListWidget)
+        and hasattr(f_list, "known_item_keys")
+        else None
+    )
+    worker = ui_workers.InputFacesLoaderWorker(
+        main_window=main_window,
+        folder_name=folder_name,
+        folders_list=folders_list,
+        files_list=files_list,
+        folder_keys=folder_keys,
+        virtual_folder_key=virtual_folder_key,
+        existing_keys=existing_keys,
+    )
+    main_window.input_faces_loader_worker = worker
+    if hasattr(worker, "placeholder_update"):
+        worker.placeholder_update.connect(
+            partial(_on_input_faces_placeholder_update, main_window, generation=gen)
+        )
+    if hasattr(worker, "folders_discovered"):
+        worker.folders_discovered.connect(
+            partial(_on_input_faces_folders_discovered, main_window, generation=gen)
+        )
+    if hasattr(worker, "file_skipped"):
+        worker.file_skipped.connect(
+            partial(_on_input_face_file_skipped, main_window, generation=gen)
+        )
+    worker.thumbnail_ready.connect(
+        partial(add_media_thumbnail_to_source_faces_list, main_window, generation=gen)
+    )
+    done_sig = getattr(worker, "load_finished", None) or getattr(
+        worker, "finished", None
+    )
+    if done_sig is not None:
+        done_sig.connect(
+            partial(_on_input_faces_worker_finished, main_window, generation=gen)
+        )
+    worker.start()
 
 
 @QtCore.Slot()
 def select_target_medias(
     main_window: "MainWindow", source_type="folder", folder_name=False, files_list=None
 ):
-    from app.ui.widgets.actions import video_control_actions
+    from app.ui.widgets.actions import target_videos_list_actions, video_control_actions
 
     if video_control_actions.block_if_issue_scan_active(
         main_window, "change target media"
     ):
         return
 
-    files_list = files_list or []
+    files_list = list(files_list) if files_list else []
     if source_type == "folder":
         folder_name = QtWidgets.QFileDialog.getExistingDirectory(
             dir=main_window.last_target_media_folder_path
@@ -665,32 +1497,57 @@ def select_target_medias(
         files_list = QtWidgets.QFileDialog.getOpenFileNames()[0]
         if not files_list:
             return
-    # Get Folder name from the first file
+        # Get Folder name from the first file
         file_dir = misc_helpers.get_dir_of_file(files_list[0])
         main_window.targetVideosPathLineEdit.setText(file_dir)
         main_window.targetVideosPathLineEdit.setToolTip(file_dir)
         main_window.last_target_media_folder_path = file_dir
 
-    main_window._target_folder_seen_paths = set()
-    main_window._target_folder_loading_paths = set()
-    main_window._target_folder_ignored_paths = set()
+    keep_cb = getattr(main_window, "targetVideosKeepFoldersCheckBox", None)
+    keep_folders = bool(keep_cb is not None and keep_cb.isChecked())
 
-    clear_stop_loading_target_media(main_window)
-    card_actions.clear_target_faces(main_window)
+    loaded_folders = list(
+        getattr(main_window, "_loaded_target_folder_paths", None) or []
+    )
+    dropped_files = list(getattr(main_window, "_dropped_target_file_paths", None) or [])
 
-    main_window.selected_video_button = None
-    main_window.target_videos = {}
+    if not keep_folders:
+        main_window._target_folder_seen_paths = set()
+        main_window._target_folder_loading_paths = set()
+        main_window._target_folder_ignored_paths = set()
 
-    main_window.video_loader_worker = ui_workers.TargetMediaLoaderWorker(
-        main_window=main_window, folder_name=folder_name, files_list=files_list
+        _dispose_target_media_buttons(main_window)
+        clear_stop_loading_target_media(main_window)
+        card_actions.clear_target_faces(main_window)
+
+        main_window.selected_video_button = None
+        main_window.target_videos = {}
+        loaded_folders = []
+        dropped_files = []
+    else:
+        # Finish draining any pending UI items before stopping the previous worker
+        _drain_target_media_thumbnails(main_window)
+        clear_stop_loading_target_media(main_window, clear_list=False)
+
+    if folder_name and isinstance(folder_name, str):
+        _add_unique_folder(loaded_folders, folder_name)
+    if files_list:
+        existing_drop_norms = {
+            os.path.normcase(os.path.normpath(p)) for p in dropped_files
+        }
+        for fpath in files_list:
+            norm = os.path.normcase(os.path.normpath(fpath))
+            if norm not in existing_drop_norms:
+                dropped_files.append(os.path.normpath(fpath))
+                existing_drop_norms.add(norm)
+
+    main_window._loaded_target_folder_paths = loaded_folders
+    main_window._dropped_target_file_paths = dropped_files
+    target_videos_list_actions.update_target_folder_button_tooltip(main_window)
+
+    _start_target_media_worker(
+        main_window, folder_name=folder_name, files_list=files_list
     )
-    main_window.video_loader_worker.thumbnail_ready.connect(
-        partial(add_media_thumbnail_to_target_videos_list, main_window)
-    )
-    main_window.video_loader_worker.finished.connect(
-        partial(filter_target_videos, main_window)
-    )
-    main_window.video_loader_worker.start()
 
     # Re-bind auto-watch to the newly selected folder
     set_target_folder_auto_watch(
@@ -699,18 +1556,122 @@ def select_target_medias(
     )
 
 
+def load_dropped_target_media(
+    main_window: "MainWindow",
+    dropped_folders: list[str],
+    dropped_files: list[str],
+) -> None:
+    from app.ui.widgets.actions import target_videos_list_actions
+
+    if not dropped_folders and not dropped_files:
+        return
+
+    loaded_folders = list(
+        getattr(main_window, "_loaded_target_folder_paths", None) or []
+    )
+    tracked_drops = list(getattr(main_window, "_dropped_target_file_paths", None) or [])
+    for folder in dropped_folders:
+        _add_unique_folder(loaded_folders, folder)
+
+    t_list = getattr(main_window, "targetVideosList", None)
+    new_dropped_files: list[str] = []
+    existing_drop_norms = {os.path.normcase(os.path.normpath(p)) for p in tracked_drops}
+    seen_batch_files: set[str] = set()
+    for fpath in dropped_files:
+        norm = os.path.normcase(os.path.normpath(fpath))
+        if norm in seen_batch_files:
+            continue
+        seen_batch_files.add(norm)
+        if norm not in existing_drop_norms:
+            tracked_drops.append(os.path.normpath(fpath))
+            existing_drop_norms.add(norm)
+        if isinstance(
+            t_list, sortable_widgets.SortableListWidget
+        ) and t_list.has_media_item(sortable_widgets.DRAG_DROP_FOLDER_KEY, fpath):
+            continue
+        new_dropped_files.append(fpath)
+
+    main_window._loaded_target_folder_paths = loaded_folders
+    main_window._dropped_target_file_paths = tracked_drops
+    if loaded_folders:
+        main_window.last_target_media_folder_path = loaded_folders[-1]
+        _sync_target_path_line_edit(main_window)
+    target_videos_list_actions.update_target_folder_button_tooltip(main_window)
+
+    if not dropped_folders and not new_dropped_files:
+        return
+
+    _drain_target_media_thumbnails(main_window)
+    clear_stop_loading_target_media(main_window, clear_list=False)
+    drop_keys = [sortable_widgets.DRAG_DROP_FOLDER_KEY] * len(new_dropped_files)
+    _start_target_media_worker(
+        main_window,
+        folders_list=dropped_folders or None,
+        files_list=new_dropped_files or None,
+        folder_keys=drop_keys or None,
+        sort_files_list_by_name=True,
+    )
+
+    if dropped_folders:
+        set_target_folder_auto_watch(
+            main_window,
+            bool(main_window.control.get("AutoLoadTargetFolderToggle", False)),
+        )
+
+
+def reload_loaded_target_folders(main_window: "MainWindow") -> None:
+    from app.ui.widgets.actions import target_videos_list_actions
+
+    loaded_folders = list(
+        getattr(main_window, "_loaded_target_folder_paths", None) or []
+    )
+    dropped_files = [
+        p
+        for p in (getattr(main_window, "_dropped_target_file_paths", None) or [])
+        if os.path.exists(p)
+    ]
+    if not loaded_folders and not dropped_files:
+        return
+
+    _dispose_target_media_buttons(main_window)
+    clear_stop_loading_target_media(main_window)
+    card_actions.clear_target_faces(main_window)
+    main_window.selected_video_button = None
+    main_window.target_videos = {}
+    main_window._dropped_target_file_paths = dropped_files
+    target_videos_list_actions.update_target_folder_button_tooltip(main_window)
+
+    drop_keys = [sortable_widgets.DRAG_DROP_FOLDER_KEY] * len(dropped_files)
+    _start_target_media_worker(
+        main_window,
+        folders_list=loaded_folders or None,
+        files_list=dropped_files or None,
+        folder_keys=drop_keys or None,
+    )
+
+
 @QtCore.Slot()
-def filter_target_videos(main_window):
+def filter_target_videos(main_window, *, generation: int | None = None):
     from app.ui.widgets.actions import video_control_actions
 
+    if not _is_current_target_worker_gen(main_window, generation):
+        return
+
     if _has_pending_target_media_thumbnail_work(main_window):
-        QtCore.QTimer.singleShot(0, partial(filter_target_videos, main_window))
+        QtCore.QTimer.singleShot(
+            10, partial(filter_target_videos, main_window, generation=generation)
+        )
         return
 
     if video_control_actions.is_issue_scan_active(main_window):
         video_control_actions._mark_pending_target_media_refresh(main_window)
         return
-    filter_actions.filter_target_videos(main_window)
+    _finalize_target_media_loading(main_window)
+    if not isinstance(
+        getattr(main_window, "targetVideosList", None),
+        sortable_widgets.SortableListWidget,
+    ):
+        filter_actions.filter_target_videos(main_window)
     load_target_webcams(main_window)
 
 
@@ -722,14 +1683,49 @@ def load_target_webcams(main_window: "MainWindow", *args, **kwargs):
         video_control_actions._mark_pending_target_media_refresh(main_window)
         return
     if main_window.targetVideosFilterWebcamsCheckBox.isChecked():
-        main_window.video_loader_worker = ui_workers.TargetMediaLoaderWorker(
+        # Avoid duplicating webcams if they are already present in the list
+        has_existing_webcams = any(
+            getattr(b, "is_webcam", False) or getattr(b, "file_type", "") == "webcam"
+            for b in (getattr(main_window, "target_videos", None) or {}).values()
+        )
+        if has_existing_webcams:
+            return
+        prev_cam_worker = getattr(main_window, "_webcam_loader_worker", None)
+        if prev_cam_worker is not None:
+            if prev_cam_worker.isRunning():
+                return
+            prev_cam_worker.blockSignals(True)
+            main_window._webcam_loader_worker = None
+        cam_gen = _next_webcam_worker_gen(main_window)
+        cam_worker = ui_workers.TargetMediaLoaderWorker(
             main_window=main_window, webcam_mode=True
         )
-        main_window.video_loader_worker.webcam_thumbnail_ready.connect(
-            partial(add_webcam_thumbnail_to_target_videos_list, main_window)
+        main_window._webcam_loader_worker = cam_worker
+        if hasattr(cam_worker, "placeholder_update"):
+            cam_worker.placeholder_update.connect(
+                partial(_on_webcam_placeholder_update, main_window, generation=cam_gen)
+            )
+        cam_worker.webcam_thumbnail_ready.connect(
+            partial(
+                add_webcam_thumbnail_to_target_videos_list,
+                main_window,
+                generation=cam_gen,
+            )
         )
-        main_window.video_loader_worker.start()
+        done_sig = getattr(cam_worker, "load_finished", None) or getattr(
+            cam_worker, "finished", None
+        )
+        if done_sig is not None:
+            done_sig.connect(
+                partial(_on_webcam_worker_finished, main_window, generation=cam_gen)
+            )
+        cam_worker.start()
     else:
+        _next_webcam_worker_gen(main_window)
+        prev_cam_worker = getattr(main_window, "_webcam_loader_worker", None)
+        if prev_cam_worker is not None:
+            main_window._webcam_loader_worker = None
+            _retire_loader_worker(main_window, prev_cam_worker)
         main_window.placeholder_update_signal.emit(main_window.targetVideosList, True)
         for (
             _,
@@ -743,6 +1739,7 @@ def load_target_webcams(main_window: "MainWindow", *args, **kwargs):
 
 
 def clear_stop_loading_input_media(main_window: "MainWindow", clear_list: bool = True):
+    _next_input_faces_worker_gen(main_window)
     # ADDED: Safely stop the batching timer and clear the queue.
     batch_timer = getattr(main_window, "_input_face_batch_timer", None)
     if batch_timer is not None:
@@ -750,15 +1747,12 @@ def clear_stop_loading_input_media(main_window: "MainWindow", clear_list: bool =
     main_window._pending_input_face_thumbnails = deque()
     if main_window.input_faces_loader_worker is not None:
         worker = main_window.input_faces_loader_worker
-        worker.blockSignals(True)
-        worker._running = False
-        worker.quit()
-        if not worker.wait(_WORKER_STOP_TIMEOUT_MS):
-            worker.terminate()
-            worker.wait()
         main_window.input_faces_loader_worker = None
-        if clear_list:
-            main_window.inputFacesList.clear()
+        _retire_loader_worker(main_window, worker)
+    if clear_list:
+        f_list = getattr(main_window, "inputFacesList", None)
+        if f_list is not None and hasattr(f_list, "clear"):
+            f_list.clear()
 
 
 def _set_path_line_edit_value(line_edit: QtWidgets.QLineEdit, path: str) -> None:
@@ -785,7 +1779,11 @@ def clear_all_target_media(main_window: "MainWindow") -> bool:
     if video_control_actions.block_if_issue_scan_active(main_window, "clear all media"):
         return False
 
-    if not main_window.target_videos:
+    t_list = getattr(main_window, "targetVideosList", None)
+    has_list_items = bool(
+        t_list is not None and hasattr(t_list, "count") and t_list.count() > 0
+    )
+    if not main_window.target_videos and not has_list_items:
         return False
 
     if not main_window.control.get("SkipClearConfirmationToggle", False):
@@ -828,8 +1826,12 @@ def clear_all_target_media(main_window: "MainWindow") -> bool:
         seen.add(np)
         ignored.add(np)
 
-    # Remove items WHILE selected_video_button is still set so deselect
-    # clears the preview for the active item
+    # Clear SortableListWidget once up-front to avoid O(N^2) per-item relayouts,
+    # then call remove_target_media_from_list() on each button for cleanup/deselect.
+    t_list = getattr(main_window, "targetVideosList", None)
+    if isinstance(t_list, sortable_widgets.SortableListWidget):
+        t_list.clear()
+
     for target_media_button in list(main_window.target_videos.values()):
         target_media_button.remove_target_media_from_list()
 
@@ -838,6 +1840,15 @@ def clear_all_target_media(main_window: "MainWindow") -> bool:
 
     main_window.target_videos.clear()
     main_window.selected_video_button = None
+    main_window._loaded_target_folder_paths = []
+    main_window._dropped_target_file_paths = []
+    if t_list is not None and hasattr(t_list, "clear"):
+        if not hasattr(t_list, "count") or t_list.count() > 0:
+            t_list.clear()
+    from app.ui.widgets.actions import target_videos_list_actions
+
+    target_videos_list_actions.update_target_folder_button_tooltip(main_window)
+    target_videos_list_actions.refresh_target_dimension_slider_bounds(main_window)
 
     # Ensure preview is cleared even if nothing was selected
     main_window.scene.clear()
@@ -866,12 +1877,16 @@ def clear_all_target_media(main_window: "MainWindow") -> bool:
 
 
 def clear_all_input_faces(main_window: "MainWindow") -> bool:
-    from app.ui.widgets.actions import video_control_actions
+    from app.ui.widgets.actions import input_faces_list_actions, video_control_actions
 
     if video_control_actions.block_if_issue_scan_active(main_window, "clear all faces"):
         return False
 
-    if not main_window.input_faces:
+    f_list = getattr(main_window, "inputFacesList", None)
+    has_list_items = bool(
+        f_list is not None and hasattr(f_list, "count") and f_list.count() > 0
+    )
+    if not main_window.input_faces and not has_list_items:
         return False
 
     if not main_window.control.get("SkipClearConfirmationToggle", False):
@@ -886,14 +1901,104 @@ def clear_all_input_faces(main_window: "MainWindow") -> bool:
 
     clear_stop_loading_input_media(main_window, clear_list=False)
 
-    for input_face_button in list(main_window.input_faces.values()):
-        input_face_button.remove_kv_data_file()
-        input_face_button._remove_face_from_lists()
-        input_face_button.deleteLater()
+    if isinstance(f_list, sortable_widgets.SortableListWidget):
+        f_list.clear()
+        target_faces = getattr(main_window, "target_faces", None) or {}
+        for input_face_button in list(main_window.input_faces.values()):
+            input_face_button.remove_kv_data_file()
+            face_id = getattr(input_face_button, "face_id", None)
+            if face_id is not None:
+                for target_face in target_faces.values():
+                    if hasattr(target_face, "remove_assigned_input_face"):
+                        target_face.remove_assigned_input_face(face_id)
+            input_face_button.deleteLater()
+    else:
+        for input_face_button in list(main_window.input_faces.values()):
+            input_face_button.remove_kv_data_file()
+            input_face_button._remove_face_from_lists()
+            input_face_button.deleteLater()
+
+    main_window.input_faces.clear()
+    main_window._loaded_input_face_folder_paths = []
+    main_window._dropped_input_face_paths = []
+    if f_list is not None and hasattr(f_list, "clear"):
+        if not hasattr(f_list, "count") or f_list.count() > 0:
+            f_list.clear()
 
     common_widget_actions.refresh_frame(main_window)
     _set_path_line_edit_value(main_window.inputFacesPathLineEdit, "")
     main_window.last_input_media_folder_path = ""
+    input_faces_list_actions.update_input_faces_folder_button_tooltip(main_window)
+    input_faces_list_actions.refresh_input_faces_dimension_slider_bounds(main_window)
+    main_window.placeholder_update_signal.emit(main_window.inputFacesList, False)
+    return True
+
+
+def delete_all_input_faces_to_trash(main_window: "MainWindow") -> bool:
+    from app.ui.widgets.actions import input_faces_list_actions, video_control_actions
+    from send2trash import send2trash
+
+    if video_control_actions.block_if_issue_scan_active(
+        main_window, "delete all input faces"
+    ):
+        return False
+
+    buttons = [
+        b
+        for b in (main_window.input_faces or {}).values()
+        if getattr(b, "media_path", None) and os.path.exists(b.media_path)
+    ]
+    if not buttons:
+        return False
+
+    if not main_window.control.get("SkipClearConfirmationToggle", False):
+        confirmed = _confirm_panel_clear(
+            main_window,
+            "Delete All Face Files",
+            f"Send {len(buttons)} file(s) from the Input Faces pane to the recycle bin?\n\n"
+            "This cannot be undone from the app (files go to the system trash).",
+        )
+        if not confirmed:
+            return False
+
+    clear_stop_loading_input_media(main_window, clear_list=False)
+
+    f_list = getattr(main_window, "inputFacesList", None)
+    use_fast_clear = isinstance(f_list, sortable_widgets.SortableListWidget)
+    if use_fast_clear and f_list is not None:
+        f_list.clear()
+    target_faces = getattr(main_window, "target_faces", None) or {}
+    for button in list(main_window.input_faces.values()):
+        path = getattr(button, "media_path", None)
+        button.remove_kv_data_file()
+        if use_fast_clear:
+            face_id = getattr(button, "face_id", None)
+            if face_id is not None:
+                for target_face in target_faces.values():
+                    if hasattr(target_face, "remove_assigned_input_face"):
+                        target_face.remove_assigned_input_face(face_id)
+        else:
+            button._remove_face_from_lists()
+        if path and os.path.exists(path):
+            try:
+                send2trash(path)
+                print(f"[INFO] {path} has been sent to the trash.")
+            except Exception as exc:
+                print(f"[ERROR] Failed to trash {path}: {exc}")
+        button.deleteLater()
+
+    main_window.input_faces.clear()
+    main_window._loaded_input_face_folder_paths = []
+    main_window._dropped_input_face_paths = []
+    if f_list is not None and hasattr(f_list, "clear"):
+        if not hasattr(f_list, "count") or f_list.count() > 0:
+            f_list.clear()
+
+    common_widget_actions.refresh_frame(main_window)
+    _set_path_line_edit_value(main_window.inputFacesPathLineEdit, "")
+    main_window.last_input_media_folder_path = ""
+    input_faces_list_actions.update_input_faces_folder_button_tooltip(main_window)
+    input_faces_list_actions.refresh_input_faces_dimension_slider_bounds(main_window)
     main_window.placeholder_update_signal.emit(main_window.inputFacesList, False)
     return True
 
@@ -970,6 +2075,10 @@ def delete_all_target_media_to_trash(main_window: "MainWindow") -> bool:
         vp.media_capture = None
     vp._clear_single_frame_preview_caches()
 
+    t_list = getattr(main_window, "targetVideosList", None)
+    if isinstance(t_list, sortable_widgets.SortableListWidget):
+        t_list.clear()
+
     for button in list(main_window.target_videos.values()):
         path = getattr(button, "media_path", None)
         is_webcam = getattr(button, "is_webcam", False)
@@ -986,8 +2095,24 @@ def delete_all_target_media_to_trash(main_window: "MainWindow") -> bool:
 
     main_window.target_videos.clear()
     main_window.selected_video_button = None
+    main_window._loaded_target_folder_paths = []
+    main_window._dropped_target_file_paths = []
+    if t_list is not None and hasattr(t_list, "clear"):
+        if not hasattr(t_list, "count") or t_list.count() > 0:
+            t_list.clear()
+    from app.ui.widgets.actions import target_videos_list_actions
+
+    target_videos_list_actions.update_target_folder_button_tooltip(main_window)
+    target_videos_list_actions.refresh_target_dimension_slider_bounds(main_window)
     main_window.scene.clear()
     main_window.graphicsViewFrame.update()
+    if hasattr(main_window, "timelineContainer"):
+        main_window.timelineContainer.thumbnail_track.request_thumbnails()
+    if hasattr(main_window, "videoSeekSlider"):
+        main_window.videoSeekSlider.blockSignals(True)
+        main_window.videoSeekSlider.setMaximum(1)
+        main_window.videoSeekSlider.setValue(0)
+        main_window.videoSeekSlider.blockSignals(False)
     main_window.placeholder_update_signal.emit(main_window.targetVideosList, False)
 
     if not getattr(main_window, "is_batch_processing", False):
@@ -1035,6 +2160,19 @@ def _build_panel_context_menu(
         clear_action.setEnabled(bool(main_window.input_faces) and not scan_active)
         clear_action.triggered.connect(partial(clear_all_input_faces, main_window))
         menu.addAction(clear_action)
+
+        delete_faces_action = QtGui.QAction(
+            "⚠ Delete all face files to recycle bin", menu
+        )
+        has_face_files = any(
+            getattr(b, "media_path", None) and os.path.exists(b.media_path)
+            for b in (main_window.input_faces or {}).values()
+        )
+        delete_faces_action.setEnabled(has_face_files and not scan_active)
+        delete_faces_action.triggered.connect(
+            partial(delete_all_input_faces_to_trash, main_window)
+        )
+        menu.addAction(delete_faces_action)
     else:
         clear_action = QtGui.QAction("Clear All Embeddings", menu)
         clear_action.setEnabled(bool(main_window.merged_embeddings) and not scan_active)
@@ -1072,14 +2210,14 @@ def _set_up_panel_context_menu(
 def select_input_face_images(
     main_window: "MainWindow", source_type="folder", folder_name=False, files_list=None
 ):
-    from app.ui.widgets.actions import video_control_actions
+    from app.ui.widgets.actions import input_faces_list_actions, video_control_actions
 
     if video_control_actions.block_if_issue_scan_active(
         main_window, "load input faces"
     ):
         return
 
-    files_list = files_list or []
+    files_list = list(files_list) if files_list else []
     if source_type == "folder":
         folder_name = QtWidgets.QFileDialog.getExistingDirectory(
             dir=main_window.last_input_media_folder_path
@@ -1099,16 +2237,133 @@ def select_input_face_images(
         main_window.inputFacesPathLineEdit.setToolTip(file_dir)
         main_window.last_input_media_folder_path = file_dir
 
-    clear_stop_loading_input_media(main_window)
-    card_actions.clear_input_faces(main_window)
-    main_window.input_faces_loader_worker = ui_workers.InputFacesLoaderWorker(
-        main_window=main_window, folder_name=folder_name, files_list=files_list
+    keep_cb = getattr(main_window, "inputFacesKeepFoldersCheckBox", None)
+    keep_folders = bool(keep_cb is not None and keep_cb.isChecked())
+
+    loaded_folders = list(
+        getattr(main_window, "_loaded_input_face_folder_paths", None) or []
     )
-    main_window.input_faces_loader_worker.thumbnail_ready.connect(
-        partial(add_media_thumbnail_to_source_faces_list, main_window)
+    dropped_files = list(getattr(main_window, "_dropped_input_face_paths", None) or [])
+
+    if not keep_folders:
+        clear_stop_loading_input_media(main_window)
+        card_actions.clear_input_faces(main_window)
+        f_list = getattr(main_window, "inputFacesList", None)
+        if f_list is not None and hasattr(f_list, "clear"):
+            f_list.clear()
+        loaded_folders = []
+        dropped_files = []
+    else:
+        _drain_input_face_thumbnails(main_window)
+        clear_stop_loading_input_media(main_window, clear_list=False)
+
+    if folder_name and isinstance(folder_name, str):
+        _add_unique_folder(loaded_folders, folder_name)
+    if files_list:
+        existing_drop_norms = {
+            os.path.normcase(os.path.normpath(p)) for p in dropped_files
+        }
+        for fpath in files_list:
+            norm = os.path.normcase(os.path.normpath(fpath))
+            if norm not in existing_drop_norms:
+                dropped_files.append(os.path.normpath(fpath))
+                existing_drop_norms.add(norm)
+
+    main_window._loaded_input_face_folder_paths = loaded_folders
+    main_window._dropped_input_face_paths = dropped_files
+    input_faces_list_actions.update_input_faces_folder_button_tooltip(main_window)
+
+    _start_input_faces_worker(
+        main_window, folder_name=folder_name, files_list=files_list
     )
 
-    main_window.input_faces_loader_worker.start()
+
+def load_dropped_input_faces(
+    main_window: "MainWindow",
+    dropped_folders: list[str],
+    dropped_files: list[str],
+) -> None:
+    from app.ui.widgets.actions import input_faces_list_actions
+
+    if not dropped_folders and not dropped_files:
+        return
+
+    loaded_folders = list(
+        getattr(main_window, "_loaded_input_face_folder_paths", None) or []
+    )
+    tracked_drops = list(getattr(main_window, "_dropped_input_face_paths", None) or [])
+    for folder in dropped_folders:
+        _add_unique_folder(loaded_folders, folder)
+
+    f_list = getattr(main_window, "inputFacesList", None)
+    new_dropped_files: list[str] = []
+    existing_drop_norms = {os.path.normcase(os.path.normpath(p)) for p in tracked_drops}
+    seen_batch_files: set[str] = set()
+    for fpath in dropped_files:
+        norm = os.path.normcase(os.path.normpath(fpath))
+        if norm in seen_batch_files:
+            continue
+        seen_batch_files.add(norm)
+        if norm not in existing_drop_norms:
+            tracked_drops.append(os.path.normpath(fpath))
+            existing_drop_norms.add(norm)
+        if isinstance(
+            f_list, sortable_widgets.SortableListWidget
+        ) and f_list.has_media_item(sortable_widgets.DRAG_DROP_FOLDER_KEY, fpath):
+            continue
+        new_dropped_files.append(fpath)
+
+    main_window._loaded_input_face_folder_paths = loaded_folders
+    main_window._dropped_input_face_paths = tracked_drops
+    if loaded_folders:
+        main_window.last_input_media_folder_path = loaded_folders[-1]
+        _sync_input_faces_path_line_edit(main_window)
+    input_faces_list_actions.update_input_faces_folder_button_tooltip(main_window)
+
+    if not dropped_folders and not new_dropped_files:
+        return
+
+    _drain_input_face_thumbnails(main_window)
+    clear_stop_loading_input_media(main_window, clear_list=False)
+    drop_keys = [sortable_widgets.DRAG_DROP_FOLDER_KEY] * len(new_dropped_files)
+    _start_input_faces_worker(
+        main_window,
+        folders_list=dropped_folders or None,
+        files_list=new_dropped_files or None,
+        folder_keys=drop_keys or None,
+    )
+
+
+def reload_loaded_input_face_folders(main_window: "MainWindow") -> None:
+    from app.ui.widgets.actions import input_faces_list_actions
+
+    loaded_folders = list(
+        getattr(main_window, "_loaded_input_face_folder_paths", None) or []
+    )
+    dropped_files = [
+        p
+        for p in (getattr(main_window, "_dropped_input_face_paths", None) or [])
+        if os.path.exists(p)
+    ]
+    if not loaded_folders and not dropped_files:
+        return
+
+    clear_stop_loading_input_media(main_window)
+    card_actions.clear_input_faces(main_window)
+    f_list = getattr(main_window, "inputFacesList", None)
+    if f_list is not None and hasattr(f_list, "clear"):
+        if not hasattr(f_list, "count") or f_list.count() > 0:
+            f_list.clear()
+    main_window._dropped_input_face_paths = dropped_files
+    input_faces_list_actions.update_input_faces_folder_button_tooltip(main_window)
+
+    drop_keys = [sortable_widgets.DRAG_DROP_FOLDER_KEY] * len(dropped_files)
+    _start_input_faces_worker(
+        main_window,
+        folders_list=loaded_folders or None,
+        files_list=dropped_files or None,
+        folder_keys=drop_keys or None,
+    )
 
 
 def set_up_list_widget_placeholder(
@@ -1521,13 +2776,26 @@ def _reset_selected_target_video_if_removed(main_window: "MainWindow") -> None:
     if hasattr(main_window, "cur_selected_target_face_button"):
         main_window.cur_selected_target_face_button = None
     if hasattr(main_window, "parameters"):
-        main_window.parameters = {}
+        main_window.parameters = cast("FacesParametersTypes", {})
     scene = getattr(main_window, "scene", None)
     if scene is not None:
         try:
             scene.clear()
         except Exception:
             pass
+
+
+def _resolve_list_item_button(list_widget, item):
+    if item is None:
+        return None
+    if hasattr(item, "cardButton"):
+        btn = item.cardButton()
+        if btn is not None:
+            return btn
+    item_widget_fn = getattr(list_widget, "itemWidget", None)
+    if callable(item_widget_fn):
+        return item_widget_fn(item)
+    return None
 
 
 def _prune_missing_auto_loaded_target_media(
@@ -1542,9 +2810,8 @@ def _prune_missing_auto_loaded_target_media(
         return
     count_fn = getattr(list_widget, "count", None)
     item_fn = getattr(list_widget, "item", None)
-    item_widget_fn = getattr(list_widget, "itemWidget", None)
     take_fn = getattr(list_widget, "takeItem", None)
-    if not all(callable(f) for f in (count_fn, item_fn, take_fn)):
+    if not (callable(count_fn) and callable(item_fn) and callable(take_fn)):
         return
 
     removed_any = False
@@ -1554,11 +2821,7 @@ def _prune_missing_auto_loaded_target_media(
     try:
         for i in range(count_fn() - 1, -1, -1):
             item = item_fn(i)
-            button = (
-                item_widget_fn(item)
-                if callable(item_widget_fn) and item is not None
-                else None
-            )
+            button = _resolve_list_item_button(list_widget, item)
             if button is None or getattr(button, "is_webcam", False):
                 continue
             media_path = getattr(button, "media_path", None)
@@ -1574,6 +2837,10 @@ def _prune_missing_auto_loaded_target_media(
             if getattr(main_window, "selected_video_button", None) is button:
                 _reset_selected_target_video_if_removed(main_window)
 
+            if isinstance(
+                list_widget, sortable_widgets.SortableListWidget
+            ) and isinstance(item, sortable_widgets.SortableListWidgetItem):
+                list_widget._unregister_item_key(item)
             take_fn(i)
             removed_any = True
             target_videos = getattr(main_window, "target_videos", None)
@@ -1594,7 +2861,19 @@ def _prune_missing_auto_loaded_target_media(
         if callable(updates_fn):
             updates_fn(True)
 
-    if removed_any and count_fn() == 0:
+    if removed_any and isinstance(list_widget, sortable_widgets.SortableListWidget):
+        list_widget._cleanup_empty_folder_headers()
+        list_widget._recalculate_visibility_and_counts()
+        list_widget.scheduleDelayedItemsLayout()
+        list_widget.viewport().update()
+
+    if removed_any and (
+        count_fn() == 0
+        or (
+            isinstance(list_widget, sortable_widgets.SortableListWidget)
+            and len(list_widget.sortable_items()) == 0
+        )
+    ):
         signal = getattr(main_window, "placeholder_update_signal", None)
         if signal is not None:
             try:
@@ -1607,7 +2886,6 @@ def scan_and_append_new_target_media(main_window: "MainWindow"):
     """Append only new media files from the configured target folder."""
     from app.ui.widgets.actions import video_control_actions
     import app.helpers.miscellaneous as misc_helpers
-    from app.ui.widgets import ui_workers
 
     if video_control_actions.block_if_issue_scan_active(
         main_window, "auto-load target media"
@@ -1622,21 +2900,27 @@ def scan_and_append_new_target_media(main_window: "MainWindow"):
         main_window.control.get("AutoLoadTargetFolderRecursiveToggle", False)
     )
 
+    norm_to_orig: dict[str, str] = {}
     if recursive:
         media_files = []
         for dirpath, _, filenames in os.walk(folder):
             for filename in filenames:
-                full = _normalize_media_path(os.path.join(dirpath, filename))
-                if misc_helpers.get_file_type(full):
-                    media_files.append(full)
+                abs_path = os.path.abspath(os.path.join(dirpath, filename))
+                if misc_helpers.get_file_type(abs_path):
+                    norm = _normalize_media_path(abs_path)
+                    norm_to_orig[norm] = abs_path
+                    media_files.append(norm)
     else:
-        media_files = [
-            _normalize_media_path(p)
-            for p in (
-                misc_helpers.get_video_files(folder, False)
-                + misc_helpers.get_image_files(folder, False)
+        media_files = []
+        for p in misc_helpers.get_video_files(
+            folder, False
+        ) + misc_helpers.get_image_files(folder, False):
+            abs_path = os.path.abspath(
+                p if os.path.isabs(p) else os.path.join(folder, p)
             )
-        ]
+            norm = _normalize_media_path(abs_path)
+            norm_to_orig[norm] = abs_path
+            media_files.append(norm)
 
     on_disk = set(media_files)
     # Drop list items whose files were deleted from disk (no open -> no lock).
@@ -1675,10 +2959,7 @@ def scan_and_append_new_target_media(main_window: "MainWindow"):
     new_files = [
         p
         for p in media_files
-        if p not in existing
-        and p not in seen
-        and p not in ignored
-        and p not in loading
+        if p not in existing and p not in seen and p not in ignored and p not in loading
     ]
     if not new_files:
         return
@@ -1723,18 +3004,12 @@ def scan_and_append_new_target_media(main_window: "MainWindow"):
         seen.add(p)
         loading.add(p)
 
-    main_window.video_loader_worker = ui_workers.TargetMediaLoaderWorker(
-        main_window=main_window,
-        files_list=ready_files,
+    original_ready_files = [norm_to_orig.get(p, p) for p in ready_files]
+    _start_target_media_worker(
+        main_window,
+        files_list=original_ready_files,
         sort_files_list_by_name=True,
     )
-    main_window.video_loader_worker.thumbnail_ready.connect(
-        partial(add_media_thumbnail_to_target_videos_list, main_window)
-    )
-    main_window.video_loader_worker.finished.connect(
-        partial(filter_target_videos, main_window)
-    )
-    main_window.video_loader_worker.start()
 
 
 def _remove_subfolder_target_media(main_window: "MainWindow", folder: str) -> None:
@@ -1745,9 +3020,8 @@ def _remove_subfolder_target_media(main_window: "MainWindow", folder: str) -> No
         return
     count_fn = getattr(list_widget, "count", None)
     item_fn = getattr(list_widget, "item", None)
-    item_widget_fn = getattr(list_widget, "itemWidget", None)
     take_fn = getattr(list_widget, "takeItem", None)
-    if not all(callable(f) for f in (count_fn, item_fn, take_fn)):
+    if not (callable(count_fn) and callable(item_fn) and callable(take_fn)):
         return
 
     removed_any = False
@@ -1757,11 +3031,7 @@ def _remove_subfolder_target_media(main_window: "MainWindow", folder: str) -> No
     try:
         for i in range(count_fn() - 1, -1, -1):
             item = item_fn(i)
-            button = (
-                item_widget_fn(item)
-                if callable(item_widget_fn) and item is not None
-                else None
-            )
+            button = _resolve_list_item_button(list_widget, item)
             if button is None or getattr(button, "is_webcam", False):
                 continue
             media_path = getattr(button, "media_path", None)
@@ -1776,6 +3046,10 @@ def _remove_subfolder_target_media(main_window: "MainWindow", folder: str) -> No
             media_id = getattr(button, "media_id", None)
             if getattr(main_window, "selected_video_button", None) is button:
                 _reset_selected_target_video_if_removed(main_window)
+            if isinstance(
+                list_widget, sortable_widgets.SortableListWidget
+            ) and isinstance(item, sortable_widgets.SortableListWidgetItem):
+                list_widget._unregister_item_key(item)
             take_fn(i)
             removed_any = True
             target_videos = getattr(main_window, "target_videos", None)
@@ -1792,16 +3066,26 @@ def _remove_subfolder_target_media(main_window: "MainWindow", folder: str) -> No
         if callable(updates_fn):
             updates_fn(True)
 
+    if removed_any and isinstance(list_widget, sortable_widgets.SortableListWidget):
+        list_widget._cleanup_empty_folder_headers()
+        list_widget._recalculate_visibility_and_counts()
+        list_widget.scheduleDelayedItemsLayout()
+        list_widget.viewport().update()
+
     seen = getattr(main_window, "_target_folder_seen_paths", None)
     if seen is not None:
         kept = {
-            p
-            for p in list(seen)
-            if _normalize_media_path(os.path.dirname(p)) == root
+            p for p in list(seen) if _normalize_media_path(os.path.dirname(p)) == root
         }
         main_window._target_folder_seen_paths = kept
 
-    if removed_any and count_fn() == 0:
+    if removed_any and (
+        count_fn() == 0
+        or (
+            isinstance(list_widget, sortable_widgets.SortableListWidget)
+            and len(list_widget.sortable_items()) == 0
+        )
+    ):
         signal = getattr(main_window, "placeholder_update_signal", None)
         if signal is not None:
             try:
@@ -1834,21 +3118,22 @@ def _clear_auto_loaded_target_media(main_window: "MainWindow") -> None:
     try:
         count_fn = getattr(list_widget, "count", None)
         item_fn = getattr(list_widget, "item", None)
-        item_widget_fn = getattr(list_widget, "itemWidget", None)
         take_fn = getattr(list_widget, "takeItem", None)
-        if not all(callable(f) for f in (count_fn, item_fn, take_fn)):
+        if not (callable(count_fn) and callable(item_fn) and callable(take_fn)):
             return
 
         for i in range(count_fn() - 1, -1, -1):
             item = item_fn(i)
-            button = (
-                item_widget_fn(item)
-                if callable(item_widget_fn) and item is not None
-                else None
-            )
+            if isinstance(item, sortable_widgets.FolderHeaderListWidgetItem):
+                continue
+            button = _resolve_list_item_button(list_widget, item)
             if button is not None and getattr(button, "is_webcam", False):
                 continue
             media_id = getattr(button, "media_id", None) if button else None
+            if isinstance(
+                list_widget, sortable_widgets.SortableListWidget
+            ) and isinstance(item, sortable_widgets.SortableListWidgetItem):
+                list_widget._unregister_item_key(item)
             take_fn(i)
             target_videos = getattr(main_window, "target_videos", None)
             if media_id is not None and isinstance(target_videos, dict):
@@ -1861,6 +3146,12 @@ def _clear_auto_loaded_target_media(main_window: "MainWindow") -> None:
     finally:
         if callable(updates_fn):
             updates_fn(True)
+
+    if isinstance(list_widget, sortable_widgets.SortableListWidget):
+        list_widget._cleanup_empty_folder_headers()
+        list_widget._recalculate_visibility_and_counts()
+        list_widget.scheduleDelayedItemsLayout()
+        list_widget.viewport().update()
 
     signal = getattr(main_window, "placeholder_update_signal", None)
     if signal is not None:
@@ -1952,6 +3243,7 @@ def set_target_folder_auto_watch(main_window: "MainWindow", enabled: bool):
 
     scan_and_append_new_target_media(main_window)
 
+
 class _SmoothWheelFilter(QtCore.QObject):
     def __init__(self, list_widget: QtWidgets.QListWidget):
         super().__init__(list_widget)
@@ -1980,6 +3272,7 @@ def _install_smooth_wheel_filter(list_widget: QtWidgets.QListWidget) -> None:
     filt = _SmoothWheelFilter(list_widget)
     list_widget.viewport().installEventFilter(filt)
     list_widget._smooth_wheel_filter = filt
+
 
 def _make_embeddings_list_widget(main_window: "MainWindow") -> QtWidgets.QListWidget:
     """Create a list widget configured like the original inputEmbeddingsList."""
@@ -2073,9 +3366,7 @@ def setup_embedding_tabs(main_window: "MainWindow") -> None:
     add_btn.clicked.connect(partial(add_embedding_tab, main_window))
 
     tabs_container_layout.addWidget(tabs, 1)
-    tabs_container_layout.addWidget(
-        add_btn, 0, QtCore.Qt.AlignmentFlag.AlignTop
-    )
+    tabs_container_layout.addWidget(add_btn, 0, QtCore.Qt.AlignmentFlag.AlignTop)
 
     if layout is not None:
         idx = layout.indexOf(old_list)
@@ -2112,8 +3403,11 @@ def setup_embedding_tabs(main_window: "MainWindow") -> None:
     )
 
     tabs.currentChanged.connect(partial(_on_embedding_tab_changed, main_window))
-    tabs.tabBar().tabMoved.connect(lambda *_: _activate_embedding_tab(main_window, tabs.currentIndex()))
+    tabs.tabBar().tabMoved.connect(
+        lambda *_: _activate_embedding_tab(main_window, tabs.currentIndex())
+    )
     tabs.tabCloseRequested.connect(partial(_on_embedding_tab_close, main_window))
+
 
 def add_embedding_tab(
     main_window: "MainWindow",
@@ -2146,7 +3440,9 @@ def add_embedding_tab(
 
 def stop_embedding_filter_worker(main_window):
     """Cancel scheduled filters, then join before replacing/deleting their list."""
-    main_window._embedding_filter_sequence = getattr(main_window, "_embedding_filter_sequence", 0) + 1
+    main_window._embedding_filter_sequence = (
+        getattr(main_window, "_embedding_filter_sequence", 0) + 1
+    )
     worker = getattr(main_window, "merged_embeddings_filter_worker", None)
     if worker is not None:
         worker.retire()
@@ -2164,14 +3460,18 @@ def stop_filter_workers(main_window):
             setattr(main_window, name, None)
 
 
-def _activate_embedding_tab(main_window: "MainWindow", index: int, *, filter_after=True) -> None:
+def _activate_embedding_tab(
+    main_window: "MainWindow", index: int, *, filter_after=True
+) -> None:
     states = getattr(main_window, "embedding_tab_states", [])
     if index < 0 or index >= len(states):
         return
     # Qt can emit currentChanged before tabMoved; resolve by widget identity.
     by_widget = {state["list_widget"]: state for state in states}
-    states[:] = [by_widget[main_window.embeddingTabs.widget(i)]
-                 for i in range(main_window.embeddingTabs.count())]
+    states[:] = [
+        by_widget[main_window.embeddingTabs.widget(i)]
+        for i in range(main_window.embeddingTabs.count())
+    ]
     state = states[index]
     worker = getattr(main_window, "merged_embeddings_filter_worker", None)
     if worker is not None and worker.filter_list_widget is not state["list_widget"]:
@@ -2180,7 +3480,9 @@ def _activate_embedding_tab(main_window: "MainWindow", index: int, *, filter_aft
     main_window.merged_embeddings = state["embeddings"]
     main_window.loaded_embedding_filename = state["filename"]
 
-    if getattr(main_window, "_closing", False) or getattr(main_window, "_embedding_tabs_rebuilding", False):
+    if getattr(main_window, "_closing", False) or getattr(
+        main_window, "_embedding_tabs_rebuilding", False
+    ):
         return
     filter_actions.ensure_embedding_filter_worker(main_window)
 
@@ -2194,8 +3496,9 @@ def _activate_embedding_tab(main_window: "MainWindow", index: int, *, filter_aft
             main_window._embedding_filter_sequence = sequence
 
             def filter_active_tab():
-                if (getattr(main_window, "_embedding_filter_sequence", None) == sequence
-                        and not getattr(main_window, "_closing", False)):
+                if getattr(
+                    main_window, "_embedding_filter_sequence", None
+                ) == sequence and not getattr(main_window, "_closing", False):
                     filter_actions.filter_merged_embeddings(main_window)
 
             QtCore.QTimer.singleShot(0, filter_active_tab)
@@ -2271,8 +3574,13 @@ def get_embedding_tabs_state(main_window: "MainWindow") -> dict:
         title = ""
         if tabs is not None and i < tabs.count():
             title = tabs.tabText(i)
-        out.append({"filename": filename, "title": title,
-                    "embedding_ids": list(state["embeddings"])})
+        out.append(
+            {
+                "filename": filename,
+                "title": title,
+                "embedding_ids": list(state["embeddings"]),
+            }
+        )
     return {"tabs": out, "active_index": max(0, active)}
 
 
@@ -2296,7 +3604,7 @@ def reset_embedding_tabs(main_window):
     for state in main_window.embedding_tab_states[1:]:
         state["list_widget"].deleteLater()
     while tabs.count() > 1:
-        tabs.removeTab(tabs.count()-1)
+        tabs.removeTab(tabs.count() - 1)
     main_window.embedding_tab_states[:] = main_window.embedding_tab_states[:1]
     tabs.blockSignals(False)
     _activate_embedding_tab(main_window, 0, filter_after=False)
@@ -2328,14 +3636,16 @@ def _restore_embedding_tabs_contents(main_window, data):
     if tabs is None or not infos:
         return
     registry = get_all_merged_embeddings(main_window)
-    active = min(max(0, int(data.get("active_index", 0))), len(infos)-1)
+    active = min(max(0, int(data.get("active_index", 0))), len(infos) - 1)
     for i, info in enumerate(infos):
         if i:
-            add_embedding_tab(main_window, title=info.get("title") or f"Embeddings {i+1}")
+            add_embedding_tab(
+                main_window, title=info.get("title") or f"Embeddings {i + 1}"
+            )
         state = main_window.embedding_tab_states[i]
         state["embeddings"] = {}
         state["filename"] = info.get("filename") or ""
-        tabs.setTabText(i, info.get("title") or f"Embeddings {i+1}")
+        tabs.setTabText(i, info.get("title") or f"Embeddings {i + 1}")
         tabs.setTabToolTip(i, state["filename"])
     owned = set()
     for i, info in enumerate(infos):
@@ -2348,7 +3658,7 @@ def _restore_embedding_tabs_contents(main_window, data):
             owned.add(eid)
     # Preserve inline entries absent from legacy/incomplete tab metadata.
     state = main_window.embedding_tab_states[active]
-    for eid in registry.keys()-owned:
+    for eid in registry.keys() - owned:
         _place_restored_embedding(main_window, state, eid, registry[eid])
     tabs.setCurrentIndex(active)
     _activate_embedding_tab(main_window, active)

@@ -147,7 +147,12 @@ def test_save_requires_output_folder(qapp, tmp_path, monkeypatch):
     )
 
     assert screenshot_actions.save_screenshot(window) is None
-    assert messages == [("Output Folder Required", "Select an Output Folder in Settings before saving a screenshot.")]
+    assert messages == [
+        (
+            "Output Folder Required",
+            "Select an Output Folder in Settings before saving a screenshot.",
+        )
+    ]
 
 
 def test_screenshot_controls_are_added_once(qapp):
@@ -167,6 +172,8 @@ def test_screenshot_controls_are_added_once(qapp):
 
     assert not window.showScreenshotButton.isEnabled()
     assert not window.saveScreenshotButton.isEnabled()
+    assert not window.showScreenshotAction.isEnabled()
+    assert not window.saveScreenshotAction.isEnabled()
     assert not hasattr(window, "previousFrameStepButton")
     assert not hasattr(window, "nextFrameStepButton")
     widgets = [
@@ -174,6 +181,8 @@ def test_screenshot_controls_are_added_once(qapp):
         for index in range(layout.count())
         if layout.itemAt(index).widget() is not None
     ]
-    assert widgets.count(window.takeScreenshotButton) == 1
-    assert widgets.count(window.showScreenshotButton) == 1
-    assert widgets.count(window.saveScreenshotButton) == 1
+    assert widgets.count(window.screenshotMenuButton) == 1
+    assert widgets.count(window.screenshotStatusIndicator) == 1
+    assert not window.takeScreenshotButton.isVisible()
+    assert not window.showScreenshotButton.isVisible()
+    assert not window.saveScreenshotButton.isVisible()

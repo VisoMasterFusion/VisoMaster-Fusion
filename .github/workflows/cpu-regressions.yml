@@ -34,9 +34,10 @@ jobs:
           import pathlib, subprocess, sys, tempfile
           requirements = []
           for line in pathlib.Path('requirements_cu13.txt').read_text().splitlines():
-              name = line.split('==')[0].lower()
+              name = line.strip().split('==')[0].strip().lower()
               if name.startswith(('nvidia-', 'tensorrt', 'cuda-')) or name in {
-                  'torch', 'torchvision', 'torchaudio', 'onnxruntime-gpu', 'pyqtdarktheme'
+                  'torch', 'torchvision', 'torchaudio', 'onnxruntime-gpu',
+                  'pyqtdarktheme', 'pynvvideocodec'
               }:
                   continue
               requirements.append(line)

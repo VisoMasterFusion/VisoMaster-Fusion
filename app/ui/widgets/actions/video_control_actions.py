@@ -144,7 +144,9 @@ def update_video_time_line_edit(
 
     minutes = int(total_seconds // 60)
     seconds = int(total_seconds % 60)
-    video_time_line_edit.setText(f"{minutes:02d}:{seconds:02d}")
+    formatted_time = f"{minutes:02d}:{seconds:02d}"
+    if video_time_line_edit.text() != formatted_time:
+        video_time_line_edit.setText(formatted_time)
 
 
 def set_up_timeline_zoom(main_window: "MainWindow"):
@@ -1054,7 +1056,12 @@ def _get_issue_scan_mutation_lock_targets(main_window: "MainWindow") -> list:
         "clearTargetFacesButton",
         "buttonTargetVideosPath",
         "buttonInputFacesPath",
+        "targetVideosSubfoldersCheckBox",
+        "targetVideosKeepFoldersCheckBox",
         "targetVideosFilterMenuButton",
+        "inputFacesSubfoldersCheckBox",
+        "inputFacesKeepFoldersCheckBox",
+        "inputFacesFilterMenuButton",
         "openEmbeddingButton",
         "addMarkerButton",
         "removeMarkerButton",
@@ -2338,28 +2345,66 @@ def on_change_video_seek_slider(main_window: "MainWindow", new_position=0):
     raw frame for immediate preview, and defers heavy post-seek work (marker
     application, AutoSwap) until the slider is released.
     """
-    # print("Called on_change_video_seek_slider()")
     video_processor = main_window.video_processor
 
-    was_processing = video_processor.stop_processing()
-    if was_processing:
-        print("[WARN] Processing in progress. Stopping current processing.")
+    is_actively_processing = (
+        video_processor.processing
+        or video_processor.is_processing_segments
+        or video_processor.recording
+    )
+    capture_needs_recovery = (
+        video_processor.file_type == "video"
+        and bool(video_processor.media_path)
+        and (
+            not video_processor.media_capture
+            or not video_processor.media_capture.isOpened()
+        )
+    )
+
+    if is_actively_processing or capture_needs_recovery:
+        was_processing = video_processor.stop_processing()
+        if was_processing:
+            print("[WARN] Processing in progress. Stopping current processing.")
+    else:
+        # Cancel any in-flight single-frame preview asynchronously without blocking the GUI thread,
+        # wiping the frame caches, or reloading button icons on every slider drag tick.
+        video_processor._cancel_single_frame_preview_state(wait=False)
 
     video_processor.current_frame_number = new_position
     video_processor.next_frame_to_display = new_position
     update_video_time_line_edit(main_window, new_position)
     update_drop_frame_button_label(main_window)
     if video_processor.media_capture:
-        misc_helpers.seek_frame(video_processor.media_capture, new_position)
-
-        # Read the raw frame without triggering the full pipeline.
-        ret, frame = misc_helpers.read_frame(
-            video_processor.media_capture, video_processor.media_rotation
+        target_height = video_processor._get_target_input_height()
+        is_cached = (
+            video_processor._cached_raw_frame_media_path == video_processor.media_path
+            and video_processor._cached_raw_frame_number == new_position
+            and video_processor._cached_raw_frame_target_height == target_height
+            and video_processor._cached_raw_frame_bgr is not None
         )
-        if ret:
-            # Cache the raw frame so process_current_frame() can use it as a
-            # fallback when the near-EOF re-read fails (OpenCV reliability issue).
+
+        if is_cached:
+            ret = True
+            frame = video_processor._cached_raw_frame_bgr
+        else:
+            misc_helpers.seek_frame(video_processor.media_capture, new_position)
+
+            # Read the raw frame (applying target_height if GlobalInputResizeToggle is active)
+            # so process_current_frame() can reuse it directly without a second seek/decode.
+            ret, frame = misc_helpers.read_frame(
+                video_processor.media_capture,
+                video_processor.media_rotation,
+                preview_target_height=target_height,
+            )
+
+        if ret and frame is not None:
+            # Cache the raw frame for both process_current_frame() and near-EOF fallback
             video_processor._seek_cached_frame = (new_position, frame)
+            video_processor._cached_raw_frame_media_path = video_processor.media_path
+            video_processor._cached_raw_frame_number = new_position
+            video_processor._cached_raw_frame_target_height = target_height
+            video_processor._cached_raw_frame_bgr = frame
+            video_processor._last_requested_frame_num = new_position
 
             # --- HYBRID NAVIGATION PREVIEW ---
             is_stepping = getattr(main_window, "_is_stepping_media", False)
@@ -2698,7 +2743,11 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
     # Iterate through the TargetVideosList to find items
     for i in range(main_window.targetVideosList.count()):
         item = main_window.targetVideosList.item(i)
-        widget = main_window.targetVideosList.itemWidget(item)
+        widget = (
+            item.cardButton()
+            if item is not None and hasattr(item, "cardButton")
+            else None
+        ) or main_window.targetVideosList.itemWidget(item)
         if not widget:
             continue
 
@@ -2848,7 +2897,12 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
                     # Get rotation for batch processing
                     rotation_angle = get_video_rotation(media_path)
                     main_window.video_processor.media_rotation = rotation_angle
-                    media_capture = cv2.VideoCapture(media_path)
+                    media_capture = misc_helpers.open_video_capture(
+                        media_path,
+                        prefer_gpu=bool(
+                            main_window.control.get("PyNvVideoCodecDecodeToggle", True)
+                        ),
+                    )
                     # Explicitly enable OpenCV's auto-rotation ---
                     if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
                         media_capture.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
@@ -3066,7 +3120,12 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
             if main_window.video_processor.file_type == "video":
                 # --- Re-open the original video capture ---
                 print(f"[INFO] Restoring original video capture: {original_media_path}")
-                new_capture = cv2.VideoCapture(original_media_path)
+                new_capture = misc_helpers.open_video_capture(
+                    original_media_path,
+                    prefer_gpu=bool(
+                        main_window.control.get("PyNvVideoCodecDecodeToggle", True)
+                    ),
+                )
                 # Explicitly enable OpenCV's auto-rotation ---
                 if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
                     new_capture.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)

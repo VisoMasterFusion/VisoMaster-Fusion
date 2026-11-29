@@ -46,3 +46,5 @@ test_videos*/
 presets/
 profiles/face_editor/
 temp_files/
+
+crash_logs/

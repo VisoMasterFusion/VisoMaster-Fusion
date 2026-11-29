@@ -651,11 +651,11 @@ def add_widgets_to_tab_layout(
                 continue
             if widget_data.get("hidden", False):
                 continue
-            widget = main_window.parameter_widgets.get(widget_name)
-            if widget is None:
+            param_widget = main_window.parameter_widgets.get(widget_name)
+            if param_widget is None:
                 continue
             common_widget_actions.show_hide_related_widgets(
-                main_window, widget, widget_name
+                main_window, param_widget, widget_name
             )
 
 
@@ -957,7 +957,21 @@ def set_all_parameters_and_control_widgets_enabled(
     if hasattr(main_window, "faceMaskToggleButton"):
         main_window.faceMaskToggleButton.setDisabled(disabled)
 
-    # List items
+    # List items and panel controls
+    for panel_attr in (
+        "targetVideosList",
+        "inputFacesList",
+        "buttonTargetVideosPath",
+        "buttonInputFacesPath",
+        "targetVideosSubfoldersCheckBox",
+        "targetVideosKeepFoldersCheckBox",
+        "inputFacesSubfoldersCheckBox",
+        "inputFacesKeepFoldersCheckBox",
+    ):
+        panel_widget = getattr(main_window, panel_attr, None)
+        if panel_widget is not None and hasattr(panel_widget, "setDisabled"):
+            panel_widget.setDisabled(disabled)
+
     for _, embed_button in main_window.merged_embeddings.items():
         embed_button.setDisabled(disabled)
     for _, target_media_button in main_window.target_videos.items():

@@ -69,7 +69,7 @@ class FrameWorker(threading.Thread):
         worker_id: int = -1,
         worker_stream: torch.cuda.Stream | None = None,
         # Single-frame worker args
-        frame: np.ndarray | None = None,
+        frame: np.ndarray | torch.Tensor | None = None,
         frame_number: int = -1,
         is_single_frame: bool = False,
     ) -> None:
@@ -408,25 +408,13 @@ class FrameWorker(threading.Thread):
                     task = None
 
             # --- Break Circular References & Clear Caches ---
-            # We explicitly wipe the heavy PyTorch VRAM caches when the thread dies to ensure
-            # immediate memory release back to the OS.
-            if hasattr(self, "pipeline_processor"):
-                if hasattr(self.pipeline_processor, "_drift_cache"):
-                    self.pipeline_processor._drift_cache.clear()
-                if hasattr(self.pipeline_processor, "_gabor_kernels_cache"):
-                    self.pipeline_processor._gabor_kernels_cache.clear()
-                if hasattr(self.pipeline_processor, "_gabor_kernels_expanded_cache"):
-                    self.pipeline_processor._gabor_kernels_expanded_cache.clear()
-                if hasattr(self.pipeline_processor, "_color_stats_ema"):
-                    self.pipeline_processor._color_stats_ema.clear()
-                self.pipeline_processor._kernel_lap = None
-                self.pipeline_processor._kernel_sobel_x = None
-                self.pipeline_processor._kernel_sobel_y = None
+            self._cleanup_worker_caches()
 
         else:
             # --- Single-Frame Mode ---
             if self.stop_event.is_set():
                 print(f"[WARN] {self.name} cancelled before start.")
+                self._cleanup_worker_caches()
                 return
             try:
                 # Single-Frame worker MUST use the *current* global state
@@ -452,6 +440,31 @@ class FrameWorker(threading.Thread):
             except Exception as e:
                 print(f"[ERROR] Error in {self.name}: {e}")
                 traceback.print_exc()
+            finally:
+                self._cleanup_worker_caches()
+
+    def _cleanup_worker_caches(self) -> None:
+        """Clears per-worker PyTorch GPU tensor caches and breaks circular references."""
+        if hasattr(self, "pipeline_processor"):
+            if hasattr(self.pipeline_processor, "_drift_cache"):
+                self.pipeline_processor._drift_cache.clear()
+            if hasattr(self.pipeline_processor, "_gabor_kernels_cache"):
+                self.pipeline_processor._gabor_kernels_cache.clear()
+            if hasattr(self.pipeline_processor, "_gabor_kernels_expanded_cache"):
+                self.pipeline_processor._gabor_kernels_expanded_cache.clear()
+            if hasattr(self.pipeline_processor, "_color_stats_ema"):
+                self.pipeline_processor._color_stats_ema.clear()
+            self.pipeline_processor._kernel_lap = None
+            self.pipeline_processor._kernel_sobel_x = None
+            self.pipeline_processor._kernel_sobel_y = None
+        if hasattr(self, "vr_processor"):
+            self.vr_processor._vr_converter = None
+            self.vr_processor._vr_p2e_converter = None
+        if hasattr(self, "_resize_cache"):
+            self._resize_cache.clear()
+        self.frame = None
+        self.parameters = {}
+        self.local_control_state_from_feeder = {}
 
     def process_and_emit_task(self) -> None:
         """
@@ -494,6 +507,23 @@ class FrameWorker(threading.Thread):
                     self.main_window.editFacesButton.isChecked()
                 )
 
+                # Keep the processed output tensor directly in VRAM when NVENC GPU
+                # encoding is active (eliminating full-frame GPU->CPU PCIe download).
+                is_export_active = bool(
+                    self.video_processor.recording
+                    or self.video_processor.is_processing_segments
+                )
+                encoder = getattr(self.video_processor, "encoder", None)
+                keep_output_on_gpu = (
+                    not self.is_single_frame
+                    and self.video_processor.file_type != "webcam"
+                    and is_export_active
+                    and bool(getattr(encoder, "is_gpu_encoder", False))
+                    and not local_control_state.get(
+                        "SendVirtCamFramesEnableToggle", False
+                    )
+                )
+
                 # Determine if processing is needed
                 needs_processing = (
                     local_control_state.get("swap_enabled", True)
@@ -507,21 +537,40 @@ class FrameWorker(threading.Thread):
                 )
 
                 if needs_processing:
-                    # Ensure input frame is C-contiguous for PyTorch/OpenCV compatibility
-                    if not self.frame.flags["C_CONTIGUOUS"]:
+                    # Ensure CPU input frame is C-contiguous for PyTorch/OpenCV compatibility
+                    if (
+                        isinstance(self.frame, np.ndarray)
+                        and not self.frame.flags["C_CONTIGUOUS"]
+                    ):
                         self.frame = np.ascontiguousarray(self.frame)
 
-                    # Process Frame (returns BGR, uint8)
-                    processed_frame_bgr_np_uint8 = self.process_frame(
-                        local_control_state, self.stop_event
+                    # Process Frame: returns CUDA [3, H, W] RGB uint8 when keep_output_on_gpu,
+                    # otherwise CPU C-contiguous BGR uint8 numpy array.
+                    processed_out = self.process_frame(
+                        local_control_state,
+                        self.stop_event,
+                        keep_output_on_gpu=keep_output_on_gpu,
                     )
 
-                    # Ensure output is C-contiguous for Qt display
-                    self.frame = np.ascontiguousarray(processed_frame_bgr_np_uint8)
+                    if isinstance(processed_out, torch.Tensor):
+                        self.frame = processed_out
+                    else:
+                        self.frame = np.ascontiguousarray(processed_out)
                 else:
-                    # If no processing, just convert RGB to BGR for display
-                    self.frame = self.frame[..., ::-1]
-                    self.frame = np.ascontiguousarray(self.frame)
+                    if isinstance(self.frame, torch.Tensor):
+                        if not keep_output_on_gpu:
+                            # Convert GPU RGB [3, H, W] -> CPU BGR [H, W, 3] directly
+                            self.frame = (
+                                self.frame[[2, 1, 0]]
+                                .permute(1, 2, 0)
+                                .contiguous()
+                                .cpu()
+                                .numpy()
+                            )
+                    else:
+                        # If no processing on CPU frame, convert RGB to BGR for display
+                        self.frame = self.frame[..., ::-1]
+                        self.frame = np.ascontiguousarray(self.frame)
 
                 # Sync thread before returning to cpu.
                 # Non-spinning wait: this fires once per frame, so the event
@@ -538,9 +587,25 @@ class FrameWorker(threading.Thread):
             if self.video_processor.file_type == "webcam" and not self.is_single_frame:
                 self.video_processor.webcam_frame_processed_signal.emit(self.frame)
             elif not self.is_single_frame:
-                self.video_processor.frame_processed_signal.emit(
-                    self.frame_number, self.frame
-                )
+                media_pipeline = getattr(self.video_processor, "media_pipeline", None)
+                marked = False
+                if media_pipeline is not None and hasattr(
+                    media_pipeline, "mark_frame_signal_queued"
+                ):
+                    media_pipeline.mark_frame_signal_queued()
+                    marked = True
+                try:
+                    self.video_processor.frame_processed_signal.emit(
+                        self.frame_number, self.frame
+                    )
+                except Exception:
+                    if (
+                        marked
+                        and media_pipeline is not None
+                        and hasattr(media_pipeline, "unmark_frame_signal_queued")
+                    ):
+                        media_pipeline.unmark_frame_signal_queued()
+                    raise
             else:  # Single frame processing (image or paused video)
                 self.video_processor.single_frame_processed_signal.emit(
                     getattr(self, "preview_generation", 0),
@@ -588,18 +653,49 @@ class FrameWorker(threading.Thread):
             if (
                 not self.stop_event.is_set()
                 and not self.is_single_frame
-                and isinstance(_fallback_frame_rgb, np.ndarray)
+                and isinstance(_fallback_frame_rgb, (np.ndarray, torch.Tensor))
             ):
                 try:
-                    fallback_bgr = np.ascontiguousarray(_fallback_frame_rgb[..., ::-1])
+                    if isinstance(_fallback_frame_rgb, torch.Tensor):
+                        fallback_bgr = (
+                            _fallback_frame_rgb[[2, 1, 0]]
+                            .permute(1, 2, 0)
+                            .contiguous()
+                            .cpu()
+                            .numpy()
+                        )
+                    else:
+                        fallback_bgr = np.ascontiguousarray(
+                            _fallback_frame_rgb[..., ::-1]
+                        )
                     if self.video_processor.file_type == "webcam":
                         self.video_processor.webcam_frame_processed_signal.emit(
                             fallback_bgr
                         )
                     else:
-                        self.video_processor.frame_processed_signal.emit(
-                            self.frame_number, fallback_bgr
+                        media_pipeline = getattr(
+                            self.video_processor, "media_pipeline", None
                         )
+                        marked = False
+                        if media_pipeline is not None and hasattr(
+                            media_pipeline, "mark_frame_signal_queued"
+                        ):
+                            media_pipeline.mark_frame_signal_queued()
+                            marked = True
+                        try:
+                            self.video_processor.frame_processed_signal.emit(
+                                self.frame_number, fallback_bgr
+                            )
+                        except Exception:
+                            if (
+                                marked
+                                and media_pipeline is not None
+                                and hasattr(
+                                    media_pipeline, "unmark_frame_signal_queued"
+                                )
+                            ):
+                                media_pipeline.unmark_frame_signal_queued()
+                            raise
                 except Exception as fb_err:
                     print(
                         f"[WARN] Fallback emit also failed for frame "
@@ -652,17 +748,28 @@ class FrameWorker(threading.Thread):
             str(control_global["RecognitionModelSelection"]),
         )
 
-    def process_frame(self, control: dict, stop_event: threading.Event):
+    def process_frame(
+        self,
+        control: dict,
+        stop_event: threading.Event,
+        keep_output_on_gpu: bool = False,
+    ):
         """
         Routing method:
-        - Checks inputs.
+        - Checks inputs (either CUDA [3, H, W] RGB uint8 tensor or CPU [H, W, 3] RGB uint8 ndarray).
         - Sets up transforms.
         - Dispatches to either VR180 or Standard processing logic.
         - Applies common global enhancers.
+        - When ``keep_output_on_gpu=True``, returns the CUDA [3, H, W] RGB uint8 tensor directly
+          for zero-copy NVENC encoding; otherwise returns a CPU BGR uint8 numpy array.
         """
         # Check 1: At the very beginning
         if stop_event.is_set():
             assert self.frame is not None
+            if isinstance(self.frame, torch.Tensor):
+                if keep_output_on_gpu:
+                    return self.frame
+                return self.frame[[2, 1, 0]].permute(1, 2, 0).contiguous().cpu().numpy()
             return self.frame[..., ::-1]  # Return original BGR frame
 
         # Keep last frame number for reference (this is the single-frame path read; pool
@@ -690,15 +797,69 @@ class FrameWorker(threading.Thread):
         if self._last_scaling_control != _scaling_keys:
             self.set_scaling_transforms(control)
             self._last_scaling_control = _scaling_keys
-        img_numpy_rgb_uint8 = self.frame
-        assert img_numpy_rgb_uint8 is not None, "frame must be set before processing"
 
-        # Prepare the base tensor
-        img_chw = np.ascontiguousarray(img_numpy_rgb_uint8.transpose(2, 0, 1))
+        input_frame = self.frame
+        assert input_frame is not None, "frame must be set before processing"
+        input_is_gpu_tensor = isinstance(input_frame, torch.Tensor)
 
-        processed_tensor_rgb_uint8 = torch.from_numpy(img_chw).to(
-            self.models_processor.device
+        compare_mode_active = self.is_view_face_mask or self.is_view_face_compare
+        if input_is_gpu_tensor:
+            img_h, img_w = int(input_frame.shape[1]), int(input_frame.shape[2])
+            img_numpy_rgb_uint8: np.ndarray | None = None
+        else:
+            img_h, img_w = int(input_frame.shape[0]), int(input_frame.shape[1])
+            img_numpy_rgb_uint8 = input_frame
+
+        yawnet_enabled = bool(
+            control.get("LandmarkDetectToggle", True)
+            and control.get("YawNetEnableToggle", False)
         )
+        # Only use the CPU-ROI path when the input frame actually starts on CPU
+        # AND we don't want to keep the full output in VRAM for NVENC encoding.
+        can_use_cpu_roi_path = (
+            not input_is_gpu_tensor
+            and not keep_output_on_gpu
+            and getattr(self.models_processor, "device_type", "cpu") == "cuda"
+            and img_h >= 512
+            and img_w >= 512
+            and not control.get("VR180ModeEnableToggle", False)
+            and not control.get("FrameEnhancerEnableToggle", False)
+            and not control.get("FaceDetailerEnableToggle", False)
+            and not control.get("ManualRotationEnableToggle", False)
+            and not yawnet_enabled
+            and not compare_mode_active
+            and not control.get("ShowAllDetectedFacesBBoxToggle", False)
+            and not control.get("ShowByteTrackBBoxToggle", False)
+            and not control.get("ShowLandmarksEnableToggle", False)
+            and not control.get("ShowYawNetRingToggle", False)
+        )
+
+        if can_use_cpu_roi_path and img_numpy_rgb_uint8 is not None:
+            # Keep the full HD/4K frame on CPU; upload/download only tight face ROIs.
+            return self.standard_processor.process_standard_frame_roi_cpu(
+                img_numpy_rgb_uint8, control, stop_event
+            )
+
+        # Full-frame GPU path (zero-copy when decoded via PyNvVideoCodec NVDEC!)
+        if input_is_gpu_tensor:
+            target_device = torch.device(self.models_processor.device)
+            if input_frame.device != target_device:
+                processed_tensor_rgb_uint8 = input_frame.to(
+                    target_device, non_blocking=True
+                )
+            else:
+                # Clone so in-place swap_core mutations never corrupt _fallback_frame_rgb
+                # (self.frame) if an exception occurs mid-frame.
+                processed_tensor_rgb_uint8 = input_frame.clone()
+        else:
+            assert img_numpy_rgb_uint8 is not None
+            # Preserve pinned host DMA transfer instead of copying via CPU transpose.
+            processed_tensor_rgb_uint8 = (
+                torch.from_numpy(img_numpy_rgb_uint8)
+                .to(self.models_processor.device, non_blocking=True)
+                .permute(2, 0, 1)
+                .contiguous()
+            )
 
         # --- ROUTING LOGIC ---
         if control.get("VR180ModeEnableToggle", False):
@@ -713,25 +874,35 @@ class FrameWorker(threading.Thread):
             )
 
         # --- Common Post-Processing (Enhancers, etc.) ---
-        compare_mode_active = self.is_view_face_mask or self.is_view_face_compare
-
         if control.get("FrameEnhancerEnableToggle", False) and not compare_mode_active:
             # Check 5: Before final heavy operation
             if stop_event.is_set():
-                assert img_numpy_rgb_uint8 is not None
-                return img_numpy_rgb_uint8[..., ::-1]
+                if keep_output_on_gpu:
+                    return processed_tensor_rgb_uint8
+                return (
+                    processed_tensor_rgb_uint8[[2, 1, 0]]
+                    .permute(1, 2, 0)
+                    .contiguous()
+                    .cpu()
+                    .numpy()
+                )
 
             processed_tensor_rgb_uint8 = self.function_worker.enhance_core(
                 processed_tensor_rgb_uint8, control=control
             )
 
-        final_img_np_rgb_uint8 = (
-            processed_tensor_rgb_uint8.permute(1, 2, 0).cpu().numpy().astype(np.uint8)
-        )
-        if not final_img_np_rgb_uint8.flags["C_CONTIGUOUS"]:
-            final_img_np_rgb_uint8 = np.ascontiguousarray(final_img_np_rgb_uint8)
+        if keep_output_on_gpu:
+            return processed_tensor_rgb_uint8.contiguous()
 
-        return final_img_np_rgb_uint8[..., ::-1]
+        # Convert RGB [3, H, W] -> BGR [H, W, 3] on GPU before downloading once (skips CPU cvtColor).
+        return (
+            processed_tensor_rgb_uint8[[2, 1, 0]]
+            .permute(1, 2, 0)
+            .contiguous()
+            .cpu()
+            .numpy()
+            .astype(np.uint8, copy=False)
+        )
 
     def get_face_similarity_tform(
         self, swapper_model: str, kps_5: np.ndarray
@@ -833,15 +1004,24 @@ class FrameWorker(threading.Thread):
         Returns:
             Tuple ``(face_512, face_384, face_256, face_128)``, all CHW uint8 tensors.
         """
-        M_tensor = (
-            torch.from_numpy(cast(np.ndarray, tform.params)[0:2])
-            .float()
-            .unsqueeze(0)
-            .to(img.device)
+        M_np = cast(np.ndarray, tform.params)[0:2]
+        roi_info = faceutil.compute_forward_warp_roi(
+            M_np, int(img.shape[-2]), int(img.shape[-1]), 512, 512, pad=4
         )
+        if roi_info is not None:
+            rx1, ry1, rx2, ry2, M_roi = roi_info
+            src_slice = (
+                img[:, ry1:ry2, rx1:rx2]
+                if img.dim() == 3
+                else img[:, :, ry1:ry2, rx1:rx2]
+            )
+            img_b = src_slice.unsqueeze(0) if src_slice.dim() == 3 else src_slice
+            M_tensor = torch.from_numpy(M_roi).float().unsqueeze(0).to(img.device)
+        else:
+            img_b = img.unsqueeze(0) if img.dim() == 3 else img
+            M_tensor = torch.from_numpy(M_np).float().unsqueeze(0).to(img.device)
 
-        # Cast to float32 for Kornia's grid_sample compatibility on CUDA
-        img_b = img.unsqueeze(0) if img.dim() == 3 else img
+        # Cast only the localized face ROI to float32 for Kornia's grid_sample
         img_b_float = img_b.float()
 
         original_face_512 = kgm.warp_affine(

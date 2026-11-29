@@ -68,7 +68,8 @@ class VideoProcessor(QObject):
 
     # --- Signals ---
     # Removed QPixmap to ensure thread safety. GUI thread will handle conversion.
-    frame_processed_signal = Signal(int, numpy.ndarray)
+    # Uses `object` so pool workers can emit either CPU numpy.ndarray or CUDA torch.Tensor (VRAM NVENC path).
+    frame_processed_signal = Signal(int, object)
     webcam_frame_processed_signal = Signal(numpy.ndarray)
     single_frame_processed_signal = Signal(int, int, numpy.ndarray, object)
     processing_started_signal = Signal()  # Unified signal for any processing start
@@ -111,7 +112,7 @@ class VideoProcessor(QObject):
         self.media_pipeline = MediaPipeline(self, self.main_window)
 
         # --- Media State ---
-        self.media_capture: cv2.VideoCapture | None = None
+        self.media_capture: Any = None
         self.file_type: str | None = None  # "video", "image", or "webcam"
         self.fps = 0.0  # Target FPS for playback or recording
         self.media_path: str | None = None
@@ -351,9 +352,17 @@ class VideoProcessor(QObject):
         """Facade Property: Routes webcam buffer access to the MediaPipeline."""
         return self.media_pipeline.webcam_frames_to_display
 
-    def store_frame_to_display(self, frame_number: int, frame: numpy.ndarray) -> None:
+    def store_frame_to_display(
+        self,
+        frame_number: int,
+        frame: numpy.ndarray | torch.Tensor,
+        *,
+        from_signal: bool = True,
+    ) -> None:
         """Facade: Routes finished frames to the MediaPipeline."""
-        self.media_pipeline.store_frame_to_display(frame_number, frame)
+        self.media_pipeline.store_frame_to_display(
+            frame_number, frame, from_signal=from_signal
+        )
 
     def store_webcam_frame_to_display(self, frame: numpy.ndarray) -> None:
         """Facade: Routes finished webcam frames to the MediaPipeline."""
@@ -430,7 +439,7 @@ class VideoProcessor(QObject):
             != self.worker_pool_manager.active_single_frame_request_generation
         ):
             return
-        self.store_frame_to_display(frame_number, frame)
+        self.store_frame_to_display(frame_number, frame, from_signal=False)
 
     def _get_target_input_height(self) -> Optional[int]:
         """
@@ -812,17 +821,27 @@ class VideoProcessor(QObject):
             # Preserve the prefetched frame so the feeder still processes frame 0.
             self.ffmpeg_input_prefetched_frame = frame_bgr.copy()
         else:
-            misc_helpers.seek_frame(self.media_capture, actual_start_frame)
+            is_start_cached = (
+                self._cached_raw_frame_media_path == self.media_path
+                and self._cached_raw_frame_number == actual_start_frame
+                and self._cached_raw_frame_target_height == target_height
+                and self._cached_raw_frame_bgr is not None
+            )
+            if is_start_cached:
+                ret = True
+                frame_bgr = self._cached_raw_frame_bgr
+            else:
+                misc_helpers.seek_frame(self.media_capture, actual_start_frame)
 
-            print(
-                f"[INFO] Sync: Reading frame {actual_start_frame} using locked helper (Target Height: {target_height})..."
-            )
-            ret, frame_bgr = misc_helpers.read_frame(
-                self.media_capture,
-                self.media_rotation,
-                preview_target_height=target_height,
-            )
-            print(f"[INFO] Sync: Initial read complete (Result: {ret}).")
+                print(
+                    f"[INFO] Sync: Reading frame {actual_start_frame} using locked helper (Target Height: {target_height})..."
+                )
+                ret, frame_bgr = misc_helpers.read_frame(
+                    self.media_capture,
+                    self.media_rotation,
+                    preview_target_height=target_height,
+                )
+                print(f"[INFO] Sync: Initial read complete (Result: {ret}).")
 
             if not ret:
                 fallback_frame = int(self.media_capture.get(cv2.CAP_PROP_POS_FRAMES))
@@ -867,6 +886,8 @@ class VideoProcessor(QObject):
 
             frame_height, frame_width, _ = self.current_frame.shape
 
+            mp = getattr(self.main_window, "models_processor", None)
+            gpu_id = getattr(mp, "gpu_id", None) if mp is not None else None
             success = self.encoder.start_process(
                 output_filename=self.temp_file,
                 frame_width=frame_width,
@@ -875,6 +896,7 @@ class VideoProcessor(QObject):
                 control=self.main_window.control,
                 is_segment=False,
                 media_path=self.media_path,
+                gpu_id=gpu_id,
             )
 
             if not success:
@@ -963,9 +985,9 @@ class VideoProcessor(QObject):
                 print("[INFO] Playback mode. Starting playback.")
                 self.media_pipeline._start_synchronized_playback()
 
-    def _cancel_single_frame_preview_state(self):
+    def _cancel_single_frame_preview_state(self, wait: bool = True):
         """Facade: Forwards single-frame cancellation to the WorkerPoolManager."""
-        self.worker_pool_manager.cancel_single_frame_preview_state()
+        self.worker_pool_manager.cancel_single_frame_preview_state(wait=wait)
 
     def _clear_single_frame_preview_caches(self):
         self._last_requested_frame_num = None
@@ -1071,6 +1093,32 @@ class VideoProcessor(QObject):
             if is_cached:
                 frame_bgr = self._cached_raw_frame_bgr
                 ret = True
+            elif (
+                self._seek_cached_frame is not None
+                and self._seek_cached_frame[0] == self.current_frame_number
+                and self._seek_cached_frame[1] is not None
+            ):
+                cached_bgr = self._seek_cached_frame[1]
+                if target_height is not None and cached_bgr.shape[0] != target_height:
+                    orig_h, orig_w = cached_bgr.shape[:2]
+                    if orig_h > 0:
+                        target_w = int(target_height * (orig_w / orig_h))
+                        if target_w % 2 != 0:
+                            target_w += 1
+                        inter = (
+                            cv2.INTER_LANCZOS4
+                            if target_height > orig_h
+                            else cv2.INTER_AREA
+                        )
+                        cached_bgr = cv2.resize(
+                            cached_bgr, (target_w, target_height), interpolation=inter
+                        )
+                frame_bgr = cached_bgr
+                ret = True
+                self._cached_raw_frame_media_path = self.media_path
+                self._cached_raw_frame_number = self.current_frame_number
+                self._cached_raw_frame_target_height = target_height
+                self._cached_raw_frame_bgr = frame_bgr
             else:
                 misc_helpers.seek_frame(self.media_capture, self.current_frame_number)
                 ret, frame_bgr = misc_helpers.read_frame(
@@ -1082,10 +1130,7 @@ class VideoProcessor(QObject):
                     self._cached_raw_frame_media_path = self.media_path
                     self._cached_raw_frame_number = self.current_frame_number
                     self._cached_raw_frame_target_height = target_height
-                    self._cached_raw_frame_bgr = frame_bgr.copy()
-                    misc_helpers.seek_frame(
-                        self.media_capture, self.current_frame_number
-                    )
+                    self._cached_raw_frame_bgr = frame_bgr
 
             if ret and frame_bgr is not None:
                 # BGR to RGB
@@ -1094,31 +1139,7 @@ class VideoProcessor(QObject):
             else:
                 fn = self.current_frame_number
                 max_fn = self.max_frame_number
-                # Fallback: use the raw frame cached during the last slider seek preview.
-                if (
-                    self._seek_cached_frame is not None
-                    and self._seek_cached_frame[0] == fn
-                    and self._seek_cached_frame[1] is not None
-                ):
-                    cached_frame_bgr = self._seek_cached_frame[1]
-                    if (
-                        target_height is not None
-                        and cached_frame_bgr.shape[0] > target_height
-                    ):
-                        h, w = cached_frame_bgr.shape[:2]
-                        scale = target_height / h
-                        cached_frame_bgr = cv2.resize(
-                            cached_frame_bgr,
-                            (int(w * scale), target_height),
-                            interpolation=cv2.INTER_AREA,
-                        )
-                    frame_to_process = cached_frame_bgr[..., ::-1]  # BGR to RGB
-                    read_successful = True
-                    misc_helpers.seek_frame(self.media_capture, fn)
-                    print(
-                        f"[INFO] Using cached slider frame {fn} as fallback for single processing."
-                    )
-                elif fn >= max_fn - TAIL_TOLERANCE:
+                if fn >= max_fn - TAIL_TOLERANCE:
                     print(
                         f"[INFO] EOF reached at frame {fn} (reported max={max_fn}), stopping gracefully."
                     )
@@ -1190,7 +1211,11 @@ class VideoProcessor(QObject):
             )
 
             if frame_changed and not force_suppression:
-                frame_bgr_preview = numpy.ascontiguousarray(frame_to_process[..., ::-1])
+                frame_bgr_preview = (
+                    frame_bgr
+                    if frame_bgr is not None
+                    else numpy.ascontiguousarray(frame_to_process[..., ::-1])
+                )
                 self.display_current_frame(
                     generation=0,
                     frame_number=self.current_frame_number,
@@ -1248,9 +1273,6 @@ class VideoProcessor(QObject):
 
         print("[INFO] Aborting active processing...")
 
-        # Purge pending model unloads
-        self.main_window.models_processor.execute_all_deferred_unloads()
-
         # 1. Reset flags FIRST to stop all loops immediately.
         # VP-29: Set recording=False early to prevent further frames from being
         # dispatched to FFmpeg by concurrent worker threads.
@@ -1266,6 +1288,10 @@ class VideoProcessor(QObject):
         # 2. Stop utility timers and audio
         self.gpu_memory_update_timer.stop()
         self.preroll_timer.stop()
+        if hasattr(self, "media_pipeline") and hasattr(
+            self.media_pipeline, "reset_playback_buffers_state"
+        ):
+            self.media_pipeline.reset_playback_buffers_state()
         self.stop_live_sound()
         self._stop_recording_ffmpeg_input_stream()
 
@@ -1325,10 +1351,29 @@ class VideoProcessor(QObject):
         self.join_and_clear_threads()
         print("[INFO] Worker threads joined.")
 
+        wpm = getattr(self, "worker_pool_manager", None)
+        if not (wpm is not None and getattr(wpm, "worker_threads", None)):
+            # Release page-locked ring buffers now that producer & worker threads have exited.
+            if hasattr(self, "media_pipeline") and hasattr(
+                self.media_pipeline, "release_pinned_ring_buffers"
+            ):
+                self.media_pipeline.release_pinned_ring_buffers()
+
+            # Execute deferred model unloads ONLY AFTER all worker threads have stopped
+            # so live TensorRT/ORT sessions are never destroyed mid-inference.
+            models_processor = getattr(self.main_window, "models_processor", None)
+            if models_processor is not None:
+                models_processor.execute_all_deferred_unloads()
+        else:
+            print(
+                "[WARN] Skipping ring-buffer release and deferred model unloads "
+                "because worker threads did not finish cleanly."
+            )
+
         # 5. Stop and cleanup FFmpeg encoder
         if self.encoder.is_running():
             print("[INFO] Closing and waiting for active FFmpeg encoder...")
-            self.encoder.close_process()
+            self.encoder.close_process(abort=True)
 
         # 6. Cleanup temp files based on stopped mode.
         if was_processing_segments:
@@ -1515,6 +1560,13 @@ class VideoProcessor(QObject):
                 "'HEVC Video Extensions' from the Microsoft Store."
             )
 
+    def _prefer_gpu_decode(self) -> bool:
+        """Returns True when the user enabled PyNvVideoCodec GPU decoding."""
+        control = getattr(self.main_window, "control", None)
+        if isinstance(control, Mapping):
+            return bool(control.get("PyNvVideoCodecDecodeToggle", True))
+        return True
+
     def _reopen_video_capture(self, seek_frame: int = 0) -> bool:
         """
         Private helper to robustly re-open the video capture.
@@ -1532,14 +1584,20 @@ class VideoProcessor(QObject):
                     misc_helpers.release_capture(self.media_capture)
                     self.media_capture = None
 
-                self.media_capture = cv2.VideoCapture(self.media_path)
-                # Explicitly enable OpenCV's auto-rotation to let it handle metadata natively
+                mp = getattr(self.main_window, "models_processor", None)
+                gpu_id = getattr(mp, "gpu_id", None) if mp is not None else None
+                self.media_capture = misc_helpers.open_video_capture(
+                    self.media_path,
+                    prefer_gpu=self._prefer_gpu_decode(),
+                    gpu_id=gpu_id,
+                )
+                # Explicitly enable auto-rotation to let capture handle metadata natively
                 if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
                     self.media_capture.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
                 if self.media_capture and self.media_capture.isOpened():
                     # PERFORM TEST READ: essential on Windows to detect silent handle failures
                     misc_helpers.seek_frame(self.media_capture, seek_frame)
-                    ret, _ = self.media_capture.read()
+                    ret, _ = misc_helpers.read_frame_gpu(self.media_capture)
                     if ret:
                         # Success! Reset counters and seek back to the target frame.
                         self.current_frame_number = seek_frame
@@ -2377,6 +2435,20 @@ class VideoProcessor(QObject):
             print("[INFO] Waiting for final worker threads...")
             self.join_and_clear_threads()
             print("[INFO] Worker threads joined.")
+            wpm = getattr(self, "worker_pool_manager", None)
+            if not (wpm is not None and getattr(wpm, "worker_threads", None)):
+                if hasattr(self, "media_pipeline") and hasattr(
+                    self.media_pipeline, "release_pinned_ring_buffers"
+                ):
+                    self.media_pipeline.release_pinned_ring_buffers()
+                models_processor = getattr(self.main_window, "models_processor", None)
+                if models_processor is not None:
+                    models_processor.execute_all_deferred_unloads()
+            else:
+                print(
+                    "[WARN] Skipping ring-buffer release and deferred model unloads "
+                    "during finalization because worker threads did not finish cleanly."
+                )
 
             # 5. Finalize FFmpeg (close stdin, wait for file to be written)
             if self.encoder.is_running():
@@ -2385,7 +2457,11 @@ class VideoProcessor(QObject):
                 self.recording = False
 
                 # Safely close the pipe and wait for the file to finalize
-                self.encoder.close_process()
+                # (skip standalone VUI remux here because audio mux immediately remuxes temp_file).
+                try:
+                    self.encoder.close_process(skip_vui_remux=True)
+                except TypeError:
+                    self.encoder.close_process()
 
                 # VP-HEVC-INFO: Notify the user about Windows Explorer thumbnail
                 # support for HEVC outputs. Default codec is hevc_nvenc / libx265.
@@ -2582,6 +2658,32 @@ class VideoProcessor(QObject):
                         if not final_audio_path:
                             raise RuntimeError("failed to concatenate segmented audio")
 
+                        from app.processors.video_utils.nv_video_codec import (
+                            bt709_vui_bsf_for_codec,
+                        )
+
+                        nv_codec = getattr(self.encoder, "last_nv_codec", None)
+                        v_copy_extra: list[str] = []
+                        if nv_codec:
+                            bsf = bt709_vui_bsf_for_codec(nv_codec)
+                            if bsf:
+                                v_copy_extra.extend(["-bsf:v", bsf])
+                            if nv_codec == "hevc":
+                                v_copy_extra.extend(["-tag:v", "hvc1"])
+                        elif not self.main_window.control.get("HDREncodeToggle"):
+                            sdr_codec = (
+                                str(
+                                    self.main_window.control.get(
+                                        "NvEncCodecSelection", "hevc"
+                                    )
+                                    or "hevc"
+                                )
+                                .strip()
+                                .lower()
+                            )
+                            if sdr_codec == "hevc":
+                                v_copy_extra.extend(["-tag:v", "hvc1"])
+
                         args = [
                             "ffmpeg",
                             "-hide_banner",
@@ -2593,6 +2695,7 @@ class VideoProcessor(QObject):
                             final_audio_path,
                             "-c:v",
                             "copy",
+                            *v_copy_extra,
                             "-c:a",
                             "copy",
                             "-map",
@@ -2603,6 +2706,32 @@ class VideoProcessor(QObject):
                             final_file_path,
                         ]
                     else:
+                        from app.processors.video_utils.nv_video_codec import (
+                            bt709_vui_bsf_for_codec,
+                        )
+
+                        nv_codec = getattr(self.encoder, "last_nv_codec", None)
+                        v_copy_extra = []
+                        if nv_codec:
+                            bsf = bt709_vui_bsf_for_codec(nv_codec)
+                            if bsf:
+                                v_copy_extra.extend(["-bsf:v", bsf])
+                            if nv_codec == "hevc":
+                                v_copy_extra.extend(["-tag:v", "hvc1"])
+                        elif not self.main_window.control.get("HDREncodeToggle"):
+                            sdr_codec = (
+                                str(
+                                    self.main_window.control.get(
+                                        "NvEncCodecSelection", "hevc"
+                                    )
+                                    or "hevc"
+                                )
+                                .strip()
+                                .lower()
+                            )
+                            if sdr_codec == "hevc":
+                                v_copy_extra.extend(["-tag:v", "hvc1"])
+
                         args = [
                             "ffmpeg",
                             "-hide_banner",
@@ -2618,6 +2747,7 @@ class VideoProcessor(QObject):
                             self.media_path,
                             "-c:v",
                             "copy",
+                            *v_copy_extra,
                             "-c:a",
                             "aac",
                             "-map",
@@ -2652,8 +2782,27 @@ class VideoProcessor(QObject):
                         print(
                             "[WARN] Falling back to video-only output for default-style recording."
                         )
+                        fallback_nv_codec = getattr(self.encoder, "last_nv_codec", None)
+                        fallback_hvc1 = (
+                            not fallback_nv_codec
+                            and not self.main_window.control.get("HDREncodeToggle")
+                            and (
+                                str(
+                                    self.main_window.control.get(
+                                        "NvEncCodecSelection", "hevc"
+                                    )
+                                    or "hevc"
+                                )
+                                .strip()
+                                .lower()
+                                == "hevc"
+                            )
+                        )
                         if FFmpegPostProcessor.write_video_only_output(
-                            source_video=self.temp_file, output_video=final_file_path
+                            source_video=self.temp_file,
+                            output_video=final_file_path,
+                            nv_codec=fallback_nv_codec,
+                            hvc1_tag=fallback_hvc1,
                         ):
                             print(
                                 f"[INFO] --- Video-only fallback succeeded: {final_file_path} ---"
@@ -3029,6 +3178,8 @@ class VideoProcessor(QObject):
         start_time_sec = start_frame / self.fps if self.fps > 0 else 0.0
         end_time_sec = end_frame / self.fps if self.fps > 0 else 0.0
 
+        mp = getattr(self.main_window, "models_processor", None)
+        gpu_id = getattr(mp, "gpu_id", None) if mp is not None else None
         success = self.encoder.start_process(
             output_filename=temp_segment_path,
             frame_width=frame_width,
@@ -3039,6 +3190,7 @@ class VideoProcessor(QObject):
             media_path=self.media_path,
             start_time_sec=start_time_sec,
             end_time_sec=end_time_sec,
+            gpu_id=gpu_id,
         )
 
         if not success:

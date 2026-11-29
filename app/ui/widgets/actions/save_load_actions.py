@@ -7,9 +7,10 @@ from pathlib import Path
 import uuid
 import copy
 from functools import partial
-from typing import TYPE_CHECKING, Dict, Union, cast, Optional, List
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, TypeGuard, Union, cast
 
 from PySide6 import QtWidgets, QtCore
+from shiboken6 import isValid
 import numpy as np
 import torch
 
@@ -416,6 +417,7 @@ def open_embeddings_from_file(main_window: "MainWindow"):
             states[idx]["list_widget"] = main_window.inputEmbeddingsList
             list_view_actions.update_active_embedding_tab_title(main_window)
 
+
 def load_embeddings_into_current_tab(
     main_window: "MainWindow", embedding_filename: str
 ) -> bool:
@@ -477,6 +479,7 @@ def load_embeddings_into_current_tab(
     except Exception as e:
         print(f"[ERROR] Failed to load embeddings from {embedding_filename}: {e}")
         return False
+
 
 def save_embeddings_to_file(main_window: "MainWindow", save_as=False):
     if not main_window.merged_embeddings:
@@ -719,9 +722,31 @@ def load_saved_workspace(
             data = json.load(data_file)
         try:
             window_state = data.get("window_state_data", {})
+            list_view_actions._dispose_target_media_buttons(main_window)
             list_view_actions.clear_stop_loading_input_media(main_window)
             list_view_actions.clear_stop_loading_target_media(main_window)
             main_window.target_videos = {}
+            main_window._loaded_target_folder_paths = []
+            main_window._dropped_target_file_paths = []
+            main_window._loaded_input_face_folder_paths = []
+            main_window._dropped_input_face_paths = []
+            for search_attr, reset_attr in (
+                ("targetVideosSearchBox", "targetVideosSearchResetButton"),
+                ("inputFacesSearchBox", "inputFacesSearchResetButton"),
+            ):
+                s_box = getattr(main_window, search_attr, None)
+                if s_box is not None and hasattr(s_box, "setText"):
+                    if hasattr(s_box, "blockSignals"):
+                        prev_b = s_box.blockSignals(True)
+                        try:
+                            s_box.setText("")
+                        finally:
+                            s_box.blockSignals(prev_b)
+                    else:
+                        s_box.setText("")
+                reset_btn = getattr(main_window, reset_attr, None)
+                if reset_btn is not None and hasattr(reset_btn, "setEnabled"):
+                    reset_btn.setEnabled(False)
             card_actions.clear_input_faces(main_window)
             card_actions.clear_target_faces(main_window)
             list_view_actions.reset_embedding_tabs(main_window)
@@ -734,29 +759,55 @@ def load_saved_workspace(
             for control_name, control_value in control.items():
                 main_window.control[control_name] = control_value
 
-            # Add target medias
+            # Add target medias (skip saved webcams; load_target_webcams re-opens them)
             target_medias_data = data.get("target_medias_data", [])
             target_medias_files_list = []
             target_media_ids = []
+            target_folder_keys = []
             for media_data in target_medias_data:
+                if (
+                    media_data.get("is_webcam")
+                    or media_data.get("file_type") == "webcam"
+                ):
+                    continue
                 target_medias_files_list.append(media_data["media_path"])
                 target_media_ids.append(media_data["media_id"])
+                target_folder_keys.append(media_data.get("folder_key"))
 
-            from app.ui.widgets.actions import target_videos_list_actions
-
-            main_window.video_loader_worker = ui_workers.TargetMediaLoaderWorker(
-                main_window=main_window,
-                folder_name=False,
-                files_list=target_medias_files_list,
-                media_ids=target_media_ids,
-                sort_files_list_by_name=False,
-                metadata_enabled=bool(
-                    window_state.get("targetVideosFilterMenuExpanded", False)
-                    or target_videos_list_actions.current_sort_needs_metadata(
-                        main_window
-                    )
-                ),
+            from app.ui.widgets.actions import (
+                input_faces_list_actions,
+                target_videos_list_actions,
             )
+
+            if any(k is not None for k in target_folder_keys):
+                main_window.video_loader_worker = ui_workers.TargetMediaLoaderWorker(
+                    main_window=main_window,
+                    folder_name=False,
+                    files_list=target_medias_files_list,
+                    media_ids=target_media_ids,
+                    sort_files_list_by_name=False,
+                    metadata_enabled=True,
+                    folder_keys=target_folder_keys,
+                )
+            else:
+                main_window.video_loader_worker = ui_workers.TargetMediaLoaderWorker(
+                    main_window=main_window,
+                    folder_name=False,
+                    files_list=target_medias_files_list,
+                    media_ids=target_media_ids,
+                    sort_files_list_by_name=False,
+                    metadata_enabled=True,
+                )
+            if hasattr(main_window.video_loader_worker, "folders_discovered"):
+                main_window.video_loader_worker.folders_discovered.connect(
+                    partial(
+                        list_view_actions._on_target_folders_discovered, main_window
+                    )
+                )
+            if hasattr(main_window.video_loader_worker, "file_skipped"):
+                main_window.video_loader_worker.file_skipped.connect(
+                    partial(list_view_actions._on_target_file_skipped, main_window)
+                )
             main_window.video_loader_worker.thumbnail_ready.connect(
                 partial(
                     list_view_actions.add_media_thumbnail_to_target_videos_list,
@@ -767,11 +818,10 @@ def load_saved_workspace(
 
             # OPTIMIZED: Force PySide6 to process the pending 'thumbnail_ready' signals
             # before continuing, ensuring UI elements are fully instantiated.
-            while list_view_actions._has_pending_target_media_thumbnail_work(
-                main_window
-            ):
-                list_view_actions._flush_target_media_thumbnail_batch(main_window)
-                QtWidgets.QApplication.processEvents()
+            QtWidgets.QApplication.processEvents()
+            list_view_actions._drain_target_media_thumbnails(main_window)
+            QtWidgets.QApplication.processEvents()
+            list_view_actions._finalize_target_media_loading(main_window)
 
             # Select target media (Secured with .get to prevent KeyError on older workspaces)
             selected_media_id = data.get("selected_media_id", False)
@@ -779,38 +829,63 @@ def load_saved_workspace(
                 main_window.target_videos[selected_media_id].click()
 
             # Add input faces (imgs)
-            input_media_paths, input_face_ids = [], []
+            input_media_paths, input_face_ids, input_folder_keys = [], [], []
             for face_id, input_face_data in data.get("input_faces_data", {}).items():
                 input_media_paths.append(input_face_data["media_path"])
                 input_face_ids.append(face_id)
-            main_window.input_faces_loader_worker = ui_workers.InputFacesLoaderWorker(
-                main_window=main_window,
-                folder_name=False,
-                files_list=input_media_paths,
-                face_ids=input_face_ids,
-            )
+                input_folder_keys.append(input_face_data.get("folder_key"))
+            if any(k is not None for k in input_folder_keys):
+                main_window.input_faces_loader_worker = (
+                    ui_workers.InputFacesLoaderWorker(
+                        main_window=main_window,
+                        folder_name=False,
+                        files_list=input_media_paths,
+                        face_ids=input_face_ids,
+                        folder_keys=input_folder_keys,
+                    )
+                )
+            else:
+                main_window.input_faces_loader_worker = (
+                    ui_workers.InputFacesLoaderWorker(
+                        main_window=main_window,
+                        folder_name=False,
+                        files_list=input_media_paths,
+                        face_ids=input_face_ids,
+                    )
+                )
+            if hasattr(main_window.input_faces_loader_worker, "folders_discovered"):
+                main_window.input_faces_loader_worker.folders_discovered.connect(
+                    partial(
+                        list_view_actions._on_input_faces_folders_discovered,
+                        main_window,
+                    )
+                )
+            if hasattr(main_window.input_faces_loader_worker, "file_skipped"):
+                main_window.input_faces_loader_worker.file_skipped.connect(
+                    partial(
+                        list_view_actions._on_input_face_file_skipped,
+                        main_window,
+                    )
+                )
             main_window.input_faces_loader_worker.thumbnail_ready.connect(
                 partial(
                     list_view_actions.add_media_thumbnail_to_source_faces_list,
                     main_window,
                 )
             )
-            main_window.input_faces_loader_worker.finished.connect(
-                partial(common_widget_actions.refresh_frame, main_window)
-            )
+            # Note: run() executes synchronously on the GUI thread here; do not connect
+            # load_finished -> refresh_frame before kv_map, target_faces, and controls
+            # are restored below (load_saved_workspace refreshes the frame at the end).
             main_window.input_faces_loader_worker.run()
 
             # Force PySide6 event loop to flush the queue.
             # This instantly populates `main_window.input_faces` before the next loop tries to access them.
             QtWidgets.QApplication.processEvents()
 
-            # Drain remaining input-face batches, then hide placeholder if faces exist
-            while getattr(main_window, "_pending_input_face_thumbnails", None):
-                list_view_actions._flush_input_face_thumbnail_batch(main_window)
-                QtWidgets.QApplication.processEvents()
-            main_window.placeholder_update_signal.emit(
-                main_window.inputFacesList, False
-            )
+            # Drain remaining input-face batches, then finalize folder groups & placeholder
+            list_view_actions._drain_input_face_thumbnails(main_window)
+            QtWidgets.QApplication.processEvents()
+            list_view_actions._finalize_input_faces_loading(main_window)
 
             for face_id, input_face_data in data.get("input_faces_data", {}).items():
                 if face_id in main_window.input_faces:
@@ -905,7 +980,8 @@ def load_saved_workspace(
                             )
 
             list_view_actions.restore_embedding_tabs_state(
-                main_window, data.get("embedding_tabs_state", {}))
+                main_window, data.get("embedding_tabs_state", {})
+            )
 
             # Add target_faces
             for face_id, target_face_data in data.get("target_faces_data", {}).items():
@@ -1251,7 +1327,210 @@ def load_saved_workspace(
                 main_window.targetVideosFilterMenuButton,
                 window_state.get("targetVideosFilterMenuExpanded", False),
             )
-            target_videos_list_actions.toggle_target_video_filters_sorting(main_window)
+            target_videos_list_actions.toggle_target_video_filters_sorting(
+                main_window, apply_filter=False
+            )
+
+            # Sync inline Subfolders checkboxes from restored control dict
+            target_sub_cb = getattr(main_window, "targetVideosSubfoldersCheckBox", None)
+            if target_sub_cb is not None:
+                restore_checkbox_without_emitting_signals(
+                    target_sub_cb,
+                    bool(
+                        main_window.control.get(
+                            "TargetMediaFolderRecursiveToggle", False
+                        )
+                    ),
+                )
+            faces_sub_cb = getattr(main_window, "inputFacesSubfoldersCheckBox", None)
+            if faces_sub_cb is not None:
+                restore_checkbox_without_emitting_signals(
+                    faces_sub_cb,
+                    bool(
+                        main_window.control.get(
+                            "InputFacesFolderRecursiveToggle", False
+                        )
+                    ),
+                )
+
+            def _run_with_blocked_signals(widgets, fn):
+                saved = []
+                for w in widgets:
+                    if w is not None and hasattr(w, "blockSignals"):
+                        saved.append((w, w.blockSignals(True)))
+                try:
+                    fn()
+                finally:
+                    for w, prev in saved:
+                        w.blockSignals(prev)
+
+            def _restore_slider_spin(slider_attr: str, spin_attr: str, raw_val):
+                s_w = getattr(main_window, slider_attr, None)
+                sp_w = getattr(main_window, spin_attr, None)
+                if s_w is None or sp_w is None:
+                    return
+                try:
+                    int_val = max(0, int(raw_val)) if raw_val is not None else 0
+                except (TypeError, ValueError):
+                    int_val = 0
+
+                def _apply():
+                    if hasattr(s_w, "maximum") and int_val > s_w.maximum():
+                        s_w.setMaximum(int_val)
+                        if hasattr(s_w, "setSingleStep"):
+                            s_w.setSingleStep(max(1, int_val // 100))
+                    if hasattr(sp_w, "maximum") and int_val > sp_w.maximum():
+                        sp_w.setMaximum(int_val)
+                    s_w.setValue(int_val)
+                    sp_w.setValue(int_val)
+
+                _run_with_blocked_signals((s_w, sp_w), _apply)
+
+            def _restore_sort_combo(combo_attr: str, saved_mode):
+                sort_combo = getattr(main_window, combo_attr, None)
+                if sort_combo is None or not hasattr(sort_combo, "count"):
+                    return
+
+                def _apply():
+                    if saved_mode is None:
+                        if sort_combo.count() > 0:
+                            sort_combo.setCurrentIndex(0)
+                        return
+                    for idx in range(sort_combo.count()):
+                        mode = sort_combo.itemData(idx)
+                        if (
+                            getattr(mode, "value", mode) == saved_mode
+                            or getattr(mode, "name", None) == saved_mode
+                        ):
+                            sort_combo.setCurrentIndex(idx)
+                            return
+
+                _run_with_blocked_signals((sort_combo,), _apply)
+
+            # Restore Target Media panel state (resetting defaults for older workspaces)
+            tm_state = window_state.get("target_media_panel_state")
+            tm_dict = tm_state if isinstance(tm_state, dict) else {}
+            keep_cb = getattr(main_window, "targetVideosKeepFoldersCheckBox", None)
+            if keep_cb is not None:
+                restore_checkbox_without_emitting_signals(
+                    keep_cb, bool(tm_dict.get("keep_folders", False))
+                )
+            if isinstance(tm_dict.get("loaded_folders"), list):
+                main_window._loaded_target_folder_paths = list(
+                    tm_dict["loaded_folders"]
+                )
+            if isinstance(tm_dict.get("dropped_files"), list):
+                main_window._dropped_target_file_paths = list(tm_dict["dropped_files"])
+            _restore_sort_combo("targetVideosSortComboBox", tm_dict.get("sort_mode"))
+            dir_btn = getattr(main_window, "sortTargetVideosDirectionButton", None)
+            if dir_btn is not None:
+                restore_checkbox_without_emitting_signals(
+                    dir_btn, bool(tm_dict.get("sort_descending", False))
+                )
+            _restore_slider_spin(
+                "targetVideosWidthSlider",
+                "targetVideosWidthSpinBox",
+                tm_dict.get("min_width", 0),
+            )
+            _restore_slider_spin(
+                "targetVideosHeightSlider",
+                "targetVideosHeightSpinBox",
+                tm_dict.get("min_height", 0),
+            )
+            card_mgr = getattr(main_window, "target_media_card_manager", None)
+            if card_mgr is not None:
+                custom_w = tm_dict.get("card_custom_width")
+                preset_name = tm_dict.get("card_preset")
+                if custom_w:
+                    try:
+                        card_mgr.apply_custom_width(int(custom_w))
+                    except (TypeError, ValueError):
+                        card_mgr.apply_preset_by_name("Medium")
+                elif preset_name:
+                    card_mgr.apply_preset_by_name(str(preset_name))
+                else:
+                    card_mgr.apply_preset_by_name("Medium")
+            t_list = getattr(main_window, "targetVideosList", None)
+            if (
+                t_list is not None
+                and hasattr(t_list, "set_folder_expansion_states")
+                and isinstance(tm_dict.get("folder_expansion_states"), dict)
+            ):
+                t_list.set_folder_expansion_states(tm_dict["folder_expansion_states"])
+            if main_window._loaded_target_folder_paths:
+                list_view_actions._sync_target_path_line_edit(main_window)
+            target_videos_list_actions.sort_target_videos(
+                main_window, apply_filter=False
+            )
+            target_videos_list_actions.update_target_folder_button_tooltip(main_window)
+            list_view_actions.set_target_folder_auto_watch(
+                main_window,
+                bool(main_window.control.get("AutoLoadTargetFolderToggle", False)),
+            )
+
+            # Restore Input Faces panel state (resetting defaults for older workspaces)
+            if_state = window_state.get("input_faces_panel_state")
+            if_dict = if_state if isinstance(if_state, dict) else {}
+            if_filter_btn = getattr(main_window, "inputFacesFilterMenuButton", None)
+            if if_filter_btn is not None:
+                restore_checkbox_without_emitting_signals(
+                    if_filter_btn, bool(if_dict.get("filter_expanded", False))
+                )
+                input_faces_list_actions.toggle_input_faces_filters_sorting(main_window)
+            keep_cb = getattr(main_window, "inputFacesKeepFoldersCheckBox", None)
+            if keep_cb is not None:
+                restore_checkbox_without_emitting_signals(
+                    keep_cb, bool(if_dict.get("keep_folders", False))
+                )
+            if isinstance(if_dict.get("loaded_folders"), list):
+                main_window._loaded_input_face_folder_paths = list(
+                    if_dict["loaded_folders"]
+                )
+            if isinstance(if_dict.get("dropped_files"), list):
+                main_window._dropped_input_face_paths = list(if_dict["dropped_files"])
+            _restore_sort_combo("inputFacesSortComboBox", if_dict.get("sort_mode"))
+            dir_btn = getattr(main_window, "sortInputFacesDirectionButton", None)
+            if dir_btn is not None:
+                restore_checkbox_without_emitting_signals(
+                    dir_btn, bool(if_dict.get("sort_descending", False))
+                )
+            _restore_slider_spin(
+                "inputFacesWidthSlider",
+                "inputFacesWidthSpinBox",
+                if_dict.get("min_width", 0),
+            )
+            _restore_slider_spin(
+                "inputFacesHeightSlider",
+                "inputFacesHeightSpinBox",
+                if_dict.get("min_height", 0),
+            )
+            card_mgr = getattr(main_window, "input_faces_card_manager", None)
+            if card_mgr is not None:
+                custom_w = if_dict.get("card_custom_width")
+                preset_name = if_dict.get("card_preset")
+                if custom_w:
+                    try:
+                        card_mgr.apply_custom_width(int(custom_w))
+                    except (TypeError, ValueError):
+                        card_mgr.apply_preset_by_name("Medium")
+                elif preset_name:
+                    card_mgr.apply_preset_by_name(str(preset_name))
+                else:
+                    card_mgr.apply_preset_by_name("Medium")
+            f_list = getattr(main_window, "inputFacesList", None)
+            if (
+                f_list is not None
+                and hasattr(f_list, "set_folder_expansion_states")
+                and isinstance(if_dict.get("folder_expansion_states"), dict)
+            ):
+                f_list.set_folder_expansion_states(if_dict["folder_expansion_states"])
+            if main_window._loaded_input_face_folder_paths:
+                list_view_actions._sync_input_faces_path_line_edit(main_window)
+            input_faces_list_actions.sort_input_faces(main_window)
+            input_faces_list_actions.update_input_faces_folder_button_tooltip(
+                main_window
+            )
+
             saved_face_thumbnail_size = window_state.get("face_thumbnail_size")
             if saved_face_thumbnail_size == "small":
                 list_view_actions.apply_face_thumbnail_size(
@@ -1352,6 +1631,67 @@ def save_current_workspace(
     except Exception:
         dock_state_data = ""
 
+    def _widget_alive(obj: Any) -> TypeGuard[Any]:
+        return obj is not None and (not isinstance(obj, QtCore.QObject) or isValid(obj))
+
+    def _serialize_panel_state(
+        list_attr: str,
+        card_mgr_attr: str,
+        sort_combo_attr: str,
+        dir_btn_attr: str,
+        w_slider_attr: str,
+        h_slider_attr: str,
+        keep_cb_attr: str,
+        folders_attr: str,
+        drops_attr: str,
+        filter_btn_attr: str | None = None,
+    ) -> dict:
+        state: dict = {}
+        try:
+            if filter_btn_attr is not None:
+                f_btn = getattr(main_window, filter_btn_attr, None)
+                if _widget_alive(f_btn):
+                    state["filter_expanded"] = bool(f_btn.isChecked())
+            s_combo = getattr(main_window, sort_combo_attr, None)
+            if _widget_alive(s_combo) and hasattr(s_combo, "currentData"):
+                mode = s_combo.currentData()
+                if mode is not None:
+                    mode_val = getattr(mode, "value", str(mode))
+                    if isinstance(mode_val, (str, int)):
+                        state["sort_mode"] = mode_val
+            d_btn = getattr(main_window, dir_btn_attr, None)
+            if _widget_alive(d_btn):
+                state["sort_descending"] = bool(d_btn.isChecked())
+            w_sl = getattr(main_window, w_slider_attr, None)
+            if _widget_alive(w_sl):
+                state["min_width"] = int(w_sl.value())
+            h_sl = getattr(main_window, h_slider_attr, None)
+            if _widget_alive(h_sl):
+                state["min_height"] = int(h_sl.value())
+            k_cb = getattr(main_window, keep_cb_attr, None)
+            if _widget_alive(k_cb):
+                state["keep_folders"] = bool(k_cb.isChecked())
+            c_mgr = getattr(main_window, card_mgr_attr, None)
+            if _widget_alive(c_mgr):
+                preset_val = getattr(getattr(c_mgr, "preset", None), "value", None)
+                if isinstance(preset_val, str):
+                    state["card_preset"] = preset_val
+                custom_w = getattr(c_mgr, "custom_width", None)
+                if custom_w is None or isinstance(custom_w, int):
+                    state["card_custom_width"] = custom_w
+            lw = getattr(main_window, list_attr, None)
+            if _widget_alive(lw) and hasattr(lw, "folder_expansion_states"):
+                exp_states = lw.folder_expansion_states()
+                if isinstance(exp_states, dict):
+                    state["folder_expansion_states"] = {
+                        str(k): bool(v) for k, v in exp_states.items()
+                    }
+        except RuntimeError:
+            pass
+        state["loaded_folders"] = list(getattr(main_window, folders_attr, None) or [])
+        state["dropped_files"] = list(getattr(main_window, drops_attr, None) or [])
+        return state
+
     window_state_data = {
         "x": saved_geometry.x(),
         "y": saved_geometry.y(),
@@ -1369,6 +1709,29 @@ def save_current_workspace(
         "filterWebcamsCheckBox": main_window.targetVideosFilterWebcamsCheckBox.isChecked(),
         "targetVideosFilterMenuExpanded": (
             main_window.targetVideosFilterMenuButton.isChecked()
+        ),
+        "target_media_panel_state": _serialize_panel_state(
+            "targetVideosList",
+            "target_media_card_manager",
+            "targetVideosSortComboBox",
+            "sortTargetVideosDirectionButton",
+            "targetVideosWidthSlider",
+            "targetVideosHeightSlider",
+            "targetVideosKeepFoldersCheckBox",
+            "_loaded_target_folder_paths",
+            "_dropped_target_file_paths",
+        ),
+        "input_faces_panel_state": _serialize_panel_state(
+            "inputFacesList",
+            "input_faces_card_manager",
+            "inputFacesSortComboBox",
+            "sortInputFacesDirectionButton",
+            "inputFacesWidthSlider",
+            "inputFacesHeightSlider",
+            "inputFacesKeepFoldersCheckBox",
+            "_loaded_input_face_folder_paths",
+            "_dropped_input_face_paths",
+            filter_btn_attr="inputFacesFilterMenuButton",
         ),
         "face_thumbnail_size": (
             "small"
@@ -1398,18 +1761,33 @@ def save_current_workspace(
         or control.get("DenoiserAfterRestorersToggle", False)
     )
 
+    def _safe_card_folder_key(card_obj) -> Optional[str]:
+        li = getattr(card_obj, "list_item", None)
+        if li is not None and hasattr(li, "folderPath"):
+            try:
+                if not isinstance(li, QtWidgets.QListWidgetItem) or isValid(li):
+                    fp = li.folderPath()
+                    if isinstance(fp, str):
+                        return fp
+            except RuntimeError:
+                pass
+        fallback = getattr(card_obj, "folder_key", None)
+        return fallback if isinstance(fallback, str) else None
+
     # --- Serialize Target Medias ---
     for media_id, target_media in main_window.target_videos.items():
-        target_medias_data.append(
-            {
-                "media_path": target_media.media_path,
-                "file_type": target_media.file_type,
-                "media_id": media_id,
-                "is_webcam": target_media.is_webcam,
-                "webcam_index": target_media.webcam_index,
-                "webcam_backend": target_media.webcam_backend,
-            }
-        )
+        tm_entry = {
+            "media_path": target_media.media_path,
+            "file_type": target_media.file_type,
+            "media_id": media_id,
+            "is_webcam": target_media.is_webcam,
+            "webcam_index": target_media.webcam_index,
+            "webcam_backend": target_media.webcam_backend,
+        }
+        folder_key = _safe_card_folder_key(target_media)
+        if folder_key is not None:
+            tm_entry["folder_key"] = folder_key
+        target_medias_data.append(tm_entry)
 
     # --- Serialize Input Faces ---
     for face_id, input_face in main_window.input_faces.items():
@@ -1432,10 +1810,14 @@ def save_current_workspace(
                     f"[ERROR] Error saving hashed K/V map for input face {input_face.face_id}: {e}"
                 )
 
-        input_faces_data[face_id] = {
+        if_entry = {
             "media_path": input_face.media_path,
             "kv_map": kv_map_path,
         }
+        folder_key = _safe_card_folder_key(input_face)
+        if folder_key is not None:
+            if_entry["folder_key"] = folder_key
+        input_faces_data[face_id] = if_entry
 
     # --- Serialize Target Faces & Parameters ---
     for face_id, target_face in main_window.target_faces.items():
@@ -1461,7 +1843,9 @@ def save_current_workspace(
         }
 
     # --- Serialize Embeddings ---
-    for embedding_id, embedding_button in list_view_actions.get_all_merged_embeddings(main_window).items():
+    for embedding_id, embedding_button in list_view_actions.get_all_merged_embeddings(
+        main_window
+    ).items():
         kv_map_path = None
         # Check for either the new list format or the legacy map format
         kv_payload_to_save = getattr(embedding_button, "kv_map_list", None) or getattr(
@@ -1560,9 +1944,7 @@ def save_current_workspace(
         "last_target_media_folder_path": main_window.last_target_media_folder_path,
         "last_input_media_folder_path": main_window.last_input_media_folder_path,
         "loaded_embedding_filename": main_window.loaded_embedding_filename,
-        "embedding_tabs_state": list_view_actions.get_embedding_tabs_state(
-            main_window
-        ),
+        "embedding_tabs_state": list_view_actions.get_embedding_tabs_state(main_window),
         "current_widget_parameters": current_params_to_save,  # Use the safely prepared dict
         "tab_state": tab_state,  # Add the tab state to the saved data
         "window_state_data": window_state_data,

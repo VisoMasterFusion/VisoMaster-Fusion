@@ -201,7 +201,6 @@ SETTINGS_LAYOUT_DATA: Any = {
             "help": "Latent strength when OSDFace is the detailer restorer.",
         },
     },
-
     "Appearance": {
         "ThemeSelection": {
             "level": 1,
@@ -237,6 +236,18 @@ SETTINGS_LAYOUT_DATA: Any = {
             "exec_function": control_actions.change_execution_provider,
             "exec_function_args": [],
         },
+        "TrtContextMemorySharingToggle": {
+            "level": 1,
+            "label": "TensorRT Context Memory Sharing",
+            "default": False,
+            "help": (
+                "Share a single TensorRT execution context activation buffer across heavy models to reduce VRAM usage. "
+                "Disable if you have high VRAM or use few models so each TensorRT model allocates its own context "
+                "and runs concurrently across worker threads. Only applies to TensorRT providers; changing this reloads affected models."
+            ),
+            "exec_function": control_actions.handle_trt_context_memory_sharing_toggle,
+            "exec_function_args": [],
+        },
         "nThreadsSlider": {
             "level": 1,
             "label": "Number of Threads",
@@ -250,12 +261,15 @@ SETTINGS_LAYOUT_DATA: Any = {
         },
         "nStreamSlider": {
             "level": 1,
-            "label": "Number of Streams (High VRAM usage)",
+            "label": "Number of Streams (High VRAM)",
             "min_value": "1",
-            "max_value": "15",
+            "max_value": "30",
             "default": "1",
             "step": 1,
-            "help": "Set number of Worker Streams while playing and recording. Depends strongly on GPU VRAM. Will be used on new processing task.",
+            "help": (
+                "Set number of Worker Streams while playing and recording. Depends strongly on GPU VRAM. Will be used on new processing task. "
+                "Streams are capped at Thread number (Ex: 6 Threads and 10 Streams = 6 Threads and 6 Streams but 6 Threads and 3 Streams will reduce Stream count to save VRAM)"
+            ),
         },
         "KeepControlsToggle": {
             "level": 1,
@@ -316,6 +330,14 @@ SETTINGS_LAYOUT_DATA: Any = {
         },
     },
     "Video Playback Settings": {
+        "PyNvVideoCodecDecodeToggle": {
+            "level": 1,
+            "label": "Hardware GPU Video Decoding",
+            "default": True,
+            "help": "Decode video frames directly into GPU VRAM using optional NVIDIA PyNvVideoCodec (NVDEC), bypassing CPU decoding and PCIe upload. Turn off to force OpenCV CPU decoding. Automatically falls back to OpenCV if PyNvVideoCodec is not installed or on unsupported GPUs, systems, or formats.",
+            "exec_function": control_actions.handle_pynv_decode_toggle,
+            "exec_function_args": [],
+        },
         "VideoPlaybackCustomFpsToggle": {
             "level": 1,
             "label": "Set Custom Video Playback FPS",
@@ -423,30 +445,59 @@ SETTINGS_LAYOUT_DATA: Any = {
             "default": False,
             "help": "Opens the output folder after recording ends.",
         },
+        "PyNvVideoCodecEncodeToggle": {
+            "level": 1,
+            "label": "Hardware GPU Video Encoding",
+            "default": True,
+            "help": "Encode recordings directly from GPU VRAM using optional NVIDIA PyNvVideoCodec (NVENC), bypassing GPU→CPU raw-frame copies and FFmpeg stdin piping. Automatically falls back to FFmpeg if PyNvVideoCodec is not installed, for HDR encoding, or on unsupported GPUs/systems.",
+        },
         "HDREncodeToggle": {
             "level": 1,
-            "label": "HDR Encoding - Use on HDR videos only (CPU)",
+            "label": "HDR Encoding (FFmpeg CPU libx265)",
             "default": False,
-            "help": "Encode the video file in HDR, uses CPU and libx256, slower processing.",
+            "help": "Encode in 10-bit HDR10 (BT.2020 / PQ) using FFmpeg CPU libx265. Automatically falls back to FFmpeg even when PyNvVideoCodec GPU encoding is enabled.",
         },
         "FFMpegOptionsToggle": {
             "level": 1,
-            "label": "FFMpeg options",
+            "label": "Encoder Options",
             "default": False,
-            "help": "Show FFMpeg options.",
+            "help": "Show video encoding options for PyNvVideoCodec NVENC and FFmpeg fallback.",
+        },
+        "NvEncCodecSelection": {
+            "level": 2,
+            "label": "GPU Video Codec (NVENC)",
+            "options": ["hevc", "h264", "av1"],
+            "default": "hevc",
+            "parentToggle": "FFMpegOptionsToggle",
+            "requiredToggleValue": True,
+            "help": "Hardware codec used by PyNvVideoCodec NVENC (and FFmpeg NVENC fallback): HEVC (H.265, balanced quality/size), H.264 (widest compatibility), or AV1 (RTX 40/50 series, highest compression).",
+        },
+        "NvEncTuningSelection": {
+            "level": 2,
+            "label": "NVENC Tuning Mode",
+            "options": [
+                "high_quality",
+                "low_latency",
+                "ultra_low_latency",
+                "lossless",
+            ],
+            "default": "high_quality",
+            "parentToggle": "FFMpegOptionsToggle",
+            "requiredToggleValue": True,
+            "help": "PyNvVideoCodec NVENC tuning profile: 'high_quality' (best compression/quality, default), 'low_latency'/'ultra_low_latency' (faster encode, fewer B-frames), or 'lossless' (constqp 0 lossless; HEVC/H.264).",
         },
         "FFPresetsSDRSelection": {
             "level": 2,
-            "label": "Presets SDR",
+            "label": "NVENC Preset (SDR)",
             "options": ["p1", "p2", "p3", "p4", "p5", "p6", "p7"],
             "default": "p5",
             "parentToggle": "FFMpegOptionsToggle",
             "requiredToggleValue": True,
-            "help": "HEVC_NVENC presets, P1 = faster but lower quality → P7 = slower but better quality. Default = P5.",
+            "help": "NVENC preset used by PyNvVideoCodec (and FFmpeg NVENC fallback): P1 = faster / lower quality → P7 = slower / higher quality. Default = P5.",
         },
         "FFPresetsHDRSelection": {
             "level": 2,
-            "label": "Presets HDR",
+            "label": "FFmpeg HDR Preset (libx265)",
             "options": [
                 "ultrafast",
                 "superfast",
@@ -460,18 +511,18 @@ SETTINGS_LAYOUT_DATA: Any = {
             "default": "slow",
             "parentToggle": "FFMpegOptionsToggle",
             "requiredToggleValue": True,
-            "help": "LIBx265 presets, Ultrafast = faster but lower quality → Veryslow = slower but better quality. Default = Slow.",
+            "help": "CPU libx265 preset used when HDR Encoding is enabled. Ultrafast = faster / lower quality → Veryslow = slower / higher quality. Default = Slow.",
         },
         "FFQualitySlider": {
             "level": 2,
-            "label": "Quality",
+            "label": "Quality (CQ / CRF)",
             "min_value": "0",
             "max_value": "51",
             "default": "18",
             "step": 1,
             "parentToggle": "FFMpegOptionsToggle",
             "requiredToggleValue": True,
-            "help": "Constant quality slider, lower values = better quality but less encoding (bigger files). Default = 18.",
+            "help": "Constant quality target (CQ for PyNvVideoCodec NVENC / CRF for FFmpeg libx265). Lower values = better quality and larger files (0 = constqp 0). Default = 18.",
         },
         "FFAutoMatchSourceQualityToggle": {
             "level": 2,
@@ -479,7 +530,7 @@ SETTINGS_LAYOUT_DATA: Any = {
             "default": False,
             "parentToggle": "FFMpegOptionsToggle",
             "requiredToggleValue": True,
-            "help": "Estimate source complexity with ffprobe and automatically set Quality from the source metrics for more consistent visual quality across mixed encodes. When enabled, the manual Quality slider is overridden; when disabled, manual Quality is used.",
+            "help": "Estimate source complexity with ffprobe and automatically set Quality for both PyNvVideoCodec NVENC and FFmpeg fallback. When enabled, the manual Quality slider is overridden.",
             "exec_function": control_actions.handle_ff_auto_quality_toggle,
             "exec_function_args": [],
         },
@@ -489,7 +540,7 @@ SETTINGS_LAYOUT_DATA: Any = {
             "default": False,
             "parentToggle": "FFMpegOptionsToggle",
             "requiredToggleValue": True,
-            "help": "Spatial AQ adjusts the QP within a single frame based on content complexity. It allocates more bits to detailed or textured areas and fewer bits to flat, uniform areas.",
+            "help": "Spatial AQ (PyNvVideoCodec NVENC & FFmpeg) adjusts QP within each frame based on detail complexity, allocating more bits to textured areas.",
         },
         "FFTemporalAQToggle": {
             "level": 2,
@@ -497,7 +548,7 @@ SETTINGS_LAYOUT_DATA: Any = {
             "default": False,
             "parentToggle": "FFMpegOptionsToggle",
             "requiredToggleValue": True,
-            "help": "Temporal AQ adjusts the QP across multiple frames over time. It helps maintain a consistent visual quality by mitigating fluctuations in bitrate and quality between frames.",
+            "help": "Temporal AQ (PyNvVideoCodec NVENC & FFmpeg) adjusts QP across frames over time to maintain consistent quality across motion.",
         },
     },
     "Swap settings": {
@@ -1015,12 +1066,16 @@ SETTINGS_LAYOUT_DATA: Any = {
             "label": "Target Media Include Subfolders",
             "default": False,
             "help": "Include all files from Subfolders when choosing Target Media Folder",
+            "exec_function": control_actions.handle_target_media_recursive_toggle,
+            "exec_function_args": [],
         },
         "InputFacesFolderRecursiveToggle": {
             "level": 1,
             "label": "Input Faces Include Subfolders",
             "default": False,
             "help": "Include all files from Subfolders when choosing Input Faces Folder",
+            "exec_function": control_actions.handle_input_faces_recursive_toggle,
+            "exec_function_args": [],
         },
         "ImageFormatToggle": {
             "level": 1,

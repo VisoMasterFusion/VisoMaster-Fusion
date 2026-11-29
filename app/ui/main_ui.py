@@ -11,6 +11,7 @@ from app.ui.core.main_window import Ui_MainWindow
 import app.ui.widgets.actions.common_actions as common_widget_actions
 from app.ui.widgets.actions import card_actions
 from app.ui.widgets.actions import target_videos_list_actions
+from app.ui.widgets.actions import input_faces_list_actions
 from app.ui.widgets.actions import layout_actions
 from app.ui.widgets.actions import video_control_actions
 from app.ui.widgets.actions.video_seek_actions import CompositeTimelineWidget
@@ -28,12 +29,14 @@ from app.processors.utils import platform_support
 from app.processors.workers.function_worker import FunctionWorker
 from app.ui.widgets import widget_components
 from app.ui.widgets.event_filters import (
+    DockDropEventFilter,
     GraphicsViewEventFilter,
     VideoSeekSliderEventFilter,
     videoSeekSliderLineEditEventFilter,
     ListWidgetEventFilter,
 )
 from app.ui.widgets import ui_workers
+from app.ui.widgets.card_manager import CardLayoutMode, CardManager
 from app.ui.widgets.common_layout_data import COMMON_LAYOUT_DATA
 from app.ui.widgets import sortable_widgets
 from app.ui.widgets.denoiser_layout_data import DENOISER_LAYOUT_DATA
@@ -87,6 +90,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
     model_loading_signal = QtCore.Signal()
     model_loaded_signal = QtCore.Signal()
     display_messagebox_signal = QtCore.Signal(str, str, QtWidgets.QWidget)
+    theme_changed = QtCore.Signal(str)
 
     def initialize_variables(self):
         self.video_loader_worker: ui_workers.TargetMediaLoaderWorker | None = None
@@ -197,6 +201,10 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
         self.last_target_media_folder_path = ""
         self.last_input_media_folder_path = ""
+        self._loaded_target_folder_paths: list[str] = []
+        self._dropped_target_file_paths: list[str] = []
+        self._loaded_input_face_folder_paths: list[str] = []
+        self._dropped_input_face_paths: list[str] = []
 
         self.is_full_screen = False
         self.is_batch_processing = False
@@ -243,16 +251,10 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.targetVideosHeightSpinBox.setRange(0, max_height)
 
     def initialize_widgets(self):
-        # Initialize QListWidget for target media
-        self.targetVideosList.setFlow(QtWidgets.QListWidget.LeftToRight)
-        self.targetVideosList.setWrapping(True)
-        self.targetVideosList.setResizeMode(QtWidgets.QListWidget.Adjust)
-        self.targetVideosList.setSortingEnabled(True)
-
-        # Initialize QListWidget for face images
-        self.inputFacesList.setFlow(QtWidgets.QListWidget.LeftToRight)
-        self.inputFacesList.setWrapping(True)
-        self.inputFacesList.setResizeMode(QtWidgets.QListWidget.Adjust)
+        # Rebuild Target Media and Input Faces docks with compact toolbars,
+        # folder grouping, virtualized CardManager rendering, and drag-and-drop.
+        self._rebuild_target_media_panel()
+        self._rebuild_input_faces_panel()
 
         # Initialize list widgets with consistent sizing and layout configuration
         list_view_actions.initialize_media_list_widgets(self)
@@ -268,11 +270,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         list_view_actions.set_up_list_widget_placeholder(self, self.targetVideosList)
         list_view_actions.set_up_list_widget_placeholder(self, self.inputFacesList)
 
-        # Set up click to select and drop action on ListWidgets
-        self.targetVideosList.setAcceptDrops(True)
-        self.targetVideosList.viewport().setAcceptDrops(False)
-        self.inputFacesList.setAcceptDrops(True)
-        self.inputFacesList.viewport().setAcceptDrops(False)
+        # Empty-list click-to-browse fallback filter (drops handled by SortableListWidget & DockDropEventFilter)
         list_widget_event_filter = ListWidgetEventFilter(self, self)
         self.targetVideosList.installEventFilter(list_widget_event_filter)
         self.targetVideosList.viewport().installEventFilter(list_widget_event_filter)
@@ -288,6 +286,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.buttonInputFacesPath.clicked.connect(
             partial(list_view_actions.select_input_face_images, self, "folder")
         )
+        self._initialize_input_faces_list_widgets()  # search, sorting, filters
 
         # Initialize graphics frame to view frames
         self.scene = QtWidgets.QGraphicsScene()
@@ -580,6 +579,17 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             data_type="control",
             section_namespace="settings",
         )
+        # Sync initial inline Subfolders checkboxes from Settings control defaults
+        if hasattr(self, "targetVideosSubfoldersCheckBox"):
+            with QtCore.QSignalBlocker(self.targetVideosSubfoldersCheckBox):
+                self.targetVideosSubfoldersCheckBox.setChecked(
+                    bool(self.control.get("TargetMediaFolderRecursiveToggle", False))
+                )
+        if hasattr(self, "inputFacesSubfoldersCheckBox"):
+            with QtCore.QSignalBlocker(self.inputFacesSubfoldersCheckBox):
+                self.inputFacesSubfoldersCheckBox.setChecked(
+                    bool(self.control.get("InputFacesFolderRecursiveToggle", False))
+                )
         layout_actions.add_widgets_to_tab_layout(
             self,
             LAYOUT_DATA=FACE_EDITOR_LAYOUT_DATA,
@@ -703,15 +713,16 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.scan_progress_dialog.setAutoClose(False)
         self.scan_progress_dialog.setAutoReset(False)
         self.scan_progress_dialog.close()
-        
 
     def _configure_output_folder_controls(self):
         style = self.style()
         closed_folder_icon = style.standardIcon(
             QtWidgets.QStyle.StandardPixmap.SP_DirIcon
         )
-        self.buttonTargetVideosPath.setIcon(closed_folder_icon)
-        self.buttonInputFacesPath.setIcon(closed_folder_icon)
+        if self.buttonTargetVideosPath.icon().isNull():
+            self.buttonTargetVideosPath.setIcon(closed_folder_icon)
+        if self.buttonInputFacesPath.icon().isNull():
+            self.buttonInputFacesPath.setIcon(closed_folder_icon)
         self.outputFolderButton.setText("")
         self.outputFolderButton.setIcon(closed_folder_icon)
         self.outputFolderButton.setToolTip("Select Output Directory")
@@ -758,6 +769,564 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.menuFile.addSeparator()
         self.menuFile.addAction(self.actionQuit_WithoutSaving)
         self.menuFile.addAction(self.actionQuit)
+
+    def _make_toggle_icon(self, off_path: str, on_path: str) -> QtGui.QIcon:
+        icon = QtGui.QIcon()
+        icon.addFile(
+            off_path, QtCore.QSize(), QtGui.QIcon.Mode.Normal, QtGui.QIcon.State.Off
+        )
+        icon.addFile(
+            on_path, QtCore.QSize(), QtGui.QIcon.Mode.Normal, QtGui.QIcon.State.On
+        )
+        return icon
+
+    def _rebuild_target_media_panel(self) -> None:
+        """Rebuild Target Media dock with compact toolbar, folder groups, and CardManager."""
+        old_contents = self.dockWidgetContents
+        container = QtWidgets.QWidget(self.input_Target_DockWidget)
+        container.setObjectName("targetMediaPanelContainer")
+        container.setMinimumWidth(0)
+
+        root_layout = QtWidgets.QVBoxLayout(container)
+        root_layout.setContentsMargins(4, 4, 4, 4)
+        root_layout.setSpacing(4)
+
+        # Keep legacy widgets hidden for API/test/workspace compatibility
+        self.targetVideosPathLineEdit.setParent(container)
+        self.targetVideosPathLineEdit.setVisible(False)
+        self.targetVideosListProgressBar.setParent(container)
+        self.targetVideosListProgressBar.setVisible(False)
+        for legacy_label_name in ("label_4", "label_2", "label_3"):
+            legacy_lbl = getattr(self, legacy_label_name, None)
+            if legacy_lbl is not None:
+                legacy_lbl.setParent(container)
+                legacy_lbl.setVisible(False)
+
+        # Row 1: Select Folder + Subfolders + Keep Folders + Size Preset ComboBox
+        row1 = QtWidgets.QHBoxLayout()
+        row1.setContentsMargins(0, 0, 0, 0)
+        row1.setSpacing(6)
+
+        self.buttonTargetVideosPath.setParent(container)
+        self.buttonTargetVideosPath.setText("Select Folder")
+        self.buttonTargetVideosPath.setFlat(False)
+        self.buttonTargetVideosPath.setIcon(
+            QtGui.QIcon(":/glyphs/media/glyphs/folder_on.svg")
+        )
+        self.buttonTargetVideosPath.setIconSize(QtCore.QSize(16, 16))
+        self.buttonTargetVideosPath.setFixedHeight(26)
+        self.buttonTargetVideosPath.setToolTip("Choose Target Media Folder")
+        row1.addWidget(self.buttonTargetVideosPath)
+
+        self.targetVideosSubfoldersCheckBox = QtWidgets.QCheckBox(
+            "Subfolders", container
+        )
+        self.targetVideosSubfoldersCheckBox.setObjectName(
+            "targetVideosSubfoldersCheckBox"
+        )
+        self.targetVideosSubfoldersCheckBox.setToolTip(
+            "Include media files from subfolders"
+        )
+        row1.addWidget(self.targetVideosSubfoldersCheckBox)
+
+        self.targetVideosKeepFoldersCheckBox = QtWidgets.QCheckBox(
+            "Keep Folders", container
+        )
+        self.targetVideosKeepFoldersCheckBox.setObjectName(
+            "targetVideosKeepFoldersCheckBox"
+        )
+        self.targetVideosKeepFoldersCheckBox.setToolTip(
+            "Keep already loaded folders when selecting a new folder"
+        )
+        row1.addWidget(self.targetVideosKeepFoldersCheckBox)
+
+        row1.addStretch(1)
+
+        self.targetVideosSizeComboBox = QtWidgets.QComboBox(container)
+        self.targetVideosSizeComboBox.setObjectName("targetVideosSizeComboBox")
+        self.targetVideosSizeComboBox.setFixedHeight(24)
+        self.targetVideosSizeComboBox.setFixedWidth(76)
+        self.targetVideosSizeComboBox.setToolTip(
+            "Thumbnail card size preset (or Ctrl+Wheel to zoom smoothly)"
+        )
+        row1.addWidget(self.targetVideosSizeComboBox)
+        root_layout.addLayout(row1)
+
+        # Row 2: Search + Clear + Filter/Sort Toggle
+        row2 = QtWidgets.QHBoxLayout()
+        row2.setContentsMargins(0, 0, 0, 0)
+        row2.setSpacing(4)
+
+        self.targetVideosSearchBox.setParent(container)
+        self.targetVideosSearchBox.setPlaceholderText("Search Videos/Images...")
+        self.targetVideosSearchBox.setFixedHeight(26)
+        row2.addWidget(self.targetVideosSearchBox, 1)
+
+        self.targetVideosSearchResetButton.setParent(container)
+        self.targetVideosSearchResetButton.setText("")
+        self.targetVideosSearchResetButton.setIcon(
+            QtGui.QIcon(":/glyphs/media/glyphs/times_on.svg")
+        )
+        self.targetVideosSearchResetButton.setIconSize(QtCore.QSize(14, 14))
+        self.targetVideosSearchResetButton.setFixedSize(28, 26)
+        self.targetVideosSearchResetButton.setToolTip("Clear search")
+        row2.addWidget(self.targetVideosSearchResetButton)
+
+        self.targetVideosFilterMenuButton.setParent(container)
+        self.targetVideosFilterMenuButton.setText("")
+        self.targetVideosFilterMenuButton.setCheckable(True)
+        self.targetVideosFilterMenuButton.setIcon(
+            self._make_toggle_icon(
+                ":/glyphs/media/glyphs/filter_bold.svg",
+                ":/glyphs/media/glyphs/filter_on.svg",
+            )
+        )
+        self.targetVideosFilterMenuButton.setIconSize(QtCore.QSize(16, 16))
+        self.targetVideosFilterMenuButton.setFixedSize(30, 26)
+        self.targetVideosFilterMenuButton.setToolTip("Show/hide sorting and filters")
+        row2.addWidget(self.targetVideosFilterMenuButton)
+        root_layout.addLayout(row2)
+
+        # Row 3: Collapsible Sort & Filter Drawer
+        self.targetVideosFilterContainer = QtWidgets.QWidget(container)
+        self.targetVideosFilterContainer.setObjectName("targetVideosFilterContainer")
+        filter_layout = QtWidgets.QVBoxLayout(self.targetVideosFilterContainer)
+        filter_layout.setContentsMargins(0, 2, 0, 2)
+        filter_layout.setSpacing(4)
+
+        sort_type_row = QtWidgets.QHBoxLayout()
+        sort_type_row.setContentsMargins(0, 0, 0, 0)
+        sort_type_row.setSpacing(4)
+
+        self.targetVideosSortComboBox.setParent(self.targetVideosFilterContainer)
+        self.targetVideosSortComboBox.setFixedHeight(24)
+        sort_type_row.addWidget(self.targetVideosSortComboBox, 1)
+
+        self.sortTargetVideosDirectionButton.setParent(self.targetVideosFilterContainer)
+        self.sortTargetVideosDirectionButton.setText("")
+        self.sortTargetVideosDirectionButton.setCheckable(True)
+        self.sortTargetVideosDirectionButton.setIcon(
+            self._make_toggle_icon(
+                ":/glyphs/media/glyphs/sort-amount-up_bold.svg",
+                ":/glyphs/media/glyphs/sort-amount-down_bold.svg",
+            )
+        )
+        self.sortTargetVideosDirectionButton.setIconSize(QtCore.QSize(16, 16))
+        self.sortTargetVideosDirectionButton.setFixedSize(30, 24)
+        self.sortTargetVideosDirectionButton.setToolTip(
+            "Toggle ascending / descending sort order"
+        )
+        sort_type_row.addWidget(self.sortTargetVideosDirectionButton)
+
+        for cb in (
+            self.targetVideosFilterImagesCheckBox,
+            self.targetVideosFilterVideosCheckBox,
+            self.targetVideosFilterWebcamsCheckBox,
+        ):
+            cb.setParent(self.targetVideosFilterContainer)
+            sort_type_row.addWidget(cb)
+        filter_layout.addLayout(sort_type_row)
+
+        dims_grid = QtWidgets.QGridLayout()
+        dims_grid.setContentsMargins(0, 0, 0, 0)
+        dims_grid.setHorizontalSpacing(6)
+        dims_grid.setVerticalSpacing(2)
+
+        min_w_lbl = QtWidgets.QLabel("Min W", self.targetVideosFilterContainer)
+        min_h_lbl = QtWidgets.QLabel("Min H", self.targetVideosFilterContainer)
+        self.targetVideosWidthSlider.setParent(self.targetVideosFilterContainer)
+        self.targetVideosWidthSpinBox.setParent(self.targetVideosFilterContainer)
+        self.targetVideosWidthSpinBox.setFixedWidth(74)
+        self.targetVideosHeightSlider.setParent(self.targetVideosFilterContainer)
+        self.targetVideosHeightSpinBox.setParent(self.targetVideosFilterContainer)
+        self.targetVideosHeightSpinBox.setFixedWidth(74)
+
+        dims_grid.addWidget(min_w_lbl, 0, 0)
+        dims_grid.addWidget(self.targetVideosWidthSlider, 0, 1)
+        dims_grid.addWidget(self.targetVideosWidthSpinBox, 0, 2)
+        dims_grid.addWidget(min_h_lbl, 1, 0)
+        dims_grid.addWidget(self.targetVideosHeightSlider, 1, 1)
+        dims_grid.addWidget(self.targetVideosHeightSpinBox, 1, 2)
+        dims_grid.setColumnStretch(1, 1)
+        filter_layout.addLayout(dims_grid)
+
+        self.targetVideosFilterContainer.setVisible(False)
+        root_layout.addWidget(self.targetVideosFilterContainer)
+
+        # Row 4: Target Media List
+        self.targetVideosList.setParent(container)
+        self.targetVideosList.setSortingEnabled(False)
+        self.targetVideosList.setSelectionMode(
+            QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection
+        )
+        self.targetVideosList.setAcceptDrops(True)
+        root_layout.addWidget(self.targetVideosList, 1)
+
+        self.input_Target_DockWidget.setWidget(container)
+        self.input_Target_DockWidget.setAcceptDrops(True)
+        self.input_Target_DockWidget.setMinimumWidth(0)
+        self.dockWidgetContents = container
+        if old_contents is not None and old_contents is not container:
+            for stale_layout_attr in (
+                "gridLayout_4",
+                "vboxLayout",
+                "horizontalLayout_7",
+                "horizontalLayout_7b",
+                "horizontalLayout_9",
+                "horizontalLayout_9a",
+                "horizontalLayout_9b_gridLayout_3",
+            ):
+                if hasattr(self, stale_layout_attr):
+                    setattr(self, stale_layout_attr, None)
+            old_contents.deleteLater()
+
+        # CardManager owns delegate painting, 16:9 sizing, preset dropdown, and Ctrl+Wheel zoom
+        self.target_media_card_manager = CardManager(
+            self.targetVideosList,
+            layout_mode=CardLayoutMode.WIDESCREEN_16_9,
+            show_text=True,
+            size_combo=self.targetVideosSizeComboBox,
+            parent=self,
+        )
+        self.theme_changed.connect(self.target_media_card_manager.refresh_theme)
+
+        # Dock-level drag-and-drop
+        container.setAcceptDrops(True)
+        self._target_dock_drop_filter = DockDropEventFilter(
+            partial(target_videos_list_actions.handle_dropped_target_paths, self),
+            parent=self.input_Target_DockWidget,
+        )
+        self.input_Target_DockWidget.installEventFilter(self._target_dock_drop_filter)
+        container.installEventFilter(self._target_dock_drop_filter)
+
+        # List signals
+        self.targetVideosList.pathsDropped.connect(
+            partial(target_videos_list_actions.handle_dropped_target_paths, self)
+        )
+        self.targetVideosList.itemClicked.connect(
+            partial(target_videos_list_actions.on_target_item_clicked, self)
+        )
+        self.targetVideosList.setContextMenuPolicy(
+            QtCore.Qt.ContextMenuPolicy.CustomContextMenu
+        )
+        self.targetVideosList.customContextMenuRequested.connect(
+            partial(target_videos_list_actions.show_target_context_menu, self)
+        )
+        self.targetVideosSubfoldersCheckBox.toggled.connect(
+            partial(target_videos_list_actions.on_target_subfolders_toggled, self)
+        )
+
+    def _rebuild_input_faces_panel(self) -> None:
+        """Rebuild Input Faces dock with compact toolbar, folder groups, and CardManager (no 2-line labels)."""
+        old_contents = getattr(self, "dockWidgetContents_Faces", None)
+        old_list = self.inputFacesList
+
+        container = QtWidgets.QWidget(self.input_Faces_DockWidget)
+        container.setObjectName("inputFacesPanelContainer")
+        container.setMinimumWidth(0)
+
+        root_layout = QtWidgets.QVBoxLayout(container)
+        root_layout.setContentsMargins(4, 4, 4, 4)
+        root_layout.setSpacing(4)
+
+        # Hidden compatibility shim
+        self.inputFacesPathLineEdit.setParent(container)
+        self.inputFacesPathLineEdit.setVisible(False)
+
+        # Row 1: Select Folder + Subfolders + Keep Folders + Size Preset ComboBox
+        row1 = QtWidgets.QHBoxLayout()
+        row1.setContentsMargins(0, 0, 0, 0)
+        row1.setSpacing(6)
+
+        self.buttonInputFacesPath.setParent(container)
+        self.buttonInputFacesPath.setText("Select Folder")
+        self.buttonInputFacesPath.setFlat(False)
+        self.buttonInputFacesPath.setIcon(
+            QtGui.QIcon(":/glyphs/media/glyphs/folder_on.svg")
+        )
+        self.buttonInputFacesPath.setIconSize(QtCore.QSize(16, 16))
+        self.buttonInputFacesPath.setFixedHeight(26)
+        self.buttonInputFacesPath.setToolTip("Choose Input Faces Folder")
+        row1.addWidget(self.buttonInputFacesPath)
+
+        self.inputFacesSubfoldersCheckBox = QtWidgets.QCheckBox("Subfolders", container)
+        self.inputFacesSubfoldersCheckBox.setObjectName("inputFacesSubfoldersCheckBox")
+        self.inputFacesSubfoldersCheckBox.setToolTip(
+            "Include face images from subfolders"
+        )
+        row1.addWidget(self.inputFacesSubfoldersCheckBox)
+
+        self.inputFacesKeepFoldersCheckBox = QtWidgets.QCheckBox(
+            "Keep Folders", container
+        )
+        self.inputFacesKeepFoldersCheckBox.setObjectName(
+            "inputFacesKeepFoldersCheckBox"
+        )
+        self.inputFacesKeepFoldersCheckBox.setToolTip(
+            "Keep already loaded folders when selecting a new folder"
+        )
+        row1.addWidget(self.inputFacesKeepFoldersCheckBox)
+
+        row1.addStretch(1)
+
+        self.inputFacesSizeComboBox = QtWidgets.QComboBox(container)
+        self.inputFacesSizeComboBox.setObjectName("inputFacesSizeComboBox")
+        self.inputFacesSizeComboBox.setFixedHeight(24)
+        self.inputFacesSizeComboBox.setFixedWidth(76)
+        self.inputFacesSizeComboBox.setToolTip(
+            "Thumbnail card size preset (or Ctrl+Wheel to zoom smoothly)"
+        )
+        row1.addWidget(self.inputFacesSizeComboBox)
+        root_layout.addLayout(row1)
+
+        # Row 2: Search + Clear + Filter/Sort Toggle
+        row2 = QtWidgets.QHBoxLayout()
+        row2.setContentsMargins(0, 0, 0, 0)
+        row2.setSpacing(4)
+
+        self.inputFacesSearchBox.setParent(container)
+        self.inputFacesSearchBox.setPlaceholderText("Search Faces...")
+        self.inputFacesSearchBox.setFixedHeight(26)
+        row2.addWidget(self.inputFacesSearchBox, 1)
+
+        self.inputFacesSearchResetButton = QtWidgets.QPushButton(container)
+        self.inputFacesSearchResetButton.setObjectName("inputFacesSearchResetButton")
+        self.inputFacesSearchResetButton.setText("")
+        self.inputFacesSearchResetButton.setIcon(
+            QtGui.QIcon(":/glyphs/media/glyphs/times_on.svg")
+        )
+        self.inputFacesSearchResetButton.setIconSize(QtCore.QSize(14, 14))
+        self.inputFacesSearchResetButton.setFixedSize(28, 26)
+        self.inputFacesSearchResetButton.setEnabled(False)
+        self.inputFacesSearchResetButton.setToolTip("Clear search")
+        row2.addWidget(self.inputFacesSearchResetButton)
+
+        self.inputFacesFilterMenuButton = QtWidgets.QPushButton(container)
+        self.inputFacesFilterMenuButton.setObjectName("inputFacesFilterMenuButton")
+        self.inputFacesFilterMenuButton.setText("")
+        self.inputFacesFilterMenuButton.setCheckable(True)
+        self.inputFacesFilterMenuButton.setIcon(
+            self._make_toggle_icon(
+                ":/glyphs/media/glyphs/filter_bold.svg",
+                ":/glyphs/media/glyphs/filter_on.svg",
+            )
+        )
+        self.inputFacesFilterMenuButton.setIconSize(QtCore.QSize(16, 16))
+        self.inputFacesFilterMenuButton.setFixedSize(30, 26)
+        self.inputFacesFilterMenuButton.setToolTip("Show/hide sorting and filters")
+        row2.addWidget(self.inputFacesFilterMenuButton)
+        root_layout.addLayout(row2)
+
+        # Row 3: Collapsible Sort & Filter Drawer (no video/webcam toggles for Input Faces)
+        self.inputFacesFilterContainer = QtWidgets.QWidget(container)
+        self.inputFacesFilterContainer.setObjectName("inputFacesFilterContainer")
+        filter_layout = QtWidgets.QVBoxLayout(self.inputFacesFilterContainer)
+        filter_layout.setContentsMargins(0, 2, 0, 2)
+        filter_layout.setSpacing(4)
+
+        sort_row = QtWidgets.QHBoxLayout()
+        sort_row.setContentsMargins(0, 0, 0, 0)
+        sort_row.setSpacing(4)
+
+        self.inputFacesSortComboBox = QtWidgets.QComboBox(
+            self.inputFacesFilterContainer
+        )
+        self.inputFacesSortComboBox.setObjectName("inputFacesSortComboBox")
+        self.inputFacesSortComboBox.setFixedHeight(24)
+        sort_row.addWidget(self.inputFacesSortComboBox, 1)
+
+        self.sortInputFacesDirectionButton = QtWidgets.QPushButton(
+            self.inputFacesFilterContainer
+        )
+        self.sortInputFacesDirectionButton.setObjectName(
+            "sortInputFacesDirectionButton"
+        )
+        self.sortInputFacesDirectionButton.setText("")
+        self.sortInputFacesDirectionButton.setCheckable(True)
+        self.sortInputFacesDirectionButton.setIcon(
+            self._make_toggle_icon(
+                ":/glyphs/media/glyphs/sort-amount-up_bold.svg",
+                ":/glyphs/media/glyphs/sort-amount-down_bold.svg",
+            )
+        )
+        self.sortInputFacesDirectionButton.setIconSize(QtCore.QSize(16, 16))
+        self.sortInputFacesDirectionButton.setFixedSize(30, 24)
+        self.sortInputFacesDirectionButton.setToolTip(
+            "Toggle ascending / descending sort order"
+        )
+        sort_row.addWidget(self.sortInputFacesDirectionButton)
+        filter_layout.addLayout(sort_row)
+
+        dims_grid = QtWidgets.QGridLayout()
+        dims_grid.setContentsMargins(0, 0, 0, 0)
+        dims_grid.setHorizontalSpacing(6)
+        dims_grid.setVerticalSpacing(2)
+
+        min_w_lbl = QtWidgets.QLabel("Min W", self.inputFacesFilterContainer)
+        min_h_lbl = QtWidgets.QLabel("Min H", self.inputFacesFilterContainer)
+
+        self.inputFacesWidthSlider = QtWidgets.QSlider(
+            QtCore.Qt.Orientation.Horizontal, self.inputFacesFilterContainer
+        )
+        self.inputFacesWidthSlider.setObjectName("inputFacesWidthSlider")
+        self.inputFacesWidthSlider.setRange(0, 7680)
+        self.inputFacesWidthSlider.setSingleStep(76)
+
+        self.inputFacesWidthSpinBox = QtWidgets.QSpinBox(self.inputFacesFilterContainer)
+        self.inputFacesWidthSpinBox.setObjectName("inputFacesWidthSpinBox")
+        self.inputFacesWidthSpinBox.setRange(0, 7680)
+        self.inputFacesWidthSpinBox.setSuffix("px")
+        self.inputFacesWidthSpinBox.setFixedWidth(74)
+
+        self.inputFacesHeightSlider = QtWidgets.QSlider(
+            QtCore.Qt.Orientation.Horizontal, self.inputFacesFilterContainer
+        )
+        self.inputFacesHeightSlider.setObjectName("inputFacesHeightSlider")
+        self.inputFacesHeightSlider.setRange(0, 4320)
+        self.inputFacesHeightSlider.setSingleStep(43)
+
+        self.inputFacesHeightSpinBox = QtWidgets.QSpinBox(
+            self.inputFacesFilterContainer
+        )
+        self.inputFacesHeightSpinBox.setObjectName("inputFacesHeightSpinBox")
+        self.inputFacesHeightSpinBox.setRange(0, 4320)
+        self.inputFacesHeightSpinBox.setSuffix("px")
+        self.inputFacesHeightSpinBox.setFixedWidth(74)
+
+        dims_grid.addWidget(min_w_lbl, 0, 0)
+        dims_grid.addWidget(self.inputFacesWidthSlider, 0, 1)
+        dims_grid.addWidget(self.inputFacesWidthSpinBox, 0, 2)
+        dims_grid.addWidget(min_h_lbl, 1, 0)
+        dims_grid.addWidget(self.inputFacesHeightSlider, 1, 1)
+        dims_grid.addWidget(self.inputFacesHeightSpinBox, 1, 2)
+        dims_grid.setColumnStretch(1, 1)
+        filter_layout.addLayout(dims_grid)
+
+        self.inputFacesFilterContainer.setVisible(False)
+        root_layout.addWidget(self.inputFacesFilterContainer)
+
+        # Row 4: Replace plain QListWidget with InputFacesListWidget (SortableListWidget)
+        self.inputFacesList = sortable_widgets.InputFacesListWidget(container)
+        self.inputFacesList.setObjectName("inputFacesList")
+        self.inputFacesList.setSortingEnabled(False)
+        self.inputFacesList.setAutoScroll(False)
+        self.inputFacesList.setAcceptDrops(True)
+        # NoSelection keeps multi-check via CheckedRole visually unambiguous
+        self.inputFacesList.setSelectionMode(
+            QtWidgets.QAbstractItemView.SelectionMode.NoSelection
+        )
+        root_layout.addWidget(self.inputFacesList, 1)
+
+        if old_list is not None and old_list is not self.inputFacesList:
+            old_list.deleteLater()
+
+        self.input_Faces_DockWidget.setWidget(container)
+        self.input_Faces_DockWidget.setAcceptDrops(True)
+        self.input_Faces_DockWidget.setMinimumWidth(0)
+        self.dockWidgetContents_Faces = container
+        if old_contents is not None and old_contents is not container:
+            for stale_layout_attr in (
+                "gridLayout_Faces",
+                "vboxLayout_Faces",
+                "horizontalLayout_Faces",
+            ):
+                if hasattr(self, stale_layout_attr):
+                    setattr(self, stale_layout_attr, None)
+            old_contents.deleteLater()
+
+        # Re-bind legacy FilterWorker reference to the new InputFacesListWidget
+        if getattr(self, "input_faces_filter_worker", None) is not None:
+            self.input_faces_filter_worker.filter_list_widget = self.inputFacesList
+
+        # CardManager: 1:1 square cards WITHOUT 2-line filenames underneath (tooltip suffices)
+        self.input_faces_card_manager = CardManager(
+            self.inputFacesList,
+            layout_mode=CardLayoutMode.SQUARE_1_1,
+            show_text=False,
+            size_combo=self.inputFacesSizeComboBox,
+            parent=self,
+        )
+        self.theme_changed.connect(self.input_faces_card_manager.refresh_theme)
+
+        # Dock-level drag-and-drop
+        container.setAcceptDrops(True)
+        self._input_faces_dock_drop_filter = DockDropEventFilter(
+            partial(input_faces_list_actions.handle_dropped_input_face_paths, self),
+            parent=self.input_Faces_DockWidget,
+        )
+        self.input_Faces_DockWidget.installEventFilter(
+            self._input_faces_dock_drop_filter
+        )
+        container.installEventFilter(self._input_faces_dock_drop_filter)
+
+        # List signals
+        self.inputFacesList.pathsDropped.connect(
+            partial(input_faces_list_actions.handle_dropped_input_face_paths, self)
+        )
+        self.inputFacesList.itemClicked.connect(
+            partial(input_faces_list_actions.on_input_face_item_clicked, self)
+        )
+        self.inputFacesList.setContextMenuPolicy(
+            QtCore.Qt.ContextMenuPolicy.CustomContextMenu
+        )
+        self.inputFacesList.customContextMenuRequested.connect(
+            partial(input_faces_list_actions.show_input_faces_context_menu, self)
+        )
+        self.inputFacesSubfoldersCheckBox.toggled.connect(
+            partial(input_faces_list_actions.on_input_faces_subfolders_toggled, self)
+        )
+
+    def _initialize_input_faces_list_widgets(self):
+        """Wire up the input faces search box, sort controls and filters."""
+        self.inputFacesSearchBox.textChanged.connect(
+            partial(input_faces_list_actions.update_input_faces_search_reset, self)
+        )
+        self.inputFacesSearchResetButton.setEnabled(False)
+        self.inputFacesSearchResetButton.clicked.connect(self.inputFacesSearchBox.clear)
+
+        self.inputFacesSortComboBox.clear()
+        for item_text, item_sort_mode in sortable_widgets.IMAGE_SORT_COMBOBOX_ITEMS:
+            self.inputFacesSortComboBox.addItem(item_text, item_sort_mode)
+        self.inputFacesSortComboBox.setCurrentIndex(0)
+        self.inputFacesList.setSortingMode(self.inputFacesSortComboBox.currentData())
+        self.inputFacesSortComboBox.currentIndexChanged.connect(
+            partial(input_faces_list_actions.sort_input_faces, self)
+        )
+        self.sortInputFacesDirectionButton.toggled.connect(
+            partial(input_faces_list_actions.sort_input_faces, self)
+        )
+
+        self.inputFacesFilterMenuButton.setCheckable(True)
+        self.inputFacesFilterMenuButton.setChecked(False)
+        self.inputFacesFilterMenuButton.clicked.connect(
+            partial(input_faces_list_actions.toggle_input_faces_filters_sorting, self)
+        )
+        input_faces_list_actions.toggle_input_faces_filters_sorting(self)
+
+        for slider, spinbox in (
+            (self.inputFacesWidthSlider, self.inputFacesWidthSpinBox),
+            (self.inputFacesHeightSlider, self.inputFacesHeightSpinBox),
+        ):
+            slider.valueChanged.connect(
+                partial(input_faces_list_actions.sort_input_faces, self)
+            )
+            slider.valueChanged.connect(
+                partial(
+                    target_videos_list_actions._set_value_blocking_signals,
+                    slider,
+                    spinbox,
+                )
+            )
+            spinbox.valueChanged.connect(
+                partial(
+                    target_videos_list_actions._set_value_blocking_signals,
+                    spinbox,
+                    slider,
+                )
+            )
+            spinbox.valueChanged.connect(
+                partial(input_faces_list_actions.sort_input_faces, self)
+            )
 
     def _initialize_target_videos_list_widgets(self):
         """Wire up the target media search box, sort controls and filters."""
@@ -1151,8 +1720,17 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
         list_view_actions.stop_filter_workers(self)
         self.video_processor.stop_processing()
-        list_view_actions.clear_stop_loading_input_media(self)
-        list_view_actions.clear_stop_loading_target_media(self)
+        thumb_track = getattr(self, "thumbnailTrack", None)
+        if thumb_track is None:
+            tl = getattr(self, "timelineContainer", None)
+            thumb_track = (
+                getattr(tl, "thumbnail_track", None) if tl is not None else None
+            )
+        if thumb_track is not None and hasattr(thumb_track, "stop_workers"):
+            thumb_track.stop_workers()
+        list_view_actions.clear_stop_loading_input_media(self, clear_list=False)
+        list_view_actions.clear_stop_loading_target_media(self, clear_list=False)
+        list_view_actions.wait_for_retiring_loader_workers(self)
 
         if self.quit_without_saving:
             print("[INFO] MainWindow: quitting without saving the workspace.")
@@ -1160,6 +1738,20 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             save_load_actions.save_current_workspace(
                 self, str(self.last_workspace_path)
             )
+        for list_attr in ("inputFacesList", "targetVideosList"):
+            lw = getattr(self, list_attr, None)
+            if lw is not None and hasattr(lw, "clear"):
+                lw.clear()
+        list_view_actions._dispose_target_media_buttons(self)
+        if isinstance(getattr(self, "target_videos", None), dict):
+            self.target_videos.clear()
+        for face_btn in list((getattr(self, "input_faces", None) or {}).values()):
+            try:
+                face_btn.deleteLater()
+            except Exception:
+                pass
+        if isinstance(getattr(self, "input_faces", None), dict):
+            self.input_faces.clear()
         self.video_processor.join_and_clear_threads()
         # Optionally handle the event if needed
         event.accept()
@@ -1344,9 +1936,21 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                 if icon_size is not None:
                     button.setIconSize(icon_size)
 
-        style(transport_buttons, lambda _b: max(32, transport_icon_size.width() + 18), transport_icon_size)
-        style(marker_buttons, lambda _b: max(30, marker_icon_size.width() + 16), marker_icon_size)
-        style(icon_utility_buttons, lambda _b: max(30, utility_icon_size.width() + 16), utility_icon_size)
+        style(
+            transport_buttons,
+            lambda _b: max(32, transport_icon_size.width() + 18),
+            transport_icon_size,
+        )
+        style(
+            marker_buttons,
+            lambda _b: max(30, marker_icon_size.width() + 16),
+            marker_icon_size,
+        )
+        style(
+            icon_utility_buttons,
+            lambda _b: max(30, utility_icon_size.width() + 16),
+            utility_icon_size,
+        )
         self.liveSoundButton.setIconSize(QtCore.QSize(24, 24))
         self.theatreModeButton.setIconSize(QtCore.QSize(28, 28))
         style(
@@ -1920,9 +2524,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             offset_layout.setSpacing(0)
             self.gridLayout_2.removeWidget(self.targetFacesList)
             offset_layout.addWidget(self.targetFacesList)
-            self.gridLayout_2.addWidget(
-                self._faces_list_offset_container, 1, 1, 1, 1
-            )
+            self.gridLayout_2.addWidget(self._faces_list_offset_container, 1, 1, 1, 1)
 
         self.targetFacesList.setMinimumHeight(_FACES_PANEL_ROW_HEIGHT)
         self.targetFacesList.setMaximumHeight(_FACES_PANEL_ROW_HEIGHT)
@@ -2136,7 +2738,8 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         if save_loc is not None:
             save_loc[0].setAlignment(
                 self.saveImageButton,
-                QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                QtCore.Qt.AlignmentFlag.AlignLeft
+                | QtCore.Qt.AlignmentFlag.AlignVCenter,
             )
 
         # Tighten spacing around the groups.
@@ -2171,7 +2774,10 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         while tab is not None and not isinstance(tab, QtWidgets.QTabWidget):
             tab = tab.parentWidget()
         if tab is not None:
-            for corner in (QtCore.Qt.Corner.TopRightCorner, QtCore.Qt.Corner.TopLeftCorner):
+            for corner in (
+                QtCore.Qt.Corner.TopRightCorner,
+                QtCore.Qt.Corner.TopLeftCorner,
+            ):
                 w = tab.cornerWidget(corner)
                 if w is not None:
                     tab.setCornerWidget(None, corner)
@@ -2278,9 +2884,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         """Restores widgets to their original left panel seamlessly."""
         if getattr(self, "_faces_list_offset_container", None) is not None:
             self._faces_list_offset_container.layout().addWidget(self.targetFacesList)
-            self.gridLayout_2.addWidget(
-                self._faces_list_offset_container, 1, 1, 1, 1
-            )
+            self.gridLayout_2.addWidget(self._faces_list_offset_container, 1, 1, 1, 1)
         else:
             self.gridLayout_2.addWidget(self.targetFacesList, 1, 1, 1, 1)
 

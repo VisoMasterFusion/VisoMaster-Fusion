@@ -8,7 +8,7 @@ import cv2
 import psutil
 import numpy
 import torch
-from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple, cast
+from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple, List, Union, cast
 
 # --- QT & FFmpeg Logger Suppression ---
 # Silences the internal C++ demuxer probe data (Input #0...) from bleeding into the python console.
@@ -91,6 +91,10 @@ class MediaPipeline(QObject):
         self.media_player: Optional[QMediaPlayer] = None
         # Set only when Accurate Audio-Video Sync is enabled for a preview.
         self.live_sound_seek_time: Optional[float] = None
+        self._audio_session_id: int = 0
+        self._pending_audio_seek_ms: Optional[int] = None
+        self._pending_audio_seek_session: int = 0
+        self._metronome_start_session_id: int = 0
 
         # --- Timers (Consumer) ---
         self.preroll_timer = QTimer(self)
@@ -106,17 +110,22 @@ class MediaPipeline(QObject):
         self.ui_state_is_dirty: bool = True
 
         # --- Buffers ---
-        # Changed to store ONLY numpy arrays to prevent VRAM memory bloat
-        self.frames_to_display: Dict[int, numpy.ndarray] = {}
+        # Holds either CPU BGR numpy arrays (playback/fallback) or CUDA [3, H, W] RGB
+        # tensors (zero-copy NVENC recording path, tightly VRAM-bounded).
+        self.frames_to_display: Dict[int, Union[numpy.ndarray, torch.Tensor]] = {}
         self.webcam_frames_to_display: queue.Queue[numpy.ndarray] = queue.Queue()
         self.max_frames_to_display_size: int = 8
         self._wrap_frame_target: int = -1  # Used to synchronize seamless looping
+        self._last_gpu_preview_update_sec: float = 0.0
+        # Counts pool-worker frames emitted via Qt QueuedConnection that have not
+        # yet been delivered to store_frame_to_display() on the GUI thread.
+        self._pending_display_signals: int = 0
 
         # --- Intermediate Stage 1 to Stage 2 Buffer (Decoder to Detector) ---
         dynamic_raw_queue_size: int = max(5, self.vp.num_threads // 2)
-        self.raw_frame_queue: queue.Queue[Optional[Tuple[int, numpy.ndarray]]] = (
-            queue.Queue(maxsize=dynamic_raw_queue_size)
-        )
+        self.raw_frame_queue: queue.Queue[
+            Optional[Tuple[int, Union[numpy.ndarray, torch.Tensor]]]
+        ] = queue.Queue(maxsize=dynamic_raw_queue_size)
 
         # --- Segment Playback State ---
         self.segment_jumps: Dict[int, int] = {}
@@ -139,20 +148,45 @@ class MediaPipeline(QObject):
         self.read_error_skip_count: int = 0
         self.stopped_by_error_limit: bool = False
 
+        # --- Persistent CUDA Stream & Pinned Ring Buffers ---
+        self._detector_stream: Optional[torch.cuda.Stream] = None
+        self._video_pinned_ring_buffer: List[numpy.ndarray] = []
+        self._video_pinned_ring_shape: Optional[Tuple[int, ...]] = None
+        self._video_pinned_ring_idx: int = 0
+        self._webcam_pinned_ring_buffer: List[numpy.ndarray] = []
+        self._webcam_pinned_ring_shape: Optional[Tuple[int, ...]] = None
+        self._webcam_pinned_ring_idx: int = 0
+
+    def release_pinned_ring_buffers(self) -> None:
+        """Releases page-locked CUDA host ring buffers once producer & worker threads stop."""
+        self._video_pinned_ring_buffer.clear()
+        self._video_pinned_ring_shape = None
+        self._video_pinned_ring_idx = 0
+        self._webcam_pinned_ring_buffer.clear()
+        self._webcam_pinned_ring_shape = None
+        self._webcam_pinned_ring_idx = 0
+
     # --- BUFFER MANAGEMENT ---
 
     def _get_dynamic_max_buffer_size(
-        self, frame_shape: Optional[Tuple[int, ...]] = None
+        self,
+        frame_shape: Optional[Tuple[int, ...]] = None,
+        is_gpu_frame: bool = False,
     ) -> int:
-        """Calculates an adaptive maximum buffer limit based on active system RAM and frame dimensions.
+        """Calculates an adaptive maximum buffer limit based on RAM/VRAM and frame dimensions.
 
         Prevents high-resolution media (4K, 8K, VR180) from consuming excessive memory while ensuring
         worker threads are never starved of tasks.
         """
         num_threads: int = self.vp.num_threads
-        # Minimum required buffer depth to prevent 5-frame worker thread starvation
-        min_required_buffer: int = max(num_threads * 2, 8)
         default_max_buffer: int = self.vp.max_display_buffer_size
+
+        if is_gpu_frame:
+            # Tighter depth when frames live in VRAM so 4K/8K/VR180 never exhaust GPU memory.
+            min_required_buffer: int = max(num_threads + 2, 4)
+        else:
+            # Minimum required buffer depth to prevent 5-frame worker thread starvation
+            min_required_buffer = max(num_threads * 2, 8)
 
         if not frame_shape or len(frame_shape) < 2:
             return default_max_buffer
@@ -165,17 +199,59 @@ class MediaPipeline(QObject):
         if frame_bytes <= 0:
             return default_max_buffer
 
-        # Budget 2.5 GB specifically for the uncompressed frame buffer queue
-        BUFFER_RAM_BUDGET_BYTES: int = 2500 * 1024 * 1024  # 2.5 GB
+        if is_gpu_frame:
+            budget_bytes: int = 768 * 1024 * 1024  # 768 MB VRAM cap for queued frames
+            if torch.cuda.is_available() and torch.cuda.is_initialized():
+                try:
+                    free_vram, _ = torch.cuda.mem_get_info()
+                    budget_bytes = min(
+                        budget_bytes, max(256 * 1024 * 1024, int(free_vram * 0.20))
+                    )
+                except Exception:
+                    pass
+        else:
+            # Budget 2.5 GB specifically for the uncompressed frame buffer queue
+            budget_bytes = 2500 * 1024 * 1024  # 2.5 GB
 
         # Compute max capacity based on resolution
-        dynamic_cap: int = int(BUFFER_RAM_BUDGET_BYTES / frame_bytes)
+        dynamic_cap: int = int(budget_bytes / frame_bytes)
 
-        # Clamp between min_required_buffer (prevents stutter) and default_max_buffer (prevents RAM bloat)
+        # Clamp between min_required_buffer (prevents stutter) and default_max_buffer (prevents memory bloat)
         return max(min_required_buffer, min(dynamic_cap, default_max_buffer))
 
-    def store_frame_to_display(self, frame_number: int, frame: numpy.ndarray) -> None:
+    def mark_frame_signal_queued(self) -> None:
+        """Records a pool frame emitted to the Qt event queue for backpressure tracking."""
+        with self.state_lock:
+            self._pending_display_signals += 1
+
+    def unmark_frame_signal_queued(self) -> None:
+        """Rolls back a pending-signal increment if signal emission fails."""
+        with self.state_lock:
+            if self._pending_display_signals > 0:
+                self._pending_display_signals -= 1
+
+    def reset_playback_buffers_state(self) -> None:
+        """Resets transient playback navigation/backpressure state between runs."""
+        with self.state_lock:
+            self._pending_display_signals = 0
+            self._wrap_frame_target = -1
+            self.segment_jumps.clear()
+        self._metronome_start_session_id += 1
+        self.precise_metronome.stop()
+
+    def store_frame_to_display(
+        self,
+        frame_number: int,
+        frame: Union[numpy.ndarray, torch.Tensor],
+        *,
+        from_signal: bool = True,
+    ) -> None:
         """Stores a processed video/image frame from a worker thread into the consumer dictionary."""
+        if from_signal:
+            with self.state_lock:
+                if self._pending_display_signals > 0:
+                    self._pending_display_signals -= 1
+
         if not self.vp.processing and not self.vp.is_processing_segments:
             del frame
             return
@@ -187,68 +263,95 @@ class MediaPipeline(QObject):
 
         draining_tail: bool = self.is_draining_tail()
 
-        # --- PREDICT VALID FUTURE PATH (Lookahead 60 frames) ---
-        # Prevents aggressive buffer eviction during segment loops by explicitly
-        # mapping the playhead's true future path across jumps and seamless loops.
+        # --- STALE-FRAME DETECTION (NEVER EVICT VALID FUTURE FRAMES) ---
+        # In normal linear playback (no pending wrap/segment jumps), every frame
+        # >= curr is a valid future frame that the decoder has already moved past.
+        # Evicting a future frame would permanently stall display_next_frame()
+        # once next_frame_to_display reaches that frame number.
+        curr: int = self.vp.next_frame_to_display
+        has_nonlinear_path: bool = False
         valid_future_path: set[int] = set()
+        linear_tail_start: Optional[int] = None
 
         if self.vp.file_type == "video" and not draining_tail:
             with self.state_lock:
-                curr: int = self.vp.next_frame_to_display
+                curr = self.vp.next_frame_to_display
                 wrap_target: int = self._wrap_frame_target
                 jumps: dict[int, int] = self.segment_jumps.copy()
 
-            # Cache evaluation: only recompute the 60-frame lookahead if the state shifted
-            if (
-                not hasattr(self, "_cached_valid_future_path")
-                or getattr(self, "_cached_path_next_frame", -1) != curr
-                or getattr(self, "_cached_path_wrap", -1) != wrap_target
-                or getattr(self, "_cached_path_jumps", None) != jumps
-            ):
-                new_path: set[int] = set()
-                sim_curr: int = curr
-                for _ in range(60):
-                    new_path.add(sim_curr)
-                    if sim_curr in jumps:
-                        sim_curr = jumps[sim_curr]
-                    elif wrap_target != -1 and sim_curr == wrap_target:
-                        sim_curr = 0
-                    else:
-                        sim_curr += 1
+            has_nonlinear_path = wrap_target != -1 or bool(jumps)
+            if not has_nonlinear_path:
+                # Linear playback: only frames strictly behind the playhead are stale.
+                if frame_number < curr:
+                    del frame
+                    return
+            else:
+                # Non-linear playback (seamless loop wrap or segment jumps):
+                # trace the exact upcoming playhead path with sufficient lookahead
+                # to cover all buffered frames without evicting future ones.
+                lookahead: int = max(120, len(self.frames_to_display) + 64)
+                if (
+                    not hasattr(self, "_cached_valid_future_path")
+                    or getattr(self, "_cached_path_next_frame", -1) != curr
+                    or getattr(self, "_cached_path_wrap", -1) != wrap_target
+                    or getattr(self, "_cached_path_jumps", None) != jumps
+                    or getattr(self, "_cached_path_lookahead", 0) < lookahead
+                ):
+                    new_path: set[int] = set()
+                    sim_curr: int = curr
+                    for _ in range(lookahead):
+                        new_path.add(sim_curr)
+                        if sim_curr in jumps:
+                            sim_curr = jumps[sim_curr]
+                        elif wrap_target != -1 and sim_curr == wrap_target:
+                            sim_curr = 0
+                        else:
+                            sim_curr += 1
 
-                self._cached_valid_future_path = new_path
-                self._cached_path_next_frame = curr
-                self._cached_path_wrap = wrap_target
-                self._cached_path_jumps = jumps
+                    # If no jump or wrap target lies at/ahead of sim_curr, any
+                    # frame >= sim_curr is also on the linear tail of the future path.
+                    has_ahead_branch = (
+                        wrap_target != -1 and wrap_target >= sim_curr
+                    ) or any(jump_src >= sim_curr for jump_src in jumps)
+                    self._cached_valid_future_path = new_path
+                    self._cached_path_next_frame = curr
+                    self._cached_path_wrap = wrap_target
+                    self._cached_path_jumps = jumps
+                    self._cached_path_lookahead = lookahead
+                    self._cached_path_linear_tail = (
+                        None if has_ahead_branch else sim_curr
+                    )
 
-            valid_future_path = self._cached_valid_future_path
+                valid_future_path = self._cached_valid_future_path
+                linear_tail_start = getattr(self, "_cached_path_linear_tail", None)
 
-            # Early discard of stale frames completely outside the upcoming path
-            if frame_number not in valid_future_path and frame_number < curr:
-                del frame
-                return
+                # Early discard of stale frames completely outside the upcoming path
+                if (
+                    frame_number not in valid_future_path
+                    and (linear_tail_start is None or frame_number < linear_tail_start)
+                    and frame_number < curr
+                ):
+                    del frame
+                    return
 
         self.frames_to_display[frame_number] = frame
 
-        # Evict stale frames when the buffer exceeds the soft cap.
+        # Evict only genuinely stale frames when the buffer exceeds the soft cap.
         if (
             len(self.frames_to_display) > self.max_frames_to_display_size
             and not draining_tail
         ):
             # Phase 4c: Compute stale keys ONCE outside the eviction loop to achieve O(N) removal
             stale_keys: list[int] = []
-            if self.vp.file_type == "video":
+            if self.vp.file_type == "video" and has_nonlinear_path:
                 stale_keys = [
                     k
                     for k in self.frames_to_display.keys()
                     if k not in valid_future_path
+                    and (linear_tail_start is None or k < linear_tail_start)
                 ]
             else:
-                stale_keys = [
-                    k
-                    for k in self.frames_to_display.keys()
-                    if k < self.vp.next_frame_to_display
-                ]
+                stale_keys = [k for k in self.frames_to_display.keys() if k < curr]
 
             while (
                 len(self.frames_to_display) > self.max_frames_to_display_size
@@ -257,7 +360,9 @@ class MediaPipeline(QObject):
                 oldest: int = min(stale_keys)
                 stale_keys.remove(oldest)
                 if oldest in self.frames_to_display:
-                    arr: numpy.ndarray = self.frames_to_display.pop(oldest)
+                    arr: Union[numpy.ndarray, torch.Tensor] = (
+                        self.frames_to_display.pop(oldest)
+                    )
                     del arr
 
     def store_webcam_frame_to_display(self, frame: numpy.ndarray) -> None:
@@ -279,6 +384,11 @@ class MediaPipeline(QObject):
             f"[INFO] Starting feeder pipeline (Mode: {mode}, Recording: {recording})..."
         )
 
+        with self.state_lock:
+            self._pending_display_signals = 0
+            self._wrap_frame_target = -1
+            self.segment_jumps.clear()
+
         if self.vp.file_type == "webcam":
             # Single stage for real-time webcam (I/O bound to sensor framerate)
             self.feeder_thread = threading.Thread(target=self._feed_webcam, daemon=True)
@@ -286,8 +396,15 @@ class MediaPipeline(QObject):
         else:
             # Decoupled 2-stage pipeline for video/segments
 
-            # --- DYNAMIC RAW QUEUE SIZING (RAM OPTIMIZED) ---
-            dynamic_raw_queue_size: int = max(5, self.vp.num_threads // 2)
+            # --- DYNAMIC RAW QUEUE SIZING (RAM / VRAM OPTIMIZED) ---
+            is_gpu_decode = not self.vp.ffmpeg_input_sp and bool(
+                getattr(self.vp.media_capture, "is_gpu_backed", False)
+            )
+            if is_gpu_decode:
+                dynamic_raw_queue_size: int = max(2, min(4, self.vp.num_threads))
+            else:
+                dynamic_raw_queue_size = max(5, self.vp.num_threads // 2)
+            self._last_gpu_preview_update_sec = 0.0
 
             # Safely reset the intermediate queue AND update its maxsize in-place
             # This prevents reference-bleeding because we never destroy the original queue object.
@@ -436,11 +553,11 @@ class MediaPipeline(QObject):
                     cached_target_height = self.vp._get_target_input_height()
                 target_height = cached_target_height
 
-                # 4. Read Frame
+                # 4. Read Frame (PyNvVideoCodec VRAM path when available, OpenCV/FFmpeg CPU fallback)
                 if self.vp.ffmpeg_input_sp:
-                    ret, frame_bgr = self.vp._read_frame_from_ffmpeg_input_stream()
+                    ret, frame_raw = self.vp._read_frame_from_ffmpeg_input_stream()
                 else:
-                    ret, frame_bgr = misc_helpers.read_frame(
+                    ret, frame_raw = misc_helpers.read_frame_gpu(
                         self.vp.media_capture,
                         self.vp.media_rotation,
                         preview_target_height=target_height,
@@ -559,7 +676,7 @@ class MediaPipeline(QObject):
                     )
                     continue
 
-                if frame_bgr is None:
+                if frame_raw is None:
                     continue
 
                 self.consecutive_read_errors = 0
@@ -570,7 +687,7 @@ class MediaPipeline(QObject):
                 while stop_flag_check():
                     try:
                         self.raw_frame_queue.put(
-                            (frame_num_to_process, frame_bgr), timeout=0.5
+                            (frame_num_to_process, frame_raw), timeout=0.5
                         )
                         self.vp.current_frame_number += 1
                         break
@@ -639,14 +756,25 @@ class MediaPipeline(QObject):
             f"[INFO] Detector Thread: Starting detection loop (Mode: {'Segment' if is_segment_mode else 'Standard'})."
         )
 
-        # --- ISOLATED CUDA STREAM ---
+        # --- ISOLATED PERSISTENT CUDA STREAM ---
+        detector_stream: Optional[torch.cuda.Stream] = None
         if torch.cuda.is_available():
-            detector_stream = torch.cuda.Stream()
+            if self._detector_stream is None:
+                self._detector_stream = torch.cuda.Stream()
+            detector_stream = self._detector_stream
             torch.cuda.set_stream(detector_stream)
 
         last_marker_data = None
         self.ui_state_is_dirty = True
         current_frame_shape: Optional[Tuple[int, ...]] = None
+
+        min_safe_buffer: int = max(self.vp.num_threads * 2, 6)
+        MIN_FREE_RAM_BYTES: int = 2500 * 1024 * 1024  # 2.5 GB
+        last_mem_check_time: float = 0.0
+        is_ram_safe: bool = True
+        is_vram_safe: bool = True
+        cached_shape_for_limit: Optional[Tuple[Tuple[int, ...], bool]] = None
+        dynamic_buffer_limit: int = self.vp.max_display_buffer_size
 
         while stop_flag_check():
             try:
@@ -666,24 +794,39 @@ class MediaPipeline(QObject):
                     print("[INFO] Detector Thread: Received poison pill. Exiting loop.")
                     break
 
-                frame_num_to_process, frame_bgr = raw_item
-                current_frame_shape = frame_bgr.shape
+                frame_num_to_process, frame_raw = raw_item
+                is_gpu_frame = isinstance(frame_raw, torch.Tensor)
+                if is_gpu_frame:
+                    # GPU decoded tensor is [C, H, W] RGB uint8; normalize shape to (H, W, C) for budget math
+                    current_frame_shape = (
+                        int(frame_raw.shape[1]),
+                        int(frame_raw.shape[2]),
+                        int(frame_raw.shape[0]),
+                    )
+                else:
+                    current_frame_shape = frame_raw.shape
 
                 # 2. Buffer control (Adaptive VRAM & RAM Safety Net)
-                # Hoist loop-invariant calculations out of the polling loop
-                dynamic_buffer_limit: int = self._get_dynamic_max_buffer_size(
-                    current_frame_shape
-                )
-                min_safe_buffer: int = max(self.vp.num_threads * 2, 6)
-                MIN_FREE_RAM_BYTES: int = 2500 * 1024 * 1024  # 2.5 GB
-
-                last_mem_check_time: float = 0.0
-                is_ram_safe: bool = True
-                is_vram_safe: bool = True
+                shape_limit_key = (current_frame_shape, is_gpu_frame)
+                if shape_limit_key != cached_shape_for_limit:
+                    cached_shape_for_limit = shape_limit_key
+                    dynamic_buffer_limit = self._get_dynamic_max_buffer_size(
+                        current_frame_shape,
+                        is_gpu_frame=is_gpu_frame,
+                    )
 
                 while stop_flag_check():
+                    pending_worker_tasks = (
+                        self.vp._safe_unfinished_tasks()
+                        if hasattr(self.vp, "_safe_unfinished_tasks")
+                        else self.vp.frame_queue.qsize()
+                    )
+                    with self.state_lock:
+                        pending_signals = self._pending_display_signals
                     in_flight_frames: int = (
-                        len(self.frames_to_display) + self.vp.frame_queue.qsize()
+                        len(self.frames_to_display)
+                        + pending_worker_tasks
+                        + pending_signals
                     )
 
                     # Dynamic Enqueue limit (Lightweight integer comparison, checked every 20ms)
@@ -695,7 +838,7 @@ class MediaPipeline(QObject):
                     if in_flight_frames > min_safe_buffer:
                         current_time = time.perf_counter()
 
-                        # Only query psutil and CUDA driver every 0.5 seconds
+                        # Only query psutil and CUDA driver every 0.5 seconds across all frames
                         if current_time - last_mem_check_time > 0.5:
                             is_ram_safe = (
                                 psutil.virtual_memory().available >= MIN_FREE_RAM_BYTES
@@ -711,9 +854,7 @@ class MediaPipeline(QObject):
                             last_mem_check_time = current_time
 
                         if not is_ram_safe or not is_vram_safe:
-                            time.sleep(
-                                0.05
-                            )  # Back off slightly longer (50ms) under memory pressure
+                            time.sleep(0.05)
                             continue
 
                     break  # Safe to proceed
@@ -760,10 +901,14 @@ class MediaPipeline(QObject):
                         self.ui_state_is_dirty = False
                         print("[INFO] Global State changed : Dirty flag cleared")
 
-                    local_params_for_worker = fast_state_copy(self._cached_params)
-                    local_control_for_worker = fast_state_copy(self._cached_control)
-                    local_params_for_worker = cast(FacesParametersTypes, {})
+                    if isinstance(self._cached_control, dict):
+                        local_control_for_worker = cast(
+                            ControlTypes, self._cached_control.copy()
+                        )
+                    else:
+                        local_control_for_worker = fast_state_copy(self._cached_control)
 
+                    local_params_for_worker = cast(FacesParametersTypes, {})
                     if self._cached_params is not None:
                         for face_id, face_data in self._cached_params.items():
                             if isinstance(face_data, dict):
@@ -773,7 +918,57 @@ class MediaPipeline(QObject):
                             else:
                                 local_params_for_worker[face_id] = face_data
 
-                frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+                if is_gpu_frame:
+                    # Zero-copy VRAM path: ensure frame tensor lives on models_processor.device
+                    # so multi-GPU setups never hit cross-device errors in SequentialDetector.
+                    mp = getattr(self.main_window, "models_processor", None)
+                    mp_device = getattr(mp, "device", None)
+                    if mp_device is not None:
+                        try:
+                            target_dev = torch.device(mp_device)
+                            if frame_raw.device != target_dev:
+                                frame_raw = frame_raw.to(target_dev, non_blocking=True)
+                        except Exception:
+                            pass
+                    frame_for_worker: Union[numpy.ndarray, torch.Tensor] = frame_raw
+                    frame_rgb_cpu: Optional[numpy.ndarray] = None
+                    frame_tensor_gpu: Optional[torch.Tensor] = frame_raw
+                else:
+                    # CPU fallback path: Zero-copy pinned RGB ring buffer for fast CPU->GPU DMA transfers
+                    required_ring_len = dynamic_buffer_limit + self.vp.num_threads + 6
+                    if (
+                        not hasattr(self, "_video_pinned_ring_buffer")
+                        or getattr(self, "_video_pinned_ring_shape", None)
+                        != current_frame_shape
+                        or len(getattr(self, "_video_pinned_ring_buffer", []))
+                        < required_ring_len
+                    ):
+                        self._video_pinned_ring_shape = current_frame_shape
+                        self._video_pinned_ring_buffer = []
+                        use_pinned = (
+                            torch.cuda.is_available() and torch.cuda.is_initialized()
+                        )
+                        for _ in range(required_ring_len):
+                            if use_pinned:
+                                t = torch.empty(
+                                    current_frame_shape, dtype=torch.uint8
+                                ).pin_memory()
+                                self._video_pinned_ring_buffer.append(t.numpy())
+                            else:
+                                self._video_pinned_ring_buffer.append(
+                                    numpy.empty(current_frame_shape, dtype=numpy.uint8)
+                                )
+                        self._video_pinned_ring_idx = 0
+
+                    frame_rgb_cpu = self._video_pinned_ring_buffer[
+                        self._video_pinned_ring_idx
+                    ]
+                    self._video_pinned_ring_idx = (
+                        self._video_pinned_ring_idx + 1
+                    ) % len(self._video_pinned_ring_buffer)
+                    cv2.cvtColor(frame_raw, cv2.COLOR_BGR2RGB, dst=frame_rgb_cpu)
+                    frame_for_worker = frame_rgb_cpu
+                    frame_tensor_gpu = None
 
                 # 4. Sequential Detection Check
                 is_swap_active = self.main_window.swapfacesButton.isChecked()
@@ -785,10 +980,11 @@ class MediaPipeline(QObject):
                     self.vp._video_had_targets = True
                     is_master_edit_active = self.main_window.editFacesButton.isChecked()
                     bboxes, kpss_5, kpss, kpss_203 = self.vp.sequential_detector.run(
-                        frame_rgb=frame_rgb,
+                        frame_rgb=frame_rgb_cpu,
                         local_control_for_worker=local_control_for_worker,
                         local_params_for_worker=local_params_for_worker,
                         is_master_edit_active=is_master_edit_active,
+                        frame_tensor=frame_tensor_gpu,
                         frame_number=frame_num_to_process,
                     )
                 else:
@@ -803,7 +999,7 @@ class MediaPipeline(QObject):
 
                 task = (
                     frame_num_to_process,
-                    frame_rgb,
+                    frame_for_worker,
                     local_params_for_worker,
                     local_control_for_worker,
                     bboxes,
@@ -848,11 +1044,10 @@ class MediaPipeline(QObject):
                     # before pushing the poison pill, preventing dropped signals.
                     continue
 
-        # --- Release the Custom CUDA Stream ---
-        if torch.cuda.is_available() and "detector_stream" in locals():
+        # --- Synchronize & Restore Default CUDA Stream (keep _detector_stream persistent) ---
+        if torch.cuda.is_available() and detector_stream is not None:
             detector_stream.synchronize()
             torch.cuda.set_stream(torch.cuda.default_stream())
-            del detector_stream
 
         print("[INFO] Detector Thread finished.")
 
@@ -1317,7 +1512,9 @@ class MediaPipeline(QObject):
             self.vp.tail_pending_stall_start_sec = 0.0
 
         # 3. Output to System (UI, Encoder, VirtualCam)
-        self.vp.current_frame = frame
+        is_gpu_output_tensor = isinstance(frame, torch.Tensor)
+        if not is_gpu_output_tensor:
+            self.vp.current_frame = frame
 
         # Increment absolute counter strictly upon frame display
         if hasattr(self, "absolute_frames_processed"):
@@ -1329,7 +1526,8 @@ class MediaPipeline(QObject):
                 self.heartbeat_frame_counter = 0
                 self.vp.processing_heartbeat_signal.emit()
 
-        self.vp.send_frame_to_virtualcam(frame)
+        if not is_gpu_output_tensor:
+            self.vp.send_frame_to_virtualcam(frame)
 
         if self.vp.is_processing_segments or self.vp.recording:
             if self.vp.encoder.is_running():
@@ -1343,7 +1541,7 @@ class MediaPipeline(QObject):
                         else "recording"
                     )
                     print(
-                        f"[WARN] Error writing frame {frame_number_to_display} to FFmpeg encoder during {log_prefix}."
+                        f"[WARN] Error writing frame {frame_number_to_display} to video encoder during {log_prefix}."
                     )
             else:
                 log_prefix = (
@@ -1352,7 +1550,7 @@ class MediaPipeline(QObject):
                     else "recording"
                 )
                 print(
-                    f"[WARN] FFmpeg encoder not available for {log_prefix} when trying to write frame {frame_number_to_display}."
+                    f"[WARN] Video encoder not available for {log_prefix} when trying to write frame {frame_number_to_display}."
                 )
 
         if self.vp.file_type != "webcam":
@@ -1365,8 +1563,6 @@ class MediaPipeline(QObject):
                         self.main_window, frame_number_to_display
                     )
 
-        # CREATE QPIXMAP JUST-IN-TIME (GUI Thread safety)
-        pixmap = common_widget_actions.get_pixmap_from_frame(self.main_window, frame)
         slider_display_frame = frame_number_to_display
         if (
             self.vp._used_ffmpeg_cap
@@ -1378,9 +1574,62 @@ class MediaPipeline(QObject):
                 self.vp.output_to_source_frame(frame_number_to_display), src_slider_max
             )
 
-        graphics_view_actions.update_graphics_view(
-            self.main_window, pixmap, slider_display_frame
-        )
+        if is_gpu_output_tensor:
+            # Zero-copy VRAM recording: throttle Qt preview downloads to ~10 Hz and
+            # downscale in VRAM (<= 960p) so full 4K/8K frames never cross PCIe.
+            now_preview = time.perf_counter()
+            should_refresh_preview = (
+                self._last_gpu_preview_update_sec <= 0.0
+                or (now_preview - self._last_gpu_preview_update_sec) >= 0.10
+            )
+            if should_refresh_preview:
+                self._last_gpu_preview_update_sec = now_preview
+                preview_tensor = frame
+                if int(preview_tensor.shape[1]) > 960:
+                    from app.processors.video_utils.nv_video_codec import (
+                        resize_gpu_chw,
+                    )
+
+                    preview_tensor = resize_gpu_chw(preview_tensor, 960)
+                preview_bgr = (
+                    preview_tensor[[2, 1, 0]]
+                    .permute(1, 2, 0)
+                    .contiguous()
+                    .cpu()
+                    .numpy()
+                )
+                self.vp.current_frame = preview_bgr
+                pixmap = common_widget_actions.get_pixmap_from_frame(
+                    self.main_window, preview_bgr
+                )
+                graphics_view_actions.update_graphics_view(
+                    self.main_window, pixmap, slider_display_frame
+                )
+            else:
+                # Keep slider and timestamp responsive every frame with zero GPU->CPU copy
+                if self.main_window.videoSeekSlider.value() != slider_display_frame:
+                    self.main_window.videoSeekSlider.blockSignals(True)
+                    self.main_window.videoSeekSlider.setValue(slider_display_frame)
+                    self.main_window.videoSeekSlider.blockSignals(False)
+                if self.main_window.videoSeekLineEdit.text() != str(
+                    slider_display_frame
+                ):
+                    self.main_window.videoSeekLineEdit.setText(
+                        str(slider_display_frame)
+                    )
+                video_control_actions.update_video_time_line_edit(
+                    self.main_window, slider_display_frame
+                )
+            # Release VRAM frame reference immediately after NVENC + optional preview
+            del frame
+        else:
+            # CREATE QPIXMAP JUST-IN-TIME (GUI Thread safety)
+            pixmap = common_widget_actions.get_pixmap_from_frame(
+                self.main_window, frame
+            )
+            graphics_view_actions.update_graphics_view(
+                self.main_window, pixmap, slider_display_frame
+            )
         self._update_playback_fps_display()
 
         self.main_window.models_processor.check_deferred_unloads(
@@ -1515,12 +1764,26 @@ class MediaPipeline(QObject):
             self.audio_output = QAudioOutput(self)
             self.media_player = QMediaPlayer(self)
             self.media_player.setAudioOutput(self.audio_output)
+            self.media_player.mediaStatusChanged.connect(
+                self._on_media_player_status_changed
+            )
+
+        self._audio_session_id += 1
+        session_id = self._audio_session_id
 
         # 1. Prevent reloading the same source to keep the media in memory
         media_url = QUrl.fromLocalFile(str(self.vp.media_path))
         is_new_source = self.media_player.source() != media_url
 
+        # Keep pending seek disarmed while calling setSource() so a synchronous
+        # mediaStatusChanged(LoadedMedia) fired before play() never consumes it.
+        self._pending_audio_seek_ms = None
         if is_new_source:
+            if (
+                self.media_player.playbackState()
+                != QMediaPlayer.PlaybackState.StoppedState
+            ):
+                self.media_player.stop()
             self.media_player.setSource(media_url)
 
         # Set volume (Qt handles volume linearly from 0.0 to 1.0)
@@ -1539,16 +1802,52 @@ class MediaPipeline(QObject):
         # 3. Attempt immediate seek
         self.media_player.setPosition(seek_time_ms)
 
-        # 4. ASYNC SAFETY NET FOR FIRST LOAD
+        # 4. ASYNC SAFETY NET FOR FIRST LOAD (armed AFTER play() so synchronous
+        #    LoadedMedia during setSource() cannot clear it prematurely)
         if is_new_source:
-            QTimer.singleShot(40, lambda: self.media_player.setPosition(seek_time_ms))
+            self._pending_audio_seek_ms = seek_time_ms
+            self._pending_audio_seek_session = session_id
+            QTimer.singleShot(
+                40,
+                lambda sid=session_id: self._apply_pending_audio_seek(sid),
+            )
 
         print(
             f"[INFO] Native audio started at {seek_time_ms}ms with {playback_rate:.2f}x speed."
         )
 
+    def _on_media_player_status_changed(self, status: QMediaPlayer.MediaStatus) -> None:
+        """Applies deferred audio seek once a newly loaded source is buffered and playing."""
+        if status == QMediaPlayer.MediaStatus.BufferedMedia:
+            self._apply_pending_audio_seek(self._audio_session_id)
+
+    def _apply_pending_audio_seek(self, session_id: int) -> None:
+        """Seeks QMediaPlayer for an active newly-loaded audio session once ready."""
+        if (
+            self._pending_audio_seek_ms is None
+            or session_id != self._audio_session_id
+            or session_id != self._pending_audio_seek_session
+            or not self.vp.processing
+            or self.media_player is None
+        ):
+            return
+        if self.media_player.mediaStatus() in (
+            QMediaPlayer.MediaStatus.NoMedia,
+            QMediaPlayer.MediaStatus.LoadingMedia,
+        ):
+            # Still probing; leave pending seek armed for mediaStatusChanged(BufferedMedia).
+            return
+        if self.media_player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+            return
+        target_ms = self._pending_audio_seek_ms
+        self._pending_audio_seek_ms = None
+        self.media_player.setPosition(target_ms)
+
     def _start_synchronized_playback(self) -> None:
         """Triggered when the preroll buffer is full. Starts audio and video simultaneously."""
+        self._metronome_start_session_id += 1
+        start_session_id = self._metronome_start_session_id
+
         if self.main_window.liveSoundButton.isChecked() and not self.vp.recording:
             print("[INFO] Starting native audio playback (QMediaPlayer)...")
             self.start_live_sound()
@@ -1561,22 +1860,30 @@ class MediaPipeline(QObject):
 
             QTimer.singleShot(
                 int(AUDIO_STARTUP_LATENCY_MS),
-                self._start_video_metronome_after_audio_delay,
+                lambda sid=start_session_id: (
+                    self._start_video_metronome_after_audio_delay(sid)
+                ),
             )
         else:
             print("[INFO] No audio. Starting video metronome immediately.")
             self.start_metronome(self.vp.fps, is_first_start=True)
 
     @Slot()
-    def _start_video_metronome_after_audio_delay(self) -> None:
+    def _start_video_metronome_after_audio_delay(
+        self, session_id: Optional[int] = None
+    ) -> None:
         """Slot invoked by the QTimer to start the metronome after the audio delay."""
         if not self.vp.processing:
+            return
+        if session_id is not None and session_id != self._metronome_start_session_id:
             return
         print("[INFO] Audio startup delay complete. Starting video metronome.")
         self.start_metronome(self.vp.fps, is_first_start=True)
 
     def stop_live_sound(self) -> None:
         """Stops the native Qt audio playback cleanly without zombie processes."""
+        self._audio_session_id += 1
+        self._pending_audio_seek_ms = None
         if (
             self.media_player
             and self.media_player.playbackState()
@@ -1584,3 +1891,9 @@ class MediaPipeline(QObject):
         ):
             self.media_player.stop()
             print("[INFO] Native audio playback stopped cleanly.")
+
+    def release_live_sound_source(self) -> None:
+        """Releases the loaded QMediaPlayer source when switching or closing media."""
+        self.stop_live_sound()
+        if self.media_player is not None and not self.media_player.source().isEmpty():
+            self.media_player.setSource(QUrl())
