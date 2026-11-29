@@ -398,7 +398,8 @@ class TargetMediaCardButton(CardButton):
         # Remove all markers
         video_control_actions.remove_all_markers(main_window)
 
-        main_window.cur_selected_target_face_button = False
+        main_window.cur_selected_target_face_button = None
+        main_window.current_kv_tensors_map = None
 
         # Reset buttons and slider
         video_control_actions.reset_media_buttons(main_window)
@@ -506,6 +507,15 @@ class TargetMediaCardButton(CardButton):
                 media_capture.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
             if not media_capture.isOpened():
                 print(f"[ERROR] Error opening video {self.media_path}")
+                main_window.video_processor.media_path = None
+                main_window.video_processor.media_capture = None
+                main_window.selected_video_button = None
+                card_actions.clear_target_faces(main_window, refresh_frame=False)
+                prev_blocked = self.blockSignals(True)
+                try:
+                    self.setChecked(False)
+                finally:
+                    self.blockSignals(prev_blocked)
                 return  # If the video cannot be opened, exit the function
 
             media_capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
@@ -1071,7 +1081,10 @@ class TargetFaceCardButton(CardButton):
                         input_face_button.embedding_store
                     )
 
-            for embedding_id, embed_button in main_window.merged_embeddings.items():
+            for (
+                embedding_id,
+                embed_button,
+            ) in list_view_actions.get_all_merged_embeddings(main_window).items():
                 if embed_button.isChecked():
                     self.assigned_merged_embeddings[embedding_id] = (
                         embed_button.embedding_store
@@ -1473,6 +1486,11 @@ class TargetFaceCardButton(CardButton):
         main_window.parameters.pop(self.face_id)
         if hasattr(main_window, "issue_frames_by_face"):
             main_window.issue_frames_by_face.pop(str(self.face_id), None)
+        # Clear dangling selection reference before switching or resetting
+        if main_window.cur_selected_target_face_button is self:
+            main_window.cur_selected_target_face_button = None
+            main_window.current_kv_tensors_map = None
+
         # Click and Select the first target face if target_faces are not empty
         if main_window.target_faces:
             list(main_window.target_faces.values())[0].click()
@@ -1483,6 +1501,8 @@ class TargetFaceCardButton(CardButton):
                 main_window, face_id=None
             )
             main_window.selected_target_face_id = None
+            main_window.cur_selected_target_face_button = None
+            main_window.current_kv_tensors_map = None
             video_control_actions.refresh_issue_frames_for_selected_face(main_window)
         video_control_actions.update_scan_review_button_states(main_window)
         video_control_actions.remove_face_parameters_and_control_from_markers(
@@ -3379,6 +3399,7 @@ class ParameterText(QtWidgets.QLineEdit, ParametersWidget):
                 self.text(),
                 exec_function=self.exec_function,
                 exec_function_args=self.exec_function_args,
+                enable_refresh_frame=self.enable_refresh_frame,
             )
 
     def focusOutEvent(self, event):
@@ -3397,6 +3418,7 @@ class ParameterText(QtWidgets.QLineEdit, ParametersWidget):
                 self.text(),
                 exec_function=self.exec_function,
                 exec_function_args=self.exec_function_args,
+                enable_refresh_frame=self.enable_refresh_frame,
             )
 
         # Call the base class method to ensure normal behavior

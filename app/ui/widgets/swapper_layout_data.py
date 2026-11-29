@@ -182,7 +182,7 @@ SWAPPER_LAYOUT_DATA: Any = {  # noqa: F811
             "requiredToggleValue": True,
             "help": "Soft-knee threshold for edge clamping. Prevents high-contrast edges (jawlines, hair, iris) from bleeding while keeping subtle skin pores.",
         },
-        "FaceAlignmentInterpolation": {
+        "FaceAlignmentInterpolationSelection": {
             "level": 1,
             "label": "Face Alignment Interpolation",
             "options": ["Bilinear", "Bicubic"],

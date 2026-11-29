@@ -739,14 +739,26 @@ class EmbeddingGUI(QWidget):
         if file_paths:
             self.start_file_loading_thread(file_paths, "additive")
 
+    def _stop_loading_thread(self):
+        thread = getattr(self, "_loading_thread", None)
+        if isinstance(thread, QThread):
+            try:
+                if thread.isRunning():
+                    thread.quit()
+                    thread.wait(5000)
+            except RuntimeError:
+                pass
+            self._loading_thread = None
+
     def start_file_loading_thread(self, file_paths, mode):
+        self._stop_loading_thread()
         self.current_load_mode = mode
-        self.thread = QThread()
+        self._loading_thread = QThread()
         self.worker = FileLoader(file_paths)
-        self.worker.moveToThread(self.thread)
-        self.thread.started.connect(self.worker.run)
+        self.worker.moveToThread(self._loading_thread)
+        self._loading_thread.started.connect(self.worker.run)
         self.worker.finished.connect(self.on_loading_finished)
-        self.thread.start()
+        self._loading_thread.start()
         self.load_button.setEnabled(False)
         self.additive_load_button.setEnabled(False)
         self.load_button.setText("Loading...")
@@ -774,8 +786,7 @@ class EmbeddingGUI(QWidget):
 
         self.populate_entries()
         self.update_button_visibility(True)
-        self.thread.quit()
-        self.thread.wait()
+        self._stop_loading_thread()
         self.load_button.setEnabled(True)
         self.additive_load_button.setEnabled(True)
         self.load_button.setText("Load File(s)")
@@ -822,6 +833,14 @@ class EmbeddingGUI(QWidget):
                 else:
                     new_embedding_data[name] = data
             self.embedding_data = new_embedding_data
+            if old_name in self.original_embedding_data:
+                new_original = OrderedDict()
+                for name, data in self.original_embedding_data.items():
+                    if name == old_name:
+                        new_original[new_name] = data
+                    else:
+                        new_original[name] = data
+                self.original_embedding_data = new_original
             self.populate_entries()
             self.sorting_combo.setCurrentText("Manual")
 
@@ -1037,6 +1056,9 @@ class EmbeddingGUI(QWidget):
                             i += 1
 
                     self.embedding_data[name] = item["embedding_store"]
+                    self.original_embedding_data[name] = copy.deepcopy(
+                        item["embedding_store"]
+                    )
                     added_count += 1
 
             if added_count > 0:
@@ -1214,6 +1236,10 @@ class EmbeddingGUI(QWidget):
         <p><b>Right-Click</b>: Open context menu (Rename, Copy, Paste, Delete).</p>
         """
         QMessageBox.information(self, "About Shortcuts", shortcuts_text)
+
+    def closeEvent(self, event):
+        self._stop_loading_thread()
+        super().closeEvent(event)
 
 
 if __name__ == "__main__":

@@ -1496,7 +1496,10 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.control["ReferenceKVTensorsSelection"] = new_kv_file_name
         self.previous_kv_file_selection = new_kv_file_name
         new_kv_tensors_map = None
-        if new_kv_file_name and new_kv_file_name != "No K/V tensor files found":
+        if new_kv_file_name and new_kv_file_name not in (
+            "No pt models found",
+            "No K/V tensor files found",
+        ):
             kv_file_path = (
                 self.actual_models_dir_path / "reference_kv_data" / new_kv_file_name
             )
@@ -1575,18 +1578,41 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
     @QtCore.Slot(list)
     def handle_unload_request(self, model_names: list):
         """Unloads models requested by a worker thread, keeping essential ones."""
-        current_swapper = self.control.get("FaceSwapperTypeSelection", "Inswapper128")
-        active_arcface_model = self.function_worker.get_arcface_model(current_swapper)
+        active_swappers: set[str] = set()
+        param_sources = list((getattr(self, "parameters", None) or {}).values())
+        current_params = getattr(self, "current_widget_parameters", None)
+        if current_params:
+            param_sources.append(current_params)
+
+        for params in param_sources:
+            if not params:
+                continue
+            primary_swapper = params.get("SwapModelSelection")
+            if primary_swapper:
+                active_swappers.add(primary_swapper)
+            if params.get("SecondarySwapperEnableToggle", False):
+                secondary_swapper = params.get("SecondarySwapModelSelection")
+                if secondary_swapper:
+                    active_swappers.add(secondary_swapper)
+
+        if not active_swappers:
+            active_swappers.add("Inswapper128")
+
+        active_arcface_models: set[str] = set()
+        for swapper_name in active_swappers:
+            arcface_model = self.function_worker.get_arcface_model(swapper_name)
+            if arcface_model:
+                active_arcface_models.add(arcface_model)
+                # Special case: CSCS uses two models, keep both if it's active
+                if arcface_model == "CSCSArcFace":
+                    active_arcface_models.add("CSCSIDArcFace")
 
         print(f"[INFO] Unload request for: {model_names}")
-        print(f"[INFO] Keeping active model: {active_arcface_model}")
+        print(f"[INFO] Keeping active models: {sorted(active_arcface_models)}")
 
         for model_name in model_names:
-            # Do not unload the recognition model for the currently selected swapper
-            if model_name == active_arcface_model:
-                continue
-            # Special case: CSCS uses two models, keep both if it's active
-            if model_name == "CSCSIDArcFace" and active_arcface_model == "CSCSArcFace":
+            # Do not unload the recognition model for any active swapper
+            if model_name in active_arcface_models:
                 continue
 
             self.models_processor.unload_model(model_name)
@@ -1717,6 +1743,54 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
     def closeEvent(self, event):
         print("[INFO] MainWindow: closeEvent called.")
+
+        # Stop auto-watch timers / watchers first so no new folder scans trigger during shutdown
+        for timer_attr in ("_target_folder_watch_timer", "_target_folder_poll_timer"):
+            timer = getattr(self, timer_attr, None)
+            if timer is not None and hasattr(timer, "stop"):
+                try:
+                    timer.stop()
+                except Exception:
+                    pass
+        watcher = getattr(self, "_target_folder_watcher", None)
+        if watcher is not None and hasattr(watcher, "directories"):
+            try:
+                for d in list(watcher.directories()):
+                    watcher.removePath(d)
+            except Exception:
+                pass
+
+        # Stop issue scanner worker if running
+        scan_worker = getattr(self, "scan_issue_worker", None)
+        if scan_worker is not None:
+            try:
+                if hasattr(scan_worker, "cancel"):
+                    scan_worker.cancel()
+                elif hasattr(scan_worker, "requestInterruption"):
+                    scan_worker.requestInterruption()
+                if hasattr(scan_worker, "isRunning") and scan_worker.isRunning():
+                    scan_worker.wait(5000)
+            except Exception:
+                pass
+
+        # Stop active job processor thread if running
+        job_proc = getattr(self, "job_processor", None)
+        if job_proc is not None:
+            try:
+                if hasattr(job_proc, "request_cancel"):
+                    job_proc.request_cancel("Application closing.")
+                if hasattr(job_proc, "isRunning") and job_proc.isRunning():
+                    job_proc.wait(5000)
+            except Exception:
+                pass
+
+        # Close auxiliary embedding editor window if open
+        emb_editor = getattr(self, "embedding_editor_window", None)
+        if emb_editor is not None and hasattr(emb_editor, "close"):
+            try:
+                emb_editor.close()
+            except Exception:
+                pass
 
         list_view_actions.stop_filter_workers(self)
         self.video_processor.stop_processing()
@@ -2909,8 +2983,8 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         if buttons_row is not None:
             buttons_row.setMaximumHeight(16777215)
 
-        # VERY IMPORTANT: Restore the list mode so it looks normal again on the left
-        self.targetFacesList.setViewMode(QtWidgets.QListView.ListMode)
+        # VERY IMPORTANT: Restore the icon mode so target face cards render properly
+        self.targetFacesList.setViewMode(QtWidgets.QListView.IconMode)
         QtCore.QTimer.singleShot(0, self._configure_faces_panel_button_column)
 
     def open_embedding_editor(self):

@@ -1,11 +1,25 @@
+import copy
 import json
+import re
 from PySide6 import QtWidgets, QtCore
 from typing import TYPE_CHECKING
 from functools import partial
 from send2trash import send2trash
 
 from app.ui.widgets.actions import common_actions as common_widget_actions
+from app.ui.widgets.actions import video_control_actions
 from app.helpers.miscellaneous import ParametersDict
+
+_INVALID_PRESET_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def _sanitize_preset_name(raw_name: str) -> str:
+    """Sanitize a preset filename to prevent invalid characters or path traversal."""
+    cleaned = _INVALID_PRESET_CHARS_RE.sub("_", str(raw_name)).strip(" .")
+    while ".." in cleaned:
+        cleaned = cleaned.replace("..", "_")
+    return cleaned
+
 
 if TYPE_CHECKING:
     from app.ui.main_ui import MainWindow
@@ -194,10 +208,19 @@ def save_current_as_preset(main_window: "MainWindow"):
             return
 
     if ok and name:
+        safe_name = _sanitize_preset_name(name)
+        if not safe_name:
+            QtWidgets.QMessageBox.warning(
+                main_window,
+                "Invalid Preset Name",
+                "Preset name contains no valid filename characters.",
+            )
+            return
+
         presets_dir = main_window.project_root_path / "presets"
-        preset_path = presets_dir / f"{name}.json"
+        preset_path = presets_dir / f"{safe_name}.json"
         preset_path.parent.mkdir(exist_ok=True)
-        preset_path_ctl = presets_dir / f"{name}_ctl.json"
+        preset_path_ctl = presets_dir / f"{safe_name}_ctl.json"
         preset_path_ctl.parent.mkdir(exist_ok=True)
 
         # Get current parameters but exclude input/output paths
@@ -216,20 +239,31 @@ def save_current_as_preset(main_window: "MainWindow"):
             params.pop("OutputFolder", None)
             current_params = params
         control = main_window.control.copy()
+        control.pop("OutputMediaFolder", None)
         current_ctl = control
         # Save to file
-        with open(preset_path, "w") as f:
-            json.dump(current_params, f, indent=4)
-        with open(preset_path_ctl, "w") as c:
-            json.dump(current_ctl, c, indent=4)
+        try:
+            with open(preset_path, "w", encoding="utf-8") as f:
+                json.dump(current_params, f, indent=4)
+            with open(preset_path_ctl, "w", encoding="utf-8") as c:
+                json.dump(current_ctl, c, indent=4)
+        except OSError as e:
+            print(f"[ERROR] Failed to save preset '{safe_name}': {e}")
+            QtWidgets.QMessageBox.critical(
+                main_window, "Preset Save Error", f"Failed to save preset:\n{e}"
+            )
+            return
         refresh_presets_list(main_window)
         common_widget_actions.create_and_show_toast_message(
-            main_window, "Preset Saved", f"Saved preset: {name}"
+            main_window, "Preset Saved", f"Saved preset: {safe_name}"
         )
 
 
 def apply_selected_preset(main_window: "MainWindow"):
     """Apply the selected preset while preserving input/output directories"""
+    if video_control_actions.block_if_issue_scan_active(main_window, "apply a preset"):
+        return
+
     current_item = main_window.presetsList.currentItem()
     if not current_item:
         return
@@ -241,14 +275,26 @@ def apply_selected_preset(main_window: "MainWindow"):
         print(f"[WARN] Preset file not found: {preset_path}")
         return
 
-    with open(preset_path, "r") as f:
-        preset_params = json.load(f)
+    try:
+        with open(preset_path, "r", encoding="utf-8") as f:
+            preset_params = json.load(f)
+    except (OSError, json.JSONDecodeError) as e:
+        print(f"[ERROR] Failed to read preset '{preset_path}': {e}")
+        return
+    if not isinstance(preset_params, dict):
+        print(f"[ERROR] Invalid preset file '{preset_path}': expected JSON object.")
+        return
 
     preset_path_ctl = presets_dir / f"{preset_name}_ctl.json"
     preset_ctl = {}
     if preset_path_ctl.exists():
-        with open(preset_path_ctl, "r") as c:
-            preset_ctl = json.load(c)
+        try:
+            with open(preset_path_ctl, "r", encoding="utf-8") as c:
+                loaded_ctl = json.load(c)
+            if isinstance(loaded_ctl, dict):
+                preset_ctl = loaded_ctl
+        except (OSError, json.JSONDecodeError) as e:
+            print(f"[WARN] Failed to read control preset '{preset_path_ctl}': {e}")
 
     # Preserve current input/output directories
     if main_window.selected_target_face_id:
@@ -292,8 +338,26 @@ def apply_selected_preset(main_window: "MainWindow"):
 
     if main_window.controlPresetButton.isChecked() and preset_ctl:
         new_ctl = preset_ctl.copy()
+        new_ctl.pop("OutputMediaFolder", None)
         main_window.control.update(new_ctl)
         common_widget_actions.set_control_widgets_values(main_window)
+
+    # Sync dirty flag and live feeder state under state_lock
+    vp = getattr(main_window, "video_processor", None)
+    if vp is not None:
+        vp.ui_state_is_dirty = True
+        state_lock = getattr(vp, "state_lock", None)
+        if state_lock is not None:
+            with state_lock:
+                if getattr(vp, "feeder_control", None) is not None:
+                    vp.feeder_control.update(main_window.control)
+                if getattr(vp, "feeder_parameters", None) is not None:
+                    if main_window.selected_target_face_id:
+                        fid = main_window.selected_target_face_id
+                        if fid in main_window.parameters:
+                            vp.feeder_parameters[fid] = copy.deepcopy(
+                                main_window.parameters[fid]
+                            )
 
     # Refresh the frame to show changes
     common_widget_actions.refresh_frame(main_window)

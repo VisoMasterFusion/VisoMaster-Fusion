@@ -488,6 +488,7 @@ def handle_face_mask_state_change(
         "OccluderEnableToggle": "Occluder",
         "DFLXSegEnableToggle": "XSeg",
         "FaceParserEnableToggle": "FaceParser",
+        "ClipEnableToggle": "RD64ClipText",
     }
     model_to_change = model_map.get(control_name)
     if not model_to_change:
@@ -921,6 +922,22 @@ def handle_face_expression_eye_blend_toggle(
         common_widget_actions.refresh_frame(main_window)
 
 
+def _is_valid_target_face_button(target_face) -> bool:
+    """Return True if target_face is a live TargetFaceCardButton (or compatible test mock)."""
+    if not target_face:
+        return False
+    from PySide6 import QtCore
+
+    if isinstance(target_face, QtCore.QObject):
+        from shiboken6 import isValid
+        from app.ui.widgets import widget_components
+
+        return isinstance(
+            target_face, widget_components.TargetFaceCardButton
+        ) and isValid(target_face)
+    return hasattr(target_face, "face_id")
+
+
 def apply_face_reaging(main_window: "MainWindow", *_args) -> None:
     """Apply age transformation to the assigned input face for the selected target face.
 
@@ -933,7 +950,7 @@ def apply_face_reaging(main_window: "MainWindow", *_args) -> None:
         return
 
     target_face = main_window.cur_selected_target_face_button
-    if target_face is None:
+    if not _is_valid_target_face_button(target_face):
         return
 
     face_id = target_face.face_id
@@ -1081,7 +1098,7 @@ def handle_face_reaging_toggle_change(
         # Toggle just enabled — user still needs to press Apply, nothing to clear.
         return
     target_face = main_window.cur_selected_target_face_button
-    if target_face is None:
+    if not _is_valid_target_face_button(target_face):
         return
     target_face.aged_input_embedding = {}
     target_face.aged_kv_map = None
@@ -1188,8 +1205,15 @@ def handle_seek_bar_thumbnails_toggle(main_window: "MainWindow", enabled: bool):
             composite.setMinimumHeight(0)
             composite.setMaximumHeight(16777215)
         if scroll_area is not None:
-            scroll_area.setMinimumHeight(0)
-            scroll_area.setMaximumHeight(16777215)
+            restored_h = getattr(
+                main_window, "_timeline_scroll_area_expanded_height", 85
+            )
+            scroll_area.setMinimumHeight(restored_h)
+            scroll_area.setMaximumHeight(restored_h)
+            if hasattr(scroll_area, "adjustSize"):
+                scroll_area.adjustSize()
+            if hasattr(scroll_area, "updateGeometry"):
+                scroll_area.updateGeometry()
         thumb.request_thumbnails()
     else:
         if getattr(thumb, "worker", None) and thumb.worker.isRunning():
@@ -1214,6 +1238,15 @@ def handle_seek_bar_thumbnails_toggle(main_window: "MainWindow", enabled: bool):
             composite.adjustSize()
             composite.updateGeometry()
         if scroll_area is not None:
+            if not hasattr(main_window, "_timeline_scroll_area_expanded_height"):
+                max_h = (
+                    scroll_area.maximumHeight()
+                    if hasattr(scroll_area, "maximumHeight")
+                    else 85
+                )
+                main_window._timeline_scroll_area_expanded_height = (
+                    max_h if isinstance(max_h, int) and 40 <= max_h < 1000 else 85
+                )
             h = composite.height() if composite is not None else 24
             scroll_area.setFixedHeight(h)
             scroll_area.setMaximumHeight(h)

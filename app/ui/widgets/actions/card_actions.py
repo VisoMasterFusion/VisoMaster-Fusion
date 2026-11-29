@@ -59,6 +59,8 @@ def clear_target_faces(main_window: "MainWindow", refresh_frame=True):
         main_window.videoSeekSlider.update()
 
     main_window.selected_target_face_id = None
+    main_window.cur_selected_target_face_button = None
+    main_window.current_kv_tensors_map = None
     # Set Parameter widget values to default
     common_widget_actions.set_widgets_values_using_face_id_parameters(
         main_window=main_window, face_id=None
@@ -368,7 +370,9 @@ def find_target_faces(main_window: "MainWindow", clear_removed_faces: bool = Fal
                                 for (
                                     embed_id,
                                     embed_button,
-                                ) in main_window.merged_embeddings.items():
+                                ) in list_view_actions.get_all_merged_embeddings(
+                                    main_window
+                                ).items():
                                     if embed_button.isChecked():
                                         new_target_face.assigned_merged_embeddings[
                                             embed_id

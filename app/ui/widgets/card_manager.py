@@ -365,7 +365,7 @@ class MediaCardDelegate(QtWidgets.QStyledItemDelegate):
                 return cached
             scaled = (
                 raw_data
-                if (raw_data.width() == icon_w and raw_data.height() == icon_h)
+                if (raw_data.width() <= icon_w and raw_data.height() <= icon_h)
                 else raw_data.scaled(
                     icon_w,
                     icon_h,

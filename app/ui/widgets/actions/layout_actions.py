@@ -137,6 +137,7 @@ def add_widgets_to_tab_layout(
                     group_layout_data=widgets,
                     label_widget=label,
                     main_window=main_window,
+                    default_value=cast(bool, widget_data["default"]),
                 )
                 widget.setChecked(cast(bool, widget_data["default"]))
                 widget.reset_default_button = (
@@ -200,6 +201,7 @@ def add_widgets_to_tab_layout(
                             exec_function_args=cast(
                                 list, widget_data.get("exec_function_args", [])
                             ),
+                            enable_refresh_frame=toggle_widget.enable_refresh_frame,
                         )
 
                 widget.toggled.connect(
@@ -378,6 +380,7 @@ def add_widgets_to_tab_layout(
                             exec_function_args=cast(
                                 list, widget_data.get("exec_function_args", [])
                             ),
+                            enable_refresh_frame=slider_widget.enable_refresh_frame,
                         )
                     slider_widget.line_edit.set_value(actual_value)
 
@@ -423,6 +426,7 @@ def add_widgets_to_tab_layout(
                             exec_function_args=cast(
                                 list, widget_data.get("exec_function_args", [])
                             ),
+                            enable_refresh_frame=slider_widget.enable_refresh_frame,
                         )
 
                 widget.line_edit.textChanged.connect(
@@ -507,24 +511,30 @@ def add_widgets_to_tab_layout(
                     widget_data: dict,
                     new_value=False,
                 ):
+                    actual_value = slider_widget.value()
                     if data_type == "parameter":
                         common_widget_actions.update_parameter(
                             main_window,
                             slider_widget_name,
-                            new_value,
+                            actual_value,
                             enable_refresh_frame=slider_widget.enable_refresh_frame,
                         )
                     elif data_type == "control":
                         common_widget_actions.update_control(
                             main_window,
                             slider_widget_name,
-                            new_value,
+                            actual_value,
                             exec_function=widget_data.get("exec_function"),
                             exec_function_args=cast(
                                 list, widget_data.get("exec_function_args", [])
                             ),
+                            enable_refresh_frame=slider_widget.enable_refresh_frame,
                         )
-                    slider_widget.line_edit.setText(str(new_value))
+                    prev_blocked = slider_widget.line_edit.blockSignals(True)
+                    try:
+                        slider_widget.line_edit.setText(str(actual_value))
+                    finally:
+                        slider_widget.line_edit.blockSignals(prev_blocked)
 
                 widget.debounce_timer.timeout.connect(
                     partial(onchange_int_slider, widget, widget_name, widget_data)
@@ -611,6 +621,9 @@ def add_widgets_to_tab_layout(
                 widget.group_layout_data = widgets
                 widget.main_window = main_window
                 widget.enable_refresh_frame = True
+                widget.data_type = data_type
+                widget.exec_function = widget_data.get("exec_function")
+                widget.exec_function_args = widget_data.get("exec_function_args", [])
 
                 widget.reset_default_button = (
                     widget_components.ParameterResetDefaultButton(related_widget=widget)
@@ -627,6 +640,8 @@ def add_widgets_to_tab_layout(
                     common_widget_actions.create_control(
                         main_window, widget_name, cast(str, widget_data["default"])
                     )
+            else:
+                raise ValueError(f"Unrecognized widget type for key: {widget_name}")
 
             horizontal_layout.setContentsMargins(spacing_level * 10, 0, 0, 0)
             widget.row_widget = row_widget
