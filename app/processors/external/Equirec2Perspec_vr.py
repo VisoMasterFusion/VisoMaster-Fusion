@@ -1,3 +1,4 @@
+import math
 import threading
 from collections import OrderedDict
 from functools import lru_cache
@@ -140,61 +141,56 @@ class Equirectangular:
         if geometry is None:
             geometry = VRGeometry(frame_height=equ_h, frame_width=equ_w)
 
-        # E2P-CACHE-01: perspective plane grid — depends only on FOV and output size,
-        # NOT on THETA/PHI. Cached AS GPU TENSORS keyed by (FOV, h, w, device): a
-        # CPU-resident cache forced a host→device upload of the grid (W*H*float32
-        # ≈ a few MB) on every perspective extraction, multiplied by every face
-        # tile every frame on every pool worker — cumulative PCIe traffic was
-        # in the GB/s range and each transfer's sync was spin-waiting on CUDA 13.
-        # Thread-safe via _PERSP_GRID_CACHE_LOCK.
-        cache_key = (FOV, height, width, str(self.device))
+        # E2P-CACHE-01 / VR-Q2: cache a single unit [-1, 1] perspective meshgrid
+        # keyed ONLY by (height, width, device) and scale by (w_len, h_len) —
+        # gives 100% cache hit rate across all per-face FOVs with zero GPU
+        # micro-allocations for tan/deg2rad.
+        cache_key = (height, width, str(self.device))
         with _PERSP_GRID_CACHE_LOCK:
             _cached_grid = _PERSP_GRID_CACHE.get(cache_key)
             if _cached_grid is not None:
                 _PERSP_GRID_CACHE.move_to_end(cache_key)
 
         if _cached_grid is not None:
-            persp_xx, persp_yy, _grid_ready_event = _cached_grid
-            if persp_xx.is_cuda:
-                _cur_stream = torch.cuda.current_stream(persp_xx.device)
+            unit_xx, unit_yy, _grid_ready_event = _cached_grid
+            if unit_xx.is_cuda:
+                _cur_stream = torch.cuda.current_stream(unit_xx.device)
                 if _grid_ready_event is not None:
                     _cur_stream.wait_event(_grid_ready_event)
-                persp_xx.record_stream(_cur_stream)
-                persp_yy.record_stream(_cur_stream)
+                unit_xx.record_stream(_cur_stream)
+                unit_yy.record_stream(_cur_stream)
         else:
-            wFOV = FOV
-            hFOV = float(height) / float(width) * wFOV
-            w_len = torch.tan(
-                torch.deg2rad(torch.tensor(wFOV / 2.0, device=self.device))
+            unit_x_coords = torch.linspace(
+                -1.0, 1.0, width, device=self.device, dtype=torch.float32
             )
-            h_len = torch.tan(
-                torch.deg2rad(torch.tensor(hFOV / 2.0, device=self.device))
+            unit_y_coords = torch.linspace(
+                -1.0, 1.0, height, device=self.device, dtype=torch.float32
             )
-
-            persp_x_coords = torch.linspace(
-                -w_len, w_len, width, device=self.device, dtype=torch.float32
-            )
-            persp_y_coords = torch.linspace(
-                -h_len, h_len, height, device=self.device, dtype=torch.float32
-            )
-            persp_yy, persp_xx = torch.meshgrid(
-                persp_y_coords, persp_x_coords, indexing="ij"
+            unit_yy, unit_xx = torch.meshgrid(
+                unit_y_coords, unit_x_coords, indexing="ij"
             )
 
             _grid_ready_event = None
-            if persp_xx.is_cuda:
+            if unit_xx.is_cuda:
                 _grid_ready_event = torch.cuda.Event()
-                _grid_ready_event.record(torch.cuda.current_stream(persp_xx.device))
+                _grid_ready_event.record(torch.cuda.current_stream(unit_xx.device))
 
             with _PERSP_GRID_CACHE_LOCK:
                 if cache_key not in _PERSP_GRID_CACHE:
                     if len(_PERSP_GRID_CACHE) >= _PERSP_GRID_CACHE_MAX:
                         _PERSP_GRID_CACHE.popitem(last=False)
                     _PERSP_GRID_CACHE[cache_key] = (
-                        persp_xx,
-                        persp_yy,
+                        unit_xx,
+                        unit_yy,
                         _grid_ready_event,
                     )
+
+        wFOV = float(FOV)
+        hFOV = float(height) / float(width) * wFOV
+        w_len = math.tan(math.radians(wFOV / 2.0))
+        h_len = math.tan(math.radians(hFOV / 2.0))
+        persp_xx = unit_xx * w_len
+        persp_yy = unit_yy * h_len
 
         # Points in 3D space on the perspective image plane (camera looking along X-axis)
         x_3d = torch.ones_like(persp_xx)
@@ -234,18 +230,21 @@ class Equirectangular:
         lon_px, lat_px = rays_to_frame_pixels(rotated_xyz, geometry, is_left_eye)
 
         # Pre-sanitise pixel coords before normalising for grid_sample.
+        eye_x_min, eye_x_max = geometry.eye_x_bounds(is_left_eye)
+        eye_y_min, eye_y_max = geometry.eye_y_bounds(is_left_eye)
         if geometry.wraps_longitude:
-            # This view closes into a full circle, so wrap circularly and the
-            # 0°/360° seam maps cleanly.  fmod also handles atan2 returning
-            # exactly ±π, which would give lon_px == equ_w.
-            lon_px = torch.fmod(lon_px, equ_w)
+            # This view closes into a full circle: wrap strictly within the
+            # eye's [x_min, x_max] horizontal span using torch.remainder so
+            # negative coords wrap properly and 360° SBS never bleeds across eyes.
+            eye_span = eye_x_max - eye_x_min + 1.0
+            lon_px = torch.remainder(lon_px - eye_x_min, eye_span) + eye_x_min
+            lon_px = torch.clamp(lon_px, eye_x_min, eye_x_max)
         else:
             # Partial coverage: pixels past the edge belong to the other eye (or to
             # nothing), so clamp within this eye's columns instead of wrapping.
-            eye_x_min, eye_x_max = geometry.eye_x_bounds(is_left_eye)
             lon_px = torch.clamp(lon_px, eye_x_min, eye_x_max)
-        # Latitude: clamp at the poles so float rounding near ±90° never exceeds image bounds.
-        lat_px = torch.clamp(lat_px, 0.0, equ_h - 1.0)
+        # Latitude: clamp within the eye's vertical bounds (protects TB stereo).
+        lat_px = torch.clamp(lat_px, eye_y_min, eye_y_max)
 
         # Create grid for grid_sample (expects N, H_out, W_out, 2) with (x, y) in [-1, 1]
         grid_x = (lon_px / (equ_w - 1)) * 2.0 - 1.0
@@ -259,22 +258,20 @@ class Equirectangular:
             self._img_float = self._img_tensor_cxhxw_rgb_uint8.float() * (1.0 / 255.0)
         img_float = self._img_float
 
-        # Sample from the equirectangular image.
-        # padding_mode='border' replicates edge pixels for any residual out-of-bound coords
-        # after the fmod/clamp above, avoiding the black-pixel artefacts that 'zeros' caused.
+        # Sample from the equirectangular image using bicubic interpolation (VR-Q3).
+        # padding_mode='border' replicates edge pixels for any residual out-of-bound coords,
+        # and clamping to [0, 255] prevents bicubic ringing overshoot/undershoot.
         persp_float = F.grid_sample(
             img_float.unsqueeze(0),
             grid,
-            mode="bilinear",
+            mode="bicubic",
             padding_mode="border",
             align_corners=True,
         )
 
         # Use round_() before byte() for nearest-integer rounding (matches P2E convention).
-        # Plain .byte() truncates toward zero, causing a systematic -0.5 LSB bias on
-        # pixel values that would otherwise round up (e.g. 127.9 → 127 instead of 128).
         persp_uint8 = (
-            torch.clamp(persp_float.squeeze(0) * 255.0, 0, 255).round_().byte()
+            persp_float.squeeze(0).mul_(255.0).clamp_(0.0, 255.0).round_().byte()
         )
         return persp_uint8
 

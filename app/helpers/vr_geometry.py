@@ -55,7 +55,14 @@ PROJECTION_FISHEYE = "Fisheye (equidistant)"
 PROJECTIONS = (PROJECTION_EQUIRECTANGULAR, PROJECTION_FISHEYE)
 
 EYE_MODE_BOTH = "Both Eyes"
+EYE_MODE_BOTH_SBS = "Both Eyes (SBS)"
+EYE_MODE_BOTH_TB = "Both Eyes (TB)"
 EYE_MODE_SINGLE = "Single Eye"
+
+STEREO_LAYOUT_SBS = "sbs"
+STEREO_LAYOUT_TB = "tb"
+STEREO_LAYOUT_MONO = "mono"
+STEREO_LAYOUTS = (STEREO_LAYOUT_SBS, STEREO_LAYOUT_TB, STEREO_LAYOUT_MONO)
 
 COVERAGE_MIN_DEG = 90.0
 COVERAGE_MAX_DEG = 360.0
@@ -87,6 +94,19 @@ class VRGeometry:
     both_eyes: bool = True
     projection: str = PROJECTION_EQUIRECTANGULAR
     coverage_deg: float = COVERAGE_DEFAULT_DEG
+    stereo_layout: str = STEREO_LAYOUT_SBS
+
+    def __post_init__(self) -> None:
+        layout = self.stereo_layout
+        if layout not in STEREO_LAYOUTS:
+            layout = STEREO_LAYOUT_SBS if self.both_eyes else STEREO_LAYOUT_MONO
+        if layout == STEREO_LAYOUT_MONO:
+            object.__setattr__(self, "both_eyes", False)
+            object.__setattr__(self, "stereo_layout", STEREO_LAYOUT_MONO)
+        elif not self.both_eyes:
+            object.__setattr__(self, "stereo_layout", STEREO_LAYOUT_MONO)
+        else:
+            object.__setattr__(self, "stereo_layout", layout)
 
     @classmethod
     def from_control(
@@ -106,14 +126,24 @@ class VRGeometry:
         if projection not in PROJECTIONS:
             projection = PROJECTION_EQUIRECTANGULAR
 
+        eye_mode = control.get(EYE_MODE_CONTROL_KEY, EYE_MODE_BOTH)
+        if eye_mode == EYE_MODE_SINGLE:
+            both_eyes = False
+            stereo_layout = STEREO_LAYOUT_MONO
+        elif eye_mode == EYE_MODE_BOTH_TB:
+            both_eyes = True
+            stereo_layout = STEREO_LAYOUT_TB
+        else:
+            both_eyes = True
+            stereo_layout = STEREO_LAYOUT_SBS
+
         return cls(
             frame_height=int(frame_height),
             frame_width=int(frame_width),
-            both_eyes=(
-                control.get(EYE_MODE_CONTROL_KEY, EYE_MODE_BOTH) != EYE_MODE_SINGLE
-            ),
+            both_eyes=both_eyes,
             projection=projection,
             coverage_deg=coverage,
+            stereo_layout=stereo_layout,
         )
 
     # ------------------------------------------------------------------
@@ -125,9 +155,22 @@ class VRGeometry:
         return self.projection == PROJECTION_FISHEYE
 
     @property
+    def is_sbs(self) -> bool:
+        return self.both_eyes and self.stereo_layout == STEREO_LAYOUT_SBS
+
+    @property
+    def is_tb(self) -> bool:
+        return self.both_eyes and self.stereo_layout == STEREO_LAYOUT_TB
+
+    @property
     def eye_width(self) -> int:
         """Pixel width of a single eye's view."""
-        return self.frame_width // 2 if self.both_eyes else self.frame_width
+        return self.frame_width // 2 if self.is_sbs else self.frame_width
+
+    @property
+    def eye_height(self) -> int:
+        """Pixel height of a single eye's view."""
+        return self.frame_height // 2 if self.is_tb else self.frame_height
 
     @property
     def lon_span_deg(self) -> float:
@@ -136,14 +179,14 @@ class VRGeometry:
 
     @property
     def lat_span_deg(self) -> float:
-        """Latitude range spanned by the frame.
+        """Latitude range spanned by a single eye's view.
 
         Derived from the horizontal coverage on the assumption of square angular
         pixels, which is what both an equirectangular remap and an equidistant
         fisheye produce.  A standard 2:1 VR180 frame has square eyes, so this
         gives back 180°.
         """
-        span = self.coverage_deg * self.frame_height / max(self.eye_width, 1)
+        span = self.coverage_deg * self.eye_height / max(self.eye_width, 1)
         return min(span, LAT_SPAN_MAX_DEG)
 
     @property
@@ -154,7 +197,7 @@ class VRGeometry:
         converters, so a standard 360-wide stereo frame gives each eye 179.5 px
         for its 180° — exactly reproducing the previous sampling.
         """
-        return (self.frame_width - 1) / (2.0 if self.both_eyes else 1.0)
+        return (self.frame_width - 1) / (2.0 if self.is_sbs else 1.0)
 
     @property
     def deg_per_pixel(self) -> float:
@@ -175,7 +218,7 @@ class VRGeometry:
         """
         return (
             not self.is_fisheye
-            and self.both_eyes
+            and self.is_sbs
             and abs(self.coverage_deg - COVERAGE_DEFAULT_DEG) < 1e-6
         )
 
@@ -193,22 +236,30 @@ class VRGeometry:
     # Eyes
     # ------------------------------------------------------------------
 
-    def eye_of_pixel(self, x: float) -> bool | None:
-        """Which eye a frame x-coordinate belongs to.
+    def eye_of_pixel(self, x: float, y: float | None = None) -> bool | None:
+        """Which eye a frame (x, y) coordinate belongs to.
 
-        Returns True for the left eye, False for the right, and None when the
-        frame holds a single view.
+        Returns True for the left/top eye, False for the right/bottom eye, and
+        None when the frame holds a single view.
         """
         if not self.both_eyes:
             return None
+        if self.is_tb:
+            if y is None:
+                return None
+            return y < self.eye_height
         return x < self.eye_width
+
+    def is_left_eye_pixel(self, x: float, y: float) -> bool | None:
+        """Alias for :meth:`eye_of_pixel` requiring both x and y coordinates."""
+        return self.eye_of_pixel(x, y)
 
     def eye_of_theta(self, theta: float) -> bool | None:
         """Which eye a frame-level longitude belongs to.
 
-        The left eye owns the negative half of the frame's longitude range, which
-        is also the left half of its pixels, so this agrees with
-        :meth:`eye_of_pixel`.
+        The left/top eye owns the negative half of the frame's longitude range,
+        which is also the left half of SBS pixels (or top half of TB pixels), so
+        this agrees with :meth:`eye_of_pixel`.
         """
         if not self.both_eyes:
             return None
@@ -216,16 +267,31 @@ class VRGeometry:
 
     def eye_x_offset(self, is_left_eye: bool | None) -> int:
         """First frame column belonging to an eye."""
-        if not self.both_eyes or is_left_eye is None:
+        if not self.is_sbs or is_left_eye is None:
             return 0
         return 0 if is_left_eye else self.eye_width
 
     def eye_x_bounds(self, is_left_eye: bool | None) -> tuple[float, float]:
         """Inclusive first/last frame column belonging to an eye."""
-        if not self.both_eyes or is_left_eye is None:
+        if not self.is_sbs or is_left_eye is None:
             return 0.0, float(self.frame_width - 1)
-        x0 = self.eye_x_offset(is_left_eye)
-        return float(x0), float(x0 + self.eye_width - 1)
+        if is_left_eye:
+            return 0.0, float(self.eye_width - 1)
+        return float(self.eye_width), float(self.frame_width - 1)
+
+    def eye_y_offset(self, is_left_eye: bool | None) -> int:
+        """First frame row belonging to an eye."""
+        if not self.is_tb or is_left_eye is None:
+            return 0
+        return 0 if is_left_eye else self.eye_height
+
+    def eye_y_bounds(self, is_left_eye: bool | None) -> tuple[float, float]:
+        """Inclusive first/last frame row belonging to an eye."""
+        if not self.is_tb or is_left_eye is None:
+            return 0.0, float(self.frame_height - 1)
+        if is_left_eye:
+            return 0.0, float(self.eye_height - 1)
+        return float(self.eye_height), float(self.frame_height - 1)
 
     # ``is_left_eye=None`` means "treat the frame as a single view", which is how
     # the stitcher has always signalled single-eye mode.  It therefore overrides
@@ -243,16 +309,29 @@ class VRGeometry:
 
     def eye_pixel_span(self, is_left_eye: bool | None) -> float:
         """Pixel width the addressed view's angular coverage maps onto."""
-        if is_left_eye is None:
+        if is_left_eye is None or not self.is_sbs:
             return float(self.frame_width - 1)
         return self.angular_pixel_span
+
+    def eye_pixel_height(self, is_left_eye: bool | None) -> float:
+        """Pixel height the addressed view's vertical angular coverage maps onto."""
+        if is_left_eye is None or not self.is_tb:
+            return float(self.frame_height - 1)
+        return (self.frame_height - 1) / 2.0
 
     def eye_pixel_center(self, is_left_eye: bool | None) -> float:
         """Frame column of an eye's optical axis."""
         span = self.eye_pixel_span(is_left_eye)
-        if not self.both_eyes or is_left_eye is None:
+        if not self.is_sbs or is_left_eye is None:
             return span / 2.0
         return span / 2.0 if is_left_eye else span * 1.5
+
+    def eye_pixel_center_y(self, is_left_eye: bool | None) -> float:
+        """Frame row of an eye's optical axis."""
+        span_y = self.eye_pixel_height(is_left_eye)
+        if not self.is_tb or is_left_eye is None:
+            return span_y / 2.0
+        return span_y / 2.0 if is_left_eye else span_y * 1.5
 
     def eye_center_theta(self, is_left_eye: bool | None) -> float:
         """Frame-level longitude of an eye's optical axis."""
@@ -264,10 +343,16 @@ class VRGeometry:
         """Equidistant fisheye scale factor.
 
         Radius from the optical axis is proportional to the angle away from it,
-        with the full coverage circle's diameter spanning the eye's pixel width.
+        with the full coverage circle's diameter spanning the shorter side of
+        the eye's pixel rectangle (preserving eye_pixel_span when eyes are square).
         """
         half_angle_rad = math.radians(self.eye_coverage_deg(is_left_eye) / 2.0)
-        return (self.eye_pixel_span(is_left_eye) / 2.0) / max(half_angle_rad, 1e-9)
+        span_x = self.eye_pixel_span(is_left_eye)
+        span_y = self.eye_pixel_height(is_left_eye)
+        view_w = self.frame_width if is_left_eye is None else self.eye_width
+        view_h = self.frame_height if is_left_eye is None else self.eye_height
+        diameter_px = min(span_x, span_y) if view_h < view_w else span_x
+        return (diameter_px / 2.0) / max(half_angle_rad, 1e-9)
 
     def partner_theta(self, theta: float, is_left_eye: bool | None) -> float:
         """The same direction as seen by the other eye.
@@ -278,6 +363,14 @@ class VRGeometry:
         if not self.both_eyes or is_left_eye is None:
             return theta
         return theta + self.coverage_deg if is_left_eye else theta - self.coverage_deg
+
+    def partner_eye_angles(
+        self, theta: float, phi: float, is_left_eye: bool | None
+    ) -> tuple[float, float, bool | None]:
+        """Return ``(partner_theta, phi, partner_is_left_eye)`` for the opposite eye."""
+        if not self.both_eyes or is_left_eye is None:
+            return theta, phi, None
+        return self.partner_theta(theta, is_left_eye), phi, not is_left_eye
 
     def rotation_theta(self, theta: float, is_left_eye: bool | None) -> float:
         """Longitude to build a crop's rotation matrix from.
@@ -294,9 +387,9 @@ class VRGeometry:
 
     def pixel_to_theta_phi(self, x: float, y: float) -> tuple[float, float]:
         """Direction of a single frame pixel, as (theta, phi) in degrees."""
-        is_left_eye = self.eye_of_pixel(x)
+        is_left_eye = self.eye_of_pixel(x, y)
         cx = self.eye_pixel_center(is_left_eye)
-        cy = (self.frame_height - 1) / 2.0
+        cy = self.eye_pixel_center_y(is_left_eye)
         du = x - cx
         dv = y - cy
 
@@ -309,7 +402,7 @@ class VRGeometry:
             )
             phi = (
                 -dv
-                / max((self.frame_height - 1) / 2.0, 1e-9)
+                / max(self.eye_pixel_height(is_left_eye) / 2.0, 1e-9)
                 * (self.lat_span_deg / 2.0)
             )
             return theta_local + self.eye_center_theta(is_left_eye), phi
@@ -349,22 +442,150 @@ class VRGeometry:
             return width_px * deg_per_px, height_px * deg_per_px
 
         width_deg = width_px * self.deg_per_pixel
-        height_deg = height_px / max(self.frame_height - 1, 1) * self.lat_span_deg
+        eye_h_span = self.eye_pixel_height(True if self.both_eyes else None)
+        height_deg = height_px / max(eye_h_span, 1.0) * self.lat_span_deg
 
-        # Equirectangular projection compresses longitude towards the poles, so
-        # a face at high elevation spans more degrees than its pixel width
-        # suggests: true angular width ≈ pixel width / cos(latitude).
-        #
-        # cos_phi is clamped to 0.35 (≈70° latitude) to cap the correction at
-        # ~2.9×.  An earlier clamp of 0.1 allowed up to 10× amplification near
-        # the poles, which produced extreme FOVs and garbage landmarks ("eye
-        # sideways, mouth near ear") for faces at the top or bottom of frame.
-        # The secondary cap of 2× the raw width keeps the corrected value
-        # continuous with the uncorrected one for near-pole detections.
+        # Equirectangular projection stretches longitude horizontally towards
+        # the poles by 1 / cos(latitude): a face of true angular width α spans
+        # Δθ = α / cos(phi) degrees of longitude in pixel space.  Multiply by
+        # cos(phi) (clamped at 0.15 ≈ 81.4° to avoid collapsing near the pole)
+        # to recover the true great-circle angular width.
         cos_phi = math.cos(math.radians(phi_deg))
-        width_deg_corrected = width_deg / max(cos_phi, 0.35)
-        width_deg = min(width_deg_corrected, width_deg * 2.0)
+        width_deg = width_deg * max(cos_phi, 0.15)
         return width_deg, height_deg
+
+    # ------------------------------------------------------------------
+    # ROI bounding box in frame pixel coordinates (VR-F4b / VR-Q2)
+    # ------------------------------------------------------------------
+
+    def compute_crop_equirect_rois(
+        self,
+        fov_deg: float,
+        theta_deg: float,
+        phi_deg: float,
+        is_left_eye: bool | None,
+        margin_px: int = 4,
+        aspect_ratio: float = 1.0,
+    ) -> list[tuple[int, int, int, int]]:
+        """Compute tight ``(y0, y1, x0, x1)`` ROI slice(s) covering a perspective crop.
+
+        Returns one slice normally, or two slices when a 360° equirectangular
+        crop wraps across the ±180° longitude seam.  All slices are clamped to
+        the addressed eye's ``[y_min, y_max]`` and ``[x_min, x_max]`` bounds.
+        """
+        x_min, x_max = self.eye_x_bounds(is_left_eye)
+        y_min, y_max = self.eye_y_bounds(is_left_eye)
+        ix_min = int(math.floor(x_min))
+        ix_max = int(math.ceil(x_max)) + 1
+        iy_min = int(math.floor(y_min))
+        iy_max = int(math.ceil(y_max)) + 1
+
+        w_fov = max(float(fov_deg), 1e-3)
+        h_fov = max(float(aspect_ratio) * w_fov, 1e-3)
+        w_len = math.tan(math.radians(min(w_fov, 179.0) / 2.0))
+        h_len = math.tan(math.radians(min(h_fov, 179.0) / 2.0))
+
+        # Sample an 11x11 grid across the perspective image plane so curved
+        # equirectangular / fisheye boundaries are faithfully enclosed.
+        grid_u = torch.linspace(-w_len, w_len, 11, dtype=torch.float32)
+        grid_v = torch.linspace(-h_len, h_len, 11, dtype=torch.float32)
+        vv, uu = torch.meshgrid(grid_v, grid_u, indexing="ij")
+        ones = torch.ones_like(uu)
+        rays = torch.stack((ones, uu, -vv), dim=-1)
+        rays = rays / rays.norm(dim=-1, keepdim=True)
+
+        # Build R = R2 @ R1 matching Equirec2Perspec_vr (yaw around +Z, then
+        # pitch around rotated +Y by -phi).
+        rot_theta_rad = math.radians(self.rotation_theta(float(theta_deg), is_left_eye))
+        phi_rad = math.radians(float(phi_deg))
+        ct, st = math.cos(rot_theta_rad), math.sin(rot_theta_rad)
+        cp, sp = math.cos(phi_rad), math.sin(phi_rad)
+        # R1 = Rz(theta):
+        # [[ct, -st, 0], [st, ct, 0], [0, 0, 1]]
+        # R2 = R_{R1*y}(-phi) = R1 @ Ry(-phi) @ R1^T, so R2 @ R1 = R1 @ Ry(-phi).
+        # Ry(-phi) = [[cp, 0, -sp], [0, 1, 0], [sp, 0, cp]]
+        rot_mat = torch.tensor(
+            [
+                [ct * cp, -st, -ct * sp],
+                [st * cp, ct, -st * sp],
+                [sp, 0.0, cp],
+            ],
+            dtype=torch.float32,
+        )
+        rotated_rays = torch.matmul(rays, rot_mat.T)
+        x_px, y_px = rays_to_frame_pixels(rotated_rays, self, is_left_eye)
+
+        y_vals = y_px.reshape(-1)
+        x_vals = x_px.reshape(-1)
+
+        y0 = max(iy_min, int(math.floor(float(y_vals.min().item()))) - margin_px)
+        y1 = min(iy_max, int(math.ceil(float(y_vals.max().item()))) + 1 + margin_px)
+
+        # Check whether the north or south pole lies inside the perspective
+        # frustum (equirectangular pole singularity spans all longitudes).
+        covers_pole = False
+        if not self.is_fisheye:
+            for pole_z in (1.0, -1.0):
+                # Inverse rotate pole [0, 0, pole_z] by rot_mat^T
+                px = float(rot_mat[2, 0].item()) * pole_z
+                py = float(rot_mat[2, 1].item()) * pole_z
+                pz = float(rot_mat[2, 2].item()) * pole_z
+                if px > 1e-5 and abs(py / px) <= w_len and abs(pz / px) <= h_len:
+                    covers_pole = True
+                    if pole_z > 0.0:
+                        y0 = iy_min
+                    else:
+                        y1 = iy_max
+
+        if y1 <= y0 or ix_max <= ix_min:
+            return []
+
+        if covers_pole:
+            return [(y0, y1, ix_min, ix_max)]
+
+        if self.wraps_longitude:
+            eye_span = x_max - x_min + 1.0
+            x_wrapped = torch.remainder(x_vals - x_min, eye_span) + x_min
+            x_sorted, _ = torch.sort(x_wrapped)
+            diffs = x_sorted[1:] - x_sorted[:-1]
+            wrap_gap = (x_sorted[0] + eye_span) - x_sorted[-1]
+
+            max_interior_val, max_interior_idx = (
+                (float(diffs.max().item()), int(diffs.argmax().item()))
+                if diffs.numel() > 0
+                else (0.0, 0)
+            )
+            if max_interior_val > float(wrap_gap.item()) and max_interior_val > (
+                2.0 * margin_px + 2.0
+            ):
+                left_x1 = min(
+                    ix_max,
+                    int(math.ceil(float(x_sorted[max_interior_idx].item())))
+                    + 1
+                    + margin_px,
+                )
+                right_x0 = max(
+                    ix_min,
+                    int(math.floor(float(x_sorted[max_interior_idx + 1].item())))
+                    - margin_px,
+                )
+                if left_x1 >= right_x0:
+                    return [(y0, y1, ix_min, ix_max)]
+                rois: list[tuple[int, int, int, int]] = []
+                if left_x1 > ix_min:
+                    rois.append((y0, y1, ix_min, left_x1))
+                if ix_max > right_x0:
+                    rois.append((y0, y1, right_x0, ix_max))
+                return rois
+
+            x0 = max(ix_min, int(math.floor(float(x_sorted[0].item()))) - margin_px)
+            x1 = min(ix_max, int(math.ceil(float(x_sorted[-1].item()))) + 1 + margin_px)
+            return [(y0, y1, x0, x1)] if x1 > x0 else []
+
+        x_clamped = torch.clamp(x_vals, x_min, x_max)
+        x0 = max(ix_min, int(math.floor(float(x_clamped.min().item()))) - margin_px)
+        x1 = min(ix_max, int(math.ceil(float(x_clamped.max().item()))) + 1 + margin_px)
+        return [(y0, y1, x0, x1)] if x1 > x0 else []
 
     # ------------------------------------------------------------------
     # Tiled detection
@@ -439,7 +660,8 @@ def rays_to_frame_pixels(
     """
     eye_center_x = geometry.eye_pixel_center(is_left_eye)
     half_eye_px = geometry.eye_pixel_span(is_left_eye) / 2.0
-    center_y = (geometry.frame_height - 1) / 2.0
+    center_y = geometry.eye_pixel_center_y(is_left_eye)
+    half_eye_y = geometry.eye_pixel_height(is_left_eye) / 2.0
 
     if not geometry.is_fisheye:
         longitude = torch.atan2(rays[..., 1], rays[..., 0])
@@ -449,7 +671,7 @@ def rays_to_frame_pixels(
         half_lon_rad = math.radians(geometry.eye_coverage_deg(is_left_eye) / 2.0)
         half_lat_rad = math.radians(geometry.lat_span_deg / 2.0)
         x_px = (longitude / half_lon_rad) * half_eye_px + eye_center_x
-        y_px = (-latitude / half_lat_rad) * center_y + center_y
+        y_px = (-latitude / half_lat_rad) * half_eye_y + center_y
         return x_px, y_px
 
     # Equidistant fisheye: distance from the optical axis in the image is
@@ -482,9 +704,9 @@ def frame_pixel_rays(
     columns = torch.arange(width, dtype=torch.float32).unsqueeze(0)
     rows = torch.arange(height, dtype=torch.float32).unsqueeze(1)
     du = columns - geometry.eye_pixel_center(is_left_eye)
-    dv = rows - (height - 1) / 2.0
+    dv = rows - geometry.eye_pixel_center_y(is_left_eye)
     half_eye_px = geometry.eye_pixel_span(is_left_eye) / 2.0
-    half_frame_px = max((height - 1) / 2.0, 1e-9)
+    half_frame_px = max(geometry.eye_pixel_height(is_left_eye) / 2.0, 1e-9)
 
     eye_coverage = geometry.eye_coverage_deg(is_left_eye)
 
@@ -503,10 +725,14 @@ def frame_pixel_rays(
         if is_left_eye is None or not geometry.both_eyes:
             # One view spanning the whole frame — every pixel belongs to it.
             return rays.to(device), None
-        # The other eye's columns look the same way but through a different
-        # optical centre, so they must never be written from this eye's crop.
-        # A hair of tolerance keeps the boundary column itself included.
-        valid = (du.abs() <= half_eye_px + 1e-4).expand(height, width)
+        # Mask strictly using eye_x_bounds / eye_y_bounds so odd frame widths
+        # and top-bottom stereo partition the frame cleanly with no dropped
+        # boundary pixels or cross-eye overlap.
+        x_min, x_max = geometry.eye_x_bounds(is_left_eye)
+        y_min, y_max = geometry.eye_y_bounds(is_left_eye)
+        valid = (
+            (columns >= x_min) & (columns <= x_max) & (rows >= y_min) & (rows <= y_max)
+        ).expand(height, width)
         return rays.to(device), valid.to(device)
 
     radius = torch.sqrt(du**2 + dv**2)
@@ -524,12 +750,19 @@ def frame_pixel_rays(
     )
 
     # Outside the lens circle there is no image data, and in Both-Eyes mode the
-    # other eye's half belongs to a different optical axis entirely.  Both are
+    # other eye's region belongs to a different optical axis entirely.  Both are
     # marked invalid so the caller can reject them rather than sampling garbage.
     valid = alpha <= math.radians(eye_coverage / 2.0)
     if geometry.both_eyes and is_left_eye is not None:
         x_min, x_max = geometry.eye_x_bounds(is_left_eye)
-        valid = valid & (columns >= x_min) & (columns <= x_max)
+        y_min, y_max = geometry.eye_y_bounds(is_left_eye)
+        valid = (
+            valid
+            & (columns >= x_min)
+            & (columns <= x_max)
+            & (rows >= y_min)
+            & (rows <= y_max)
+        )
     valid = valid.expand(height, width)
 
     return rays.to(device), valid.to(device)

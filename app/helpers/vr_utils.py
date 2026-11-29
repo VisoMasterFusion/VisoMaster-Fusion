@@ -93,7 +93,7 @@ class EquirectangularConverter:
     def calculate_theta_phi_from_bbox(self, bbox_np: np.ndarray):
         # Truncating to int matches the detector's pixel-grid resolution and keeps
         # the angles stable frame to frame for a stationary face.
-        x1, y1, x2, y2 = map(int, bbox_np)
+        x1, y1, x2, y2 = map(int, bbox_np[:4])
         return self.geometry.bbox_to_theta_phi((x1, y1, x2, y2))
 
     def get_perspective_crop(
@@ -154,7 +154,6 @@ class PerspectiveConverter:
         self.orig_width: int = w
         self.orig_channels: int = c
         self.geometry = geometry or VRGeometry(frame_height=h, frame_width=w)
-        self.sobel_x_kernel, self.sobel_y_kernel = _get_sobel_kernels(self.device)
         # Bounded LRU cache for GaussianBlur instances (keyed by kernel_size, sigma).
         # A plain dict would grow unbounded across frames with varying face sizes.
         self._blur_cache: OrderedDict[tuple, torch.nn.Module] = OrderedDict()
@@ -230,11 +229,17 @@ class PerspectiveConverter:
         theta: float,
         phi: float,
         fov: float,
-        is_left_eye: bool | None,  # None = single-eye (full-frame) mode
+        is_left_eye: bool | None = None,  # None = single-eye (full-frame) mode
+        persp_alpha_mask: torch.Tensor | None = None,
     ):
         """
         Stitches a single processed perspective crop back into the target equirectangular image.
         Modifies target_equirect_torch_cxhxw_rgb_uint8 in place.
+
+        When ``persp_alpha_mask`` is supplied (VR-Q1/VR-Q2), projects RGB+alpha
+        strictly over the tight equirectangular ROI slice(s) via ``GetEquirecROI``
+        and alpha-blends in-place on the ROI with zero full-frame allocation and
+        zero feathering halo.
         """
         if (
             processed_crop_torch_cxhxw_rgb_uint8 is None
@@ -253,6 +258,25 @@ class PerspectiveConverter:
             geometry=self.geometry,
             is_left_eye=is_left_eye,
         )
+
+        # VR-Q1 + VR-Q2 fast path: ROI-only 4-channel RGBA bicubic P2E blending.
+        if persp_alpha_mask is not None:
+            roi_results = p2e_instance.GetEquirecROI(
+                self.orig_height,
+                self.orig_width,
+                geometry=self.geometry,
+                persp_alpha_mask=persp_alpha_mask,
+            )
+            for y0, y1, x0, x1, rgb_float_roi, alpha_float_roi in roi_results:
+                target_roi = target_equirect_torch_cxhxw_rgb_uint8[:, y0:y1, x0:x1]
+                target_roi_float = target_roi.float()
+                # target = target + (component - target) * alpha  (in-place)
+                rgb_float_roi.sub_(target_roi_float).mul_(alpha_float_roi)
+                target_roi_float.add_(rgb_float_roi)
+                target_roi.copy_(target_roi_float.clamp_(0.0, 255.0).round_().byte())
+            del p2e_instance, roi_results
+            return
+
         equirect_component_torch, mask_torch_original_shape = p2e_instance.GetEquirec(
             self.orig_height, self.orig_width
         )
@@ -305,15 +329,17 @@ class PerspectiveConverter:
             eye_region_mask = torch.zeros_like(
                 mask_torch_original_shape, dtype=torch.bool
             )
-            if is_left_eye is None:
+            if is_left_eye is None or not self.geometry.both_eyes:
                 # Single-eye mode: stitch covers the full frame
                 eye_region_mask[:] = True
             else:
-                half_width = self.orig_width // 2
-                if is_left_eye:
-                    eye_region_mask[:, :, :half_width] = True
-                else:
-                    eye_region_mask[:, :, half_width:] = True
+                x_min, x_max = self.geometry.eye_x_bounds(is_left_eye)
+                y_min, y_max = self.geometry.eye_y_bounds(is_left_eye)
+                eye_region_mask[
+                    :,
+                    int(y_min) : int(y_max) + 1,
+                    int(x_min) : int(x_max) + 1,
+                ] = True
 
             eye_specific_mask_torch_original_shape = (
                 mask_torch_original_shape & eye_region_mask
