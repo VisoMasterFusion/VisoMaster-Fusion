@@ -48,17 +48,24 @@ class StandardProcessor:
         - Swapping/Editing
         - Overlays (BBox, Landmarks, Comparison)
         """
-        # FW-RACE-02: read button state from snapshotted feeder dict, not live Qt buttons
+        # FW-RACE-02 / M-03: read button state from snapshotted feeder dict,
+        # falling back to Qt widgets only when absent.
         swap_button_is_checked_global = (
-            self.worker.main_window.swapfacesButton.isChecked()
+            bool(control["swap_enabled"])
+            if "swap_enabled" in control
+            else self.worker.main_window.swapfacesButton.isChecked()
         )
         edit_button_is_checked_global = (
-            self.worker.main_window.editFacesButton.isChecked()
+            bool(control["edit_enabled"])
+            if "edit_enabled" in control
+            else self.worker.main_window.editFacesButton.isChecked()
         )
 
-        # FW-RACE-01: snapshot target_faces under lock so the worker thread never
-        # iterates the live dict while the UI thread may be modifying it.
-        with self.worker.lock:
+        # FW-RACE-01 / M-03: snapshot target_faces under shared video_processor.state_lock
+        # so worker threads never iterate the live dict while the UI thread modifies it.
+        vp = getattr(self.worker, "video_processor", None)
+        state_lock = getattr(vp, "state_lock", None) or self.worker.lock
+        with state_lock:
             target_faces_snapshot = dict(self.worker.main_window.target_faces)
 
         det_faces_data_for_display = []
@@ -154,8 +161,13 @@ class StandardProcessor:
         # The workers are now "Stateless Render Engines". They no longer track time or state.
         # They consume perfectly sequenced and EMA-smoothed detections from the Feeder thread.
 
-        # FW-ARCH-FIX: Flag to know if faces were vetted by the Sequential Detector
-        is_sequentially_tracked = not self.worker.is_single_frame
+        # FW-ARCH-FIX / C-03: Flag to know if faces were vetted by the Sequential Detector.
+        # When ManualRotation is enabled, SequentialDetector returns None so we fall through
+        # to local detection on the properly rotated image.
+        is_sequentially_tracked = (
+            not self.worker.is_single_frame
+            and self.worker.precomputed_bboxes is not None
+        )
 
         # Whole-head boxes for this frame, shared by the 'hrffa' landmark pass and
         # YawNet. Bound here rather than inside the branch that fills it because only

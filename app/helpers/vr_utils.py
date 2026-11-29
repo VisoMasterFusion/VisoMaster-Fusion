@@ -285,9 +285,21 @@ class PerspectiveConverter:
         # Thread-safe cache lookup: hold the lock only for the dict read so concurrent
         # pool workers cannot race between `key in cache` and `move_to_end(key)`.
         with _FEATHERED_MASK_CACHE_LOCK:
-            feathered_mask_torch_float_1hw = _FEATHERED_MASK_CACHE.get(_fmask_key)
-            if feathered_mask_torch_float_1hw is not None:
+            _cached_fmask = _FEATHERED_MASK_CACHE.get(_fmask_key)
+            if _cached_fmask is not None:
                 _FEATHERED_MASK_CACHE.move_to_end(_fmask_key)
+
+        if _cached_fmask is not None:
+            feathered_mask_torch_float_1hw, _fmask_ready_event = _cached_fmask
+            if feathered_mask_torch_float_1hw.is_cuda:
+                _cur_stream = torch.cuda.current_stream(
+                    feathered_mask_torch_float_1hw.device
+                )
+                if _fmask_ready_event is not None:
+                    _cur_stream.wait_event(_fmask_ready_event)
+                feathered_mask_torch_float_1hw.record_stream(_cur_stream)
+        else:
+            feathered_mask_torch_float_1hw = None
 
         if feathered_mask_torch_float_1hw is None:
             eye_region_mask = torch.zeros_like(
@@ -318,6 +330,13 @@ class PerspectiveConverter:
                 erosion_kernel_size=(2 * feather_radius_val + 1),  # = 25
             )
 
+            _fmask_ready_event = None
+            if feathered_mask_torch_float_1hw.is_cuda:
+                _fmask_ready_event = torch.cuda.Event()
+                _fmask_ready_event.record(
+                    torch.cuda.current_stream(feathered_mask_torch_float_1hw.device)
+                )
+
             # Store on GPU — re-uploading per cache hit was the dominant
             # PCIe traffic cost on VR runs. Bounded entry count + clear on
             # job teardown prevents unbounded GPU memory growth.
@@ -325,7 +344,10 @@ class PerspectiveConverter:
                 if _fmask_key not in _FEATHERED_MASK_CACHE:
                     if len(_FEATHERED_MASK_CACHE) >= _FEATHERED_MASK_CACHE_MAX:
                         _FEATHERED_MASK_CACHE.popitem(last=False)
-                    _FEATHERED_MASK_CACHE[_fmask_key] = feathered_mask_torch_float_1hw
+                    _FEATHERED_MASK_CACHE[_fmask_key] = (
+                        feathered_mask_torch_float_1hw,
+                        _fmask_ready_event,
+                    )
 
             del eye_region_mask, eye_specific_mask_torch_original_shape
 

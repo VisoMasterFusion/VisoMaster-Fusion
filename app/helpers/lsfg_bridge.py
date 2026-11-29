@@ -133,9 +133,24 @@ class LosslessScalingBridge:
             import ctypes
             from ctypes import wintypes
 
+            kernel32 = ctypes.windll.kernel32
+            kernel32.CreateToolhelp32Snapshot.argtypes = [
+                wintypes.DWORD,
+                wintypes.DWORD,
+            ]
+            kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+            kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+            kernel32.Process32FirstW.restype = wintypes.BOOL
+            kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+            kernel32.Process32NextW.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            invalid_handle = ctypes.c_void_p(-1).value
+
             # TH32CS_SNAPPROCESS
-            snapshot = ctypes.windll.kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
-            if snapshot in (0, -1):
+            snapshot = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+            if not snapshot or snapshot in (-1, invalid_handle):
                 return False
 
             class PROCESSENTRY32W(ctypes.Structure):
@@ -154,22 +169,18 @@ class LosslessScalingBridge:
 
             entry = PROCESSENTRY32W()
             entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
-            first = ctypes.windll.kernel32.Process32FirstW(
-                snapshot, ctypes.byref(entry)
-            )
+            first = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
             if not first:
-                ctypes.windll.kernel32.CloseHandle(snapshot)
+                kernel32.CloseHandle(snapshot)
                 return False
             try:
                 while True:
                     if entry.szExeFile.lower() == LOSSLESS_SCALING_EXE.lower():
                         return True
-                    if not ctypes.windll.kernel32.Process32NextW(
-                        snapshot, ctypes.byref(entry)
-                    ):
+                    if not kernel32.Process32NextW(snapshot, ctypes.byref(entry)):
                         break
             finally:
-                ctypes.windll.kernel32.CloseHandle(snapshot)
+                kernel32.CloseHandle(snapshot)
         except Exception:
             return False
         return False

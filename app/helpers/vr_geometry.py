@@ -386,13 +386,28 @@ class VRGeometry:
         lon_span = self.lon_span_deg
         spacing = max(tile_fov_deg * 2.0 / 3.0, 1.0)
 
-        def _band_thetas(count: int) -> list[float]:
-            step = lon_span / count
-            return [-lon_span / 2.0 + step * (i + 0.5) for i in range(count)]
+        if self.both_eyes:
+            eye_lon_span = lon_span / 2.0
 
-        main_count = max(1, math.ceil(lon_span / spacing))
-        main_thetas = _band_thetas(main_count)
-        outer_thetas = _band_thetas(max(1, main_count // 2))
+            def _per_eye_band_thetas(count_per_eye: int) -> list[float]:
+                step = eye_lon_span / count_per_eye
+                left = [-eye_lon_span + step * (i + 0.5) for i in range(count_per_eye)]
+                right = [step * (i + 0.5) for i in range(count_per_eye)]
+                return left + right
+
+            eye_main_count = max(1, math.ceil(eye_lon_span / spacing))
+            eye_outer_count = max(1, math.ceil(eye_main_count / 2))
+            main_thetas = _per_eye_band_thetas(eye_main_count)
+            outer_thetas = _per_eye_band_thetas(eye_outer_count)
+        else:
+
+            def _band_thetas(count: int) -> list[float]:
+                step = lon_span / count
+                return [-lon_span / 2.0 + step * (i + 0.5) for i in range(count)]
+
+            main_count = max(1, math.ceil(lon_span / spacing))
+            main_thetas = _band_thetas(main_count)
+            outer_thetas = _band_thetas(max(1, main_count // 2))
 
         lat_half = self.lat_span_deg / 2.0
         grid: list[tuple[float, float]] = []

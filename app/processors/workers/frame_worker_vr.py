@@ -347,6 +347,7 @@ class VRProcessor:
                 target_face_button,
                 vr_crop_chw=perspective_crop_torch_rgb_uint8,  # already a focused face region
             )
+            _swap_core_succeeded = True
             try:
                 (
                     swapped_face_512_torch_rgb_uint8,
@@ -365,6 +366,7 @@ class VRProcessor:
                     kv_map=kv_map_for_swap,
                 )
             except Exception as e_swap_core:
+                _swap_core_succeeded = False
                 print(
                     f"[ERROR] Error in swap_core for VR crop {eye_side_for_debug}: {e_swap_core}"
                 )
@@ -473,59 +475,79 @@ class VRProcessor:
             ).byte()
 
             if edit_button_is_checked_global:
-                _, _, kps_all_for_editor_list = self.worker.function_worker.run_detect(
-                    processed_crop_torch_rgb_uint8,
-                    control_global["DetectorModelSelection"],
-                    max_num=1,
-                    score=control_global["DetectorScoreSlider"] / 100.0,
-                    input_size=(
-                        processed_crop_torch_rgb_uint8.shape[1],
-                        processed_crop_torch_rgb_uint8.shape[2],
-                    ),
-                    use_landmark_detection=True,
-                    landmark_detect_mode="203",
-                    landmark_score=control_global["LandmarkDetectScoreSlider"] / 100.0,
-                    from_points=True,
-                    rotation_angles=[0],
-                    use_mean_eyes=control_global.get("LandmarkMeanEyesToggle", False),
+                _editor_positions = (
+                    "Beginning",
+                    "After First Restorer",
+                    "After Second Restorer",
+                    "After Texture Transfer",
                 )
-                kps_all_for_editor_on_crop = (
-                    kps_all_for_editor_list[0]
-                    if len(kps_all_for_editor_list) > 0
-                    else None
+                _swap_core_ran_editor = (
+                    _swap_core_succeeded
+                    and bool(parameters_for_face.get("FaceEditorEnableToggle", False))
+                    and parameters_for_face.get(
+                        "FaceEditorBeforeTypeSelection", "Beginning"
+                    )
+                    in _editor_positions
                 )
-                if (
-                    kps_all_for_editor_on_crop is not None
-                    and kps_all_for_editor_on_crop.size > 0
-                ):
-                    processed_crop_torch_rgb_uint8 = (
-                        self.worker.function_worker.swap_edit_face_core(
+                _needs_editor_fallback = (
+                    bool(parameters_for_face.get("FaceEditorEnableToggle", False))
+                    and not _swap_core_ran_editor
+                )
+                _needs_makeup = any(
+                    parameters_for_face.get(f, False)
+                    for f in (
+                        "FaceMakeupEnableToggle",
+                        "HairMakeupEnableToggle",
+                        "EyeBrowsMakeupEnableToggle",
+                        "LipsMakeupEnableToggle",
+                    )
+                )
+                if _needs_editor_fallback or _needs_makeup:
+                    _, _, kps_all_for_editor_list = (
+                        self.worker.function_worker.run_detect(
                             processed_crop_torch_rgb_uint8,
-                            processed_crop_torch_rgb_uint8,
-                            parameters_for_face.data,
-                            control_global,
+                            control_global["DetectorModelSelection"],
+                            max_num=1,
+                            score=control_global["DetectorScoreSlider"] / 100.0,
+                            input_size=(512, 512),
+                            use_landmark_detection=True,
+                            landmark_detect_mode="203",
+                            landmark_score=control_global["LandmarkDetectScoreSlider"]
+                            / 100.0,
+                            from_points=True,
+                            rotation_angles=[0],
+                            use_mean_eyes=control_global.get(
+                                "LandmarkMeanEyesToggle", False
+                            ),
                         )
                     )
-                    if any(
-                        parameters_for_face.get(f, False)
-                        for f in (
-                            "FaceMakeupEnableToggle",
-                            "HairMakeupEnableToggle",
-                            "EyeBrowsMakeupEnableToggle",
-                            "LipsMakeupEnableToggle",
-                        )
+                    kps_all_for_editor_on_crop = (
+                        kps_all_for_editor_list[0]
+                        if len(kps_all_for_editor_list) > 0
+                        else None
+                    )
+                    if (
+                        kps_all_for_editor_on_crop is not None
+                        and kps_all_for_editor_on_crop.size > 0
                     ):
-                        assert (
-                            kps_all_on_crop_param is not None
-                        )  # guarded by outer landmark check
-                        processed_crop_torch_rgb_uint8 = (
-                            self.worker.function_worker.swap_edit_face_core_makeup(
-                                processed_crop_torch_rgb_uint8,
-                                kps_all_on_crop_param,
-                                parameters_for_face.data,
-                                control_global,
+                        if _needs_editor_fallback:
+                            processed_crop_torch_rgb_uint8 = (
+                                self.worker.function_worker.swap_edit_face_core(
+                                    processed_crop_torch_rgb_uint8,
+                                    processed_crop_torch_rgb_uint8,
+                                    parameters_for_face.data,
+                                    control_global,
+                                )
                             )
-                        )
+                        if _needs_makeup:
+                            processed_crop_torch_rgb_uint8 = (
+                                self.worker.function_worker.swap_edit_face_core_makeup(
+                                    processed_crop_torch_rgb_uint8,
+                                    kps_all_for_editor_on_crop,
+                                    parameters_for_face.data,
+                                    control_global,
+                                )
+                            )
 
         return processed_crop_torch_rgb_uint8, vr_swap_mask_for_compare
 
@@ -544,12 +566,16 @@ class VRProcessor:
         - Processing per crop
         - Stitching back
         """
-        # FW-RACE-02: read from snapshotted feeder state instead of live Qt button
+        # FW-RACE-02 / M-03: read from snapshotted feeder state, falling back to Qt widgets only when absent
         swap_button_is_checked_global = (
-            self.worker.main_window.swapfacesButton.isChecked()
+            bool(control["swap_enabled"])
+            if "swap_enabled" in control
+            else self.worker.main_window.swapfacesButton.isChecked()
         )
         edit_button_is_checked_global = (
-            self.worker.main_window.editFacesButton.isChecked()
+            bool(control["edit_enabled"])
+            if "edit_enabled" in control
+            else self.worker.main_window.editFacesButton.isChecked()
         )
 
         # How this frame's pixels map to directions: eye layout, storage projection
@@ -1291,6 +1317,13 @@ class VRProcessor:
                     imgs_to_cat.append(processed_chw)
                 if self.worker.is_view_face_mask and mask_1chw_float is not None:
                     mask_display = torch.sub(1, mask_1chw_float).repeat(3, 1, 1)
+                    if mask_display.shape[-2:] != processed_chw.shape[-2:]:
+                        mask_display = torch.nn.functional.interpolate(
+                            mask_display.unsqueeze(0),
+                            size=processed_chw.shape[-2:],
+                            mode="bilinear",
+                            align_corners=False,
+                        ).squeeze(0)
                     mask_display = torch.mul(mask_display, 255.0).type(torch.uint8)
                     imgs_to_cat.append(mask_display)
                 if imgs_to_cat:

@@ -173,6 +173,19 @@ class FrameWorker(threading.Thread):
 
         # FW-ROBUST-05: initialize feeder state dict so worker-thread reads never see NameError
         self.local_control_state_from_feeder: dict[str, Any] = {}
+        self._single_frame_ui_snapshot: dict[str, bool] = {}
+        if not self.is_pool_worker:
+            try:
+                self._single_frame_ui_snapshot = {
+                    "swap_enabled": bool(main_window.swapfacesButton.isChecked()),
+                    "edit_enabled": bool(main_window.editFacesButton.isChecked()),
+                    "is_view_face_compare": bool(
+                        main_window.faceCompareCheckBox.isChecked()
+                    ),
+                    "is_view_face_mask": bool(main_window.faceMaskCheckBox.isChecked()),
+                }
+            except Exception:
+                self._single_frame_ui_snapshot = {}
 
         # Dirty-check cache for set_scaling_transforms (FW-PERF-07)
         self._last_scaling_control: dict[str, Any] | None = None
@@ -431,7 +444,9 @@ class FrameWorker(threading.Thread):
                             self.main_window.default_parameters.copy()
                         )
 
-                # Store locally
+                # Store locally (merge GUI-thread button snapshot for single-frame mode)
+                if self._single_frame_ui_snapshot:
+                    local_control_copy.update(self._single_frame_ui_snapshot)
                 self.parameters = local_parameters_copy
                 self.local_control_state_from_feeder = local_control_copy
 
@@ -489,23 +504,37 @@ class FrameWorker(threading.Thread):
             with stream_context:
                 local_control_state = self.local_control_state_from_feeder
 
-                # FW-RACE-04: use local variables instead of instance-level assignments
-                # to prevent cross-frame data races in the pool worker.
-                is_view_face_compare = self.main_window.faceCompareCheckBox.isChecked()
-                is_view_face_mask = self.main_window.faceMaskCheckBox.isChecked()
+                # FW-RACE-04 / M-03: prefer producer/GUI-snapshotted toggle states;
+                # fall back to Qt widgets only when absent (e.g., unit-test mocks).
+                if "is_view_face_compare" in local_control_state:
+                    is_view_face_compare = bool(
+                        local_control_state["is_view_face_compare"]
+                    )
+                else:
+                    is_view_face_compare = (
+                        self.main_window.faceCompareCheckBox.isChecked()
+                    )
+                    local_control_state["is_view_face_compare"] = is_view_face_compare
+
+                if "is_view_face_mask" in local_control_state:
+                    is_view_face_mask = bool(local_control_state["is_view_face_mask"])
+                else:
+                    is_view_face_mask = self.main_window.faceMaskCheckBox.isChecked()
+                    local_control_state["is_view_face_mask"] = is_view_face_mask
+
                 # Keep instance attrs consistent so downstream helpers that still reference
                 # them (e.g. swap_core) see the same values.
                 self.is_view_face_compare = is_view_face_compare
                 self.is_view_face_mask = is_view_face_mask
 
-                # FW-RACE-02: snapshot Qt button states into the feeder dict so worker
-                # threads never call .isChecked() concurrently on the same Qt object.
-                local_control_state["swap_enabled"] = (
-                    self.main_window.swapfacesButton.isChecked()
-                )
-                local_control_state["edit_enabled"] = (
-                    self.main_window.editFacesButton.isChecked()
-                )
+                if "swap_enabled" not in local_control_state:
+                    local_control_state["swap_enabled"] = (
+                        self.main_window.swapfacesButton.isChecked()
+                    )
+                if "edit_enabled" not in local_control_state:
+                    local_control_state["edit_enabled"] = (
+                        self.main_window.editFacesButton.isChecked()
+                    )
 
                 # Keep the processed output tensor directly in VRAM when NVENC GPU
                 # encoding is active (eliminating full-frame GPU->CPU PCIe download).

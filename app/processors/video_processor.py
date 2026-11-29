@@ -1306,6 +1306,20 @@ class VideoProcessor(QObject):
             misc_helpers.release_capture(self.media_capture)
             self.media_capture = None
 
+        # H-07: Clear queues and wake any blocked producers (not_full.notify_all())
+        # BEFORE joining feeder/detector threads so a full queue cannot stall join().
+        def _clear_queue_and_wake_producers(q) -> None:
+            with q.mutex:
+                q.queue.clear()
+                q.not_full.notify_all()
+                q.all_tasks_done.notify_all()
+
+        _clear_queue_and_wake_producers(self.frame_queue)
+        if hasattr(self, "media_pipeline") and hasattr(
+            self.media_pipeline, "raw_frame_queue"
+        ):
+            _clear_queue_and_wake_producers(self.media_pipeline.raw_frame_queue)
+
         # 3b. Wait for the producer threads to fully exit.
         print("[INFO] Waiting for producer threads to complete...")
         if self.feeder_thread and self.feeder_thread.is_alive():
@@ -1337,15 +1351,13 @@ class VideoProcessor(QObject):
                 del arr
             except queue.Empty:
                 break
-        with self.frame_queue.mutex:
-            self.frame_queue.queue.clear()
+        _clear_queue_and_wake_producers(self.frame_queue)
 
         # --- Clear the raw frame queue ---
         if hasattr(self, "media_pipeline") and hasattr(
             self.media_pipeline, "raw_frame_queue"
         ):
-            with self.media_pipeline.raw_frame_queue.mutex:
-                self.media_pipeline.raw_frame_queue.queue.clear()
+            _clear_queue_and_wake_producers(self.media_pipeline.raw_frame_queue)
 
         print("[INFO] Waiting for worker threads to complete...")
         self.join_and_clear_threads()
@@ -2059,6 +2071,12 @@ class VideoProcessor(QObject):
         # sought).  Default to 0 for standard playback/recordings that start
         # at the beginning.
         start_frame = getattr(self, "processing_start_frame", 0) or 0
+        if (
+            getattr(self, "_used_ffmpeg_cap", False)
+            and getattr(self, "recording_source_fps", 0) > 0
+            and getattr(self, "fps", 0) > 0
+        ):
+            start_frame = max(0, self.source_to_output_frame(start_frame))
 
         if not self.skipped_frames:
             # No skipped frames - single segment from start_frame to end
@@ -2627,6 +2645,14 @@ class VideoProcessor(QObject):
                         start_frame_for_calc = (
                             getattr(self, "processing_start_frame", 0) or 0
                         )
+                        if (
+                            self._used_ffmpeg_cap
+                            and self.recording_source_fps > 0
+                            and self.fps > 0
+                        ):
+                            start_frame_for_calc = max(
+                                0, self.source_to_output_frame(start_frame_for_calc)
+                            )
                         actual_end_frame = (
                             self.last_displayed_frame
                             if self.last_displayed_frame is not None
@@ -2637,10 +2663,15 @@ class VideoProcessor(QObject):
                                 f"invalid frame boundaries: start={start_frame_for_calc}, end={actual_end_frame}"
                             )
                         segments = self._identify_frame_segments(actual_end_frame)
+                        audio_fps = (
+                            self.fps
+                            if (self._used_ffmpeg_cap and self.fps > 0)
+                            else self.recording_source_fps
+                        )
                         audio_ok, audio_files = (
                             FFmpegPostProcessor.extract_audio_segments(
                                 media_path=str(self.media_path),
-                                fps=self.recording_source_fps,
+                                fps=audio_fps,
                                 segments=segments,
                                 temp_audio_dir=temp_audio_dir,
                                 frame_origin=start_frame_for_calc,
@@ -3040,6 +3071,14 @@ class VideoProcessor(QObject):
 
         print("[INFO] --- Initializing multi-segment recording... ---")
 
+        # H-03: Refresh FPS metadata from active capture before recording segments.
+        detected_fps = float(self.media_capture.get(cv2.CAP_PROP_FPS) or 0.0)
+        if detected_fps > 0.0:
+            self.recording_source_fps = detected_fps
+            self.fps = detected_fps
+        elif self.fps > 0.0:
+            self.recording_source_fps = float(self.fps)
+
         # 2. Set State Flags
         self.is_processing_segments = True
         self.recording = False
@@ -3141,8 +3180,8 @@ class VideoProcessor(QObject):
             self.current_frame = numpy.ascontiguousarray(
                 frame_bgr[..., ::-1]
             )  # BGR to RGB
-            # Must re-set position, as read() advances it
-            misc_helpers.seek_frame(self.media_capture, start_frame)
+            # C-01: Do NOT rewind media_capture back to start_frame; read_frame()
+            # has already positioned it at start_frame + 1 for the feeder thread.
             self.current_frame_number = start_frame
             self.next_frame_to_display = start_frame
             # Update slider for visual feedback
@@ -3158,6 +3197,11 @@ class VideoProcessor(QObject):
 
         # 5. Clear containers AND START WORKER POOL for the new segment
         self.frames_to_display.clear()
+        # H-03: Reset per-segment recording/tail-drain counters
+        self.frames_written = 0
+        self.last_displayed_frame = None
+        self.tail_pending_stall_start_sec = 0.0
+        self.tail_force_finalize_due_to_stall = False
         print(
             f"[INFO] Starting {self.num_threads} persistent worker thread(s) for segment..."
         )
@@ -3174,9 +3218,9 @@ class VideoProcessor(QObject):
         frame_height, frame_width, _ = self.current_frame.shape
         start_frame, end_frame = self.segments_to_process[self.current_segment_index]
 
-        # Calculate time boundaries for audio extraction mapping
+        # Calculate time boundaries for audio extraction mapping (inclusive end_frame)
         start_time_sec = start_frame / self.fps if self.fps > 0 else 0.0
-        end_time_sec = end_frame / self.fps if self.fps > 0 else 0.0
+        end_time_sec = (end_frame + 1) / self.fps if self.fps > 0 else 0.0
 
         mp = getattr(self.main_window, "models_processor", None)
         gpu_id = getattr(mp, "gpu_id", None) if mp is not None else None
@@ -3200,23 +3244,36 @@ class VideoProcessor(QObject):
             self.stop_processing()
             return
 
-        # 7. Synchronously process the first frame of the segment
+        # 7. Synchronously process the first frame of the segment (unless manually dropped)
         # VP-15: Use synchronous=True so the first frame is fully processed and the
         # single_frame_processed_signal has fired before the metronome starts.
         # This prevents the metronome from ticking before any frame is in frames_to_display.
         current_start_frame = self.current_frame_number
-        print(
-            f"[INFO] Sync: Synchronously processing first frame {current_start_frame} of segment..."
-        )
         with self.frame_queue.mutex:
             self.frame_queue.queue.clear()
 
-        self.start_frame_worker(
-            current_start_frame,
-            self.current_frame,
-            is_single_frame=True,
-            synchronous=True,
-        )
+        dropped_frames = getattr(self.main_window, "dropped_frames", set()) or set()
+        if current_start_frame in dropped_frames:
+            print(
+                f"[INFO] Segment start frame {current_start_frame} is manually dropped; skipping."
+            )
+            if hasattr(self, "media_pipeline") and hasattr(
+                self.media_pipeline, "_mark_skipped_frame"
+            ):
+                self.media_pipeline._mark_skipped_frame(
+                    current_start_frame, "manual_drop"
+                )
+            self.next_frame_to_display = current_start_frame + 1
+        else:
+            print(
+                f"[INFO] Sync: Synchronously processing first frame {current_start_frame} of segment..."
+            )
+            self.start_frame_worker(
+                current_start_frame,
+                self.current_frame,
+                is_single_frame=True,
+                synchronous=True,
+            )
 
         # 8. Update counters
         # self.current_frame_number was set to start_frame (e.g., 100)
@@ -3363,8 +3420,10 @@ class VideoProcessor(QObject):
             self.segments_to_process = []
             self.current_segment_index = -1
             self.temp_segment_files = []
+            self.current_segment_end_frame = None
             self.triggered_by_job_manager = False
             self.active_output_folder = ""
+            self.processing_stopped_signal.emit()
             return
 
         # 3. Determine final output path
@@ -3433,7 +3492,13 @@ class VideoProcessor(QObject):
                     self.main_window
                 )
                 video_control_actions.reset_media_buttons(self.main_window)
+                self.segments_to_process = []
+                self.current_segment_index = -1
+                self.temp_segment_files = []
+                self.current_segment_end_frame = None
+                self.triggered_by_job_manager = False
                 self.active_output_folder = ""
+                self.processing_stopped_signal.emit()
                 return
 
         if Path(final_file_path).is_file():
@@ -3452,7 +3517,13 @@ class VideoProcessor(QObject):
                     self.main_window
                 )
                 video_control_actions.reset_media_buttons(self.main_window)
+                self.segments_to_process = []
+                self.current_segment_index = -1
+                self.temp_segment_files = []
+                self.current_segment_end_frame = None
+                self.triggered_by_job_manager = False
                 self.active_output_folder = ""
+                self.processing_stopped_signal.emit()
                 return
 
         # 4. Create FFmpeg list file
@@ -3464,8 +3535,8 @@ class VideoProcessor(QObject):
             with open(list_file_path, "w", encoding="utf-8") as f_list:
                 for segment_path in valid_segment_files:
                     abs_path = os.path.abspath(segment_path)
-                    # FFmpeg concat requires forward slashes, even on Windows
-                    formatted_path = abs_path.replace("\\", "/")
+                    # FFmpeg concat requires forward slashes, even on Windows, and escaped single quotes
+                    formatted_path = abs_path.replace("\\", "/").replace("'", "'\\''")
                     f_list.write(f"file '{formatted_path}'" + os.linesep)
 
             # 5. Run final concatenation command

@@ -1,4 +1,5 @@
 import os
+import sys
 import math
 import json
 import subprocess
@@ -373,79 +374,194 @@ class FFmpegEncoder:
                 .strip()
                 .lower()
             )
-            if sdr_codec == "h264":
-                args.extend(
-                    [
-                        "-c:v",
-                        "h264_nvenc",
-                        "-preset",
-                        str(control.get("FFPresetsSDRSelection", "p4")),
-                        "-profile:v",
-                        "high",
-                        "-cq",
-                        str(ffquality),
-                        "-pix_fmt",
-                        "yuv420p",
-                        "-color_primaries",
-                        "bt709",
-                        "-color_trc",
-                        "bt709",
-                        "-spatial-aq",
-                        str(int(control.get("FFSpatialAQToggle", 0))),
-                        "-temporal-aq",
-                        str(int(control.get("FFTemporalAQToggle", 0))),
-                    ]
-                )
-            elif sdr_codec == "av1":
-                args.extend(
-                    [
-                        "-c:v",
-                        "av1_nvenc",
-                        "-preset",
-                        str(control.get("FFPresetsSDRSelection", "p4")),
-                        "-cq",
-                        str(ffquality),
-                        "-pix_fmt",
-                        "yuv420p10le",
-                        "-color_primaries",
-                        "bt709",
-                        "-color_trc",
-                        "bt709",
-                        "-spatial-aq",
-                        str(int(control.get("FFSpatialAQToggle", 0))),
-                        "-temporal-aq",
-                        str(int(control.get("FFTemporalAQToggle", 0))),
-                    ]
-                )
+            use_nvenc = torch.cuda.is_available()
+            is_macos = sys.platform == "darwin"
+            if use_nvenc:
+                if sdr_codec == "h264":
+                    args.extend(
+                        [
+                            "-c:v",
+                            "h264_nvenc",
+                            "-preset",
+                            str(control.get("FFPresetsSDRSelection", "p4")),
+                            "-profile:v",
+                            "high",
+                            "-cq",
+                            str(ffquality),
+                            "-pix_fmt",
+                            "yuv420p",
+                            "-colorspace",
+                            "bt709",
+                            "-color_primaries",
+                            "bt709",
+                            "-color_trc",
+                            "bt709",
+                            "-color_range",
+                            "tv",
+                            "-spatial-aq",
+                            str(int(control.get("FFSpatialAQToggle", 0))),
+                            "-temporal-aq",
+                            str(int(control.get("FFTemporalAQToggle", 0))),
+                        ]
+                    )
+                elif sdr_codec == "av1":
+                    args.extend(
+                        [
+                            "-c:v",
+                            "av1_nvenc",
+                            "-preset",
+                            str(control.get("FFPresetsSDRSelection", "p4")),
+                            "-cq",
+                            str(ffquality),
+                            "-pix_fmt",
+                            "yuv420p10le",
+                            "-colorspace",
+                            "bt709",
+                            "-color_primaries",
+                            "bt709",
+                            "-color_trc",
+                            "bt709",
+                            "-color_range",
+                            "tv",
+                            "-spatial-aq",
+                            str(int(control.get("FFSpatialAQToggle", 0))),
+                            "-temporal-aq",
+                            str(int(control.get("FFTemporalAQToggle", 0))),
+                        ]
+                    )
+                else:
+                    args.extend(
+                        [
+                            "-c:v",
+                            "hevc_nvenc",
+                            "-preset",
+                            str(control.get("FFPresetsSDRSelection", "p4")),
+                            "-profile:v",
+                            "main10",
+                            "-cq",
+                            str(ffquality),
+                            "-pix_fmt",
+                            "yuv420p10le",
+                            "-colorspace",
+                            "bt709",
+                            "-color_primaries",
+                            "bt709",
+                            "-color_trc",
+                            "bt709",
+                            "-color_range",
+                            "tv",
+                            "-spatial-aq",
+                            str(int(control.get("FFSpatialAQToggle", 0))),
+                            "-temporal-aq",
+                            str(int(control.get("FFTemporalAQToggle", 0))),
+                            "-tier",
+                            "high",
+                            "-tag:v",
+                            "hvc1",
+                        ]
+                    )
             else:
-                args.extend(
-                    [
-                        "-c:v",
-                        "hevc_nvenc",
-                        "-preset",
-                        str(control.get("FFPresetsSDRSelection", "p4")),
-                        "-profile:v",
-                        "main10",
-                        "-cq",
-                        str(ffquality),
-                        "-pix_fmt",
-                        "yuv420p10le",
-                        "-colorspace",
-                        "rgb",
-                        "-color_primaries",
-                        "bt709",
-                        "-color_trc",
-                        "bt709",
-                        "-spatial-aq",
-                        str(int(control.get("FFSpatialAQToggle", 0))),
-                        "-temporal-aq",
-                        str(int(control.get("FFTemporalAQToggle", 0))),
-                        "-tier",
-                        "high",
-                        "-tag:v",
-                        "hvc1",
-                    ]
-                )
+                if sdr_codec == "h264":
+                    if is_macos:
+                        args.extend(
+                            [
+                                "-c:v",
+                                "h264_videotoolbox",
+                                "-pix_fmt",
+                                "yuv420p",
+                                "-colorspace",
+                                "bt709",
+                                "-color_primaries",
+                                "bt709",
+                                "-color_trc",
+                                "bt709",
+                                "-color_range",
+                                "tv",
+                            ]
+                        )
+                    else:
+                        args.extend(
+                            [
+                                "-c:v",
+                                "libx264",
+                                "-preset",
+                                "medium",
+                                "-crf",
+                                str(ffquality),
+                                "-pix_fmt",
+                                "yuv420p",
+                                "-colorspace",
+                                "bt709",
+                                "-color_primaries",
+                                "bt709",
+                                "-color_trc",
+                                "bt709",
+                                "-color_range",
+                                "tv",
+                            ]
+                        )
+                elif sdr_codec == "av1":
+                    args.extend(
+                        [
+                            "-c:v",
+                            "libsvtav1",
+                            "-crf",
+                            str(ffquality),
+                            "-pix_fmt",
+                            "yuv420p10le",
+                            "-colorspace",
+                            "bt709",
+                            "-color_primaries",
+                            "bt709",
+                            "-color_trc",
+                            "bt709",
+                            "-color_range",
+                            "tv",
+                        ]
+                    )
+                else:
+                    if is_macos:
+                        args.extend(
+                            [
+                                "-c:v",
+                                "hevc_videotoolbox",
+                                "-pix_fmt",
+                                "yuv420p",
+                                "-colorspace",
+                                "bt709",
+                                "-color_primaries",
+                                "bt709",
+                                "-color_trc",
+                                "bt709",
+                                "-color_range",
+                                "tv",
+                                "-tag:v",
+                                "hvc1",
+                            ]
+                        )
+                    else:
+                        args.extend(
+                            [
+                                "-c:v",
+                                "libx265",
+                                "-preset",
+                                "medium",
+                                "-crf",
+                                str(ffquality),
+                                "-pix_fmt",
+                                "yuv420p10le",
+                                "-colorspace",
+                                "bt709",
+                                "-color_primaries",
+                                "bt709",
+                                "-color_trc",
+                                "bt709",
+                                "-color_range",
+                                "tv",
+                                "-tag:v",
+                                "hvc1",
+                            ]
+                        )
 
         target_matrix = "bt2020nc" if control.get("HDREncodeToggle") else "bt709"
         scale_params = f"in_range=pc:out_range=tv:out_color_matrix={target_matrix}"
@@ -730,10 +846,10 @@ class FFmpegPostProcessor:
 
         concat_file = os.path.join(temp_audio_dir, "concat_manifest.txt")
         try:
-            with open(concat_file, "w") as f:
+            with open(concat_file, "w", encoding="utf-8") as f:
                 for audio_file in audio_files:
                     abs_path = os.path.abspath(audio_file)
-                    formatted_path = abs_path.replace("\\", "/")
+                    formatted_path = abs_path.replace("\\", "/").replace("'", "'\\''")
                     f.write(f"file '{formatted_path}'\n")
         except OSError as e:
             print(f"[ERROR] Failed to create concat manifest: {e}")

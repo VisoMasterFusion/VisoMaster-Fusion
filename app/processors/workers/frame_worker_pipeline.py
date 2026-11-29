@@ -1899,7 +1899,11 @@ class PipelineProcessor:
 
         _face_interp = (
             "bicubic"
-            if parameters.get("FaceAlignmentInterpolation", "Bilinear") == "Bicubic"
+            if parameters.get(
+                "FaceAlignmentInterpolationSelection",
+                parameters.get("FaceAlignmentInterpolation", "Bilinear"),
+            )
+            == "Bicubic"
             else "bilinear"
         )
 
@@ -3703,10 +3707,7 @@ class PipelineProcessor:
             )
             swap = torch.clamp(swap + noise, 0.0, 255.0)
 
-        if is_perspective_crop:
-            return t512_mask(swap), t512_mask(swap_mask), None
-
-        # Mask Post-Processing (Final Blend)
+        # Mask Post-Processing (Final Blend) — shared by flat and VR perspective crops
         b_val = parameters["OverallMaskBlendAmountSlider"]
         k_size = int(b_val * 2 + 1)
         s_val = float((b_val + 1) * 0.2)
@@ -3724,6 +3725,7 @@ class PipelineProcessor:
 
         if swap.shape[-1] != 512:
             swap = t512_mask(swap)
+        if swap_mask.shape[-1] != 512:
             swap_mask = t512_mask(swap_mask)
 
         # Hair Matting (MODNet): keep the target's own hair out from under the
@@ -3736,6 +3738,9 @@ class PipelineProcessor:
                 )
             except Exception as e:
                 print(f"[WARN] Hair matting skipped: {e}")
+
+        if is_perspective_crop:
+            return swap, swap_mask, None
 
         swap = torch.mul(swap, swap_mask)
 

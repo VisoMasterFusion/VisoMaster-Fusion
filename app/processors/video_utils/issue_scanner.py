@@ -722,6 +722,9 @@ class IssueScanner:
         previous_smoothed_dense_kps_203 = copy.deepcopy(
             self.sequential_detector._smoothed_dense_kps_203
         )
+        previous_temporal_memory = copy.deepcopy(
+            getattr(self.sequential_detector, "_temporal_memory", [])
+        )
         is_master_edit_snapshot = self.main_window.editFacesButton.isChecked()
 
         total_frames_scanned = 0
@@ -749,6 +752,7 @@ class IssueScanner:
 
             previous_segment_tracking_enabled: Optional[bool] = None
             previous_segment_bytetrack_config = None
+            previous_segment_end_frame: Optional[int] = None
 
             def emit_progress(frame_number: int) -> None:
                 if progress_callback:
@@ -802,16 +806,24 @@ class IssueScanner:
                     self._get_issue_scan_bytetrack_config(local_control)
                 )
 
-                # Reset ByteTrack if we switch segments and tracker configuration changes
+                # Reset ByteTrack / sequential state on discontinuous segment jumps or tracker config changes
+                is_discontinuous_segment = (
+                    previous_segment_end_frame is not None
+                    and start_frame != previous_segment_end_frame + 1
+                )
                 if (
-                    current_segment_tracking_enabled
-                    and previous_segment_tracking_enabled is False
-                ) or (
-                    current_segment_tracking_enabled
-                    and previous_segment_bytetrack_config is not None
-                    and previous_segment_bytetrack_config[0]
-                    and current_segment_bytetrack_config
-                    != previous_segment_bytetrack_config
+                    is_discontinuous_segment
+                    or (
+                        current_segment_tracking_enabled
+                        and previous_segment_tracking_enabled is False
+                    )
+                    or (
+                        current_segment_tracking_enabled
+                        and previous_segment_bytetrack_config is not None
+                        and previous_segment_bytetrack_config[0]
+                        and current_segment_bytetrack_config
+                        != previous_segment_bytetrack_config
+                    )
                 ):
                     self.main_window.function_worker.reset_face_tracker()
                     self._reset_issue_scan_sequential_state()
@@ -883,7 +895,7 @@ class IssueScanner:
                         )
 
                     # Trigger the sequential tracker
-                    bboxes, kpss_5, _, _ = self.sequential_detector.run(
+                    run_kwargs = dict(
                         frame_rgb=frame_rgb,
                         local_control_for_worker=local_control,
                         local_params_for_worker=local_params,
@@ -892,6 +904,17 @@ class IssueScanner:
                         detector_control_override=local_control,
                         frame_number=frame_number,
                     )
+                    try:
+                        bboxes, kpss_5, _, _ = self.sequential_detector.run(
+                            **run_kwargs,
+                            target_faces_override=target_faces_snapshot,
+                        )
+                    except TypeError as exc:
+                        if "target_faces_override" not in str(exc):
+                            raise
+                        bboxes, kpss_5, _, _ = self.sequential_detector.run(
+                            **run_kwargs
+                        )
 
                     detected_embeddings: list[numpy.ndarray] = []
                     if (
@@ -951,6 +974,7 @@ class IssueScanner:
 
                 previous_segment_tracking_enabled = current_segment_tracking_enabled
                 previous_segment_bytetrack_config = current_segment_bytetrack_config
+                previous_segment_end_frame = end_frame
 
             return build_result(False)
 
@@ -963,6 +987,8 @@ class IssueScanner:
             self.sequential_detector._smoothed_dense_kps_203 = (
                 previous_smoothed_dense_kps_203
             )
+            if hasattr(self.sequential_detector, "_temporal_memory"):
+                self.sequential_detector._temporal_memory = previous_temporal_memory
 
             if tracking_enabled:
                 self.main_window.function_worker.reset_face_tracker()

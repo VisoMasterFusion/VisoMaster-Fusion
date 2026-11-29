@@ -446,9 +446,14 @@ def test_bbox_size_scales_with_coverage():
 
 def test_tile_grid_matches_the_previous_hardcoded_count_at_defaults():
     grid = sbs().tile_grid()
-    assert len(grid) == 24
+    # Symmetric per-eye grid: 3 main tiles × 2 eyes × 3 bands (18)
+    # + 2 outer tiles × 2 eyes × 2 bands (8) = 26 tiles, none on theta=0.0 seam.
+    assert len(grid) == 26
     thetas_at_equator = sorted(t for t, p in grid if p == 0.0)
     assert thetas_at_equator == pytest.approx([-150.0, -90.0, -30.0, 30.0, 90.0, 150.0])
+    thetas_at_outer = sorted(t for t, p in grid if p == pytest.approx(70.0))
+    assert thetas_at_outer == pytest.approx([-135.0, -45.0, 45.0, 135.0])
+    assert all(abs(t) > 1e-6 for t, _p in grid)
     assert sorted({p for _t, p in grid}) == pytest.approx(
         [-70.0, -40.0, 0.0, 40.0, 70.0]
     )
