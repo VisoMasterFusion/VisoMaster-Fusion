@@ -559,7 +559,7 @@ class FrameWorker(threading.Thread):
                     or local_control_state.get("edit_enabled", True)
                     or local_control_state.get("FrameEnhancerEnableToggle", False)
                     or local_control_state.get(
-                        "ModeEnableToggle", False
+                        "VR180ModeEnableToggle", False
                     )  # Always processes in this mode
                     or is_view_face_compare
                     or is_view_face_mask

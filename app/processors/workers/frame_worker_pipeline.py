@@ -1581,6 +1581,8 @@ class PipelineProcessor:
         target_fb: Any,
         face_bbox: "np.ndarray | None" = None,
         vr_crop_chw: "torch.Tensor | np.ndarray | None" = None,
+        precomputed_ratio: "float | None" = None,
+        use_precomputed_ratio: bool = False,
     ) -> dict:
         """Check auto-mouth state and, if active, return a modified params dict.
 
@@ -1602,9 +1604,12 @@ class PipelineProcessor:
         _alpha = params.get("AutoMouthEMAAlphaDecimalSlider", 0.65)
         _threshold = params.get("AutoMouthOpenThresholdDecimalSlider", 0.50)
         # None = no detection; triggers occlusion grace period in state machine.
-        _ratio: "float | None" = self._detect_mouth_action_score(
-            face_bbox=face_bbox, vr_crop_chw=vr_crop_chw
-        )
+        if use_precomputed_ratio:
+            _ratio: "float | None" = precomputed_ratio
+        else:
+            _ratio = self._detect_mouth_action_score(
+                face_bbox=face_bbox, vr_crop_chw=vr_crop_chw
+            )
 
         _state: "MouthOpennessState | None" = getattr(
             target_fb, "mouth_openness_state", None
@@ -3025,7 +3030,17 @@ class PipelineProcessor:
             _face_f = original_face_512.float()
             _curr_mean = _face_f.mean(dim=(1, 2), keepdim=True)
             _curr_std = _face_f.std(dim=(1, 2), keepdim=True) + 1e-6
-            if _ema_key in self._color_stats_ema:
+            if (
+                parameters.get("_vr_reuse_color_stats_ema", False)
+                and _ema_key in self._color_stats_ema
+            ):
+                # VR-Q4: reuse partner eye's EMA snapshot without ticking EMA twice
+                # so stereo L/R eyes receive identical color transfer statistics.
+                self._color_stats_ema.move_to_end(_ema_key)
+                _prev = self._color_stats_ema[_ema_key]
+                _ema_mean = _prev["mean"]
+                _ema_std = _prev["std"]
+            elif _ema_key in self._color_stats_ema:
                 self._color_stats_ema.move_to_end(_ema_key)
                 _prev = self._color_stats_ema[_ema_key]
                 _ema_mean = (
@@ -3740,7 +3755,56 @@ class PipelineProcessor:
                 print(f"[WARN] Hair matting skipped: {e}")
 
         if is_perspective_crop:
-            return swap, swap_mask, None
+            # VR-F3e: draw AutoMouth debug contours directly on the 512x512 swap
+            # before returning so VR perspective crops show mouth/teeth outlines.
+            if parameters.get("AutoMouthShowDebugOutlineToggle", False):
+                for _mask_512, _color in [
+                    (mouth_debug_512, [0, 255, 0]),
+                    (mouth_debug_teeth_512, [0, 255, 255]),
+                ]:
+                    if _mask_512 is not None:
+                        _mf = _mask_512.float()
+                        if _mf.ndim == 3:
+                            _mf = _mf.squeeze(0)
+                        if _mf.shape[-2:] != swap.shape[-2:]:
+                            _mf = _resize_func(
+                                _mf.unsqueeze(0),
+                                (swap.shape[-2], swap.shape[-1]),
+                                is_mask=True,
+                            ).squeeze(0)
+                        _bin = (_mf > 0.5).float().unsqueeze(0).unsqueeze(0)
+                        _edge = (
+                            F.max_pool2d(_bin, kernel_size=3, stride=1, padding=1)
+                            - (-F.max_pool2d(-_bin, kernel_size=3, stride=1, padding=1))
+                        ).squeeze(0).squeeze(0) > 0.0
+                        swap = swap.clone()
+                        swap[0][_edge] = _color[0]
+                        swap[1][_edge] = _color[1]
+                        swap[2][_edge] = _color[2]
+
+            # VR-F3a: when Face Mask view is active, return the requested diagnostic
+            # mask (swap_mask / diff / texture / FaceEditor override) as the 2nd element.
+            _persp_mask_out = swap_mask
+            if self.worker.is_view_face_mask:
+                mask_show_type = parameters.get("MaskShowSelection", "swap_mask")
+                if mask_show_type == "swap_mask":
+                    _persp_mask_out = (
+                        torch.ones_like(swap_mask)
+                        if (
+                            parameters.get("FaceEditorEnableToggle", False)
+                            and self.worker.local_control_state_from_feeder.get(
+                                "edit_enabled", True
+                            )
+                        )
+                        else swap_mask
+                    )
+                elif mask_show_type == "diff":
+                    _persp_mask_out = diff_mask
+                elif mask_show_type == "texture":
+                    _persp_mask_out = texture_mask_view
+                if _persp_mask_out is not None and _persp_mask_out.shape[-1] != 512:
+                    _persp_mask_out = t512_mask(_persp_mask_out)
+            return swap, _persp_mask_out, None
 
         swap = torch.mul(swap, swap_mask)
 

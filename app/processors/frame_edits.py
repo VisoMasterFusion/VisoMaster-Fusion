@@ -169,7 +169,12 @@ class FrameEdits:
             )
 
             # --- DRIVING FACE PROCESSING ---
-            if driving_kps is not None and not np.all(driving_kps == 0):
+            if (
+                driving_kps is not None
+                and hasattr(driving_kps, "__len__")
+                and len(driving_kps) == 203
+                and not np.all(driving_kps == 0)
+            ):
                 driving_lmk_crop = driving_kps
             else:
                 _, driving_lmk_crop, _ = self.function_worker.run_detect_landmark(
@@ -188,8 +193,10 @@ class FrameEdits:
                         "[WARN] Could not get kps_203, running separate detection on driving face."
                     )
 
-            if driving_lmk_crop is None or (
-                hasattr(driving_lmk_crop, "__len__") and len(driving_lmk_crop) == 0
+            if (
+                driving_lmk_crop is None
+                or not hasattr(driving_lmk_crop, "__len__")
+                or len(driving_lmk_crop) != 203
             ):
                 return target
 
@@ -1033,7 +1040,12 @@ class FrameEdits:
             d_h, d_w = int(driving.shape[-2]), int(driving.shape[-1])
 
             # --- DRIVING FACE (source of expression) ---
-            if driving_kps is not None and not np.all(driving_kps == 0):
+            if (
+                driving_kps is not None
+                and hasattr(driving_kps, "__len__")
+                and len(driving_kps) == 203
+                and not np.all(driving_kps == 0)
+            ):
                 driving_lmk_crop = driving_kps
             else:
                 _, driving_lmk_crop, _ = self.function_worker.run_detect_landmark(
@@ -1046,8 +1058,10 @@ class FrameEdits:
                     use_mean_eyes=use_mean_eyes,
                 )
 
-            if driving_lmk_crop is None or (
-                hasattr(driving_lmk_crop, "__len__") and len(driving_lmk_crop) == 0
+            if (
+                driving_lmk_crop is None
+                or not hasattr(driving_lmk_crop, "__len__")
+                or len(driving_lmk_crop) != 203
             ):
                 return target
 
@@ -1251,8 +1265,10 @@ class FrameEdits:
                     from_points=False,
                     use_mean_eyes=use_mean_eyes,
                 )
-                if lmk_crop is None or (
-                    hasattr(lmk_crop, "__len__") and len(lmk_crop) == 0
+                if (
+                    lmk_crop is None
+                    or not hasattr(lmk_crop, "__len__")
+                    or len(lmk_crop) != 203
                 ):
                     return img
                 source_eye_ratio = faceutil.calc_eye_close_ratio(lmk_crop[None])
