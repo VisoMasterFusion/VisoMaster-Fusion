@@ -178,7 +178,7 @@ def test_filter_scan_face_params_keeps_only_threshold_for_target_faces():
     }
 
 
-def test_get_issue_scan_unavailable_reason_rejects_marker_enabled_vr180_within_range():
+def test_get_issue_scan_unavailable_reason_allows_marker_enabled_vr180_within_range():
     reason = _make_scanner().get_issue_scan_unavailable_reason(
         {"VR180ModeEnableToggle": False},
         scan_ranges=[(10, 20)],
@@ -191,7 +191,7 @@ def test_get_issue_scan_unavailable_reason_rejects_marker_enabled_vr180_within_r
         },
     )
 
-    assert reason == "Issue scans are not supported while VR180 mode is enabled."
+    assert reason is None
 
 
 def test_get_issue_scan_unavailable_reason_allows_marker_enabled_vr180_outside_range():
@@ -210,7 +210,7 @@ def test_get_issue_scan_unavailable_reason_allows_marker_enabled_vr180_outside_r
     assert reason is None
 
 
-def test_get_issue_scan_unavailable_reason_rejects_mixed_ranges_when_one_uses_vr180():
+def test_get_issue_scan_unavailable_reason_allows_mixed_ranges_when_one_uses_vr180():
     reason = _make_scanner().get_issue_scan_unavailable_reason(
         {"VR180ModeEnableToggle": False},
         scan_ranges=[(0, 5), (10, 20)],
@@ -223,7 +223,7 @@ def test_get_issue_scan_unavailable_reason_rejects_mixed_ranges_when_one_uses_vr
         },
     )
 
-    assert reason == "Issue scans are not supported while VR180 mode is enabled."
+    assert reason is None
 
 
 def test_get_issue_scan_unavailable_reason_allows_range_when_start_marker_turns_vr180_off():
@@ -248,7 +248,7 @@ def test_get_issue_scan_unavailable_reason_allows_range_when_start_marker_turns_
     assert reason is None
 
 
-def test_get_issue_scan_unavailable_reason_rejects_live_vr180_when_no_start_marker_override():
+def test_get_issue_scan_unavailable_reason_allows_live_vr180_when_no_start_marker_override():
     reason = _make_scanner().get_issue_scan_unavailable_reason(
         {"VR180ModeEnableToggle": True},
         scan_ranges=[(10, 20)],
@@ -262,7 +262,7 @@ def test_get_issue_scan_unavailable_reason_rejects_live_vr180_when_no_start_mark
         fallback_control={"VR180ModeEnableToggle": True},
     )
 
-    assert reason == "Issue scans are not supported while VR180 mode is enabled."
+    assert reason is None
 
 
 def test_scan_issue_frames_restores_the_live_sequential_detector_state():
@@ -303,19 +303,25 @@ def test_scan_issue_frames_restores_the_live_sequential_detector_state():
     assert detector.last_detected_faces == [{"id": 1}]
 
 
-def test_scan_issue_frames_rejects_when_marker_enables_vr180():
+def test_scan_issue_frames_allows_when_marker_enables_vr180():
     scanner = _make_scanner(
         control={"VR180ModeEnableToggle": False},
         markers={10: {"control": {"VR180ModeEnableToggle": True}}},
     )
 
-    with pytest.raises(RuntimeError, match="Issue scans are not supported"):
-        scanner.scan_issue_frames(
-            scan_ranges=[(0, 15)],
+    with (
+        patch(VIDEO_CAPTURE_PATH, return_value=_DummyCapture()),
+        patch(RELEASE_CAPTURE_PATH),
+    ):
+        result = scanner.scan_issue_frames(
+            scan_ranges=[(1, 0)],
             base_control={},
             base_params={},
             target_faces_snapshot={},
         )
+
+    assert result["cancelled"] is False
+    assert result["frames_scanned"] == 0
 
 
 def test_video_processor_restores_the_playback_frame_after_a_scan():

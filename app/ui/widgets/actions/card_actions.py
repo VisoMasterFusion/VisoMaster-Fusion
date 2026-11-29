@@ -244,7 +244,9 @@ def find_target_faces(main_window: "MainWindow", clear_removed_faces: bool = Fal
                 main_window.models_processor.device
             )
             img = img.permute(2, 0, 1)
-            if control.get("ManualRotationEnableToggle", False):
+            if not control.get("VR180ModeEnableToggle", False) and control.get(
+                "ManualRotationEnableToggle", False
+            ):
                 img = v2.functional.rotate(
                     img,
                     angle=control.get("ManualRotationAngleSlider", 0),
@@ -252,39 +254,72 @@ def find_target_faces(main_window: "MainWindow", clear_removed_faces: bool = Fal
                     expand=True,
                 )
 
-            _, kpss_5, _ = main_window.function_worker.run_detect(
-                img,
-                control.get("DetectorModelSelection", "retinaface_10g"),
-                max_num=control.get("MaxFacesToDetectSlider", 1),
-                score=float(control.get("DetectorScoreSlider", 50)) / 100.0,
-                input_size=(512, 512),
-                use_landmark_detection=control.get("LandmarkDetectToggle", False),
-                landmark_detect_mode=control.get(
-                    "LandmarkDetectModelSelection", "2D106Det"
-                ),
-                landmark_score=float(control.get("LandmarkDetectScoreSlider", 50))
-                / 100.0,
-                from_points=control.get("DetectFromPointsToggle", False),
-                rotation_angles=[0]
-                if not control.get("AutoRotationToggle", False)
-                else [0, 90, 180, 270],
-            )
-
             faces_list: list = []
             similarity_type = str("Auto")
             recognition_model = str(
                 control.get("RecognitionModelSelection", "arcface_128")
             )
-            for face_kps in kpss_5:
-                face_emb, cropped_img = (
-                    main_window.function_worker.run_recognize_direct(
-                        img,
-                        face_kps,
-                        similarity_type,
-                        recognition_model,
-                    )
+
+            if control.get("VR180ModeEnableToggle", False):
+                from app.processors.video_utils.vr_detection import (
+                    detect_and_embed_vr_faces,
                 )
-                faces_list.append([face_kps, face_emb, cropped_img, img])
+
+                vr_detections = detect_and_embed_vr_faces(
+                    main_window.function_worker,
+                    img,
+                    control,
+                    extract_embeddings=True,
+                    recognition_models=[recognition_model],
+                    deduplicate_stereo=True,
+                    similarity_type=similarity_type,
+                )
+                for vr_det in vr_detections:
+                    face_emb = vr_det.embeddings.get(recognition_model)
+                    if face_emb is None:
+                        continue
+                    cropped_img = vr_det.cropped_thumbnail_hwc
+                    if cropped_img is None:
+                        cropped_img = vr_det.cropped_face_rgb_chw.permute(
+                            1, 2, 0
+                        ).contiguous()
+                    faces_list.append(
+                        [
+                            vr_det.kps_5,
+                            face_emb,
+                            cropped_img,
+                            vr_det.cropped_face_rgb_chw,
+                        ]
+                    )
+            else:
+                _, kpss_5, _ = main_window.function_worker.run_detect(
+                    img,
+                    control.get("DetectorModelSelection", "retinaface_10g"),
+                    max_num=control.get("MaxFacesToDetectSlider", 1),
+                    score=float(control.get("DetectorScoreSlider", 50)) / 100.0,
+                    input_size=(512, 512),
+                    use_landmark_detection=control.get("LandmarkDetectToggle", False),
+                    landmark_detect_mode=control.get(
+                        "LandmarkDetectModelSelection", "2D106Det"
+                    ),
+                    landmark_score=float(control.get("LandmarkDetectScoreSlider", 50))
+                    / 100.0,
+                    from_points=control.get("DetectFromPointsToggle", False),
+                    rotation_angles=[0]
+                    if not control.get("AutoRotationToggle", False)
+                    else [0, 90, 180, 270],
+                )
+
+                for face_kps in kpss_5:
+                    face_emb, cropped_img = (
+                        main_window.function_worker.run_recognize_direct(
+                            img,
+                            face_kps,
+                            similarity_type,
+                            recognition_model,
+                        )
+                    )
+                    faces_list.append([face_kps, face_emb, cropped_img, img])
 
             if faces_list:
                 removed_embeddings = (

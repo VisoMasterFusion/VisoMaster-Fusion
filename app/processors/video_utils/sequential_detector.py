@@ -1,5 +1,7 @@
 from typing import Dict, List, Any, Optional, Tuple, cast
 from collections.abc import Mapping
+import math
+import threading
 
 import cv2
 import numpy
@@ -35,6 +37,10 @@ class SequentialDetector:
         self._smoothed_dense_kps_203: Dict[int, numpy.ndarray] = {}
         # Temporal state to bridge ArcFace gaps (profiles, occlusions)
         self._temporal_memory: List[Dict[str, Any]] = []
+        # Thread-safe VR perspective-crop landmark EMA smoothing state
+        self._vr_kps_ema_lock = threading.Lock()
+        self._vr_kps_ema: Dict[Tuple[str, int], Dict[str, Any]] = {}
+        self._vr_kps_ema_next_id: int = 0
 
     def reset_state(self) -> None:
         """
@@ -46,6 +52,10 @@ class SequentialDetector:
         self._smoothed_dense_kps.clear()
         self._smoothed_dense_kps_203.clear()
 
+        with self._vr_kps_ema_lock:
+            self._vr_kps_ema.clear()
+            self._vr_kps_ema_next_id = 0
+
         # Safely clear the advanced temporal tracking memory
         if hasattr(self, "_temporal_memory"):
             self._temporal_memory.clear()
@@ -56,6 +66,80 @@ class SequentialDetector:
             self.main_window.function_worker, "reset_face_tracker"
         ):
             self.main_window.function_worker.reset_face_tracker()
+
+    def smooth_vr_crop_landmarks(
+        self,
+        eye_key: str,
+        theta: float,
+        phi: float,
+        kps: numpy.ndarray,
+        alpha: float,
+        max_ang_dist: float = 10.0,
+    ) -> numpy.ndarray:
+        """Apply thread-safe EMA smoothing to VR perspective-crop landmarks.
+
+        Matches the closest prior track for ``eye_key`` within ``max_ang_dist``
+        degrees (with matching ``kps.shape`` and non-zero points), computes
+        ``alpha * kps + (1 - alpha) * prev_kps``, and updates the track.
+        """
+        if kps is None or not isinstance(kps, numpy.ndarray) or kps.size == 0:
+            return kps
+
+        kps_f = numpy.asarray(kps, dtype=numpy.float32)
+        if not numpy.isfinite(kps_f).all() or not numpy.any(kps_f != 0.0):
+            return kps
+
+        alpha_f = float(max(0.0, min(1.0, alpha)))
+        theta_f = float(theta)
+        phi_f = float(phi)
+        max_dist_f = float(max_ang_dist)
+
+        with self._vr_kps_ema_lock:
+            best_key: Optional[Tuple[str, int]] = None
+            best_dist: float = float("inf")
+            best_prev_kps: Optional[numpy.ndarray] = None
+
+            for key, entry in self._vr_kps_ema.items():
+                if key[0] != eye_key:
+                    continue
+                prev_kps = entry.get("kps")
+                if (
+                    not isinstance(prev_kps, numpy.ndarray)
+                    or prev_kps.shape != kps_f.shape
+                    or not numpy.any(prev_kps != 0.0)
+                ):
+                    continue
+                dist = math.hypot(
+                    theta_f - float(entry["theta"]),
+                    phi_f - float(entry["phi"]),
+                )
+                if dist <= max_dist_f and dist < best_dist:
+                    best_dist = dist
+                    best_key = key
+                    best_prev_kps = prev_kps
+
+            if best_key is not None and best_prev_kps is not None:
+                smoothed = (alpha_f * kps_f + (1.0 - alpha_f) * best_prev_kps).astype(
+                    kps_f.dtype, copy=False
+                )
+                self._vr_kps_ema[best_key] = {
+                    "theta": theta_f,
+                    "phi": phi_f,
+                    "kps": smoothed.copy(),
+                }
+                return smoothed
+
+            track_id = self._vr_kps_ema_next_id
+            self._vr_kps_ema_next_id += 1
+            if len(self._vr_kps_ema) >= 128:
+                oldest_key = next(iter(self._vr_kps_ema))
+                del self._vr_kps_ema[oldest_key]
+            self._vr_kps_ema[(eye_key, track_id)] = {
+                "theta": theta_f,
+                "phi": phi_f,
+                "kps": kps_f.copy(),
+            }
+            return kps_f.copy()
 
     def run(
         self,

@@ -46,6 +46,13 @@ SCAN_CONTROL_ALLOWLIST = frozenset(
         "KPSSmoothingEnableToggle",
         "KPSEmaAlphaSlider",
         "RecognitionModelSelection",
+        "VR180ModeEnableToggle",
+        "VR180EyeModeSelection",
+        "VRProjectionSelection",
+        "VRCoverageSlider",
+        "VR180TileDetectionToggle",
+        "VR180MaxFOVSlider",
+        "VR180CropResolutionSelection",
     }
 )
 SCAN_FACE_PARAM_ALLOWLIST = frozenset({"SimilarityThresholdSlider"})
@@ -189,50 +196,13 @@ class IssueScanner:
         markers: Mapping[Any, Any] | None = None,
         fallback_control: Mapping[str, Any] | None = None,
     ) -> str | None:
-        """Validates if a scan can be performed. VR180 mode currently unsupported due to complex equirectangular distorsions."""
-        if scan_ranges is None:
-            if self._issue_scan_vr180_enabled(control) or (
-                fallback_control is not control
-                and self._issue_scan_vr180_enabled(fallback_control)
-            ):
-                return "Issue scans are not supported while VR180 mode is enabled."
-            return None
+        """Validates if an offline issue scan can be performed.
 
-        if not isinstance(markers, Mapping) or not markers:
-            if self._issue_scan_vr180_enabled(control):
-                return "Issue scans are not supported while VR180 mode is enabled."
-            return None
-
-        normalized_marker_frames: list[tuple[Any, int]] = []
-        for raw_key in markers.keys():
-            try:
-                normalized_marker_frames.append((raw_key, int(raw_key)))
-            except (TypeError, ValueError):
-                continue
-        normalized_marker_frames.sort(key=lambda item: item[1])
-
-        for start_frame, end_frame in scan_ranges:
-            if end_frame < start_frame:
-                continue
-
-            if self._issue_scan_vr180_enabled(
-                self._marker_control_data_for_position(markers, int(start_frame))
-                or control
-            ):
-                return "Issue scans are not supported while VR180 mode is enabled."
-
-            for raw_key, marker_frame in normalized_marker_frames:
-                if marker_frame < start_frame:
-                    continue
-                if marker_frame > end_frame:
-                    break
-                marker_data = markers.get(raw_key)
-                if not isinstance(marker_data, Mapping):
-                    continue
-                if self._issue_scan_vr180_enabled(
-                    cast(Mapping[str, Any] | None, marker_data.get("control"))
-                ):
-                    return "Issue scans are not supported while VR180 mode is enabled."
+        VR mode is supported via ``detect_and_embed_vr_faces`` (per-eye and
+        undistorted perspective crop detection), so scanning is available in both
+        standard and VR modes.
+        """
+        _ = (control, scan_ranges, markers, fallback_control)
         return None
 
     def _get_issue_scan_ranges(self) -> List[Tuple[int, int]]:
@@ -894,60 +864,83 @@ class IssueScanner:
                             .permute(2, 0, 1)
                         )
 
-                    # Trigger the sequential tracker
-                    run_kwargs = dict(
-                        frame_rgb=frame_rgb,
-                        local_control_for_worker=local_control,
-                        local_params_for_worker=local_params,
-                        is_master_edit_active=is_master_edit_snapshot,
-                        frame_tensor=frame_tensor,
-                        detector_control_override=local_control,
-                        frame_number=frame_number,
-                    )
-                    try:
-                        bboxes, kpss_5, _, _ = self.sequential_detector.run(
-                            **run_kwargs,
-                            target_faces_override=target_faces_snapshot,
-                        )
-                    except TypeError as exc:
-                        if "target_faces_override" not in str(exc):
-                            raise
-                        bboxes, kpss_5, _, _ = self.sequential_detector.run(
-                            **run_kwargs
-                        )
-
                     detected_embeddings: list[numpy.ndarray] = []
-                    if (
-                        isinstance(bboxes, numpy.ndarray)
-                        and bboxes.shape[0] > 0
-                        and isinstance(kpss_5, numpy.ndarray)
-                        and kpss_5.shape[0] > 0
-                    ):
-                        max_faces = min(bboxes.shape[0], kpss_5.shape[0])
-                        recognition_model = match_context["recognition_model"]
-                        similarity_type = match_context["similarity_type"]
+                    recognition_model = match_context["recognition_model"]
+                    similarity_type = match_context["similarity_type"]
 
-                        # Generate ArcFace feature vectors for all detected targets in the frame
-                        for face_index in range(max_faces):
-                            face_kps = kpss_5[face_index]
-                            face_bbox = bboxes[face_index]
-                            if not misc_helpers.is_detected_face_eligible_for_matching(
-                                face_kps, face_bbox, FrameWorker._MIN_FACE_PIXELS
-                            ):
-                                continue
-                            face_emb, _ = (
-                                self.main_window.function_worker.run_recognize_direct(
-                                    frame_tensor,
-                                    face_kps,
-                                    similarity_type,
-                                    recognition_model,
-                                )
-                            )
+                    if self._issue_scan_vr180_enabled(local_control):
+                        from app.processors.video_utils.vr_detection import (
+                            detect_and_embed_vr_faces,
+                        )
+
+                        vr_detections = detect_and_embed_vr_faces(
+                            self.main_window.function_worker,
+                            frame_tensor,
+                            local_control,
+                            extract_embeddings=True,
+                            recognition_models=[recognition_model],
+                            deduplicate_stereo=False,
+                            similarity_type=similarity_type,
+                        )
+                        for vr_det in vr_detections:
+                            face_emb = vr_det.embeddings.get(recognition_model)
                             if (
                                 isinstance(face_emb, numpy.ndarray)
                                 and face_emb.size > 0
                             ):
                                 detected_embeddings.append(face_emb)
+                    else:
+                        # Trigger the sequential tracker
+                        run_kwargs = dict(
+                            frame_rgb=frame_rgb,
+                            local_control_for_worker=local_control,
+                            local_params_for_worker=local_params,
+                            is_master_edit_active=is_master_edit_snapshot,
+                            frame_tensor=frame_tensor,
+                            detector_control_override=local_control,
+                            frame_number=frame_number,
+                        )
+                        try:
+                            bboxes, kpss_5, _, _ = self.sequential_detector.run(
+                                **run_kwargs,
+                                target_faces_override=target_faces_snapshot,
+                            )
+                        except TypeError as exc:
+                            if "target_faces_override" not in str(exc):
+                                raise
+                            bboxes, kpss_5, _, _ = self.sequential_detector.run(
+                                **run_kwargs
+                            )
+
+                        if (
+                            isinstance(bboxes, numpy.ndarray)
+                            and bboxes.shape[0] > 0
+                            and isinstance(kpss_5, numpy.ndarray)
+                            and kpss_5.shape[0] > 0
+                        ):
+                            max_faces = min(bboxes.shape[0], kpss_5.shape[0])
+
+                            # Generate ArcFace feature vectors for all detected targets in the frame
+                            for face_index in range(max_faces):
+                                face_kps = kpss_5[face_index]
+                                face_bbox = bboxes[face_index]
+                                if not misc_helpers.is_detected_face_eligible_for_matching(
+                                    face_kps, face_bbox, FrameWorker._MIN_FACE_PIXELS
+                                ):
+                                    continue
+                                face_emb, _ = (
+                                    self.main_window.function_worker.run_recognize_direct(
+                                        frame_tensor,
+                                        face_kps,
+                                        similarity_type,
+                                        recognition_model,
+                                    )
+                                )
+                                if (
+                                    isinstance(face_emb, numpy.ndarray)
+                                    and face_emb.size > 0
+                                ):
+                                    detected_embeddings.append(face_emb)
 
                     # --- 3. VRAM CLEANUP ---
                     # Strictly delete the heavy frame tensor per frame to prevent CUDA Out of Memory errors

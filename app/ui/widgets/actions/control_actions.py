@@ -37,6 +37,28 @@ def handle_face_detector_tracking_reset(main_window: "MainWindow", value: bool) 
     common_widget_actions.refresh_frame(main_window)
 
 
+def handle_vr_mode_toggle_change(main_window: "MainWindow", enabled: bool) -> None:
+    """Reset sequential detector / ByteTrack state and refresh scan button states when VR mode toggles."""
+    main_window.control["VR180ModeEnableToggle"] = bool(enabled)
+
+    video_processor = getattr(main_window, "video_processor", None)
+    sequential_detector = (
+        getattr(video_processor, "sequential_detector", None)
+        if video_processor is not None
+        else None
+    )
+    if sequential_detector is not None and hasattr(sequential_detector, "reset_state"):
+        sequential_detector.reset_state()
+
+    function_worker = getattr(main_window, "function_worker", None)
+    if function_worker is not None and hasattr(function_worker, "reset_face_tracker"):
+        function_worker.reset_face_tracker()
+
+    from app.ui.widgets.actions import video_control_actions
+
+    video_control_actions.update_scan_review_button_states(main_window)
+
+
 def clear_gpu_memory(main_window: "MainWindow"):
     """
     Centralized VRAM management. Stops processing, unloads all backend models,
