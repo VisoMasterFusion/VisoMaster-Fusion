@@ -1196,7 +1196,7 @@ class StandardProcessor:
 
         if params.get("FaceAdjEnableToggle", False) and swapper_model == "AlphaFace":
             scale_val = 1.0 + (params.get("FaceScaleAmountSlider", 0) / 100.0)
-            if scale_val != 1.0:
+            if scale_val > 1.0:
                 scale_matrix = np.array(
                     [
                         [scale_val, 0.0, 256.0 * (1.0 - scale_val)],

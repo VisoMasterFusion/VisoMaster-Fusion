@@ -886,3 +886,210 @@ def test_vr_optional_kps_ema_smoothing_called_when_available():
     # Recognition received the smoothed landmarks
     rec_kps = worker.function_worker.run_recognize_direct.call_args.args[1]
     assert np.allclose(rec_kps, smoothed_kps)
+
+
+# ---------------------------------------------------------------------------
+# VR masking regressions: single-pass feathering (no alpha^2), VR-F3a isolation,
+# and FaceEditor/FaceMakeup/FaceDetailer non-clipping
+# ---------------------------------------------------------------------------
+
+
+def test_vr_q1_feathered_mask_not_double_blended_in_p2e_stitch():
+    from app.helpers.vr_utils import PerspectiveConverter
+
+    worker = _make_worker()
+    vr = VRProcessor(worker)
+
+    # Circular feathered mask: 1.0 in core (r <= 0.15), 0.5 in feather band (0.15 < r <= 0.30), 0.0 outside
+    yy, xx = torch.meshgrid(
+        torch.linspace(-1.0, 1.0, 512),
+        torch.linspace(-1.0, 1.0, 512),
+        indexing="ij",
+    )
+    rr = torch.sqrt(xx**2 + yy**2)
+    feathered_mask = torch.where(
+        rr <= 0.15,
+        torch.ones_like(rr),
+        torch.where(rr <= 0.30, torch.full_like(rr, 0.5), torch.zeros_like(rr)),
+    ).unsqueeze(0)
+
+    worker.swap_core.return_value = (
+        torch.full((3, 512, 512), 200.0, dtype=torch.float32),
+        feathered_mask,
+        None,
+    )
+
+    crop = torch.full((3, 512, 512), 40, dtype=torch.uint8)
+    kps_5 = np.ones((5, 2), dtype=np.float32) * 256.0
+    processed_crop, _, stitch_alpha = vr._process_single_vr_perspective_crop_multi(
+        crop,
+        _make_target_button(1),
+        _base_params(),
+        _base_control(),
+        kps_5_on_crop_param=kps_5,
+        kps_all_on_crop_param=kps_5,
+        swap_button_is_checked_global=True,
+        edit_button_is_checked_global=False,
+    )
+
+    assert stitch_alpha is not None and stitch_alpha.shape == (1, 512, 512)
+    # In crop space: center is 200, middle of 0.5 feather ring (x=312 -> r≈0.219) is 120
+    assert int(processed_crop[0, 256, 256].item()) == 200
+    assert 118 <= int(processed_crop[0, 256, 312].item()) <= 122
+    # Support mask is strictly 1.0 over core + feather band, and 0.0 well outside
+    assert float(stitch_alpha[0, 256, 256].item()) == pytest.approx(1.0)
+    assert float(stitch_alpha[0, 256, 312].item()) == pytest.approx(1.0)
+    assert float(stitch_alpha[0, 10, 10].item()) == pytest.approx(0.0)
+
+    # Stitch back onto an equirectangular frame (360x720, 2 px/deg per eye)
+    h, w = 360, 720
+    geom = VRGeometry(frame_height=h, frame_width=w)
+    target = torch.full((3, h, w), 40, dtype=torch.uint8)
+    # Add high-frequency checkerboard in far background outside the face mask
+    gy, gx = torch.meshgrid(torch.arange(h), torch.arange(w), indexing="ij")
+    checker = (((gy + gx) % 2) * 200 + 20).to(torch.uint8)
+    target[:, :80, :80] = checker[:80, :80].unsqueeze(0).repeat(3, 1, 1)
+    target[:, :, 360:] = checker[:, 360:].unsqueeze(0).repeat(3, 1, 1)
+    original = target.clone()
+
+    pc = PerspectiveConverter(target, CPU, geometry=geom)
+    pc.stitch_single_perspective(
+        target,
+        processed_crop,
+        theta=-90.0,
+        phi=0.0,
+        fov=60.0,
+        is_left_eye=True,
+        persp_alpha_mask=stitch_alpha,
+    )
+
+    # Center of left eye (y=180, x=180) is ~200
+    assert int(target[0, 180, 180].item()) >= 195
+    # Midpoint of 0.5 feather band (y=180, x=195 -> ~7.5° -> r≈0.228) must stay ~120
+    # (0.5 * 200 + 0.5 * 40), NOT ~80 (which alpha^2 = 0.25 would produce)
+    feather_val = int(target[0, 180, 195].item())
+    assert 114 <= feather_val <= 126, f"Expected ~120 (single-pass alpha), got {feather_val}"
+    # Far background & right eye remain bit-identical
+    assert torch.equal(target[:, :80, :80], original[:, :80, :80])
+    assert torch.equal(target[:, :, 360:], original[:, :, 360:])
+
+
+def test_vr_f3a_diagnostic_mask_does_not_corrupt_paste_back():
+    from app.processors.workers.frame_worker_pipeline import PipelineProcessor
+
+    worker = _make_worker()
+    worker.is_view_face_mask = True
+    vr = VRProcessor(worker)
+
+    real_swap_mask = torch.zeros((1, 512, 512), dtype=torch.float32)
+    real_swap_mask[:, 192:320, 192:320] = 1.0
+    texture_diag_mask = torch.full((1, 512, 512), 0.25, dtype=torch.float32)
+
+    worker.swap_core.return_value = (
+        torch.full((3, 512, 512), 200.0, dtype=torch.float32),
+        real_swap_mask,
+        texture_diag_mask,
+    )
+
+    crop = torch.full((3, 512, 512), 40, dtype=torch.uint8)
+    kps_5 = np.ones((5, 2), dtype=np.float32) * 256.0
+    processed_crop, vr_mask_for_compare, _ = (
+        vr._process_single_vr_perspective_crop_multi(
+            crop,
+            _make_target_button(1),
+            _base_params(MaskShowSelection="texture"),
+            _base_control(),
+            kps_5_on_crop_param=kps_5,
+            kps_all_on_crop_param=kps_5,
+            swap_button_is_checked_global=True,
+            edit_button_is_checked_global=False,
+        )
+    )
+
+    # Paste-back used real_swap_mask (center=200, corner=40), NOT texture_diag_mask (0.25 -> 80)
+    assert int(processed_crop[0, 256, 256].item()) == 200
+    assert int(processed_crop[0, 10, 10].item()) == 40
+    # Diagnostic mask view still receives texture_diag_mask
+    assert vr_mask_for_compare is texture_diag_mask
+
+    src = inspect.getsource(PipelineProcessor.swap_core)
+    assert "return swap, swap_mask, _persp_diag_mask" in src
+
+
+def test_vr_fallback_makeup_clears_stitch_alpha_mask_to_prevent_clipping():
+    worker = _make_worker()
+    vr = VRProcessor(worker)
+
+    kps_203 = np.ones((203, 2), dtype=np.float32) * 256.0
+    worker.function_worker.run_detect.return_value = (
+        np.array([[100.0, 100.0, 400.0, 400.0, 0.95]], dtype=np.float32),
+        None,
+        [kps_203],
+    )
+    edited_crop = torch.full((3, 512, 512), 150, dtype=torch.uint8)
+    worker.function_worker.swap_edit_face_core_makeup.return_value = edited_crop
+
+    crop = torch.full((3, 512, 512), 40, dtype=torch.uint8)
+    kps_5 = np.ones((5, 2), dtype=np.float32) * 256.0
+    processed_crop, _, stitch_alpha = vr._process_single_vr_perspective_crop_multi(
+        crop,
+        _make_target_button(1),
+        _base_params(HairMakeupEnableToggle=True),
+        _base_control(edit_enabled=True),
+        kps_5_on_crop_param=kps_5,
+        kps_all_on_crop_param=kps_203,
+        swap_button_is_checked_global=True,
+        edit_button_is_checked_global=True,
+    )
+
+    assert processed_crop is edited_crop
+    assert stitch_alpha is None
+
+
+def test_vr_c4_alphaface_shrink_keeps_unscaled_mask_and_fills_void():
+    worker = _make_worker()
+    vr = VRProcessor(worker)
+
+    # Circle radius 0.30 around center:
+    # swapped face (200) inside r <= 0.30, surrounding hair/neck/background (120) outside.
+    yy, xx = torch.meshgrid(
+        torch.linspace(-1.0, 1.0, 512),
+        torch.linspace(-1.0, 1.0, 512),
+        indexing="ij",
+    )
+    rr = torch.sqrt(xx**2 + yy**2)
+    swapped_512 = torch.where(
+        rr <= 0.30,
+        torch.full_like(rr, 200.0),
+        torch.full_like(rr, 120.0),
+    ).unsqueeze(0).repeat(3, 1, 1)
+    swap_mask = (rr <= 0.30).float().unsqueeze(0)
+
+    worker.swap_core.return_value = (swapped_512, swap_mask, None)
+
+    crop = torch.full((3, 512, 512), 40, dtype=torch.uint8)
+    kps_5 = np.ones((5, 2), dtype=np.float32) * 256.0
+    processed_crop, _, stitch_alpha = vr._process_single_vr_perspective_crop_multi(
+        crop,
+        _make_target_button(1),
+        _base_params(
+            SwapModelSelection="AlphaFace",
+            FaceAdjEnableToggle=True,
+            FaceScaleAmountSlider=-10,  # scale = 0.90 -> shrunk face edge at r = 0.27
+        ),
+        _base_control(),
+        kps_5_on_crop_param=kps_5,
+        kps_all_on_crop_param=kps_5,
+        swap_button_is_checked_global=True,
+        edit_button_is_checked_global=False,
+    )
+
+    assert stitch_alpha is not None
+    # Center (r=0): shrunk swapped face (200)
+    assert int(processed_crop[0, 256, 256].item()) == 200
+    # Void ring (x=256+73 -> r≈0.285, outside shrunk 0.27 but inside original 0.30):
+    # filled with surrounding hair/background (120), NOT original contour (40)!
+    void_val = int(processed_crop[0, 256, 256 + 73].item())
+    assert 116 <= void_val <= 124, f"Expected ~120 void fill, got {void_val}"
+    # Outside original contour (x=256+100 -> r≈0.39 > 0.30): original background (40) untouched
+    assert int(processed_crop[0, 256, 256 + 100].item()) == 40

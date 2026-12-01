@@ -1924,6 +1924,12 @@ class PipelineProcessor:
                 tform, img, interp_mode=_face_interp, only_256=_only_256
             )
         )
+        # Preserve unscaled target crops so target-frame masks (Occluder/XSeg/CLIPs/
+        # FaceParser/HairMatting) still cover 100% of the original head contour when
+        # FaceScaleAmountSlider shrinks the swapped face (< 0).
+        original_face_512_unscaled = original_face_512
+        original_face_256_unscaled = original_face_256
+        face_scale_shrinking = False
 
         # --- OPTIMIZATION / FIX: Synchronized Pixel & Keypoint Face Scaling ---
         alphaface_scale_val = 1.0
@@ -1935,6 +1941,7 @@ class PipelineProcessor:
                     # We bypass input padding and defer scaling strictly to the paste-back inverse matrix.
                     alphaface_scale_val = scale_val
                 else:
+                    face_scale_shrinking = scale_val < 1.0
                     # 1. Scale the primary 512 canvas pixels for flexible models (Inswapper, SimSwap, etc.)
                     _, h, w = original_face_512.shape
                     new_h, new_w = (
@@ -1997,6 +2004,13 @@ class PipelineProcessor:
                     tform = trans.SimilarityTransform(
                         matrix=scale_matrix @ tform.params
                     )
+
+        mask_orig_face_512 = (
+            original_face_512_unscaled if face_scale_shrinking else original_face_512
+        )
+        mask_orig_face_256 = (
+            original_face_256_unscaled if face_scale_shrinking else original_face_256
+        )
 
         # OPTIMIZATION: Transform full-frame smoothed keypoints to the 512x512 crop space
         kps_all_crop = None
@@ -2419,7 +2433,7 @@ class PipelineProcessor:
         ):
             editor_mask = swap_mask.clone()
             swap = (
-                torch.lerp(original_face_512.float(), swap.float(), editor_mask)
+                torch.lerp(mask_orig_face_512.float(), swap.float(), editor_mask)
                 .to(swap.dtype)
                 .contiguous()
             )
@@ -2502,7 +2516,7 @@ class PipelineProcessor:
         # Occluder
         if parameters["OccluderEnableToggle"]:
             mask = self.worker.function_worker.apply_occlusion(
-                original_face_256,
+                mask_orig_face_256,
                 parameters["OccluderSizeSlider"],
                 parameters=parameters,
                 original_face_512=swap_restorecalc,
@@ -2560,7 +2574,7 @@ class PipelineProcessor:
 
         if need_any_parser:
             out = self.worker.function_worker.process_masks_and_masks(
-                swap_restorecalc, original_face_512, parameters, control
+                swap_restorecalc, mask_orig_face_512, parameters, control
             )
             if not parameters.get("FaceParserEndToggle", False):
                 FaceParser_mask = out.get("FaceParser_mask", None)
@@ -2582,7 +2596,7 @@ class PipelineProcessor:
         # CLIPs
         if parameters.get("ClipEnableToggle", False):
             mask_clip = self.worker.function_worker.run_CLIPs(
-                original_face_512,
+                mask_orig_face_512,
                 parameters["ClipText"],
                 parameters["ClipAmountSlider"],
             )
@@ -2674,7 +2688,7 @@ class PipelineProcessor:
         )
 
         if parameters.get("DFLXSegEnableToggle", False):
-            img_xseg_256 = t256_near(original_face_512)
+            img_xseg_256 = t256_near(mask_orig_face_512)
             mouth_256 = None
             inner_mouth_protection_256 = None
             if (
@@ -2876,7 +2890,7 @@ class PipelineProcessor:
         ):
             editor_mask = swap_mask.clone()
             swap = (
-                torch.lerp(original_face_512.float(), swap.float(), editor_mask)
+                torch.lerp(mask_orig_face_512.float(), swap.float(), editor_mask)
                 .to(swap.dtype)
                 .contiguous()
             )
@@ -2990,7 +3004,7 @@ class PipelineProcessor:
         ):
             editor_mask = t512_mask(swap_mask).clone()
             swap = (
-                torch.lerp(original_face_512.float(), swap.float(), editor_mask)
+                torch.lerp(mask_orig_face_512.float(), swap.float(), editor_mask)
                 .to(swap.dtype)
                 .contiguous()
             )
@@ -3373,7 +3387,7 @@ class PipelineProcessor:
                 swap = t512_mask(swap)
 
             swap = (
-                torch.lerp(original_face_512.float(), swap.float(), editor_mask)
+                torch.lerp(mask_orig_face_512.float(), swap.float(), editor_mask)
                 .to(swap.dtype)
                 .contiguous()
             )
@@ -3519,7 +3533,7 @@ class PipelineProcessor:
             "FaceParserEndToggle"
         ):
             out = self.worker.function_worker.process_masks_and_masks(
-                swap, original_face_512, parameters, control
+                swap, mask_orig_face_512, parameters, control
             )
             FaceParser_mask = out.get("FaceParser_mask", None)
             mouth_debug_512 = out.get("mouth_debug", mouth_debug_512)
@@ -3749,7 +3763,7 @@ class PipelineProcessor:
         if parameters.get("HairMattingEnableToggle", False):
             try:
                 swap_mask = self.worker.function_worker.apply_hair_matting(
-                    swap_mask, original_face_512, parameters
+                    swap_mask, mask_orig_face_512, parameters
                 )
             except Exception as e:
                 print(f"[WARN] Hair matting skipped: {e}")
@@ -3783,12 +3797,14 @@ class PipelineProcessor:
                         swap[2][_edge] = _color[2]
 
             # VR-F3a: when Face Mask view is active, return the requested diagnostic
-            # mask (swap_mask / diff / texture / FaceEditor override) as the 2nd element.
-            _persp_mask_out = swap_mask
+            # mask (swap_mask / diff / texture / FaceEditor override) as the 3rd element
+            # while keeping the real paste-back swap_mask in the 2nd element so viewing
+            # diff/texture/editor masks never corrupts VR crop compositing.
+            _persp_diag_mask = None
             if self.worker.is_view_face_mask:
                 mask_show_type = parameters.get("MaskShowSelection", "swap_mask")
                 if mask_show_type == "swap_mask":
-                    _persp_mask_out = (
+                    _persp_diag_mask = (
                         torch.ones_like(swap_mask)
                         if (
                             parameters.get("FaceEditorEnableToggle", False)
@@ -3799,18 +3815,20 @@ class PipelineProcessor:
                         else swap_mask
                     )
                 elif mask_show_type == "diff":
-                    _persp_mask_out = diff_mask
+                    _persp_diag_mask = diff_mask
                 elif mask_show_type == "texture":
-                    _persp_mask_out = texture_mask_view
-                if _persp_mask_out is not None and _persp_mask_out.shape[-1] != 512:
-                    _persp_mask_out = t512_mask(_persp_mask_out)
-            return swap, _persp_mask_out, None
+                    _persp_diag_mask = texture_mask_view
+                if _persp_diag_mask is not None and _persp_diag_mask.shape[-1] != 512:
+                    _persp_diag_mask = t512_mask(_persp_diag_mask)
+            return swap, swap_mask, _persp_diag_mask
 
-        swap = torch.mul(swap, swap_mask)
+        _alphaface_shrink = alphaface_scale_val < 1.0
+        if not _alphaface_shrink:
+            swap = torch.mul(swap, swap_mask)
 
         # --- VIEW MODES ---
         original_face_512_clone = (
-            original_face_512.clone().type(torch.uint8).permute(1, 2, 0)
+            mask_orig_face_512.clone().type(torch.uint8).permute(1, 2, 0)
             if self.worker.is_view_face_compare
             else None
         )
@@ -3846,7 +3864,8 @@ class PipelineProcessor:
         # Warps and blends strictly within the tight face bounding box in the target frame,
         # avoiding full-frame float32 allocations (~450 MB per face on 4K) while preserving
         # exact pixel equivalence.
-        M_inv_np = cast(np.ndarray, tform_original.inverse.params)
+        M_inv_unscaled_np = cast(np.ndarray, tform_original.inverse.params)
+        M_inv_swap_np = M_inv_unscaled_np
 
         if alphaface_scale_val != 1.0:
             # Scale the paste-back matrix to physically resize the canonically-generated AlphaFace
@@ -3859,10 +3878,14 @@ class PipelineProcessor:
                 ],
                 dtype=np.float32,
             )
-            M_inv_np = M_inv_np @ scale_matrix
+            M_inv_swap_np = M_inv_unscaled_np @ scale_matrix
 
+        # When shrinking AlphaFace (< 1.0), keep ROI and swap_mask at 100% unscaled bounds
+        # so the mask covers the entire original head contour while the scaled swap pulls
+        # surrounding hair/neck/background inward to fill the void cleanly.
+        M_inv_roi_np = M_inv_unscaled_np if _alphaface_shrink else M_inv_swap_np
         paste_roi = faceutil.compute_inverse_paste_roi(
-            M_inv_np,
+            M_inv_roi_np,
             int(swap.shape[1]),
             int(swap.shape[2]),
             int(img.shape[1]),
@@ -3882,30 +3905,62 @@ class PipelineProcessor:
             .to(self.worker.models_processor.device)
         )
 
-        # Warp the 512x512 face and mask strictly into the localized ROI
-        swap_roi = kgm.warp_affine(
-            swap.unsqueeze(0).float(),
-            M_inv,
-            dsize=roi_dsize,
-            mode="bilinear",
-            padding_mode="zeros",
-            align_corners=True,
-        ).squeeze(0)
-        swap_mask_roi = kgm.warp_affine(
-            swap_mask.unsqueeze(0).float(),
-            M_inv,
-            dsize=roi_dsize,
-            mode="bilinear",
-            padding_mode="zeros",
-            align_corners=True,
-        ).squeeze(0)
-
         img_roi = img[:, ry1:ry2, rx1:rx2]
-        blended_roi = (
-            (swap_roi + (img_roi.float() * (1.0 - swap_mask_roi)))
-            .clamp_(0, 255)
-            .type(torch.uint8)
-        )
+        if _alphaface_shrink:
+            M_inv_swap_local = np.asarray(M_inv_swap_np[:2, :], dtype=np.float32).copy()
+            M_inv_swap_local[0, 2] -= float(rx1)
+            M_inv_swap_local[1, 2] -= float(ry1)
+            M_inv_swap = (
+                torch.from_numpy(M_inv_swap_local)
+                .float()
+                .unsqueeze(0)
+                .to(self.worker.models_processor.device)
+            )
+            swap_roi = kgm.warp_affine(
+                swap.unsqueeze(0).float(),
+                M_inv_swap,
+                dsize=roi_dsize,
+                mode="bilinear",
+                padding_mode="border",
+                align_corners=True,
+            ).squeeze(0)
+            swap_mask_roi = kgm.warp_affine(
+                swap_mask.unsqueeze(0).float(),
+                M_inv,
+                dsize=roi_dsize,
+                mode="bilinear",
+                padding_mode="zeros",
+                align_corners=True,
+            ).squeeze(0)
+            blended_roi = (
+                (swap_roi * swap_mask_roi + (img_roi.float() * (1.0 - swap_mask_roi)))
+                .clamp_(0, 255)
+                .type(torch.uint8)
+            )
+            M_inv = M_inv_swap
+        else:
+            # Warp the 512x512 face and mask strictly into the localized ROI
+            swap_roi = kgm.warp_affine(
+                swap.unsqueeze(0).float(),
+                M_inv,
+                dsize=roi_dsize,
+                mode="bilinear",
+                padding_mode="zeros",
+                align_corners=True,
+            ).squeeze(0)
+            swap_mask_roi = kgm.warp_affine(
+                swap_mask.unsqueeze(0).float(),
+                M_inv,
+                dsize=roi_dsize,
+                mode="bilinear",
+                padding_mode="zeros",
+                align_corners=True,
+            ).squeeze(0)
+            blended_roi = (
+                (swap_roi + (img_roi.float() * (1.0 - swap_mask_roi)))
+                .clamp_(0, 255)
+                .type(torch.uint8)
+            )
         img[:, ry1:ry2, rx1:rx2] = blended_roi
 
         # --- DEBUG: Draw mouth-region contours on localized ROI ---

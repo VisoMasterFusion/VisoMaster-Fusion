@@ -175,7 +175,7 @@ def test_h17_h18_h21_trt_cache_spaces_sibling_isolation_and_multi_engine(
         + eng2.encode("utf-8")
         + b"\x00"
     )
-    (cache_dir / eng1).write_bytes(b"e1")
+    (nested_dir / eng1).write_bytes(b"e1")
     # Missing eng2 -> must NOT report valid cache
     assert (
         mp._check_tensorrt_cache_state(
@@ -183,6 +183,15 @@ def test_h17_h18_h21_trt_cache_spaces_sibling_isolation_and_multi_engine(
         )
         is None
     )
+    # Split across root + nested must NOT report valid cache (ORT reads one dir per session)
+    (cache_dir / eng2).write_bytes(b"e2-root")
+    assert (
+        mp._check_tensorrt_cache_state(
+            "InStyleSwapper256 Version A", "model_assets/InStyleSwapper256_A.onnx"
+        )
+        is None
+    )
+    (cache_dir / eng2).unlink()
     (nested_dir / eng2).write_bytes(b"e2")
     assert (
         mp._check_tensorrt_cache_state(
@@ -190,6 +199,9 @@ def test_h17_h18_h21_trt_cache_spaces_sibling_isolation_and_multi_engine(
         )
         == "EXPLICIT"
     )
+    assert mp._resolve_valid_tensorrt_cache(
+        "InStyleSwapper256 Version A", "model_assets/InStyleSwapper256_A.onnx"
+    )[2] == str(nested_dir)
 
     # H-18: LivePortraitWarping ctx must not match or be deleted by PerformRecastWarping
     lp_eng = "LivePortraitWarping_0.engine"
@@ -271,6 +283,178 @@ def test_trt_cache_rejects_fp16_fp32_precision_mismatch_and_preserves_ctx_path(
         )
         is None
     )
+
+
+def test_trt_load_model_uses_nested_engine_dir_for_cached_and_new_builds(
+    tmp_path: Path,
+):
+    """Cached TRT loads must read from nested tensorrt-engines/tensorrt-engines and
+    new builds must write ctx in root + engines in the nested subfolder."""
+    cache_dir = tmp_path / "tensorrt-engines"
+    nested_dir = cache_dir / "tensorrt-engines"
+    nested_dir.mkdir(parents=True)
+
+    def _make_mp(model_name: str, onnx_rel: str) -> ModelsProcessor:
+        mp = _bare_mp(
+            trt_ep_options={
+                "device_id": 0,
+                "trt_engine_cache_enable": True,
+                "trt_engine_cache_path": str(cache_dir),
+                "trt_timing_cache_enable": True,
+                "trt_timing_cache_path": str(cache_dir),
+                "trt_dump_ep_context_model": True,
+                "trt_ep_context_file_path": str(cache_dir),
+            },
+            models={model_name: None},
+            models_path={model_name: onnx_rel},
+        )
+        mp._build_time_store = SimpleNamespace(
+            expected_seconds=lambda _n: -1.0, record=lambda *_a: None
+        )
+        mp._ensure_trt_ready_onnx = lambda _n, p: p
+        mp.build_dialog_show = SimpleNamespace(emit=lambda *_a: None)
+        mp.build_dialog_hide = SimpleNamespace(emit=lambda: None)
+        mp.build_dialog_stage = SimpleNamespace(emit=lambda _s: None)
+        return mp
+
+    # Case 1: EXPLICIT cached in nested_dir (even with a stray duplicate in root)
+    eng_explicit = "FaceLandmark203_4424938932807390152_0_sm120.engine"
+    (cache_dir / "landmark_ctx.onnx").write_bytes(eng_explicit.encode("utf-8"))
+    (nested_dir / eng_explicit).write_bytes(b"nested-engine")
+    (cache_dir / eng_explicit).write_bytes(b"stray-root-engine")
+
+    mp1 = _make_mp("FaceLandmark203", "model_assets/landmark.onnx")
+    mp1._run_build_probe = MagicMock(return_value=0)
+    captured: list[dict[str, Any]] = []
+
+    def _fake_session(_path, sess_options=None, providers=None):
+        captured.append(dict(providers[0][1]))
+        return object()
+
+    with (
+        patch(
+            "app.processors.models_processor.onnxruntime.InferenceSession",
+            side_effect=_fake_session,
+        ),
+        patch(
+            "app.processors.models_processor.onnxruntime.SessionOptions",
+            return_value=SimpleNamespace(log_severity_level=3),
+        ),
+        patch(
+            "app.processors.models_processor.QtCore.QCoreApplication.instance",
+            return_value=None,
+        ),
+    ):
+        assert mp1.load_model("FaceLandmark203") is not None
+
+    mp1._run_build_probe.assert_not_called()
+    opts1 = captured[-1]
+    assert opts1["trt_dump_ep_context_model"] is False
+    assert "trt_ep_context_file_path" not in opts1
+    assert opts1["trt_engine_cache_path"] == str(nested_dir)
+    assert opts1["trt_timing_cache_path"] == str(cache_dir)
+    assert opts1["trt_engine_cache_prefix"] == "FaceLandmark203"
+
+    # Case 2: LEGACY cached in nested_dir
+    eng_legacy = "TensorrtExecutionProvider_TRTKernel_graph_123_0_sm120.engine"
+    (cache_dir / "det_10g_ctx.onnx").write_bytes(eng_legacy.encode("utf-8"))
+    (nested_dir / eng_legacy).write_bytes(b"legacy-engine")
+
+    mp2 = _make_mp("RetinaFace", "model_assets/det_10g.onnx")
+    mp2._run_build_probe = MagicMock(return_value=0)
+    with (
+        patch(
+            "app.processors.models_processor.onnxruntime.InferenceSession",
+            side_effect=_fake_session,
+        ),
+        patch(
+            "app.processors.models_processor.onnxruntime.SessionOptions",
+            return_value=SimpleNamespace(log_severity_level=3),
+        ),
+        patch(
+            "app.processors.models_processor.QtCore.QCoreApplication.instance",
+            return_value=None,
+        ),
+    ):
+        assert mp2.load_model("RetinaFace") is not None
+
+    mp2._run_build_probe.assert_not_called()
+    opts2 = captured[-1]
+    assert opts2["trt_dump_ep_context_model"] is False
+    assert "trt_engine_cache_prefix" not in opts2
+    assert "trt_ep_context_file_path" not in opts2
+    assert opts2["trt_engine_cache_path"] == str(nested_dir)
+    assert opts2["trt_timing_cache_path"] == str(cache_dir)
+
+    # Case 3: Brand-new build -> probe dumps ctx in root + engines in nested subfolder;
+    # post-probe InferenceSession switches to non-dumping load from nested_dir.
+    probe_opts_seen: list[dict[str, Any]] = []
+    eng_new = "FaceParser_999_0_fp16_sm120.engine"
+
+    def _fake_probe_builds(_onnx, _providers, trt_opts, *_rest, **_kw):
+        probe_opts_seen.append(dict(trt_opts))
+        (cache_dir / "FaceParser_ctx.onnx").write_bytes(eng_new.encode("utf-8"))
+        (nested_dir / eng_new).write_bytes(b"new-engine")
+        return 0
+
+    mp3 = _make_mp("FaceParser", "model_assets/faceparser_resnet34.onnx")
+    mp3._run_build_probe = MagicMock(side_effect=_fake_probe_builds)
+    with (
+        patch(
+            "app.processors.models_processor.onnxruntime.InferenceSession",
+            side_effect=_fake_session,
+        ),
+        patch(
+            "app.processors.models_processor.onnxruntime.SessionOptions",
+            return_value=SimpleNamespace(log_severity_level=3),
+        ),
+        patch(
+            "app.processors.models_processor.QtCore.QCoreApplication.instance",
+            return_value=None,
+        ),
+    ):
+        assert mp3.load_model("FaceParser") is not None
+
+    assert len(probe_opts_seen) == 1
+    assert probe_opts_seen[0]["trt_dump_ep_context_model"] is True
+    assert probe_opts_seen[0]["trt_ep_context_file_path"] == os.path.join(
+        str(cache_dir), "FaceParser_ctx.onnx"
+    )
+    assert probe_opts_seen[0]["trt_engine_cache_path"] == "tensorrt-engines"
+    assert probe_opts_seen[0]["trt_timing_cache_path"] == str(cache_dir)
+
+    opts3_main = captured[-1]
+    assert opts3_main["trt_dump_ep_context_model"] is False
+    assert "trt_ep_context_file_path" not in opts3_main
+    assert opts3_main["trt_engine_cache_path"] == str(nested_dir)
+
+    # Case 4: Lazy-build (probe exits 0 without writing .engine) -> main InferenceSession
+    # keeps trt_dump_ep_context_model=True and marks model pending lazy build.
+    mp4 = _make_mp("Occluder", "model_assets/occluder.onnx")
+    mp4._run_build_probe = MagicMock(return_value=0)
+    with (
+        patch(
+            "app.processors.models_processor.onnxruntime.InferenceSession",
+            side_effect=_fake_session,
+        ),
+        patch(
+            "app.processors.models_processor.onnxruntime.SessionOptions",
+            return_value=SimpleNamespace(log_severity_level=3),
+        ),
+        patch(
+            "app.processors.models_processor.QtCore.QCoreApplication.instance",
+            return_value=None,
+        ),
+    ):
+        assert mp4.load_model("Occluder") is not None
+
+    opts4_main = captured[-1]
+    assert opts4_main["trt_dump_ep_context_model"] is True
+    assert opts4_main["trt_ep_context_file_path"] == os.path.join(
+        str(cache_dir), "Occluder_ctx.onnx"
+    )
+    assert opts4_main["trt_engine_cache_path"] == "tensorrt-engines"
+    assert "Occluder" in mp4.models_pending_build
 
 
 def test_h21_shared_trt_session_attribute_stamp():

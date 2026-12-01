@@ -802,12 +802,17 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                 legacy_lbl.setParent(container)
                 legacy_lbl.setVisible(False)
 
-        # Row 1: Select Folder + Subfolders + Keep Folders + Size Preset ComboBox
-        row1 = QtWidgets.QHBoxLayout()
-        row1.setContentsMargins(0, 0, 0, 0)
-        row1.setSpacing(6)
+        # Row 1: Select Folder + Subfolders + Keep Folders + Size Preset ComboBox (wrapping FlowLayout)
+        row1_widget = QtWidgets.QWidget(container)
+        row1_widget.setObjectName("targetVideosToolbarRow")
+        row1_widget.setMinimumWidth(0)
+        row1_widget.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Preferred,
+            QtWidgets.QSizePolicy.Policy.Preferred,
+        )
+        row1 = widget_components.FlowLayout(row1_widget, margin=0, h_spacing=6, v_spacing=4)
 
-        self.buttonTargetVideosPath.setParent(container)
+        self.buttonTargetVideosPath.setParent(row1_widget)
         self.buttonTargetVideosPath.setText("Select Folder")
         self.buttonTargetVideosPath.setFlat(False)
         self.buttonTargetVideosPath.setIcon(
@@ -819,7 +824,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         row1.addWidget(self.buttonTargetVideosPath)
 
         self.targetVideosSubfoldersCheckBox = QtWidgets.QCheckBox(
-            "Subfolders", container
+            "Subfolders", row1_widget
         )
         self.targetVideosSubfoldersCheckBox.setObjectName(
             "targetVideosSubfoldersCheckBox"
@@ -830,7 +835,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         row1.addWidget(self.targetVideosSubfoldersCheckBox)
 
         self.targetVideosKeepFoldersCheckBox = QtWidgets.QCheckBox(
-            "Keep Folders", container
+            "Keep Folders", row1_widget
         )
         self.targetVideosKeepFoldersCheckBox.setObjectName(
             "targetVideosKeepFoldersCheckBox"
@@ -840,9 +845,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         )
         row1.addWidget(self.targetVideosKeepFoldersCheckBox)
 
-        row1.addStretch(1)
-
-        self.targetVideosSizeComboBox = QtWidgets.QComboBox(container)
+        self.targetVideosSizeComboBox = QtWidgets.QComboBox(row1_widget)
         self.targetVideosSizeComboBox.setObjectName("targetVideosSizeComboBox")
         self.targetVideosSizeComboBox.setFixedHeight(24)
         self.targetVideosSizeComboBox.setFixedWidth(76)
@@ -850,7 +853,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             "Thumbnail card size preset (or Ctrl+Wheel to zoom smoothly)"
         )
         row1.addWidget(self.targetVideosSizeComboBox)
-        root_layout.addLayout(row1)
+        root_layout.addWidget(row1_widget)
 
         # Row 2: Search + Clear + Filter/Sort Toggle
         row2 = QtWidgets.QHBoxLayout()
@@ -860,6 +863,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.targetVideosSearchBox.setParent(container)
         self.targetVideosSearchBox.setPlaceholderText("Search Videos/Images...")
         self.targetVideosSearchBox.setFixedHeight(26)
+        self.targetVideosSearchBox.setMinimumWidth(0)
         row2.addWidget(self.targetVideosSearchBox, 1)
 
         self.targetVideosSearchResetButton.setParent(container)
@@ -890,17 +894,23 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         # Row 3: Collapsible Sort & Filter Drawer
         self.targetVideosFilterContainer = QtWidgets.QWidget(container)
         self.targetVideosFilterContainer.setObjectName("targetVideosFilterContainer")
+        self.targetVideosFilterContainer.setMinimumWidth(0)
         filter_layout = QtWidgets.QVBoxLayout(self.targetVideosFilterContainer)
         filter_layout.setContentsMargins(0, 2, 0, 2)
         filter_layout.setSpacing(4)
 
-        sort_type_row = QtWidgets.QHBoxLayout()
-        sort_type_row.setContentsMargins(0, 0, 0, 0)
-        sort_type_row.setSpacing(4)
+        sort_row = QtWidgets.QHBoxLayout()
+        sort_row.setContentsMargins(0, 0, 0, 0)
+        sort_row.setSpacing(4)
 
         self.targetVideosSortComboBox.setParent(self.targetVideosFilterContainer)
         self.targetVideosSortComboBox.setFixedHeight(24)
-        sort_type_row.addWidget(self.targetVideosSortComboBox, 1)
+        self.targetVideosSortComboBox.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.targetVideosSortComboBox.setMinimumContentsLength(6)
+        self.targetVideosSortComboBox.setMinimumWidth(0)
+        sort_row.addWidget(self.targetVideosSortComboBox, 1)
 
         self.sortTargetVideosDirectionButton.setParent(self.targetVideosFilterContainer)
         self.sortTargetVideosDirectionButton.setText("")
@@ -916,16 +926,27 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.sortTargetVideosDirectionButton.setToolTip(
             "Toggle ascending / descending sort order"
         )
-        sort_type_row.addWidget(self.sortTargetVideosDirectionButton)
+        sort_row.addWidget(self.sortTargetVideosDirectionButton)
+        filter_layout.addLayout(sort_row)
 
+        type_filter_widget = QtWidgets.QWidget(self.targetVideosFilterContainer)
+        type_filter_widget.setObjectName("targetVideosTypeFilterRow")
+        type_filter_widget.setMinimumWidth(0)
+        type_filter_widget.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Preferred,
+            QtWidgets.QSizePolicy.Policy.Preferred,
+        )
+        type_filter_layout = widget_components.FlowLayout(
+            type_filter_widget, margin=0, h_spacing=6, v_spacing=2
+        )
         for cb in (
             self.targetVideosFilterImagesCheckBox,
             self.targetVideosFilterVideosCheckBox,
             self.targetVideosFilterWebcamsCheckBox,
         ):
-            cb.setParent(self.targetVideosFilterContainer)
-            sort_type_row.addWidget(cb)
-        filter_layout.addLayout(sort_type_row)
+            cb.setParent(type_filter_widget)
+            type_filter_layout.addWidget(cb)
+        filter_layout.addWidget(type_filter_widget)
 
         dims_grid = QtWidgets.QGridLayout()
         dims_grid.setContentsMargins(0, 0, 0, 0)
@@ -935,9 +956,11 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         min_w_lbl = QtWidgets.QLabel("Min W", self.targetVideosFilterContainer)
         min_h_lbl = QtWidgets.QLabel("Min H", self.targetVideosFilterContainer)
         self.targetVideosWidthSlider.setParent(self.targetVideosFilterContainer)
+        self.targetVideosWidthSlider.setMinimumWidth(20)
         self.targetVideosWidthSpinBox.setParent(self.targetVideosFilterContainer)
         self.targetVideosWidthSpinBox.setFixedWidth(74)
         self.targetVideosHeightSlider.setParent(self.targetVideosFilterContainer)
+        self.targetVideosHeightSlider.setMinimumWidth(20)
         self.targetVideosHeightSpinBox.setParent(self.targetVideosFilterContainer)
         self.targetVideosHeightSpinBox.setFixedWidth(74)
 
@@ -955,6 +978,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
         # Row 4: Target Media List
         self.targetVideosList.setParent(container)
+        self.targetVideosList.setMinimumWidth(0)
         self.targetVideosList.setSortingEnabled(False)
         self.targetVideosList.setSelectionMode(
             QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection
@@ -1033,12 +1057,17 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.inputFacesPathLineEdit.setParent(container)
         self.inputFacesPathLineEdit.setVisible(False)
 
-        # Row 1: Select Folder + Subfolders + Keep Folders + Size Preset ComboBox
-        row1 = QtWidgets.QHBoxLayout()
-        row1.setContentsMargins(0, 0, 0, 0)
-        row1.setSpacing(6)
+        # Row 1: Select Folder + Subfolders + Keep Folders + Size Preset ComboBox (wrapping FlowLayout)
+        row1_widget = QtWidgets.QWidget(container)
+        row1_widget.setObjectName("inputFacesToolbarRow")
+        row1_widget.setMinimumWidth(0)
+        row1_widget.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Preferred,
+            QtWidgets.QSizePolicy.Policy.Preferred,
+        )
+        row1 = widget_components.FlowLayout(row1_widget, margin=0, h_spacing=6, v_spacing=4)
 
-        self.buttonInputFacesPath.setParent(container)
+        self.buttonInputFacesPath.setParent(row1_widget)
         self.buttonInputFacesPath.setText("Select Folder")
         self.buttonInputFacesPath.setFlat(False)
         self.buttonInputFacesPath.setIcon(
@@ -1049,7 +1078,9 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.buttonInputFacesPath.setToolTip("Choose Input Faces Folder")
         row1.addWidget(self.buttonInputFacesPath)
 
-        self.inputFacesSubfoldersCheckBox = QtWidgets.QCheckBox("Subfolders", container)
+        self.inputFacesSubfoldersCheckBox = QtWidgets.QCheckBox(
+            "Subfolders", row1_widget
+        )
         self.inputFacesSubfoldersCheckBox.setObjectName("inputFacesSubfoldersCheckBox")
         self.inputFacesSubfoldersCheckBox.setToolTip(
             "Include face images from subfolders"
@@ -1057,7 +1088,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         row1.addWidget(self.inputFacesSubfoldersCheckBox)
 
         self.inputFacesKeepFoldersCheckBox = QtWidgets.QCheckBox(
-            "Keep Folders", container
+            "Keep Folders", row1_widget
         )
         self.inputFacesKeepFoldersCheckBox.setObjectName(
             "inputFacesKeepFoldersCheckBox"
@@ -1067,9 +1098,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         )
         row1.addWidget(self.inputFacesKeepFoldersCheckBox)
 
-        row1.addStretch(1)
-
-        self.inputFacesSizeComboBox = QtWidgets.QComboBox(container)
+        self.inputFacesSizeComboBox = QtWidgets.QComboBox(row1_widget)
         self.inputFacesSizeComboBox.setObjectName("inputFacesSizeComboBox")
         self.inputFacesSizeComboBox.setFixedHeight(24)
         self.inputFacesSizeComboBox.setFixedWidth(76)
@@ -1077,7 +1106,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             "Thumbnail card size preset (or Ctrl+Wheel to zoom smoothly)"
         )
         row1.addWidget(self.inputFacesSizeComboBox)
-        root_layout.addLayout(row1)
+        root_layout.addWidget(row1_widget)
 
         # Row 2: Search + Clear + Filter/Sort Toggle
         row2 = QtWidgets.QHBoxLayout()
@@ -1087,6 +1116,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.inputFacesSearchBox.setParent(container)
         self.inputFacesSearchBox.setPlaceholderText("Search Faces...")
         self.inputFacesSearchBox.setFixedHeight(26)
+        self.inputFacesSearchBox.setMinimumWidth(0)
         row2.addWidget(self.inputFacesSearchBox, 1)
 
         self.inputFacesSearchResetButton = QtWidgets.QPushButton(container)
@@ -1120,6 +1150,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         # Row 3: Collapsible Sort & Filter Drawer (no video/webcam toggles for Input Faces)
         self.inputFacesFilterContainer = QtWidgets.QWidget(container)
         self.inputFacesFilterContainer.setObjectName("inputFacesFilterContainer")
+        self.inputFacesFilterContainer.setMinimumWidth(0)
         filter_layout = QtWidgets.QVBoxLayout(self.inputFacesFilterContainer)
         filter_layout.setContentsMargins(0, 2, 0, 2)
         filter_layout.setSpacing(4)
@@ -1133,6 +1164,11 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         )
         self.inputFacesSortComboBox.setObjectName("inputFacesSortComboBox")
         self.inputFacesSortComboBox.setFixedHeight(24)
+        self.inputFacesSortComboBox.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.inputFacesSortComboBox.setMinimumContentsLength(6)
+        self.inputFacesSortComboBox.setMinimumWidth(0)
         sort_row.addWidget(self.inputFacesSortComboBox, 1)
 
         self.sortInputFacesDirectionButton = QtWidgets.QPushButton(
@@ -1171,6 +1207,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.inputFacesWidthSlider.setObjectName("inputFacesWidthSlider")
         self.inputFacesWidthSlider.setRange(0, 7680)
         self.inputFacesWidthSlider.setSingleStep(76)
+        self.inputFacesWidthSlider.setMinimumWidth(20)
 
         self.inputFacesWidthSpinBox = QtWidgets.QSpinBox(self.inputFacesFilterContainer)
         self.inputFacesWidthSpinBox.setObjectName("inputFacesWidthSpinBox")
@@ -1184,6 +1221,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.inputFacesHeightSlider.setObjectName("inputFacesHeightSlider")
         self.inputFacesHeightSlider.setRange(0, 4320)
         self.inputFacesHeightSlider.setSingleStep(43)
+        self.inputFacesHeightSlider.setMinimumWidth(20)
 
         self.inputFacesHeightSpinBox = QtWidgets.QSpinBox(
             self.inputFacesFilterContainer
@@ -1208,6 +1246,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         # Row 4: Replace plain QListWidget with InputFacesListWidget (SortableListWidget)
         self.inputFacesList = sortable_widgets.InputFacesListWidget(container)
         self.inputFacesList.setObjectName("inputFacesList")
+        self.inputFacesList.setMinimumWidth(0)
         self.inputFacesList.setSortingEnabled(False)
         self.inputFacesList.setAutoScroll(False)
         self.inputFacesList.setAcceptDrops(True)

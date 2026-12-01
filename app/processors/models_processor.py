@@ -601,31 +601,41 @@ class ModelsProcessor(QtCore.QObject):
             return not expected_fp16
         return True
 
-    def _find_valid_tensorrt_cache(
+    def _resolve_valid_tensorrt_cache(
         self, model_name: str, onnx_path: str
-    ) -> tuple[str | None, str | None]:
+    ) -> tuple[str | None, str | None, str | None]:
         """
         Checks if a valid TensorRT cache (ctx and precision-matching engine files)
-        exists for the given model.
+        exists for the given model and resolves the directory holding the engines.
 
         Returns:
-            (cache_state, matched_ctx_path) where cache_state is "LEGACY", "EXPLICIT", or None.
+            (cache_state, matched_ctx_path, matched_engine_dir) where cache_state is
+            "LEGACY", "EXPLICIT", or None.
         """
         try:
             cache_dir = getattr(self, "trt_ep_options", {}).get(
                 "trt_engine_cache_path", "tensorrt-engines"
             )
+            norm_cache_dir = os.path.normpath(cache_dir)
             base_onnx_name = os.path.splitext(os.path.basename(onnx_path))[0]
             base_is_unique = self._is_base_onnx_name_unique(base_onnx_name)
-            engine_subdirectory_name = os.path.basename(cache_dir)
+            engine_subdirectory_name = os.path.basename(norm_cache_dir)
+            nested_cache_dir = (
+                os.path.join(norm_cache_dir, engine_subdirectory_name)
+                if engine_subdirectory_name
+                else norm_cache_dir
+            )
             expected_fp16 = model_name in fp16_safe_models_list
 
             # Check per-model ctx first, then base_onnx_name ctx (verifying ownership).
-            possible_prefixes = list(dict.fromkeys([model_name, base_onnx_name]))
+            safe_prefix = re.sub(r'[<>:"/\\|?*]', "_", model_name)
+            possible_prefixes = list(
+                dict.fromkeys([safe_prefix, model_name, base_onnx_name])
+            )
 
             for prefix in possible_prefixes:
                 ctx_file_name = f"{prefix}_ctx.onnx"
-                ctx_file_path = os.path.join(cache_dir, ctx_file_name)
+                ctx_file_path = os.path.join(norm_cache_dir, ctx_file_name)
 
                 if not (
                     os.path.exists(ctx_file_path) and os.path.isfile(ctx_file_path)
@@ -639,7 +649,7 @@ class ModelsProcessor(QtCore.QObject):
                 if not engine_names:
                     continue
 
-                is_base_fallback = prefix != model_name
+                is_base_fallback = prefix not in (safe_prefix, model_name)
                 if is_base_fallback:
                     if not all(
                         self._engine_belongs_to_model(
@@ -658,26 +668,46 @@ class ModelsProcessor(QtCore.QObject):
                 ):
                     continue
 
-                all_exist = all(
-                    os.path.exists(os.path.join(cache_dir, eng))
-                    or os.path.exists(
-                        os.path.join(cache_dir, engine_subdirectory_name, eng)
-                    )
+                matched_engine_dir: str | None = None
+                if all(
+                    os.path.exists(os.path.join(nested_cache_dir, eng))
                     for eng in engine_names
-                )
-                if all_exist:
+                ):
+                    matched_engine_dir = nested_cache_dir
+                elif all(
+                    os.path.exists(os.path.join(norm_cache_dir, eng))
+                    for eng in engine_names
+                ):
+                    matched_engine_dir = norm_cache_dir
+
+                if matched_engine_dir is not None:
                     if all(
                         eng.startswith("TensorrtExecutionProvider_")
                         for eng in engine_names
                     ):
-                        return "LEGACY", ctx_file_path
-                    return "EXPLICIT", ctx_file_path
+                        return "LEGACY", ctx_file_path, matched_engine_dir
+                    return "EXPLICIT", ctx_file_path, matched_engine_dir
 
-            return None, None  # No valid engine found after checking all prefixes
+            return None, None, None  # No valid engine found after checking all prefixes
 
         except Exception as e:
             print(f"[ERROR] Failed TensorRT cache state check for {model_name}: {e}")
-            return None, None
+            return None, None, None
+
+    def _find_valid_tensorrt_cache(
+        self, model_name: str, onnx_path: str
+    ) -> tuple[str | None, str | None]:
+        """
+        Checks if a valid TensorRT cache (ctx and precision-matching engine files)
+        exists for the given model.
+
+        Returns:
+            (cache_state, matched_ctx_path) where cache_state is "LEGACY", "EXPLICIT", or None.
+        """
+        cache_state, matched_ctx_path, _ = self._resolve_valid_tensorrt_cache(
+            model_name, onnx_path
+        )
+        return cache_state, matched_ctx_path
 
     def _check_tensorrt_cache_state(
         self, model_name: str, onnx_path: str
@@ -705,14 +735,23 @@ class ModelsProcessor(QtCore.QObject):
             onnx_path (str): The local path to the ONNX model.
             trt_options (Dict[str, Any]): The TensorRT options dictionary.
         """
-        cache_dir = trt_options.get("trt_engine_cache_path", "tensorrt-engines")
+        raw_cache_dir = trt_options.get("trt_engine_cache_path", "tensorrt-engines")
+        explicit_ctx = trt_options.get("trt_ep_context_file_path")
+        if (
+            isinstance(explicit_ctx, str)
+            and explicit_ctx.lower().endswith(".onnx")
+            and os.path.isabs(explicit_ctx)
+            and not os.path.isabs(raw_cache_dir)
+        ):
+            cache_dir = os.path.normpath(os.path.dirname(explicit_ctx))
+        else:
+            cache_dir = os.path.normpath(raw_cache_dir)
         base_onnx_name = os.path.splitext(os.path.basename(onnx_path))[0]
         target_prefix = trt_options.get("trt_engine_cache_prefix")
         base_is_unique = self._is_base_onnx_name_unique(base_onnx_name)
         engine_subdirectory_name = os.path.basename(cache_dir)
 
         candidate_ctx_paths: list[tuple[str, bool]] = []
-        explicit_ctx = trt_options.get("trt_ep_context_file_path")
         if isinstance(explicit_ctx, str) and explicit_ctx.lower().endswith(".onnx"):
             candidate_ctx_paths.append((explicit_ctx, False))
         if target_prefix:
@@ -949,6 +988,11 @@ class ModelsProcessor(QtCore.QObject):
             cache_dir = model_trt_options.get(
                 "trt_engine_cache_path", "tensorrt-engines"
             )
+            norm_cache_dir = os.path.normpath(cache_dir)
+            engine_subdirectory_name = (
+                os.path.basename(norm_cache_dir) or "tensorrt-engines"
+            )
+            nested_cache_dir = os.path.join(norm_cache_dir, engine_subdirectory_name)
 
             # --- DETECT TRT CACHE STATE ---
             cache_state = (
@@ -956,32 +1000,46 @@ class ModelsProcessor(QtCore.QObject):
                 if is_tensorrt_load
                 else None
             )
-            matched_ctx_path = (
-                self._find_valid_tensorrt_cache(canonical_name, onnx_path)[1]
-                if cache_state == "EXPLICIT"
+            matched_engine_dir = (
+                self._resolve_valid_tensorrt_cache(canonical_name, onnx_path)[2]
+                if cache_state is not None
                 else None
             )
             safe_prefix = re.sub(r'[<>:"/\\|?*]', "_", canonical_name)
-            model_trt_options["trt_dump_ep_context_model"] = cache_state is None
+            model_trt_options["trt_timing_cache_path"] = norm_cache_dir
 
-            if cache_state == "LEGACY":
-                print(
-                    f"[INFO] Legacy TRT cache detected for {canonical_name}. Bypassing explicit prefix."
-                )
-                # Remove prefix so ONNX Runtime loads generic TensorrtExecutionProvider_ files
-                model_trt_options.pop("trt_engine_cache_prefix", None)
-                model_trt_options.pop("trt_ep_context_file_path", None)
-            else:
-                # For EXPLICIT caches or brand new builds (None), strictly set custom prefix
+            if cache_state is None:
+                # Brand new build (or rebuild): dump _ctx.onnx into root cache_dir and
+                # pass a relative trt_engine_cache_path so ORT writes .engine/.profile
+                # into the nested subfolder (e.g. tensorrt-engines/tensorrt-engines).
+                model_trt_options["trt_dump_ep_context_model"] = True
                 model_trt_options["trt_engine_cache_prefix"] = canonical_name
-                if cache_state is None:
-                    model_trt_options["trt_ep_context_file_path"] = os.path.join(
-                        cache_dir, f"{safe_prefix}_ctx.onnx"
+                model_trt_options["trt_ep_context_file_path"] = os.path.join(
+                    norm_cache_dir, f"{safe_prefix}_ctx.onnx"
+                )
+                model_trt_options["trt_engine_cache_path"] = (
+                    engine_subdirectory_name
+                    if os.path.isabs(norm_cache_dir)
+                    else norm_cache_dir
+                )
+            else:
+                # Valid cache hit: disable ctx dumping and point trt_engine_cache_path
+                # directly at the directory holding the cached .engine/.profile files
+                # (ORT ignores trt_ep_context_file_path when dumping is disabled).
+                model_trt_options["trt_dump_ep_context_model"] = False
+                model_trt_options.pop("trt_ep_context_file_path", None)
+                model_trt_options["trt_engine_cache_path"] = (
+                    matched_engine_dir or nested_cache_dir
+                )
+                if cache_state == "LEGACY":
+                    print(
+                        f"[INFO] Legacy TRT cache detected for {canonical_name}. Bypassing explicit prefix."
                     )
-                elif matched_ctx_path:
-                    model_trt_options["trt_ep_context_file_path"] = matched_ctx_path
+                    # Remove prefix so ONNX Runtime loads generic TensorrtExecutionProvider_ files
+                    model_trt_options.pop("trt_engine_cache_prefix", None)
                 else:
-                    model_trt_options["trt_ep_context_file_path"] = cache_dir
+                    # For EXPLICIT caches, strictly set custom prefix
+                    model_trt_options["trt_engine_cache_prefix"] = canonical_name
 
             # Check if the model is explicitly marked as safe for FP16 in models_data.py
             if canonical_name in fp16_safe_models_list:
@@ -1027,6 +1085,8 @@ class ModelsProcessor(QtCore.QObject):
                         )
 
                         try:
+                            if norm_cache_dir:
+                                os.makedirs(norm_cache_dir, exist_ok=True)
                             # The trt engine build worker process use this SessionOptions
                             # to use only 1 thread for building engines
                             sess_options_dict = {"intra_op_num_threads": 1}
@@ -1151,6 +1211,13 @@ class ModelsProcessor(QtCore.QObject):
                     if self._build_cancel_event.is_set():
                         self._clean_tensorrt_cache(onnx_path, model_trt_options)
                         raise RuntimeError("TensorRT engine build cancelled by user.")
+                    post_state, _, post_engine_dir = (
+                        self._resolve_valid_tensorrt_cache(canonical_name, onnx_path)
+                    )
+                    if post_state is not None and post_engine_dir:
+                        model_trt_options["trt_dump_ep_context_model"] = False
+                        model_trt_options.pop("trt_ep_context_file_path", None)
+                        model_trt_options["trt_engine_cache_path"] = post_engine_dir
                     self.build_dialog_stage.emit(
                         "Loading the built engine into the app..."
                     )

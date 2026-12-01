@@ -63,6 +63,45 @@ class VRProcessor:
         self._last_vr_scaling_control: dict[str, Any] | None = None
 
     @staticmethod
+    def _build_vr_stitch_support_mask(
+        raw_alpha_1hw: torch.Tensor,
+        pad_radius: int = 2,
+        ramp_radius: int = 2,
+    ) -> torch.Tensor:
+        """Build a P2E stitch support mask from the crop-space face alpha mask.
+
+        Because ``processed_crop`` is already alpha-blended once with ``raw_alpha_1hw``
+        in perspective space, passing ``raw_alpha_1hw`` directly to ``GetEquirecROI``
+        would apply alpha a second time (effective weight ``alpha**2``), shrinking
+        feathered face borders inward and exposing the original face outline.
+
+        Instead, this returns a support mask that is strictly ``1.0`` across the
+        entire face + feather region plus ``pad_radius`` pixels (covering bicubic
+        resampling taps), then tapers smoothly to ``0.0`` over an outer ring in
+        the unmodified background so the equirectangular background remains
+        bit-identical outside the face.
+        """
+        support = (raw_alpha_1hw > 1e-3).to(dtype=torch.float32)
+        h, w = int(support.shape[-2]), int(support.shape[-1])
+        if h < 2 * ramp_radius + 1 or w < 2 * ramp_radius + 1:
+            return support
+
+        work = support.unsqueeze(0)  # (1, 1, H, W)
+        total_dilate = pad_radius + ramp_radius
+        if total_dilate > 0:
+            k_dilate = 2 * total_dilate + 1
+            work = torch.nn.functional.max_pool2d(
+                work, kernel_size=k_dilate, stride=1, padding=total_dilate
+            )
+        if ramp_radius > 0:
+            k_blur = 2 * ramp_radius + 1
+            sigma = max(float(ramp_radius) * 0.5, 0.5)
+            work = v2.functional.gaussian_blur(
+                work, kernel_size=[k_blur, k_blur], sigma=[sigma, sigma]
+            )
+        return work.squeeze(0).clamp_(0.0, 1.0)
+
+    @staticmethod
     def _rodrigues_np(axis_angle: np.ndarray) -> np.ndarray:
         """Compute a 3×3 rotation matrix from an axis-angle vector (Rodrigues formula).
         Pure numpy — no cv2 dependency needed for the VR bbox projection helper."""
@@ -336,7 +375,7 @@ class VRProcessor:
 
         s_e_for_swap_core = s_e_for_swap_np if swap_button_is_checked_global else None
         vr_swap_mask_for_compare: torch.Tensor | None = None
-        transformed_mask_on_persp_1hw: torch.Tensor | None = None
+        stitch_alpha_mask: torch.Tensor | None = None
 
         # --- Early Exit for No-Op Swaps ---
         _is_dfm = parameters_for_face["SwapModelSelection"] == "DeepFaceLive (DFM)"
@@ -446,11 +485,12 @@ class VRProcessor:
                 _params_for_swap_vr["_vr_reuse_color_stats_ema"] = True
 
             _swap_core_succeeded = True
+            diag_mask_1x512x512_from_swap_core: torch.Tensor | None = None
             try:
                 (
                     swapped_face_512_torch_rgb_uint8,
                     comprehensive_mask_1x512x512_from_swap_core,
-                    _,
+                    diag_mask_1x512x512_from_swap_core,
                 ) = self.worker.swap_core(
                     perspective_crop_torch_rgb_uint8,
                     kps_5_on_crop_param,
@@ -467,6 +507,7 @@ class VRProcessor:
                 )
             except Exception as e_swap_core:
                 _swap_core_succeeded = False
+                diag_mask_1x512x512_from_swap_core = None
                 print(
                     f"[ERROR] Error in swap_core for VR crop {eye_side_for_debug}: {e_swap_core}"
                 )
@@ -483,6 +524,8 @@ class VRProcessor:
             tform_persp_to_512template = self.worker.get_face_similarity_tform(
                 parameters_for_face["SwapModelSelection"], kps_5_on_crop_param
             )
+            tform_persp_to_512template_unscaled = tform_persp_to_512template
+            _alphaface_shrink = False
 
             # VR-C4: apply AlphaFace FaceScaleAmountSlider to the paste-back transform
             # (matching Standard's M_inv_np @ scale_matrix in frame_worker_pipeline.py).
@@ -514,6 +557,7 @@ class VRProcessor:
                             self.params = params
 
                     tform_persp_to_512template = _ScaledTform(_scaled_params)
+                    _alphaface_shrink = _alphaface_scale_val < 1.0
 
             # FW-PERF-5: use promoted instance-attribute transform for masks
             t512_mask = self.worker.t512_mask
@@ -545,17 +589,17 @@ class VRProcessor:
                     comprehensive_mask_1x512x512_from_swap_core.float()
                 )
                 vr_swap_mask_for_compare = (
-                    comprehensive_mask_1x512x512_from_swap_core
+                    (
+                        diag_mask_1x512x512_from_swap_core
+                        if diag_mask_1x512x512_from_swap_core is not None
+                        else comprehensive_mask_1x512x512_from_swap_core
+                    )
                     if self.worker.is_view_face_mask
                     else None
                 )
 
             persp_final_combined_mask_3x512x512_float_for_paste = (
                 persp_final_combined_mask_1x512x512_float_for_paste.repeat(3, 1, 1)
-            )
-            masked_swapped_face_to_paste_float = (
-                swapped_face_512_torch_rgb_uint8.float()
-                * persp_final_combined_mask_3x512x512_float_for_paste
             )
 
             _, source_grid_normalized_xy_persp = get_grid_for_pasting(
@@ -570,22 +614,59 @@ class VRProcessor:
             # Bug 5 fix: use align_corners=True to match the E2P/P2E projection convention.
             # Previously align_corners=False introduced a sub-pixel shift (~0.2% for 512px)
             # at the face-paste step, causing slight misalignment at crop boundaries.
-            pasted_face_on_persp_float = torch.nn.functional.grid_sample(
-                masked_swapped_face_to_paste_float.unsqueeze(0),
-                source_grid_normalized_xy_persp,
-                mode="bilinear",
-                padding_mode="zeros",
-                align_corners=True,
-            ).squeeze(0)
-            transformed_mask_on_persp_float = torch.nn.functional.grid_sample(
-                persp_final_combined_mask_3x512x512_float_for_paste.unsqueeze(0),
-                source_grid_normalized_xy_persp,
-                mode="bilinear",
-                padding_mode="zeros",
-                align_corners=True,
-            ).squeeze(0)
-            # VR-Q1: expose exact 1xHxW face alpha mask in crop space for P2E stitch
+            if _alphaface_shrink:
+                # Keep paste-back mask at 100% unscaled bounds while shrinking unmasked swap
+                # so surrounding hair/neck/background fills the void and erases the original contour.
+                _, source_grid_mask_persp = get_grid_for_pasting(
+                    tform_persp_to_512template_unscaled,
+                    crop_h,
+                    crop_w,
+                    512,
+                    512,
+                    perspective_crop_torch_rgb_uint8.device,
+                )
+                unmasked_face_on_persp_float = torch.nn.functional.grid_sample(
+                    swapped_face_512_torch_rgb_uint8.float().unsqueeze(0),
+                    source_grid_normalized_xy_persp,
+                    mode="bilinear",
+                    padding_mode="border",
+                    align_corners=True,
+                ).squeeze(0)
+                transformed_mask_on_persp_float = torch.nn.functional.grid_sample(
+                    persp_final_combined_mask_3x512x512_float_for_paste.unsqueeze(0),
+                    source_grid_mask_persp,
+                    mode="bilinear",
+                    padding_mode="zeros",
+                    align_corners=True,
+                ).squeeze(0)
+                pasted_face_on_persp_float = (
+                    unmasked_face_on_persp_float * transformed_mask_on_persp_float
+                )
+            else:
+                masked_swapped_face_to_paste_float = (
+                    swapped_face_512_torch_rgb_uint8.float()
+                    * persp_final_combined_mask_3x512x512_float_for_paste
+                )
+                pasted_face_on_persp_float = torch.nn.functional.grid_sample(
+                    masked_swapped_face_to_paste_float.unsqueeze(0),
+                    source_grid_normalized_xy_persp,
+                    mode="bilinear",
+                    padding_mode="zeros",
+                    align_corners=True,
+                ).squeeze(0)
+                transformed_mask_on_persp_float = torch.nn.functional.grid_sample(
+                    persp_final_combined_mask_3x512x512_float_for_paste.unsqueeze(0),
+                    source_grid_normalized_xy_persp,
+                    mode="bilinear",
+                    padding_mode="zeros",
+                    align_corners=True,
+                ).squeeze(0)
+            # VR-Q1: build a dilated 1xHxW support mask for P2E stitch so the
+            # already-blended crop is never alpha-blended a second time (alpha**2).
             transformed_mask_on_persp_1hw = transformed_mask_on_persp_float[0:1]
+            stitch_alpha_mask = self._build_vr_stitch_support_mask(
+                transformed_mask_on_persp_1hw
+            )
             blended_persp_crop_float = (
                 pasted_face_on_persp_float
                 + perspective_crop_torch_rgb_uint8.float()
@@ -661,6 +742,7 @@ class VRProcessor:
                                     control_global,
                                 )
                             )
+                            stitch_alpha_mask = None
                         if _needs_makeup:
                             processed_crop_torch_rgb_uint8 = (
                                 self.worker.function_worker.swap_edit_face_core_makeup(
@@ -670,11 +752,12 @@ class VRProcessor:
                                     control_global,
                                 )
                             )
+                            stitch_alpha_mask = None
 
         return (
             processed_crop_torch_rgb_uint8,
             vr_swap_mask_for_compare,
-            transformed_mask_on_persp_1hw,
+            stitch_alpha_mask,
         )
 
     def _build_vr_compare_image(
@@ -1660,6 +1743,7 @@ class VRProcessor:
                             )
                             if isinstance(_detailed, torch.Tensor):
                                 processed_crop_for_stitching = _detailed
+                                _persp_alpha_mask = None
                         elif hasattr(
                             self.worker.function_worker, "apply_face_detailer"
                         ):
@@ -1668,6 +1752,7 @@ class VRProcessor:
                             )
                             if isinstance(_detailed, torch.Tensor):
                                 processed_crop_for_stitching = _detailed
+                                _persp_alpha_mask = None
                     except Exception as e_fd:
                         print(f"[ERROR] VR Face detailer pass failed: {e_fd}")
 
