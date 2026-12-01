@@ -223,6 +223,56 @@ def test_h17_h18_h21_trt_cache_spaces_sibling_isolation_and_multi_engine(
     assert not (nested_dir / "PerformRecastWarping_0.profile").exists()
 
 
+def test_trt_cache_rejects_fp16_fp32_precision_mismatch_and_preserves_ctx_path(
+    tmp_path: Path,
+):
+    """Stale _fp16_ engine for an FP32 model (or FP32 engine for an FP16 model) must invalidate cache."""
+    cache_dir = tmp_path / "tensorrt-engines"
+    nested_dir = cache_dir / "tensorrt-engines"
+    nested_dir.mkdir(parents=True)
+
+    mp = _bare_mp(
+        trt_ep_options={"device_id": 0, "trt_engine_cache_path": str(cache_dir)},
+        models_path={
+            "FaceLandmark203": "model_assets/landmark.onnx",
+            "FaceParser": "model_assets/faceparser_resnet34.onnx",
+        },
+    )
+
+    # FaceLandmark203 is FP32 (not in fp16_safe_models_list): stale _fp16_sm89.engine must return None
+    stale_fp16 = "FaceLandmark203_4493959673861177345_0_fp16_sm89.engine"
+    ctx_landmark = cache_dir / "landmark_ctx.onnx"
+    ctx_landmark.write_bytes(stale_fp16.encode("utf-8"))
+    (nested_dir / stale_fp16).write_bytes(b"fp16")
+
+    assert (
+        mp._check_tensorrt_cache_state("FaceLandmark203", "model_assets/landmark.onnx")
+        is None
+    )
+
+    # Matching FP32 engine must be accepted and return the actual matched ctx path
+    valid_fp32 = "FaceLandmark203_4493959673861177345_0_sm89.engine"
+    ctx_landmark.write_bytes(valid_fp32.encode("utf-8"))
+    (nested_dir / valid_fp32).write_bytes(b"fp32")
+    state, matched_ctx = mp._find_valid_tensorrt_cache(
+        "FaceLandmark203", "model_assets/landmark.onnx"
+    )
+    assert state == "EXPLICIT"
+    assert matched_ctx == str(ctx_landmark)
+
+    # FaceParser is FP16 (in fp16_safe_models_list): stale FP32 _sm89.engine must return None
+    stale_fp32 = "FaceParser_999_0_sm89.engine"
+    ctx_parser = cache_dir / "faceparser_resnet34_ctx.onnx"
+    ctx_parser.write_bytes(stale_fp32.encode("utf-8"))
+    (cache_dir / stale_fp32).write_bytes(b"fp32")
+    assert (
+        mp._check_tensorrt_cache_state(
+            "FaceParser", "model_assets/faceparser_resnet34.onnx"
+        )
+        is None
+    )
+
+
 def test_h21_shared_trt_session_attribute_stamp():
     class DummySession:
         def __init__(self):

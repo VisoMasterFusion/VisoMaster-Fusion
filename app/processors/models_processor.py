@@ -591,16 +591,25 @@ class ModelsProcessor(QtCore.QObject):
             return True
         return False
 
-    def _check_tensorrt_cache_state(
+    @staticmethod
+    def _engine_matches_precision(engine_name: str, expected_fp16: bool) -> bool:
+        """Check whether an ONNX Runtime TensorRT .engine filename matches FP16/FP32."""
+        lower = engine_name.lower()
+        if "_fp16_" in lower:
+            return expected_fp16
+        if re.search(r"_sm\d+\.engine$", lower):
+            return not expected_fp16
+        return True
+
+    def _find_valid_tensorrt_cache(
         self, model_name: str, onnx_path: str
-    ) -> str | None:
+    ) -> tuple[str | None, str | None]:
         """
-        Checks if a valid TensorRT cache (ctx and engine file) exists for the given model.
+        Checks if a valid TensorRT cache (ctx and precision-matching engine files)
+        exists for the given model.
 
         Returns:
-            "LEGACY": if a valid legacy cache (generic TensorrtExecutionProvider_ naming) is found.
-            "EXPLICIT": if a valid explicit cache (custom model_name prefix) is found.
-            None: if no valid cache is found.
+            (cache_state, matched_ctx_path) where cache_state is "LEGACY", "EXPLICIT", or None.
         """
         try:
             cache_dir = getattr(self, "trt_ep_options", {}).get(
@@ -609,6 +618,7 @@ class ModelsProcessor(QtCore.QObject):
             base_onnx_name = os.path.splitext(os.path.basename(onnx_path))[0]
             base_is_unique = self._is_base_onnx_name_unique(base_onnx_name)
             engine_subdirectory_name = os.path.basename(cache_dir)
+            expected_fp16 = model_name in fp16_safe_models_list
 
             # Check per-model ctx first, then base_onnx_name ctx (verifying ownership).
             possible_prefixes = list(dict.fromkeys([model_name, base_onnx_name]))
@@ -639,6 +649,15 @@ class ModelsProcessor(QtCore.QObject):
                     ):
                         continue
 
+                # Reject stale engines built with the opposite FP16/FP32 precision
+                # so load_model triggers the isolated build probe + progress dialog
+                # instead of silently recompiling synchronously on the GUI thread.
+                if not all(
+                    self._engine_matches_precision(eng, expected_fp16)
+                    for eng in engine_names
+                ):
+                    continue
+
                 all_exist = all(
                     os.path.exists(os.path.join(cache_dir, eng))
                     or os.path.exists(
@@ -651,14 +670,28 @@ class ModelsProcessor(QtCore.QObject):
                         eng.startswith("TensorrtExecutionProvider_")
                         for eng in engine_names
                     ):
-                        return "LEGACY"
-                    return "EXPLICIT"
+                        return "LEGACY", ctx_file_path
+                    return "EXPLICIT", ctx_file_path
 
-            return None  # No valid engine found after checking all prefixes
+            return None, None  # No valid engine found after checking all prefixes
 
         except Exception as e:
             print(f"[ERROR] Failed TensorRT cache state check for {model_name}: {e}")
-            return None
+            return None, None
+
+    def _check_tensorrt_cache_state(
+        self, model_name: str, onnx_path: str
+    ) -> str | None:
+        """
+        Checks if a valid TensorRT cache (ctx and engine file) exists for the given model.
+
+        Returns:
+            "LEGACY": if a valid legacy cache (generic TensorrtExecutionProvider_ naming) is found.
+            "EXPLICIT": if a valid explicit cache (custom model_name prefix) is found.
+            None: if no valid cache is found.
+        """
+        cache_state, _ = self._find_valid_tensorrt_cache(model_name, onnx_path)
+        return cache_state
 
     def _clean_tensorrt_cache(
         self, onnx_path: str, trt_options: Dict[str, Any]
@@ -923,6 +956,11 @@ class ModelsProcessor(QtCore.QObject):
                 if is_tensorrt_load
                 else None
             )
+            matched_ctx_path = (
+                self._find_valid_tensorrt_cache(canonical_name, onnx_path)[1]
+                if cache_state == "EXPLICIT"
+                else None
+            )
             safe_prefix = re.sub(r'[<>:"/\\|?*]', "_", canonical_name)
             model_trt_options["trt_dump_ep_context_model"] = cache_state is None
 
@@ -940,10 +978,10 @@ class ModelsProcessor(QtCore.QObject):
                     model_trt_options["trt_ep_context_file_path"] = os.path.join(
                         cache_dir, f"{safe_prefix}_ctx.onnx"
                     )
+                elif matched_ctx_path:
+                    model_trt_options["trt_ep_context_file_path"] = matched_ctx_path
                 else:
-                    model_trt_options["trt_ep_context_file_path"] = os.path.join(
-                        cache_dir, f"{safe_prefix}_ctx.onnx"
-                    )
+                    model_trt_options["trt_ep_context_file_path"] = cache_dir
 
             # Check if the model is explicitly marked as safe for FP16 in models_data.py
             if canonical_name in fp16_safe_models_list:
@@ -1117,15 +1155,15 @@ class ModelsProcessor(QtCore.QObject):
                         "Loading the built engine into the app..."
                     )
 
-                # Deserializing a freshly built engine cache can take a while
-                # for large models. When a modal build dialog is active on the
-                # GUI thread, do the load in a worker and pump the event loop
-                # meanwhile, so Windows never marks the window "Not Responding".
+                # Deserializing a TensorRT engine cache can take several seconds
+                # for large models. When loading on the GUI thread, run the session
+                # creation in a worker thread and pump the event loop so Windows
+                # never marks the window "Not Responding".
                 app = QtCore.QCoreApplication.instance()
                 on_gui_thread = (
                     app is not None and QtCore.QThread.currentThread() == app.thread()
                 )
-                if build_was_triggered and on_gui_thread:
+                if (build_was_triggered or is_tensorrt_load) and on_gui_thread:
                     load_outcome: Dict[str, Any] = {}
 
                     def _load_session_worker() -> None:
@@ -1143,7 +1181,12 @@ class ModelsProcessor(QtCore.QObject):
                     )
                     load_thread.start()
                     while load_thread.is_alive():
-                        QtCore.QCoreApplication.processEvents()
+                        if build_was_triggered:
+                            QtCore.QCoreApplication.processEvents()
+                        else:
+                            QtCore.QCoreApplication.processEvents(
+                                QtCore.QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents
+                            )
                         time.sleep(0.05)
                     load_thread.join()
                     if "error" in load_outcome:
