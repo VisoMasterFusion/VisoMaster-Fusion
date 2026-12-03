@@ -528,9 +528,9 @@ class VideoProcessor(QObject):
                         print(
                             f"[WARN] Catastrophic failure sending frame to virtualcam: {e}"
                         )
-                        # If the driver crashes midway, trip the circuit breaker and disable to prevent spam.
-                        self._virtcam_error_latch = True
+                        # If the driver crashes midway, disable and keep the circuit breaker latched to prevent spam.
                         self.disable_virtualcam()
+                        self._virtcam_error_latch = True
 
     def set_number_of_threads(self, value):
         """Updates the thread count for the *next* worker pool."""

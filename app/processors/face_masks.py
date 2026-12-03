@@ -1646,7 +1646,21 @@ class FaceMasks:
                     outpred2, [k_size2, k_size2], [sigma2, sigma2]
                 )
 
-            outpred[mouth > 0.01] = outpred2[mouth > 0.01]
+            # Issue #199: Feather the mouth transition mask and alpha-blend instead
+            # of hard boolean slicing (which left a sharp seam at mouth > 0.01).
+            if isinstance(mouth, torch.Tensor):
+                mouth_alpha = (mouth > 0.01).to(
+                    dtype=outpred.dtype, device=outpred.device
+                )
+                if blur_amount2 > 0:
+                    k_m = blur_amount2 * 2 + 1
+                    s_m = (blur_amount2 + 1) * 0.2
+                    mouth_alpha = v2.functional.gaussian_blur(
+                        mouth_alpha, [k_m, k_m], [s_m, s_m]
+                    ).clamp(0.0, 1.0)
+                outpred = torch.lerp(outpred, outpred2, mouth_alpha)
+            elif mouth > 0.01:
+                outpred = outpred2
 
         outpred = torch.reshape(outpred, (1, 256, 256))
 

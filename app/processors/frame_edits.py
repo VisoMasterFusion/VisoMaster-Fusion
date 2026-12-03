@@ -754,6 +754,12 @@ class FrameEdits:
                             "FaceExpressionRetargetingEyesMultiplierBothDecimalSlider",
                             1.0,
                         )
+                        eye_bias = float(
+                            parameters.get(
+                                "FaceExpressionRetargetingEyesBiasBothDecimalSlider",
+                                0.0,
+                            )
+                        )
 
                         # 1. Get Independent Tensors for each eye to feed into the MLPs
                         ratio_left, ratio_right = faceutil.calc_independent_eye_ratios(
@@ -762,12 +768,18 @@ class FrameEdits:
                             device=self.models_processor.device,
                         )
 
+                        left_input = ratio_left * eye_mult
+                        right_input = ratio_right * eye_mult
+                        if eye_bias != 0.0:
+                            left_input = torch.clamp(left_input + eye_bias, min=0.0)
+                            right_input = torch.clamp(right_input + eye_bias, min=0.0)
+
                         # 2. Double MLP Inference
                         delta_left_sym = self.function_worker.lp_retarget_eye(
-                            x_s, ratio_left * eye_mult, face_editor_type
+                            x_s, left_input, face_editor_type
                         )
                         delta_right_sym = self.function_worker.lp_retarget_eye(
-                            x_s, ratio_right * eye_mult, face_editor_type
+                            x_s, right_input, face_editor_type
                         )
 
                         # 3. Latent Splicing: Stitch Left and Right expressions

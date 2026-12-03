@@ -777,6 +777,37 @@ def load_saved_workspace(
             for control_name, control_value in control.items():
                 main_window.control[control_name] = control_value
 
+            # Issue #388: Apply saved execution provider BEFORE loading target media
+            # and input faces so InputFacesLoaderWorker does not trigger TensorRT loads
+            # when the saved workspace prefers CUDA or CPU.
+            saved_provider = main_window.control.get("ProvidersPrioritySelection")
+            mp = getattr(main_window, "models_processor", None)
+            if (
+                isinstance(saved_provider, str)
+                and saved_provider
+                and mp is not None
+                and getattr(mp, "provider_name", None) != saved_provider
+            ):
+                provider_widget = getattr(main_window, "parameter_widgets", {}).get(
+                    "ProvidersPrioritySelection"
+                )
+                if provider_widget is not None and hasattr(
+                    provider_widget, "setCurrentText"
+                ):
+                    prev_blocked = provider_widget.blockSignals(True)
+                    try:
+                        provider_widget.setCurrentText(saved_provider)
+                    finally:
+                        provider_widget.blockSignals(prev_blocked)
+                try:
+                    control_actions.change_execution_provider(
+                        main_window, saved_provider
+                    )
+                except Exception as e:
+                    print(
+                        f"[WARN] Failed to apply saved execution provider '{saved_provider}' early: {e}"
+                    )
+
             # Add target medias (skip saved webcams; load_target_webcams re-opens them)
             target_medias_data = data.get("target_medias_data", [])
             target_medias_files_list = []

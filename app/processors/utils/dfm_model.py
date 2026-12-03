@@ -185,32 +185,53 @@ class DFMModel:
 
         # Prepare output tensors and bind them
         outputs = self._sess.get_outputs()
-        binding_outputs: list[torch.Tensor] = []
+        binding_outputs: list[torch.Tensor | None] = []
+        has_dynamic_outputs = False
 
         for idx, output in enumerate(outputs):
-            # Convert shape to a valid tuple of integers
-            shape = self.convert_shape(output.shape)
-
-            # Create a torch tensor with the shape and dtype of the output
-            torch_dtype = self.onnx_to_torch_dtype[output.type]
-            tensor_output = torch.empty(
-                shape, dtype=torch_dtype, device=self.device
-            ).contiguous()
-
-            # Append the tensor to the list
-            binding_outputs.append(tensor_output)
-
-            # Bind the output using ONNX Runtime's io_binding
-            io_binding.bind_output(
-                name=output.name,
-                device_type=self.device_type,
-                device_id=self.binding_device_id,
-                element_type=self.onnx_to_numpy_dtype[
-                    output.type
-                ],  # Use NumPy dtype for element_type
-                shape=shape,
-                buffer_ptr=binding_outputs[idx].data_ptr(),
+            raw_shape = output.shape
+            is_dynamic = any(
+                not (
+                    (isinstance(dim, int) and dim > 0)
+                    or (isinstance(dim, str) and dim.isdigit() and int(dim) > 0)
+                )
+                for dim in raw_shape[1:]
             )
+            if is_dynamic:
+                # Issue #347: PyTorch DFL .dfm models often export symbolic/dynamic
+                # output spatial dimensions; let ORT allocate the output buffer instead
+                # of binding a (1, 1, 1, 1) placeholder that fails shape verification.
+                has_dynamic_outputs = True
+                binding_outputs.append(None)
+                io_binding.bind_output(
+                    name=output.name,
+                    device_type=self.device_type,
+                    device_id=self.binding_device_id,
+                )
+            else:
+                # Convert shape to a valid tuple of integers
+                shape = self.convert_shape(raw_shape)
+
+                # Create a torch tensor with the shape and dtype of the output
+                torch_dtype = self.onnx_to_torch_dtype[output.type]
+                tensor_output = torch.empty(
+                    shape, dtype=torch_dtype, device=self.device
+                ).contiguous()
+
+                # Append the tensor to the list
+                binding_outputs.append(tensor_output)
+
+                # Bind the output using ONNX Runtime's io_binding
+                io_binding.bind_output(
+                    name=output.name,
+                    device_type=self.device_type,
+                    device_id=self.binding_device_id,
+                    element_type=self.onnx_to_numpy_dtype[
+                        output.type
+                    ],  # Use NumPy dtype for element_type
+                    shape=shape,
+                    buffer_ptr=tensor_output.data_ptr(),
+                )
 
         if self.device_type == "cuda":
             platform_support.blocking_stream_sync()
@@ -222,6 +243,14 @@ class DFMModel:
         # and ORT writes them asynchronously on its own stream. They are read directly
         # below, so without this we can consume half-written data.
         io_binding.synchronize_outputs()
+
+        if has_dynamic_outputs:
+            ort_outputs_cpu = io_binding.copy_outputs_to_cpu()
+            for idx, existing in enumerate(binding_outputs):
+                if existing is None:
+                    binding_outputs[idx] = torch.from_numpy(
+                        np.ascontiguousarray(ort_outputs_cpu[idx])
+                    ).to(self.device)
 
         # Process outputs (resize, clip channels, and convert back to original dtype)
         out_face_mask = self.to_dtype(

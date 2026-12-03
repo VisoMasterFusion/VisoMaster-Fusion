@@ -1,5 +1,6 @@
 import math
 import threading
+import time
 from typing import TYPE_CHECKING, Any, cast
 
 import cv2
@@ -35,6 +36,46 @@ class StandardProcessor:
         self.worker = worker
 
     @torch.no_grad()
+    def _handle_swap_core_exception(self, exc: Exception, context_label: str) -> None:
+        """Log swap_core failures and trigger VRAM recovery + UI notice on CUDA OOM (Issue #387)."""
+        print(f"[ERROR] Standard mode swap_core failed for {context_label}: {exc}")
+        err_text = str(exc).lower()
+        is_oom = isinstance(exc, torch.cuda.OutOfMemoryError) or any(
+            token in err_text
+            for token in (
+                "out of memory",
+                "cudamalloc",
+                "failed to allocate memory",
+                "bfc_arena",
+            )
+        )
+        if not is_oom:
+            return
+        try:
+            fw = getattr(self.worker, "function_worker", None)
+            if fw is not None and hasattr(fw, "request_ort_arena_shrink"):
+                fw.request_ort_arena_shrink()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+        mw = getattr(self.worker, "main_window", None)
+        now = time.monotonic()
+        last_warn = getattr(mw, "_last_cuda_oom_toast_ts", 0.0) if mw else 0.0
+        if mw is not None and (now - last_warn) >= 10.0:
+            mw._last_cuda_oom_toast_ts = now
+            toast_sig = getattr(mw, "display_toast_signal", None)
+            if toast_sig is not None and hasattr(toast_sig, "emit"):
+                try:
+                    toast_sig.emit(
+                        "CUDA Out of Memory",
+                        "VRAM exhausted while swapping a face (showing original face). "
+                        "Reclaimed cache; consider lowering threads or enabling TRT memory sharing.",
+                        "warning",
+                    )
+                except Exception:
+                    pass
+
     def process_standard_frame(
         self,
         processed_tensor_rgb_uint8: torch.Tensor,
@@ -611,9 +652,7 @@ class StandardProcessor:
                                     img, kps_for_makeup_best, params.data, control
                                 )
                         except Exception as e:
-                            print(
-                                f"[ERROR] Standard mode swap_core failed for best face: {e}"
-                            )
+                            self._handle_swap_core_exception(e, "best face")
                             continue  # Ignore this face but save the frame
 
             else:
@@ -758,9 +797,7 @@ class StandardProcessor:
                                     img, kps_for_makeup, params.data, control
                                 )
                         except Exception as e:
-                            print(
-                                f"[ERROR] Standard mode swap_core failed for a face: {e}"
-                            )
+                            self._handle_swap_core_exception(e, "a face")
                             continue
 
         # Undo Rotation / Scaling

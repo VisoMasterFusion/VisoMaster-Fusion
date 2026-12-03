@@ -37,7 +37,17 @@ def _get_release_bat(force: bool = False) -> Path | None:
     tmp_target = PATHS["PORTABLE_DIR"] / "Start_Portable.bat.new.part"
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        with urllib.request.urlopen(RELEASE_BAT_URL, timeout=10) as resp:
+        ssl_context = None
+        try:
+            import ssl
+            import certifi
+
+            ssl_context = ssl.create_default_context(cafile=certifi.where())
+        except Exception:
+            ssl_context = None
+        with urllib.request.urlopen(
+            RELEASE_BAT_URL, timeout=10, context=ssl_context
+        ) as resp:
             data = resp.read()
         tmp_target.write_bytes(data)
         os.replace(tmp_target, target)

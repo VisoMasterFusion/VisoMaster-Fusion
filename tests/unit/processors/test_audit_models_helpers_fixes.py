@@ -736,7 +736,7 @@ def test_h23c_m18_m19_launcher_helpers(tmp_path: Path, monkeypatch):
         def read(self):
             return b"@echo off\n"
 
-    def fake_urlopen(url, timeout=None):
+    def fake_urlopen(url, timeout=None, context=None):
         seen_timeout.append(timeout)
         return FakeUrlResp()
 

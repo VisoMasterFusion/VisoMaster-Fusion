@@ -1207,12 +1207,28 @@ class ModelsProcessor(QtCore.QObject):
                 # Force log_severity_level to 3 (ERROR) for the actual load as well, to suppress non-critical warnings from ONNX Runtime that can clutter the console.
                 session_options.log_severity_level = 3
 
+                # Issue #387: Keep static model initializers off the shrinkable CUDA
+                # BFC arena so enable_memory_arena_shrinkage can reclaim transient VRAM.
+                is_cuda_requested = any(
+                    (p[0] if isinstance(p, tuple) else p) == "CUDAExecutionProvider"
+                    for p in model_providers
+                )
+                if is_cuda_requested and hasattr(
+                    session_options, "add_session_config_entry"
+                ):
+                    try:
+                        session_options.add_session_config_entry(
+                            "session.use_device_allocator_for_initializers", "1"
+                        )
+                    except Exception:
+                        pass
+
                 if build_was_triggered:
                     if self._build_cancel_event.is_set():
                         self._clean_tensorrt_cache(onnx_path, model_trt_options)
                         raise RuntimeError("TensorRT engine build cancelled by user.")
-                    post_state, _, post_engine_dir = (
-                        self._resolve_valid_tensorrt_cache(canonical_name, onnx_path)
+                    post_state, _, post_engine_dir = self._resolve_valid_tensorrt_cache(
+                        canonical_name, onnx_path
                     )
                     if post_state is not None and post_engine_dir:
                         model_trt_options["trt_dump_ep_context_model"] = False
@@ -1265,6 +1281,21 @@ class ModelsProcessor(QtCore.QObject):
                         sess_options=session_options,
                         providers=model_providers,
                     )
+
+                # Issue #228: Detect silent GPU->CPU provider fallback so users get a
+                # clear diagnostic instead of a cryptic CUDA io_binding crash.
+                if (
+                    model_instance is not None
+                    and (is_tensorrt_load or is_cuda_requested)
+                    and hasattr(model_instance, "get_providers")
+                ):
+                    active_providers = model_instance.get_providers()
+                    if active_providers == ["CPUExecutionProvider"]:
+                        print(
+                            f"[ERROR] Model '{canonical_name}' fell back to CPUExecutionProvider "
+                            f"even though GPU execution ({self.provider_name}) was requested. "
+                            "Check that NVIDIA CUDA/TensorRT runtime DLLs and GPU drivers are installed."
+                        )
 
                 # This ensures the CUDA context is synchronized after a new TRT
                 # engine build, before we try to load it.
