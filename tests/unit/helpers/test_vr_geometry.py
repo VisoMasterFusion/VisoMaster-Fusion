@@ -409,16 +409,18 @@ def test_equirect_bbox_width_is_corrected_for_latitude():
     bbox = (100.0, 20.0, 120.0, 40.0)
     at_equator, _ = geometry.bbox_angular_size_deg(bbox, phi_deg=0.0)
     at_latitude, _ = geometry.bbox_angular_size_deg(bbox, phi_deg=60.0)
-    # cos(60°) = 0.5, so the correction is 2× — which is also the secondary cap.
-    assert at_latitude == pytest.approx(at_equator * 2.0)
+    # VR-C1: equirectangular stretches longitude by 1/cos(phi), so true angular
+    # width = pixel_width_deg * cos(phi).  At 60°, cos(60°) = 0.5.
+    assert at_latitude == pytest.approx(at_equator * 0.5)
 
 
-def test_equirect_bbox_latitude_correction_is_capped_at_2x():
+def test_equirect_bbox_latitude_correction_is_clamped_near_pole():
     geometry = sbs()
     bbox = (100.0, 20.0, 120.0, 40.0)
     at_equator, _ = geometry.bbox_angular_size_deg(bbox, phi_deg=0.0)
     near_pole, _ = geometry.bbox_angular_size_deg(bbox, phi_deg=89.0)
-    assert near_pole == pytest.approx(at_equator * 2.0)
+    # VR-C1: cos(phi) is floored at 0.15 near the poles.
+    assert near_pole == pytest.approx(at_equator * 0.15)
 
 
 def test_fisheye_bbox_size_needs_no_latitude_correction():
@@ -446,9 +448,14 @@ def test_bbox_size_scales_with_coverage():
 
 def test_tile_grid_matches_the_previous_hardcoded_count_at_defaults():
     grid = sbs().tile_grid()
-    assert len(grid) == 24
+    # Symmetric per-eye grid: 3 main tiles × 2 eyes × 3 bands (18)
+    # + 2 outer tiles × 2 eyes × 2 bands (8) = 26 tiles, none on theta=0.0 seam.
+    assert len(grid) == 26
     thetas_at_equator = sorted(t for t, p in grid if p == 0.0)
     assert thetas_at_equator == pytest.approx([-150.0, -90.0, -30.0, 30.0, 90.0, 150.0])
+    thetas_at_outer = sorted(t for t, p in grid if p == pytest.approx(70.0))
+    assert thetas_at_outer == pytest.approx([-135.0, -45.0, 45.0, 135.0])
+    assert all(abs(t) > 1e-6 for t, _p in grid)
     assert sorted({p for _t, p in grid}) == pytest.approx(
         [-70.0, -40.0, 0.0, 40.0, 70.0]
     )

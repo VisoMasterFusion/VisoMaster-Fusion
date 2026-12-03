@@ -249,6 +249,9 @@ class FrameEnhancers:
             if image.shape == output.shape:
                 # For 1:1 models (like colorizers), just copy the input
                 output.copy_(image)
+            elif image.shape[1] != output.shape[1]:
+                # Channel-count mismatch (e.g., 3-ch RGB input -> 2-ch AB output)
+                output.zero_()
             else:
                 # For upscalers, use bilinear interpolation as a fallback
                 resized_image = torch.nn.functional.interpolate(
@@ -597,6 +600,6 @@ class FrameEnhancers:
                 blended_img = torch.lerp(img.to(dtype=torch.float32), output_rgb, alpha)
 
                 # Converti in uint8
-                img = blended_img.type(torch.uint8)
+                img = torch.clamp(blended_img, 0, 255).to(torch.uint8)
 
         return img

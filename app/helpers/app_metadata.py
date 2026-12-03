@@ -33,7 +33,12 @@ def _strip_version_suffix(title: str) -> str:
 def _read_version_from_file(project_root: Path) -> str | None:
     try:
         data = json.loads((project_root / "version.json").read_text(encoding="utf-8"))
-        version = data.get("version", "").strip()
+        if not isinstance(data, dict):
+            return None
+        raw_version = data.get("version")
+        if not isinstance(raw_version, str):
+            return None
+        version = raw_version.strip()
         return version or None
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return None

@@ -446,7 +446,7 @@ def umeyama(src, dst, estimate_scale):
             T[:dim, :dim] = np.dot(U, np.dot(np.diag(d), V))
             d[dim - 1] = s
     else:
-        T[:dim, :dim] = np.dot(U, np.dot(np.diag(d), V.T))
+        T[:dim, :dim] = np.dot(U, np.dot(np.diag(d), V))
     if estimate_scale:
         scale = 1.0 / src_demean.var(axis=0).sum() * np.dot(S, d)
     else:
@@ -481,7 +481,7 @@ def align_crop(
             factor = float(image_size) / 128.0
             # F-05: copy before modifying to avoid mutating the module-level template
             templates = arcface_src.copy() * factor
-            templates[:, 0] += factor * 8.0
+            templates[:, :, 0] += factor * 8.0
     else:
         templates = float(image_size) / 112.0 * src_map[112]
 
@@ -514,8 +514,8 @@ def get_arcface_template(image_size=112, mode="arcface112"):
         template = float(image_size) / 112.0 * arcface_src
     elif mode == "arcface128":
         factor = float(image_size) / 128.0
-        template = arcface_src * factor
-        template[:, 0] += factor * 8.0
+        template = arcface_src.copy() * factor
+        template[:, :, 0] += factor * 8.0
     else:
         template = float(image_size) / 112.0 * src_map[112]
 
@@ -567,7 +567,7 @@ def estimate_norm(lmk, image_size=112, mode="arcface112"):
             factor = float(image_size) / 128.0
             # F-05: copy before modifying to avoid mutating the module-level template
             src = arcface_src.copy() * factor
-            src[:, 0] += factor * 8.0
+            src[:, :, 0] += factor * 8.0
     else:
         src = float(image_size) / 112.0 * src_map[112]
 
@@ -890,11 +890,13 @@ def warp_face_by_bounding_box_for_landmark_68(img, bbox, input_size):
         lab = cv2.cvtColor(
             crop_image.permute(1, 2, 0).to("cpu").numpy(), cv2.COLOR_RGB2Lab
         )
-        # F-06: CLAHE requires uint8; convert L channel from float Lab range to uint8 and back
         clahe = cv2.createCLAHE(clipLimit=2)
-        L_u8 = (lab[:, :, 0] * 2.55).clip(0, 255).astype(np.uint8)
-        L_eq = clahe.apply(L_u8)
-        lab[:, :, 0] = L_eq.astype(np.float32) / 2.55
+        if lab.dtype == np.uint8:
+            lab[:, :, 0] = clahe.apply(lab[:, :, 0])
+        else:
+            L_u8 = (lab[:, :, 0] * 2.55).clip(0, 255).astype(np.uint8)
+            L_eq = clahe.apply(L_u8)
+            lab[:, :, 0] = L_eq.astype(lab.dtype) / 2.55
         crop_image = (
             torch.from_numpy(cv2.cvtColor(lab, cv2.COLOR_Lab2RGB))
             .to(img.device)
@@ -998,15 +1000,18 @@ def convert_face_landmark_98_to_5(face_landmark_98, face_landmark_98_score):
         ]
     )
 
-    face_landmark_5_score = np.array(
-        [
-            face_landmark_98_score[96],  # eye left
-            face_landmark_98_score[97],  # eye-right
-            face_landmark_98_score[54],  # nose,
-            face_landmark_98_score[76],  # lip left
-            face_landmark_98_score[82],  # lip right
-        ]
-    )
+    if face_landmark_98_score is not None and len(face_landmark_98_score) > 0:
+        face_landmark_5_score = np.array(
+            [
+                face_landmark_98_score[96],  # eye left
+                face_landmark_98_score[97],  # eye-right
+                face_landmark_98_score[54],  # nose,
+                face_landmark_98_score[76],  # lip left
+                face_landmark_98_score[82],  # lip right
+            ]
+        )
+    else:
+        face_landmark_5_score = np.array([])
 
     return face_landmark_5, face_landmark_5_score
 
@@ -1149,11 +1154,11 @@ def convert_face_landmark_x_to_5(pts, **kwargs):
     if pts.shape[0] == 5:
         return pts
     elif pts.shape[0] == 68:
-        pt5 = convert_face_landmark_68_to_5(
+        pt5, _ = convert_face_landmark_68_to_5(
             face_landmark_68=pts, face_landmark_68_score=pts_score
         )
     elif pts.shape[0] == 98:
-        pt5 = convert_face_landmark_98_to_5(
+        pt5, _ = convert_face_landmark_98_to_5(
             face_landmark_98=pts, face_landmark_98_score=pts_score
         )
     elif pts.shape[0] == 314:
@@ -1303,7 +1308,7 @@ def rgb_to_yuv(image, normalize=False):
 
     # Apply the conversion matrix
     yuv_image = torch.tensordot(
-        image.permute(1, 2, 0), conversion_matrix, dims=1
+        image.permute(1, 2, 0), conversion_matrix.T, dims=1
     ).permute(2, 0, 1)
 
     return yuv_image
@@ -1322,7 +1327,7 @@ def yuv_to_rgb(image, normalize=False):
 
     # Apply the conversion matrix
     rgb_image = torch.tensordot(
-        image.permute(1, 2, 0), conversion_matrix, dims=1
+        image.permute(1, 2, 0), conversion_matrix.T, dims=1
     ).permute(2, 0, 1)
 
     # Ensure the image is in the range [0, 1]
@@ -2250,10 +2255,19 @@ def paste_back_adv(
     M_tensor = torch.from_numpy(M_local).float().to(device)
 
     # 3. Ensure input crops are float32 [0, 1] for precise Kornia warping
-    img_crop_f = img_crop.float() / 255.0 if img_crop.dtype == torch.uint8 else img_crop
-    mask_crop_f = (
-        mask_crop.float() / 255.0 if mask_crop.dtype == torch.uint8 else mask_crop
-    )
+    if img_crop.dtype == torch.uint8:
+        img_crop_f = img_crop.float() / 255.0
+    else:
+        img_crop_f = img_crop.float()
+        if img_crop_f.numel() > 0 and img_crop_f.max() > 1.0:
+            img_crop_f = img_crop_f / 255.0
+
+    if mask_crop.dtype == torch.uint8:
+        mask_crop_f = mask_crop.float() / 255.0
+    else:
+        mask_crop_f = mask_crop.float()
+        if mask_crop_f.numel() > 0 and mask_crop_f.max() > 1.0:
+            mask_crop_f = mask_crop_f / 255.0
 
     # 4. Warp img_crop and mask_crop LOCALLY using Kornia (100% GPU, zero padding overhead)
     img_warped = kgm.warp_affine(
@@ -2276,10 +2290,22 @@ def paste_back_adv(
 
     mask_warped.clamp_(0.0, 1.0)
 
-    # 5. Extract ONLY the localized ROI before float32 cast, blend, and write back in-place
+    # 5. Extract ONLY the localized ROI before float32 cast, blend, and write back
+    if img.is_inference():
+        img = img.clone()
+
     img_is_uint8 = img.dtype == torch.uint8
     raw_roi = img[:, top:bottom, left:right]
-    target_roi = raw_roi.float() / 255.0 if img_is_uint8 else raw_roi
+    if img_is_uint8:
+        target_roi = raw_roi.float() / 255.0
+        img_is_255_float = False
+    else:
+        raw_roi_f = raw_roi.float()
+        roi_max = raw_roi_f.max() if raw_roi_f.numel() > 0 else 0.0
+        img_is_255_float = bool(
+            roi_max > 1.0 or (roi_max == 0.0 and img.numel() > 0 and img.max() > 1.0)
+        )
+        target_roi = raw_roi_f / 255.0 if img_is_255_float else raw_roi_f
 
     # In-place blending logic
     blended_roi = (img_warped * mask_warped) + (target_roi * (1.0 - mask_warped))
@@ -2289,9 +2315,14 @@ def paste_back_adv(
         img[:, top:bottom, left:right] = torch.clamp(blended_roi * 255.0, 0, 255).to(
             torch.uint8
         )
+    elif img_is_255_float:
+        img[:, top:bottom, left:right] = torch.clamp(
+            blended_roi * 255.0, 0.0, 255.0
+        ).to(img.dtype)
     else:
-        # If the original image was already float, assign directly
-        img[:, top:bottom, left:right] = blended_roi
+        img[:, top:bottom, left:right] = torch.clamp(blended_roi, 0.0, 1.0).to(
+            img.dtype
+        )
 
     return img
 
@@ -3183,9 +3214,11 @@ def apply_reinhard_color_transfer(
     if t_mask.sum() < 100:
         return target_image.to(dtype=dtype)
 
-    # Failsafe: Prevent division by zero if source is entirely black
-    if s_mask.sum() == 0:
+    # Failsafe: Prevent division by zero / NaN std if source has fewer than 2 valid pixels
+    if s_mask.sum() < 2:
         s_mask = torch.ones_like(s_mask)
+        if s_mask.sum() < 2:
+            return target_image.to(dtype=dtype)
 
     # 4. Convert to LAB Space
     s_lab = rgb_to_lab(s_img, normalize=False)

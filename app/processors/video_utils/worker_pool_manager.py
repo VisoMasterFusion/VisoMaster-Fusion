@@ -351,7 +351,6 @@ class WorkerPoolManager(QObject):
                 worker.join(timeout=2.0)
                 if worker.is_alive():
                     print("[WARN] Single-frame preview worker did not join gracefully.")
-                    self.current_single_frame_worker = None
                     return
             # Explicitly wipe heavy references to allow fast Python ref-count deletion
             worker.frame = None

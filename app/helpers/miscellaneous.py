@@ -1,3 +1,4 @@
+import copy
 import math
 import os
 import shutil
@@ -26,6 +27,7 @@ from skimage import transform as trans
 # Scaling transforms cache — bounded LRU so long sessions with many interpolation
 # setting changes cannot grow this indefinitely.  In practice 2–5 entries are used.
 _transform_cache: OrderedDict = OrderedDict()
+_transform_cache_lock = threading.Lock()
 _TRANSFORM_CACHE_MAX = 32
 image_extensions = (
     ".jpg",
@@ -280,16 +282,18 @@ class ThumbnailManager:
 
         if not metadata_payload:
             try:
-                # The write, the size verdict and the cleanup are one atomic
-                # transaction. Readers only hold the lock while they open the file
-                # by path, so releasing it between the imwrite() and the os.remove()
-                # lets the UI thread open an oversized reject or hit a
-                # PermissionError on a thumbnail that is being deleted underneath it.
+                ok, encoded = cv2.imencode(".png", resized_frame)
+                if not ok:
+                    raise RuntimeError("Failed to encode PNG thumbnail.")
+                png_bytes = encoded.tobytes()
+                if len(png_bytes) > max_png_bytes:
+                    raise Exception("PNG file too large, falling back to JPEG.")
+                # Write and stale-sibling cleanup are one atomic transaction
+                # under self._lock; using cv2.imencode + open(..., "wb") also
+                # supports non-ASCII Windows paths where cv2.imwrite fails.
                 with self._lock:
-                    cv2.imwrite(png_path, resized_frame)
-                    if os.path.getsize(png_path) > max_png_bytes:
-                        os.remove(png_path)
-                        raise Exception("PNG file too large, falling back to JPEG.")
+                    with open(png_path, "wb") as f:
+                        f.write(png_bytes)
                     if os.path.exists(jpg_path):
                         os.remove(jpg_path)
                 return png_path
@@ -302,10 +306,13 @@ class ThumbnailManager:
                     cv2.IMWRITE_JPEG_PROGRESSIVE,
                     1,
                 ]
-                # self._lock is a plain (non-reentrant) Lock; the raise above has
-                # already unwound out of the with-block, so re-acquiring is safe.
+                ok, encoded = cv2.imencode(".jpg", resized_frame, jpeg_params)
+                if not ok:
+                    raise RuntimeError("Failed to encode JPEG thumbnail.")
+                jpg_bytes = encoded.tobytes()
                 with self._lock:
-                    cv2.imwrite(jpg_path, resized_frame, jpeg_params)
+                    with open(jpg_path, "wb") as f:
+                        f.write(jpg_bytes)
                     if os.path.exists(png_path):
                         os.remove(png_path)
                 return jpg_path
@@ -388,7 +395,7 @@ class ThumbnailManager:
                         if ret and decoded is not None:
                             frame = decoded
             finally:
-                cap.release()
+                release_capture(cap)
 
         if frame is not None:
             thumb_path = self.create_thumbnail(frame, file_str, metadata=metadata)
@@ -452,11 +459,15 @@ class ParametersDict(UserDict):
         self._default_parameters = default_parameters
 
     def __getitem__(self, key):
-        try:
+        if key in self.data:
             return self.data[key]
-        except KeyError:
-            self.__setitem__(key, self._default_parameters[key])
-            return self._default_parameters[key]
+        val = self._default_parameters[key]
+        if isinstance(val, (int, float, str, bool, bytes, type(None))):
+            return val
+        return copy.deepcopy(val)
+
+    def copy(self):
+        return ParametersDict(copy.deepcopy(self.data), self._default_parameters)
 
     def get(self, key, default=None):
         # Python 3.12 added UserDict.get(), which short-circuits on
@@ -632,9 +643,10 @@ def get_scaling_transforms(control_params: dict) -> tuple:
     )
 
     # Performance check: If this exact configuration is already in the cache, return it immediately.
-    if config_key in _transform_cache:
-        _transform_cache.move_to_end(config_key)  # refresh LRU position
-        return _transform_cache[config_key]
+    with _transform_cache_lock:
+        if config_key in _transform_cache:
+            _transform_cache.move_to_end(config_key)  # refresh LRU position
+            return _transform_cache[config_key]
 
     # --- If not cached, create the new set of transforms ---
 
@@ -645,25 +657,32 @@ def get_scaling_transforms(control_params: dict) -> tuple:
         "BICUBIC": v2.InterpolationMode.BICUBIC,
     }
     interpolation_get_cropped_face_kps = interpolation_map.get(
-        control_params.get("get_cropped_face_kpsTypeSelection", "BILINEAR")
+        control_params.get("get_cropped_face_kpsTypeSelection", "BILINEAR"),
+        v2.InterpolationMode.BILINEAR,
     )
     interpolation_original_face_128_384 = interpolation_map.get(
-        control_params.get("original_face_128_384TypeSelection", "BILINEAR")
+        control_params.get("original_face_128_384TypeSelection", "BILINEAR"),
+        v2.InterpolationMode.BILINEAR,
     )
     interpolation_original_face_512 = interpolation_map.get(
-        control_params.get("original_face_512TypeSelection", "BILINEAR")
+        control_params.get("original_face_512TypeSelection", "BILINEAR"),
+        v2.InterpolationMode.BILINEAR,
     )
     interpolation_Untransform = interpolation_map.get(
-        control_params.get("UntransformTypeSelection", "BILINEAR")
+        control_params.get("UntransformTypeSelection", "BILINEAR"),
+        v2.InterpolationMode.BILINEAR,
     )
     interpolation_scaleback = interpolation_map.get(
-        control_params.get("ScalebackFrameTypeSelection", "BILINEAR")
+        control_params.get("ScalebackFrameTypeSelection", "BILINEAR"),
+        v2.InterpolationMode.BILINEAR,
     )
     interpolation_expression_faceeditor_t256 = interpolation_map.get(
-        control_params.get("expression_faceeditor_t256TypeSelection", "BILINEAR")
+        control_params.get("expression_faceeditor_t256TypeSelection", "BILINEAR"),
+        v2.InterpolationMode.BILINEAR,
     )
     interpolation_expression_faceeditor_back = interpolation_map.get(
-        control_params.get("expression_faceeditor_backTypeSelection", "BILINEAR")
+        control_params.get("expression_faceeditor_backTypeSelection", "BILINEAR"),
+        v2.InterpolationMode.BILINEAR,
     )
 
     interpolation_block_shift_map = {
@@ -672,7 +691,8 @@ def get_scaling_transforms(control_params: dict) -> tuple:
         "BICUBIC": "bicubic",
     }
     interpolation_block_shift = interpolation_block_shift_map.get(
-        control_params.get("block_shiftTypeSelection", "NEAREST")
+        control_params.get("block_shiftTypeSelection", "NEAREST"),
+        "nearest",
     )
 
     antialias_method = control_params.get("AntialiasTypeSelection", "False") == "True"
@@ -722,9 +742,10 @@ def get_scaling_transforms(control_params: dict) -> tuple:
 
     # Save the result in the cache before returning it.
     # Evict the oldest entry first if the cache is at capacity (LRU).
-    if len(_transform_cache) >= _TRANSFORM_CACHE_MAX:
-        _transform_cache.popitem(last=False)
-    _transform_cache[config_key] = result
+    with _transform_cache_lock:
+        if len(_transform_cache) >= _TRANSFORM_CACHE_MAX:
+            _transform_cache.popitem(last=False)
+        _transform_cache[config_key] = result
 
     return result
 

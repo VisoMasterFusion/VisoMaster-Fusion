@@ -97,6 +97,129 @@ class TwoLineElidedLabel(QtWidgets.QLabel):
         super().setText(f"{first_line}\n{second_line}")
 
 
+class FlowLayout(QtWidgets.QLayout):
+    """Wrapping horizontal flow layout that vertically centers items on each line."""
+
+    def __init__(
+        self,
+        parent: QtWidgets.QWidget | None = None,
+        margin: int = 0,
+        h_spacing: int = 6,
+        v_spacing: int = 4,
+    ) -> None:
+        super().__init__(parent)
+        self.setContentsMargins(margin, margin, margin, margin)
+        self._h_space = h_spacing
+        self._v_space = v_spacing
+        self._item_list: list[QtWidgets.QLayoutItem] = []
+
+    def addItem(self, item: QtWidgets.QLayoutItem) -> None:
+        self._item_list.append(item)
+
+    def horizontalSpacing(self) -> int:
+        return self._h_space
+
+    def verticalSpacing(self) -> int:
+        return self._v_space
+
+    def count(self) -> int:
+        return len(self._item_list)
+
+    def itemAt(self, index: int) -> QtWidgets.QLayoutItem | None:
+        if 0 <= index < len(self._item_list):
+            return self._item_list[index]
+        return None
+
+    def takeAt(self, index: int) -> QtWidgets.QLayoutItem | None:
+        if 0 <= index < len(self._item_list):
+            return self._item_list.pop(index)
+        return None
+
+    def expandingDirections(self) -> QtCore.Qt.Orientation:
+        return QtCore.Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return self._do_layout(QtCore.QRect(0, 0, width, 0), test_only=True)
+
+    def setGeometry(self, rect: QtCore.QRect) -> None:
+        super().setGeometry(rect)
+        self._do_layout(rect, test_only=False)
+
+    def sizeHint(self) -> QtCore.QSize:
+        return self.minimumSize()
+
+    def minimumSize(self) -> QtCore.QSize:
+        size = QtCore.QSize(0, 0)
+        for item in self._item_list:
+            if item.isEmpty():
+                continue
+            size = size.expandedTo(item.minimumSize())
+        margins = self.contentsMargins()
+        size += QtCore.QSize(
+            margins.left() + margins.right(),
+            margins.top() + margins.bottom(),
+        )
+        return size
+
+    def _do_layout(self, rect: QtCore.QRect, test_only: bool) -> int:
+        margins = self.contentsMargins()
+        left, top, right, bottom = (
+            margins.left(),
+            margins.top(),
+            margins.right(),
+            margins.bottom(),
+        )
+        effective_rect = rect.adjusted(left, top, -right, -bottom)
+        max_width = effective_rect.width()
+        space_x = max(0, self.horizontalSpacing())
+        space_y = max(0, self.verticalSpacing())
+
+        lines: list[list[tuple[QtWidgets.QLayoutItem, int, QtCore.QSize]]] = []
+        current_line: list[tuple[QtWidgets.QLayoutItem, int, QtCore.QSize]] = []
+        x = effective_rect.x()
+
+        for item in self._item_list:
+            if item.isEmpty():
+                continue
+            hint = item.sizeHint()
+            placed_w = (
+                min(hint.width(), max(1, max_width)) if max_width > 0 else hint.width()
+            )
+            placed_sz = QtCore.QSize(placed_w, hint.height())
+            if (
+                current_line
+                and max_width > 0
+                and x + placed_w > effective_rect.right() + 1
+            ):
+                lines.append(current_line)
+                current_line = []
+                x = effective_rect.x()
+            current_line.append((item, x, placed_sz))
+            x += placed_w + space_x
+
+        if current_line:
+            lines.append(current_line)
+
+        if not lines:
+            return top + bottom
+
+        y = effective_rect.y()
+        for line_idx, line in enumerate(lines):
+            line_height = max(sz.height() for _, _, sz in line)
+            if not test_only:
+                for item, item_x, sz in line:
+                    item_y = y + (line_height - sz.height()) // 2
+                    item.setGeometry(QtCore.QRect(QtCore.QPoint(item_x, item_y), sz))
+            y += line_height
+            if line_idx < len(lines) - 1:
+                y += space_y
+
+        return y - rect.y() + bottom
+
+
 class CardButton(QPushButton):
     def __init__(self, *args, **kwargs):
         self.main_window = kwargs.pop("main_window", None)
@@ -398,7 +521,8 @@ class TargetMediaCardButton(CardButton):
         # Remove all markers
         video_control_actions.remove_all_markers(main_window)
 
-        main_window.cur_selected_target_face_button = False
+        main_window.cur_selected_target_face_button = None
+        main_window.current_kv_tensors_map = None
 
         # Reset buttons and slider
         video_control_actions.reset_media_buttons(main_window)
@@ -506,6 +630,15 @@ class TargetMediaCardButton(CardButton):
                 media_capture.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
             if not media_capture.isOpened():
                 print(f"[ERROR] Error opening video {self.media_path}")
+                main_window.video_processor.media_path = None
+                main_window.video_processor.media_capture = None
+                main_window.selected_video_button = None
+                card_actions.clear_target_faces(main_window, refresh_frame=False)
+                prev_blocked = self.blockSignals(True)
+                try:
+                    self.setChecked(False)
+                finally:
+                    self.blockSignals(prev_blocked)
                 return  # If the video cannot be opened, exit the function
 
             media_capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
@@ -1071,7 +1204,10 @@ class TargetFaceCardButton(CardButton):
                         input_face_button.embedding_store
                     )
 
-            for embedding_id, embed_button in main_window.merged_embeddings.items():
+            for (
+                embedding_id,
+                embed_button,
+            ) in list_view_actions.get_all_merged_embeddings(main_window).items():
                 if embed_button.isChecked():
                     self.assigned_merged_embeddings[embedding_id] = (
                         embed_button.embedding_store
@@ -1473,6 +1609,11 @@ class TargetFaceCardButton(CardButton):
         main_window.parameters.pop(self.face_id)
         if hasattr(main_window, "issue_frames_by_face"):
             main_window.issue_frames_by_face.pop(str(self.face_id), None)
+        # Clear dangling selection reference before switching or resetting
+        if main_window.cur_selected_target_face_button is self:
+            main_window.cur_selected_target_face_button = None
+            main_window.current_kv_tensors_map = None
+
         # Click and Select the first target face if target_faces are not empty
         if main_window.target_faces:
             list(main_window.target_faces.values())[0].click()
@@ -1483,6 +1624,8 @@ class TargetFaceCardButton(CardButton):
                 main_window, face_id=None
             )
             main_window.selected_target_face_id = None
+            main_window.cur_selected_target_face_button = None
+            main_window.current_kv_tensors_map = None
             video_control_actions.refresh_issue_frames_for_selected_face(main_window)
         video_control_actions.update_scan_review_button_states(main_window)
         video_control_actions.remove_face_parameters_and_control_from_markers(
@@ -3379,6 +3522,7 @@ class ParameterText(QtWidgets.QLineEdit, ParametersWidget):
                 self.text(),
                 exec_function=self.exec_function,
                 exec_function_args=self.exec_function_args,
+                enable_refresh_frame=self.enable_refresh_frame,
             )
 
     def focusOutEvent(self, event):
@@ -3397,6 +3541,7 @@ class ParameterText(QtWidgets.QLineEdit, ParametersWidget):
                 self.text(),
                 exec_function=self.exec_function,
                 exec_function_args=self.exec_function_args,
+                enable_refresh_frame=self.enable_refresh_frame,
             )
 
         # Call the base class method to ensure normal behavior

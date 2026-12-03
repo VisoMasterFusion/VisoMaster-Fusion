@@ -78,6 +78,7 @@ class FaceDetectors:
         self.models_processor = models_processor
         self.function_worker = function_worker
         self.center_cache: Dict[tuple, np.ndarray] = {}
+        self._center_cache_lock = threading.Lock()
         self.current_detector_model = None
         self._ort_model_lock = (
             threading.Lock()
@@ -572,7 +573,8 @@ class FaceDetectors:
             "img": img,
             "max_num": max_num,
             "score": effective_score,
-            "use_landmark_detection": use_landmark_detection,
+            # Landmark refinement runs strictly once after ByteTrack/NMS at the end of run_detect
+            "use_landmark_detection": False,
             "landmark_detect_mode": landmark_detect_mode,
             "landmark_score": landmark_score,
             "from_points": from_points,
@@ -641,6 +643,11 @@ class FaceDetectors:
                         self.track_history.clear()
                     online_targets = []
 
+                # Snapshot mutable STrack fields while holding _tracker_lock
+                target_snapshots = [
+                    (t.tlwh.copy(), t.track_id, float(t.score)) for t in online_targets
+                ]
+
             tracked_det = []
             tracked_kpss_5 = []
             tracked_kpss_all = []
@@ -650,9 +657,7 @@ class FaceDetectors:
                 self.models_processor, "current_frame_number", 0
             )
 
-            for t in online_targets:
-                tlwh = t.tlwh
-                tid = t.track_id
+            for tlwh, tid, t_score in target_snapshots:
                 # Convert back to [x1, y1, x2, y2]
                 t_bbox = np.array(
                     [tlwh[0], tlwh[1], tlwh[0] + tlwh[2], tlwh[1] + tlwh[3]]
@@ -673,11 +678,11 @@ class FaceDetectors:
                         if tid in self.track_history:
                             prev_score = self.track_history[tid]["cum_score"]
                             cum_score = (
-                                self.lambda_s * t.score
+                                self.lambda_s * t_score
                                 + (1 - self.lambda_s) * prev_score
                             )
                         else:
-                            cum_score = t.score
+                            cum_score = t_score
                         # BT-08: record last_seen so stale entries can be evicted
                         self.track_history[tid] = {
                             "cum_score": cum_score,
@@ -875,9 +880,9 @@ class FaceDetectors:
 
                 # Generate anchor centers (cache them for efficiency)
                 key = (height, width, stride)
-                if key in self.center_cache:
-                    anchor_centers = self.center_cache[key]
-                else:
+                with self._center_cache_lock:
+                    anchor_centers = self.center_cache.get(key)
+                if anchor_centers is None:
                     anchor_centers = np.stack(
                         np.mgrid[:height, :width][::-1], axis=-1
                     ).astype(np.float32)
@@ -885,8 +890,9 @@ class FaceDetectors:
                     anchor_centers = np.stack([anchor_centers] * 2, axis=1).reshape(
                         (-1, 2)
                     )
-                    if len(self.center_cache) < 100:
-                        self.center_cache[key] = anchor_centers
+                    with self._center_cache_lock:
+                        if len(self.center_cache) < 100:
+                            self.center_cache[key] = anchor_centers
 
                 # Filter detections by score
                 pos_inds = np.where(scores >= score)[0]
@@ -966,6 +972,9 @@ class FaceDetectors:
                         pos_bboxes[pos_inds],
                         pos_kpss[pos_inds],
                     )
+                elif angle != 0:
+                    for i in range(len(pos_kpss)):
+                        pos_kpss[i] = faceutil.trans_points2d(pos_kpss[i], IM)
                 kpss_list.append(pos_kpss)
                 bboxes_list.append(pos_bboxes)
                 scores_list.append(pos_scores)
@@ -1059,9 +1068,9 @@ class FaceDetectors:
 
                 # Generate anchor centers (cache them for efficiency)
                 key = (height, width, stride)
-                if key in self.center_cache:
-                    anchor_centers = self.center_cache[key]
-                else:
+                with self._center_cache_lock:
+                    anchor_centers = self.center_cache.get(key)
+                if anchor_centers is None:
                     anchor_centers = np.stack(
                         np.mgrid[:height, :width][::-1], axis=-1
                     ).astype(np.float32)
@@ -1069,8 +1078,9 @@ class FaceDetectors:
                     anchor_centers = np.stack([anchor_centers] * 2, axis=1).reshape(
                         (-1, 2)
                     )
-                    if len(self.center_cache) < 100:
-                        self.center_cache[key] = anchor_centers
+                    with self._center_cache_lock:
+                        if len(self.center_cache) < 100:
+                            self.center_cache[key] = anchor_centers
 
                 # Filter detections by score
                 pos_inds = np.where(scores >= score)[0]
@@ -1150,6 +1160,9 @@ class FaceDetectors:
                         pos_bboxes[pos_inds],
                         pos_kpss[pos_inds],
                     )
+                elif angle != 0:
+                    for i in range(len(pos_kpss)):
+                        pos_kpss[i] = faceutil.trans_points2d(pos_kpss[i], IM)
                 kpss_list.append(pos_kpss)
                 bboxes_list.append(pos_bboxes)
                 scores_list.append(pos_scores)
@@ -1314,6 +1327,9 @@ class FaceDetectors:
                     score_raw = score_raw[keep_indices_rot]
                     bboxes_raw = bboxes_raw[keep_indices_rot]
                     kpss_raw = kpss_raw[keep_indices_rot]
+                elif angle != 0:
+                    for i in range(len(kpss_raw)):
+                        kpss_raw[i] = faceutil.trans_points2d(kpss_raw[i], IM)
 
                 # Ensure score_raw has the correct shape [N, 1] before appending
                 if score_raw.ndim == 1:
@@ -1850,6 +1866,9 @@ class FaceDetectors:
                     pos_scores = pos_scores[pos_inds_rot]
                     pos_bboxes = pos_bboxes[pos_inds_rot]
                     pos_kpss = pos_kpss[pos_inds_rot]
+                elif angle != 0:
+                    for i in range(len(pos_kpss)):
+                        pos_kpss[i] = faceutil.trans_points2d(pos_kpss[i], IM)
 
                 # Ensure pos_scores has the correct shape [N, 1] before appending
                 if pos_scores.ndim == 1:

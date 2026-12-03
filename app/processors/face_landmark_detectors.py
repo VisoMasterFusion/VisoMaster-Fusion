@@ -526,7 +526,7 @@ class FaceLandmarkDetectors:
             dtype=torch.float32,
             device=self.models_processor.device,
         ).view(3, 1, 1)
-        image = torch.sub(image.float(), mean).unsqueeze(0)
+        image = torch.sub(image[[2, 1, 0], :, :].float(), mean).unsqueeze(0)
 
         # Prepare scaling factor for post-processing.
         height, width = 512, 512

@@ -75,7 +75,7 @@ def test_default_in_options_when_present():
 
 def test_vr180_eye_mode_options():
     entry = SETTINGS_LAYOUT_DATA["Swap settings"]["VR180EyeModeSelection"]
-    assert entry["options"] == ["Both Eyes", "Single Eye"]
+    assert entry["options"] == ["Both Eyes", "Both Eyes (TB)", "Single Eye"]
 
 
 # ---------------------------------------------------------------------------

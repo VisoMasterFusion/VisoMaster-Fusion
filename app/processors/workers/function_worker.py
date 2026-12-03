@@ -78,6 +78,7 @@ class FunctionWorker:
         self.face_reaging = FaceReaging(self.mp, self)
         self.perform_recast = PerformRecast(self.mp, self)
         self.face_denoiser = FaceDenoiser(self.mp, self)
+        self.mp.face_denoiser = self.face_denoiser
         self.face_detailer = FaceDetailer(self.mp, self)
         self.face_mattings = FaceMattings(self.mp, self)
         self.frame_edits = FrameEdits(self.mp, self)
@@ -194,8 +195,9 @@ class FunctionWorker:
         exclusive = (self.mp.models.get("GFPGANv1.4") is session) or (
             run_options is not None
         )
-        uses_shared_trt_context = id(session) in getattr(
-            self.mp, "trt_shared_context_sessions", ()
+        uses_shared_trt_context = bool(
+            getattr(session, "_vm_trt_shared_context", False)
+            or id(session) in getattr(self.mp, "trt_shared_context_sessions", ())
         )
 
         # 2. Keep GFPGAN and arena-shrinking runs isolated from other ORT/TensorRT inference.
@@ -227,8 +229,9 @@ class FunctionWorker:
         exclusive = (self.mp.models.get("GFPGANv1.4") is session) or (
             run_options is not None
         )
-        uses_shared_trt_context = id(session) in getattr(
-            self.mp, "trt_shared_context_sessions", ()
+        uses_shared_trt_context = bool(
+            getattr(session, "_vm_trt_shared_context", False)
+            or id(session) in getattr(self.mp, "trt_shared_context_sessions", ())
         )
 
         with self._ort_inference_gate(exclusive):
@@ -351,12 +354,36 @@ class FunctionWorker:
         Reconfigures the ONNX Runtime provider list and the active device.
         Safely unloads existing sessions and migrates persistent tensors to the new device.
         """
-        # 1. Release existing ORT sessions from the old provider to free VRAM
-        self.unload_face_detector_models()
-        self.unload_face_mask_models()  # Use local wrapper
-        self.unload_face_swapper_models()
-        self.unload_face_landmark_detector_models()
-        self.unload_face_restorer_models()
+        # 1. Release all existing ORT/DFM/PyTorch sessions from the old provider to free VRAM
+        prev_force = getattr(self.mp, "force_unload_in_progress", False)
+        self.mp.force_unload_in_progress = True
+        try:
+            self.unload_face_detector_models()
+            self.unload_face_landmark_detector_models()
+            self.unload_face_mask_models()
+            self.unload_face_restorer_models()
+            self.unload_face_swapper_models()
+            self.unload_frame_enhancer_models()
+            self.unload_face_editor_models()
+            self.unload_perform_recast_models()
+            self.unload_face_matting_models()
+
+            if hasattr(self.face_reaging, "unload_models"):
+                with self.mp.model_lock:
+                    self.face_reaging.unload_models()
+            if hasattr(self.face_detailer, "unload_models"):
+                with self.mp.model_lock:
+                    self.face_detailer.unload_models()
+
+            self.mp.delete_models()
+            self.mp.delete_models_dfm()
+            self.face_denoiser.unload_kv_extractor()
+            with self.mp.model_lock:
+                if getattr(self.mp, "clip_session", None):
+                    del self.mp.clip_session
+                    self.mp.clip_session = []
+        finally:
+            self.mp.force_unload_in_progress = prev_force
 
         # 2. Delegate the raw hardware string/dict configuration to the Resource Manager
         new_provider = self.mp.update_provider_configuration(provider_name)

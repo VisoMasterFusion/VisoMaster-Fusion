@@ -64,9 +64,9 @@ The first launch downloads the portable runtime, dependencies, FFmpeg, and model
 ## 💻 System Requirements
 
 - **Operating system:** Windows 10 or Windows 11, 64-bit
-- **GPU:** Nvidia GPU recommended
+- **GPU:** Nvidia GPU recommended (CUDA 13 / PyTorch 2.11 requires Compute Capability `>= 7.5` — GTX 16-series / RTX 20-series or newer; older Pascal cards such as GTX 1060/1080 must use CPU mode)
 - **VRAM:** 6 GB minimum for basic use; 8-12 GB or more recommended for heavier workflows
-- **Driver:** Nvidia driver `>=576.57` recommended for CUDA 12.9 support
+- **Driver:** Nvidia driver `>=580` recommended for CUDA 13.0 support
 - **Internet:** Required on first run to download dependencies and models
 - **Disk space:** 20-30 GB free space recommended
 

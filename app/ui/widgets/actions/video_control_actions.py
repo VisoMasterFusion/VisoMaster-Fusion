@@ -2785,11 +2785,15 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
             saved_current_parameters = main_window.current_widget_parameters.copy()
 
     # Get the currently selected source faces and embeddings (for both modes)
+    from app.ui.widgets.actions import list_view_actions
+
     saved_input_faces = [
         face for face in main_window.input_faces.values() if face.isChecked()
     ]
     saved_embeddings = [
-        embed for embed in main_window.merged_embeddings.values() if embed.isChecked()
+        embed
+        for embed in list_view_actions.get_all_merged_embeddings(main_window).values()
+        if embed.isChecked()
     ]
 
     # Check if at least one source is selected (for both modes)
@@ -2835,6 +2839,8 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
     original_media_path = main_window.video_processor.media_path
     original_file_type = main_window.video_processor.file_type
     original_frame_num = main_window.video_processor.current_frame_number
+    original_fps = getattr(main_window.video_processor, "fps", 0)
+    original_media_rotation = getattr(main_window.video_processor, "media_rotation", 0)
 
     # Store target faces only if NOT in 'all faces' mode, otherwise they get cleared
     original_target_faces = {}
@@ -3110,6 +3116,8 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
         main_window.video_processor.media_path = original_media_path
         main_window.video_processor.file_type = original_file_type
         main_window.video_processor.current_frame_number = original_frame_num
+        main_window.video_processor.fps = original_fps
+        main_window.video_processor.media_rotation = original_media_rotation
 
         # Do not restore the old capture object
         main_window.video_processor.media_capture = None  # original_media_capture

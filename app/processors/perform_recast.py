@@ -76,10 +76,12 @@ class PerformRecast:
     # ------------------------------------------------------------------ #
     def _session(self, model_name: str):
         """Return a loaded InferenceSession for ``model_name`` (lazy load)."""
-        session = self.models_processor.models.get(model_name)
-        if session is None:
-            session = self.models_processor.load_model(model_name)
-            self.models_processor.models[model_name] = session
+        lock = getattr(self.models_processor, "model_lock", None) or self._cache_lock
+        with lock:
+            session = self.models_processor.models.get(model_name)
+            if session is None:
+                session = self.models_processor.load_model(model_name)
+                self.models_processor.models[model_name] = session
         if session is None:
             raise RuntimeError(f"Model {model_name} could not be loaded")
         return session
@@ -243,8 +245,13 @@ class PerformRecast:
     @torch.no_grad()
     def _to_input_t(self, img: torch.Tensor) -> torch.Tensor:
         """(C,H,W) uint8/float [0,255] -> (1,3,H,W) float32 [0,1] on device."""
-        # OPTIMIZED: Use non_blocking transfer and in-place math to prevent intermediate allocations.
-        x = img.to(self.models_processor.device, dtype=torch.float32, non_blocking=True)
+        # OPTIMIZED: Force a copy so in-place normalization never mutates the caller's float32 tensor.
+        x = img.to(
+            self.models_processor.device,
+            dtype=torch.float32,
+            copy=True,
+            non_blocking=True,
+        )
         x.mul_(1.0 / 255.0).clamp_(0.0, 1.0)
 
         if x.dim() == 3:

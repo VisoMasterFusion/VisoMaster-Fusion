@@ -185,32 +185,53 @@ class DFMModel:
 
         # Prepare output tensors and bind them
         outputs = self._sess.get_outputs()
-        binding_outputs: list[torch.Tensor] = []
+        binding_outputs: list[torch.Tensor | None] = []
+        has_dynamic_outputs = False
 
         for idx, output in enumerate(outputs):
-            # Convert shape to a valid tuple of integers
-            shape = self.convert_shape(output.shape)
-
-            # Create a torch tensor with the shape and dtype of the output
-            torch_dtype = self.onnx_to_torch_dtype[output.type]
-            tensor_output = torch.empty(
-                shape, dtype=torch_dtype, device=self.device
-            ).contiguous()
-
-            # Append the tensor to the list
-            binding_outputs.append(tensor_output)
-
-            # Bind the output using ONNX Runtime's io_binding
-            io_binding.bind_output(
-                name=output.name,
-                device_type=self.device_type,
-                device_id=self.binding_device_id,
-                element_type=self.onnx_to_numpy_dtype[
-                    output.type
-                ],  # Use NumPy dtype for element_type
-                shape=shape,
-                buffer_ptr=binding_outputs[idx].data_ptr(),
+            raw_shape = output.shape
+            is_dynamic = any(
+                not (
+                    (isinstance(dim, int) and dim > 0)
+                    or (isinstance(dim, str) and dim.isdigit() and int(dim) > 0)
+                )
+                for dim in raw_shape[1:]
             )
+            if is_dynamic:
+                # Issue #347: PyTorch DFL .dfm models often export symbolic/dynamic
+                # output spatial dimensions; let ORT allocate the output buffer instead
+                # of binding a (1, 1, 1, 1) placeholder that fails shape verification.
+                has_dynamic_outputs = True
+                binding_outputs.append(None)
+                io_binding.bind_output(
+                    name=output.name,
+                    device_type=self.device_type,
+                    device_id=self.binding_device_id,
+                )
+            else:
+                # Convert shape to a valid tuple of integers
+                shape = self.convert_shape(raw_shape)
+
+                # Create a torch tensor with the shape and dtype of the output
+                torch_dtype = self.onnx_to_torch_dtype[output.type]
+                tensor_output = torch.empty(
+                    shape, dtype=torch_dtype, device=self.device
+                ).contiguous()
+
+                # Append the tensor to the list
+                binding_outputs.append(tensor_output)
+
+                # Bind the output using ONNX Runtime's io_binding
+                io_binding.bind_output(
+                    name=output.name,
+                    device_type=self.device_type,
+                    device_id=self.binding_device_id,
+                    element_type=self.onnx_to_numpy_dtype[
+                        output.type
+                    ],  # Use NumPy dtype for element_type
+                    shape=shape,
+                    buffer_ptr=tensor_output.data_ptr(),
+                )
 
         if self.device_type == "cuda":
             platform_support.blocking_stream_sync()
@@ -222,6 +243,14 @@ class DFMModel:
         # and ORT writes them asynchronously on its own stream. They are read directly
         # below, so without this we can consume half-written data.
         io_binding.synchronize_outputs()
+
+        if has_dynamic_outputs:
+            ort_outputs_cpu = io_binding.copy_outputs_to_cpu()
+            for idx, existing in enumerate(binding_outputs):
+                if existing is None:
+                    binding_outputs[idx] = torch.from_numpy(
+                        np.ascontiguousarray(ort_outputs_cpu[idx])
+                    ).to(self.device)
 
         # Process outputs (resize, clip channels, and convert back to original dtype)
         out_face_mask = self.to_dtype(
@@ -249,14 +278,15 @@ class DFMModel:
         if rct:
             # convert img back to original dtype
             img = self.to_dtype(img, dtype)
+            # Convert BGR -> RGB before RCT (which expects RGB for rgb_to_lab)
+            if out_celeb.shape[-1] == 3:
+                out_celeb = out_celeb[..., [2, 1, 0]]
+            if img.shape[-1] == 3:
+                img = img[..., [2, 1, 0]]
             # apply rct
             out_celeb = self.rct(out_celeb, img, out_celeb_mask, out_celeb_mask, 0.3)
-            # NHWC to HWC
+            # NHWC to HWC (already RGB)
             out_celeb = torch.squeeze(out_celeb, dim=0)
-            if out_celeb.shape[-1] == 3:  # Check if there are 3 channels
-                out_celeb = out_celeb[
-                    ..., [2, 1, 0]
-                ]  # Safe way to reorder channels from BGR to RGB
         else:
             # NHWC to HWC
             out_celeb = torch.squeeze(out_celeb, dim=0)
@@ -309,51 +339,51 @@ class DFMModel:
             [faceutil.rgb_to_lab(like_for_stat[i], False) for i in range(N)]
         )  # Convert to LAB in (N, 3, H, W)
 
-        # Apply like mask
-        if like_mask is not None:
-            like_mask = self.get_image(
-                self.ch(self.to_ufloat32(like_mask), 1), "NHW"
-            )  # Convert to (N, H, W)
-            like_mask = like_mask.unsqueeze(1).expand(
-                -1, 3, -1, -1
-            )  # Convert to (N, 3, H, W) to match (N, 3, H, W)
-            like_lab = like_lab.clone()
-            like_lab[like_mask < mask_cutoff] = 0  # Zero out regions below cutoff
-
-        # Apply img mask
-        img_for_stat = img_lab.clone()
-        if mask is not None:
-            mask = self.get_image(
-                self.ch(self.to_ufloat32(mask), 1), "NHW"
-            )  # Convert to (N, H, W)
-            mask = mask.unsqueeze(1).expand(
-                -1, 3, -1, -1
-            )  # Convert to (N, 3, H, W) to match (N, 3, H, W)
-            img_for_stat = img_for_stat.clone()
-            img_for_stat[mask < mask_cutoff] = 0  # Zero out regions below cutoff
+        # Prepare masks in (N, H, W) format without corrupting LAB pixels with zeros
+        like_mask_nhw = (
+            self.get_image(self.ch(self.to_ufloat32(like_mask), 1), "NHW")
+            if like_mask is not None
+            else None
+        )
+        img_mask_nhw = (
+            self.get_image(self.ch(self.to_ufloat32(mask), 1), "NHW")
+            if mask is not None
+            else None
+        )
 
         # Initialize the output tensor
         img_out = torch.zeros_like(img_lab)
 
         # Process each image in the batch
         for i in range(N):
-            # Compute statistics for LAB channels in (3, H, W)
-            source_l_mean, source_l_std = (
-                img_for_stat[i, 0].mean(),
-                img_for_stat[i, 0].std(),
-            )
-            source_a_mean, source_a_std = (
-                img_for_stat[i, 1].mean(),
-                img_for_stat[i, 1].std(),
-            )
-            source_b_mean, source_b_std = (
-                img_for_stat[i, 2].mean(),
-                img_for_stat[i, 2].std(),
-            )
+            # Compute statistics strictly over valid pixels (guarding valid.sum() >= 2)
+            if img_mask_nhw is not None:
+                src_valid = img_mask_nhw[i] >= mask_cutoff
+                src_pixels = (
+                    img_lab[i][:, src_valid]
+                    if int(src_valid.sum().item()) >= 2
+                    else img_lab[i].reshape(3, -1)
+                )
+            else:
+                src_pixels = img_lab[i].reshape(3, -1)
 
-            like_l_mean, like_l_std = like_lab[i, 0].mean(), like_lab[i, 0].std()
-            like_a_mean, like_a_std = like_lab[i, 1].mean(), like_lab[i, 1].std()
-            like_b_mean, like_b_std = like_lab[i, 2].mean(), like_lab[i, 2].std()
+            if like_mask_nhw is not None:
+                like_valid = like_mask_nhw[i] >= mask_cutoff
+                like_pixels = (
+                    like_lab[i][:, like_valid]
+                    if int(like_valid.sum().item()) >= 2
+                    else like_lab[i].reshape(3, -1)
+                )
+            else:
+                like_pixels = like_lab[i].reshape(3, -1)
+
+            source_l_mean, source_l_std = src_pixels[0].mean(), src_pixels[0].std()
+            source_a_mean, source_a_std = src_pixels[1].mean(), src_pixels[1].std()
+            source_b_mean, source_b_std = src_pixels[2].mean(), src_pixels[2].std()
+
+            like_l_mean, like_l_std = like_pixels[0].mean(), like_pixels[0].std()
+            like_a_mean, like_a_std = like_pixels[1].mean(), like_pixels[1].std()
+            like_b_mean, like_b_std = like_pixels[2].mean(), like_pixels[2].std()
 
             # Perform color transfer adjustments in (3, H, W)
             source_l = img_lab[i, 0]
@@ -380,7 +410,7 @@ class DFMModel:
             img_out[i] = torch.stack([source_l, source_a, source_b], dim=0)
 
         # Clean up intermediate tensors to free VRAM before final conversion
-        del img_lab, like_lab, img_for_stat
+        del img_lab, like_lab
 
         # Convert back to RGB for each image in the batch
         img_out = torch.stack(

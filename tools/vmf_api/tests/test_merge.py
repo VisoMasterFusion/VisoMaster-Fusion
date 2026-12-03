@@ -119,11 +119,11 @@ class SchemaTests(unittest.TestCase):
         self.assertTrue(SCHEMA.validate(sel.key, sel.options[0])[0])
         self.assertFalse(SCHEMA.validate(sel.key, "NoSuchModel")[0])
         self.assertFalse(SCHEMA.validate("FaceDetailerMinFaceSizeSlider", 10.5)[0])
-        # upstream default below its own min: still valid (VisoMaster stores it)
+        # default value is valid; values strictly below min_value (0.01) are rejected
         lips = "FaceExpressionNormalizeLipsThresholdDecimalSlider"
         if SCHEMA.get(lips) is not None:
             self.assertTrue(SCHEMA.validate(lips, float(SCHEMA.get(lips).default))[0])
-            self.assertFalse(SCHEMA.validate(lips, 0.05)[0])
+            self.assertFalse(SCHEMA.validate(lips, 0.005)[0])
 
 
 class PersonalRulesTests(unittest.TestCase):

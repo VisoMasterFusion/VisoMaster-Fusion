@@ -1,5 +1,6 @@
 import math
 import threading
+import time
 from typing import TYPE_CHECKING, Any, cast
 
 import cv2
@@ -35,6 +36,46 @@ class StandardProcessor:
         self.worker = worker
 
     @torch.no_grad()
+    def _handle_swap_core_exception(self, exc: Exception, context_label: str) -> None:
+        """Log swap_core failures and trigger VRAM recovery + UI notice on CUDA OOM (Issue #387)."""
+        print(f"[ERROR] Standard mode swap_core failed for {context_label}: {exc}")
+        err_text = str(exc).lower()
+        is_oom = isinstance(exc, torch.cuda.OutOfMemoryError) or any(
+            token in err_text
+            for token in (
+                "out of memory",
+                "cudamalloc",
+                "failed to allocate memory",
+                "bfc_arena",
+            )
+        )
+        if not is_oom:
+            return
+        try:
+            fw = getattr(self.worker, "function_worker", None)
+            if fw is not None and hasattr(fw, "request_ort_arena_shrink"):
+                fw.request_ort_arena_shrink()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+        mw = getattr(self.worker, "main_window", None)
+        now = time.monotonic()
+        last_warn = getattr(mw, "_last_cuda_oom_toast_ts", 0.0) if mw else 0.0
+        if mw is not None and (now - last_warn) >= 10.0:
+            mw._last_cuda_oom_toast_ts = now
+            toast_sig = getattr(mw, "display_toast_signal", None)
+            if toast_sig is not None and hasattr(toast_sig, "emit"):
+                try:
+                    toast_sig.emit(
+                        "CUDA Out of Memory",
+                        "VRAM exhausted while swapping a face (showing original face). "
+                        "Reclaimed cache; consider lowering threads or enabling TRT memory sharing.",
+                        "warning",
+                    )
+                except Exception:
+                    pass
+
     def process_standard_frame(
         self,
         processed_tensor_rgb_uint8: torch.Tensor,
@@ -48,17 +89,24 @@ class StandardProcessor:
         - Swapping/Editing
         - Overlays (BBox, Landmarks, Comparison)
         """
-        # FW-RACE-02: read button state from snapshotted feeder dict, not live Qt buttons
+        # FW-RACE-02 / M-03: read button state from snapshotted feeder dict,
+        # falling back to Qt widgets only when absent.
         swap_button_is_checked_global = (
-            self.worker.main_window.swapfacesButton.isChecked()
+            bool(control["swap_enabled"])
+            if "swap_enabled" in control
+            else self.worker.main_window.swapfacesButton.isChecked()
         )
         edit_button_is_checked_global = (
-            self.worker.main_window.editFacesButton.isChecked()
+            bool(control["edit_enabled"])
+            if "edit_enabled" in control
+            else self.worker.main_window.editFacesButton.isChecked()
         )
 
-        # FW-RACE-01: snapshot target_faces under lock so the worker thread never
-        # iterates the live dict while the UI thread may be modifying it.
-        with self.worker.lock:
+        # FW-RACE-01 / M-03: snapshot target_faces under shared video_processor.state_lock
+        # so worker threads never iterate the live dict while the UI thread modifies it.
+        vp = getattr(self.worker, "video_processor", None)
+        state_lock = getattr(vp, "state_lock", None) or self.worker.lock
+        with state_lock:
             target_faces_snapshot = dict(self.worker.main_window.target_faces)
 
         det_faces_data_for_display = []
@@ -154,8 +202,13 @@ class StandardProcessor:
         # The workers are now "Stateless Render Engines". They no longer track time or state.
         # They consume perfectly sequenced and EMA-smoothed detections from the Feeder thread.
 
-        # FW-ARCH-FIX: Flag to know if faces were vetted by the Sequential Detector
-        is_sequentially_tracked = not self.worker.is_single_frame
+        # FW-ARCH-FIX / C-03: Flag to know if faces were vetted by the Sequential Detector.
+        # When ManualRotation is enabled, SequentialDetector returns None so we fall through
+        # to local detection on the properly rotated image.
+        is_sequentially_tracked = (
+            not self.worker.is_single_frame
+            and self.worker.precomputed_bboxes is not None
+        )
 
         # Whole-head boxes for this frame, shared by the 'hrffa' landmark pass and
         # YawNet. Bound here rather than inside the branch that fills it because only
@@ -599,9 +652,7 @@ class StandardProcessor:
                                     img, kps_for_makeup_best, params.data, control
                                 )
                         except Exception as e:
-                            print(
-                                f"[ERROR] Standard mode swap_core failed for best face: {e}"
-                            )
+                            self._handle_swap_core_exception(e, "best face")
                             continue  # Ignore this face but save the frame
 
             else:
@@ -746,9 +797,7 @@ class StandardProcessor:
                                     img, kps_for_makeup, params.data, control
                                 )
                         except Exception as e:
-                            print(
-                                f"[ERROR] Standard mode swap_core failed for a face: {e}"
-                            )
+                            self._handle_swap_core_exception(e, "a face")
                             continue
 
         # Undo Rotation / Scaling
@@ -1184,7 +1233,7 @@ class StandardProcessor:
 
         if params.get("FaceAdjEnableToggle", False) and swapper_model == "AlphaFace":
             scale_val = 1.0 + (params.get("FaceScaleAmountSlider", 0) / 100.0)
-            if scale_val != 1.0:
+            if scale_val > 1.0:
                 scale_matrix = np.array(
                     [
                         [scale_val, 0.0, 256.0 * (1.0 - scale_val)],

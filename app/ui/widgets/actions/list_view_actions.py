@@ -1545,8 +1545,16 @@ def select_target_medias(
     main_window._dropped_target_file_paths = dropped_files
     target_videos_list_actions.update_target_folder_button_tooltip(main_window)
 
+    folder_keys = (
+        [sortable_widgets.DRAG_DROP_FOLDER_KEY] * len(files_list)
+        if files_list
+        else None
+    )
     _start_target_media_worker(
-        main_window, folder_name=folder_name, files_list=files_list
+        main_window,
+        folder_name=folder_name,
+        files_list=files_list,
+        folder_keys=folder_keys,
     )
 
     # Re-bind auto-watch to the newly selected folder
@@ -2064,6 +2072,14 @@ def delete_all_target_media_to_trash(main_window: "MainWindow") -> bool:
 
     vp = main_window.video_processor
     vp.stop_processing()
+    media_pipeline = getattr(vp, "media_pipeline", None)
+    if media_pipeline is not None and hasattr(
+        media_pipeline, "release_live_sound_source"
+    ):
+        try:
+            media_pipeline.release_live_sound_source()
+        except Exception:
+            pass
     vp.media_path = None
     vp.file_type = None
     vp.current_frame = None
@@ -2079,7 +2095,16 @@ def delete_all_target_media_to_trash(main_window: "MainWindow") -> bool:
     if isinstance(t_list, sortable_widgets.SortableListWidget):
         t_list.clear()
 
+    from app.helpers import miscellaneous as misc_helpers
+
     for button in list(main_window.target_videos.values()):
+        cap = getattr(button, "media_capture", None)
+        if cap is not None:
+            try:
+                misc_helpers.release_capture(cap)
+            except Exception:
+                pass
+            button.media_capture = None
         path = getattr(button, "media_path", None)
         is_webcam = getattr(button, "is_webcam", False)
         if path and not is_webcam and os.path.exists(path):
@@ -2273,8 +2298,16 @@ def select_input_face_images(
     main_window._dropped_input_face_paths = dropped_files
     input_faces_list_actions.update_input_faces_folder_button_tooltip(main_window)
 
+    folder_keys = (
+        [sortable_widgets.DRAG_DROP_FOLDER_KEY] * len(files_list)
+        if files_list
+        else None
+    )
     _start_input_faces_worker(
-        main_window, folder_name=folder_name, files_list=files_list
+        main_window,
+        folder_name=folder_name,
+        files_list=files_list,
+        folder_keys=folder_keys,
     )
 
 

@@ -18,6 +18,7 @@
 
 import subprocess
 import sys
+import threading
 from datetime import datetime, timezone
 from PySide6 import QtWidgets, QtGui, QtCore
 from PySide6.QtWidgets import QMessageBox
@@ -123,6 +124,8 @@ def check_update_status():
 class LauncherWindow(QtWidgets.QWidget):
     """Small, portable maintenance/launch UI for VisoMaster Fusion."""
 
+    _launcher_update_checked = QtCore.Signal(bool)
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("VisoMaster Fusion Launcher")
@@ -134,8 +137,9 @@ class LauncherWindow(QtWidgets.QWidget):
         self._user_moved = False
         self.last_checked_utc: datetime | None = None
 
-        # Check for launcher script update
-        self.launcher_update_available = is_launcher_update_available()
+        # Check for launcher script update asynchronously so __init__ never blocks on HTTP
+        self.launcher_update_available = False
+        self._launcher_update_checked.connect(self._on_launcher_update_checked)
         self.update_status = self._check_and_log_update_status()
 
         update_current_commit_in_cfg()
@@ -147,7 +151,39 @@ class LauncherWindow(QtWidgets.QWidget):
         self._build_ui()
         self._resize_to_current_page()
         self._center_on_screen()
+        self._start_launcher_update_check()
         print("[Launcher] Launcher ready.")
+
+    def _start_launcher_update_check(self) -> None:
+        def _worker() -> None:
+            try:
+                available = bool(is_launcher_update_available())
+            except Exception as e:
+                print(f"[Launcher] Background launcher update check failed: {e}")
+                available = False
+            self._launcher_update_checked.emit(available)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @QtCore.Slot(bool)
+    def _on_launcher_update_checked(self, available: bool) -> None:
+        if available != self.launcher_update_available:
+            self.launcher_update_available = available
+            self._rebuild_page("page_home", self._build_home_page)
+            if self.stack.currentWidget() is getattr(self, "page_maint", None):
+                self._rebuild_page("page_maint", self._build_maint_page)
+
+    @staticmethod
+    def _run_git_checked(args: list[str]):
+        result = run_git(args, capture=True)
+        if result is None or result.returncode != 0:
+            err = (
+                result.stderr.strip()
+                if result is not None and getattr(result, "stderr", None)
+                else "Git command failed"
+            )
+            raise RuntimeError(f"git {' '.join(args)} failed: {err}")
+        return result
 
     # ---------- Helpers ----------
 
@@ -231,9 +267,10 @@ class LauncherWindow(QtWidgets.QWidget):
             print("[Launcher] Initializing missing DEPS_SHA in portable.cfg...")
             write_checksum_state(deps_sha=deps_now)
 
-        if not state.get("MODELS_SHA") and models_list:
+        models_now = compute_models_sha256(models_list) if models_list else None
+        if not state.get("MODELS_SHA") and models_now:
             print("[Launcher] Initializing missing MODELS_SHA in portable.cfg...")
-            write_checksum_state(models_sha=compute_models_sha256(models_list))
+            write_checksum_state(models_sha=models_now)
 
         # Re-read state to update comparisons after writing new keys
         state = read_checksum_state()
@@ -243,10 +280,18 @@ class LauncherWindow(QtWidgets.QWidget):
         if self.deps_changed:
             print("[Launcher] Warning: Dependencies checksum mismatch.")
 
-        # --- Model Presence Check ---
-        self.models_changed, self.missing_models = check_models_presence()
-        if self.models_changed:
+        # --- Model Presence & Checksum Check ---
+        missing_flag, self.missing_models = check_models_presence()
+        models_sha_changed = bool(
+            models_now
+            and state.get("MODELS_SHA")
+            and models_now != state.get("MODELS_SHA")
+        )
+        self.models_changed = missing_flag or models_sha_changed
+        if missing_flag:
             print(f"[Launcher] Warning: {len(self.missing_models)} model(s) missing.")
+        if models_sha_changed:
+            print("[Launcher] Warning: Models checksum mismatch.")
 
         # --- Tracked Files Check ---
         try:
@@ -540,9 +585,10 @@ class LauncherWindow(QtWidgets.QWidget):
         print(f"[Launcher] Switching branch to '{new_branch}'...")
         with with_busy_state(self, busy=True, text=f"Switching to {new_branch}..."):
             try:
+                self._run_git_checked(["fetch", "origin", new_branch])
+                self._run_git_checked(["checkout", new_branch])
+                self._run_git_checked(["reset", "--hard", f"origin/{new_branch}"])
                 write_portable_cfg({"BRANCH": new_branch})
-                run_git(["checkout", new_branch])
-                run_git(["reset", "--hard", f"origin/{new_branch}"])
 
                 # After switching, update config and force dependency check
                 update_current_commit_in_cfg()
@@ -565,8 +611,12 @@ class LauncherWindow(QtWidgets.QWidget):
                 QtWidgets.QMessageBox.critical(
                     self, "Error", f"Failed to switch branch:\n{e}"
                 )
-                # Revert config if it failed
+                # Revert config and combobox if it failed
                 write_portable_cfg({"BRANCH": current_branch})
+                if hasattr(self, "branch_combo"):
+                    self.branch_combo.blockSignals(True)
+                    self.branch_combo.setCurrentText(current_branch)
+                    self.branch_combo.blockSignals(False)
                 self._refresh_update_indicators()
 
     def on_update_git(self):
@@ -574,8 +624,8 @@ class LauncherWindow(QtWidgets.QWidget):
         with with_busy_state(self, busy=True, text="Updating..."):
             try:
                 branch = get_branch_from_cfg()
-                run_git(["fetch", "origin", branch])
-                run_git(["reset", "--hard", f"origin/{branch}"])
+                self._run_git_checked(["fetch", "origin", branch])
+                self._run_git_checked(["reset", "--hard", f"origin/{branch}"])
                 update_current_commit_in_cfg()
                 update_last_updated_in_cfg()
                 self.commits = fetch_commit_list(ROLLBACK_COMMIT_LIMIT)
@@ -592,6 +642,9 @@ class LauncherWindow(QtWidgets.QWidget):
                     )
             except Exception as e:
                 print(f"[Launcher] Error during update: {e}")
+                QtWidgets.QMessageBox.critical(
+                    self, "Update Failed", f"Git update failed:\n{e}"
+                )
 
     def on_repair_installation(self):
         confirm = QtWidgets.QMessageBox.question(
@@ -619,7 +672,7 @@ class LauncherWindow(QtWidgets.QWidget):
                     notify_backup_created(self, backup_path)
                 # A more forceful repair: reset to HEAD
                 print("[Launcher] Forcefully resetting all tracked files to HEAD...")
-                run_git(["reset", "--hard", "HEAD"])
+                self._run_git_checked(["reset", "--hard", "HEAD"])
                 update_current_commit_in_cfg()
                 update_last_updated_in_cfg()
                 write_checksum_state(
@@ -638,6 +691,9 @@ class LauncherWindow(QtWidgets.QWidget):
                 print("[Launcher] Repair complete.")
             except Exception as e:
                 print(f"[Launcher] Error during repair: {e}")
+                QtWidgets.QMessageBox.critical(
+                    self, "Repair Failed", f"Failed to repair installation:\n{e}"
+                )
 
     def on_update_deps(self):
         print("[Launcher] Updating/checking dependencies via uv...")
@@ -663,7 +719,19 @@ class LauncherWindow(QtWidgets.QWidget):
     def on_update_models(self):
         print("[Launcher] Running model downloader...")
         with with_busy_state(self, busy=True, text="Updating models..."):
-            run_python(PATHS["DOWNLOAD_PY"])
+            result = run_python(PATHS["DOWNLOAD_PY"])
+            if result is None or result.returncode != 0:
+                code = result.returncode if result is not None else "unknown"
+                print(f"[Launcher] Model download failed (exit code {code}).")
+                QtWidgets.QMessageBox.critical(
+                    self,
+                    "Model Update Failed",
+                    "One or more models failed to download.\n\n"
+                    "Check the console for details, then try again.",
+                )
+                self._load_checksum_status()
+                self._refresh_update_indicators()
+                return
             try:
                 write_checksum_state(models_sha=compute_models_sha256(models_list))
             except Exception as e:
@@ -686,7 +754,17 @@ class LauncherWindow(QtWidgets.QWidget):
 
         print("[Launcher] Running model optimizer...")
         with with_busy_state(self, busy=True, text="Optimizing models..."):
-            run_python(PATHS["OPTIMIZE_PY"])
+            result = run_python(PATHS["OPTIMIZE_PY"])
+            if result is None or result.returncode != 0:
+                code = result.returncode if result is not None else "unknown"
+                print(f"[Launcher] Model optimization failed (exit code {code}).")
+                QtWidgets.QMessageBox.critical(
+                    self,
+                    "Optimization Failed",
+                    "Model optimization failed.\n\n"
+                    "See optimize_models.log or the console for details.",
+                )
+                return
             try:
                 write_portable_cfg({"USE_OPTIMIZED_MODELS": "true"})
                 print("[Launcher] Set USE_OPTIMIZED_MODELS=true in portable.cfg.")
@@ -742,7 +820,19 @@ class LauncherWindow(QtWidgets.QWidget):
             print("[Launcher] Set USE_OPTIMIZED_MODELS=false in portable.cfg.")
 
             print("[Launcher] Re-downloading original models...")
-            run_python(PATHS["DOWNLOAD_PY"])
+            result = run_python(PATHS["DOWNLOAD_PY"])
+            if result is None or result.returncode != 0:
+                code = result.returncode if result is not None else "unknown"
+                print(f"[Launcher] Model re-download failed (exit code {code}).")
+                self._load_checksum_status()
+                self._refresh_update_indicators()
+                QtWidgets.QMessageBox.critical(
+                    self,
+                    "Revert Incomplete",
+                    "Optimized models were removed, but re-downloading the original "
+                    "models failed.\n\nCheck the console and run 'Check / Update Models'.",
+                )
+                return
 
             try:
                 write_checksum_state(models_sha=compute_models_sha256(models_list))
@@ -782,7 +872,7 @@ class LauncherWindow(QtWidgets.QWidget):
         print(f"[Launcher] Reverting to commit {commit_hash[:7]}...")
         with with_busy_state(self, busy=True, text="Reverting..."):
             try:
-                run_git(["reset", "--hard", commit_hash])
+                self._run_git_checked(["reset", "--hard", commit_hash])
                 update_current_commit_in_cfg()
                 update_last_updated_in_cfg()
                 print("[Launcher] Revert complete.")
@@ -798,11 +888,15 @@ class LauncherWindow(QtWidgets.QWidget):
                     )
             except Exception as e:
                 print(f"[Launcher] Error during revert: {e}")
+                QtWidgets.QMessageBox.critical(
+                    self, "Revert Failed", f"Failed to revert to {commit_hash}:\n{e}"
+                )
 
     # ---------- Utility (Rebuild & State) ----------
 
     def _rebuild_page(self, attr_name: str, builder_fn):
         current_before = self.stack.currentWidget()
+        current_index_before = self.stack.currentIndex()
         old_page = getattr(self, attr_name, None)
         was_current = current_before is old_page
         idx = self.stack.indexOf(old_page) if old_page else -1
@@ -819,16 +913,12 @@ class LauncherWindow(QtWidgets.QWidget):
         else:
             self.stack.addWidget(new_page)
 
-        QtCore.QTimer.singleShot(
-            0, lambda: self._safe_restore_page(current_before, new_page, was_current)
-        )
-        QtCore.QTimer.singleShot(50, self._resize_to_current_page)
-
-    def _safe_restore_page(self, old_widget, new_widget, was_current):
         if was_current:
-            self.stack.setCurrentWidget(new_widget)
-        elif self.stack.indexOf(old_widget) != -1:
-            self.stack.setCurrentWidget(old_widget)
+            self.stack.setCurrentWidget(new_page)
+        elif 0 <= current_index_before < self.stack.count():
+            self.stack.setCurrentIndex(current_index_before)
+
+        self._resize_to_current_page()
 
     def _resize_to_current_page(self):
         """Resize dynamically; rollback opens mid-height but caps exactly at full list height."""

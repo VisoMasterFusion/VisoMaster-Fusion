@@ -1,5 +1,7 @@
 from typing import Dict, List, Any, Optional, Tuple, cast
 from collections.abc import Mapping
+import math
+import threading
 
 import cv2
 import numpy
@@ -35,6 +37,10 @@ class SequentialDetector:
         self._smoothed_dense_kps_203: Dict[int, numpy.ndarray] = {}
         # Temporal state to bridge ArcFace gaps (profiles, occlusions)
         self._temporal_memory: List[Dict[str, Any]] = []
+        # Thread-safe VR perspective-crop landmark EMA smoothing state
+        self._vr_kps_ema_lock = threading.Lock()
+        self._vr_kps_ema: Dict[Tuple[str, int], Dict[str, Any]] = {}
+        self._vr_kps_ema_next_id: int = 0
 
     def reset_state(self) -> None:
         """
@@ -45,6 +51,10 @@ class SequentialDetector:
         self._smoothed_kps.clear()
         self._smoothed_dense_kps.clear()
         self._smoothed_dense_kps_203.clear()
+
+        with self._vr_kps_ema_lock:
+            self._vr_kps_ema.clear()
+            self._vr_kps_ema_next_id = 0
 
         # Safely clear the advanced temporal tracking memory
         if hasattr(self, "_temporal_memory"):
@@ -57,6 +67,80 @@ class SequentialDetector:
         ):
             self.main_window.function_worker.reset_face_tracker()
 
+    def smooth_vr_crop_landmarks(
+        self,
+        eye_key: str,
+        theta: float,
+        phi: float,
+        kps: numpy.ndarray,
+        alpha: float,
+        max_ang_dist: float = 10.0,
+    ) -> numpy.ndarray:
+        """Apply thread-safe EMA smoothing to VR perspective-crop landmarks.
+
+        Matches the closest prior track for ``eye_key`` within ``max_ang_dist``
+        degrees (with matching ``kps.shape`` and non-zero points), computes
+        ``alpha * kps + (1 - alpha) * prev_kps``, and updates the track.
+        """
+        if kps is None or not isinstance(kps, numpy.ndarray) or kps.size == 0:
+            return kps
+
+        kps_f = numpy.asarray(kps, dtype=numpy.float32)
+        if not numpy.isfinite(kps_f).all() or not numpy.any(kps_f != 0.0):
+            return kps
+
+        alpha_f = float(max(0.0, min(1.0, alpha)))
+        theta_f = float(theta)
+        phi_f = float(phi)
+        max_dist_f = float(max_ang_dist)
+
+        with self._vr_kps_ema_lock:
+            best_key: Optional[Tuple[str, int]] = None
+            best_dist: float = float("inf")
+            best_prev_kps: Optional[numpy.ndarray] = None
+
+            for key, entry in self._vr_kps_ema.items():
+                if key[0] != eye_key:
+                    continue
+                prev_kps = entry.get("kps")
+                if (
+                    not isinstance(prev_kps, numpy.ndarray)
+                    or prev_kps.shape != kps_f.shape
+                    or not numpy.any(prev_kps != 0.0)
+                ):
+                    continue
+                dist = math.hypot(
+                    theta_f - float(entry["theta"]),
+                    phi_f - float(entry["phi"]),
+                )
+                if dist <= max_dist_f and dist < best_dist:
+                    best_dist = dist
+                    best_key = key
+                    best_prev_kps = prev_kps
+
+            if best_key is not None and best_prev_kps is not None:
+                smoothed = (alpha_f * kps_f + (1.0 - alpha_f) * best_prev_kps).astype(
+                    kps_f.dtype, copy=False
+                )
+                self._vr_kps_ema[best_key] = {
+                    "theta": theta_f,
+                    "phi": phi_f,
+                    "kps": smoothed.copy(),
+                }
+                return smoothed
+
+            track_id = self._vr_kps_ema_next_id
+            self._vr_kps_ema_next_id += 1
+            if len(self._vr_kps_ema) >= 128:
+                oldest_key = next(iter(self._vr_kps_ema))
+                del self._vr_kps_ema[oldest_key]
+            self._vr_kps_ema[(eye_key, track_id)] = {
+                "theta": theta_f,
+                "phi": phi_f,
+                "kps": kps_f.copy(),
+            }
+            return kps_f.copy()
+
     def run(
         self,
         frame_rgb: Optional[numpy.ndarray],
@@ -66,7 +150,13 @@ class SequentialDetector:
         frame_tensor: Optional[torch.Tensor] = None,
         detector_control_override: Optional[dict] = None,
         frame_number: int = -1,
-    ) -> Tuple[numpy.ndarray, numpy.ndarray, numpy.ndarray, numpy.ndarray]:
+        target_faces_override: Optional[dict] = None,
+    ) -> Tuple[
+        Optional[numpy.ndarray],
+        Optional[numpy.ndarray],
+        Optional[numpy.ndarray],
+        Optional[numpy.ndarray],
+    ]:
         """
         Executes sequential face detection to guarantee flawless Temporal EMA smoothing
         and ByteTrack tracking.
@@ -93,8 +183,11 @@ class SequentialDetector:
                 Sanitized arrays containing (bboxes, kpss_5, kpss_68, kpss_203).
         """
         # VR180 requires specialized spherical detection performed within the FrameWorker.
-        # Skip the sequential planar detection here.
-        if local_control_for_worker.get("VR180ModeEnableToggle", False):
+        # ManualRotation rotates the frame inside FrameWorkerStandard before detection, so
+        # precomputed unrotated bboxes/keypoints would be in the wrong coordinate space.
+        if local_control_for_worker.get(
+            "VR180ModeEnableToggle", False
+        ) or local_control_for_worker.get("ManualRotationEnableToggle", False):
             return None, None, None, None
 
         # NOTE: No explicit CUDA stream context is used here.
@@ -146,10 +239,13 @@ class SequentialDetector:
         # --- Strict Early Exit (No Targets) ---
         # If the user hasn't clicked "Find Faces" yet and doesn't explicitly
         # want to see bounding boxes, skip detection entirely to save VRAM.
-        try:
-            target_faces = dict(self.main_window.target_faces)
-        except Exception:
-            target_faces = {}
+        if target_faces_override is not None:
+            target_faces = dict(target_faces_override)
+        else:
+            try:
+                target_faces = dict(self.main_window.target_faces)
+            except Exception:
+                target_faces = {}
 
         show_bboxes = control.get(
             "ShowAllDetectedFacesBBoxToggle", False
@@ -297,10 +393,13 @@ class SequentialDetector:
         temporal_memory_this_frame: list = []
 
         # Safely copy the target faces dictionary to avoid concurrent access issues from the UI thread.
-        try:
-            target_faces = dict(self.main_window.target_faces)
-        except Exception:
-            target_faces = {}
+        if target_faces_override is not None:
+            target_faces = dict(target_faces_override)
+        else:
+            try:
+                target_faces = dict(self.main_window.target_faces)
+            except Exception:
+                target_faces = {}
 
         rec_model = str(control.get("RecognitionModelSelection", "ArcFace"))
         default_params = dict(self.main_window.default_parameters.data)
@@ -811,7 +910,11 @@ class SequentialDetector:
                         del self._smoothed_kps[_best_match_key]
 
                         if dense_kps_available:
-                            if _best_match_key in self._smoothed_dense_kps:
+                            if (
+                                _best_match_key in self._smoothed_dense_kps
+                                and self._smoothed_dense_kps[_best_match_key].shape
+                                == valid_kpss[_i].shape
+                            ):
                                 new_smoothed_dense_kps[_i] = (
                                     dynamic_alpha * valid_kpss[_i]
                                     + (1.0 - dynamic_alpha)
@@ -819,13 +922,20 @@ class SequentialDetector:
                                 )
                                 del self._smoothed_dense_kps[_best_match_key]
                             else:
+                                self._smoothed_dense_kps.pop(_best_match_key, None)
                                 new_smoothed_dense_kps[_i] = valid_kpss[_i].copy()
 
                         if has_dense_kps_203:
                             if dense_kps_203_available:
                                 is_valid_203 = not numpy.all(valid_kpss_203[_i] == 0)
                                 if is_valid_203:
-                                    if _best_match_key in self._smoothed_dense_kps_203:
+                                    if (
+                                        _best_match_key in self._smoothed_dense_kps_203
+                                        and self._smoothed_dense_kps_203[
+                                            _best_match_key
+                                        ].shape
+                                        == valid_kpss_203[_i].shape
+                                    ):
                                         new_smoothed_dense_kps_203[_i] = (
                                             dynamic_alpha * valid_kpss_203[_i]
                                             + (1.0 - dynamic_alpha)
@@ -837,6 +947,9 @@ class SequentialDetector:
                                             _best_match_key
                                         ]
                                     else:
+                                        self._smoothed_dense_kps_203.pop(
+                                            _best_match_key, None
+                                        )
                                         new_smoothed_dense_kps_203[_i] = valid_kpss_203[
                                             _i
                                         ].copy()
@@ -858,7 +971,9 @@ class SequentialDetector:
                         if dense_kps_available:
                             new_smoothed_dense_kps[_i] = valid_kpss[_i].copy()
                         if has_dense_kps_203:
-                            if dense_kps_203_available:
+                            if dense_kps_203_available and not numpy.all(
+                                valid_kpss_203[_i] == 0
+                            ):
                                 new_smoothed_dense_kps_203[_i] = valid_kpss_203[
                                     _i
                                 ].copy()
@@ -868,7 +983,7 @@ class SequentialDetector:
                     if dense_kps_available:
                         valid_kpss[_i] = new_smoothed_dense_kps[_i]
                     if has_dense_kps_203:
-                        if dense_kps_203_available:
+                        if dense_kps_203_available and _i in new_smoothed_dense_kps_203:
                             valid_kpss_203[_i] = new_smoothed_dense_kps_203[_i]
 
                 # Update state for the next frame

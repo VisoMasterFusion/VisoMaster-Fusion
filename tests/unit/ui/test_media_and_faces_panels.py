@@ -1036,3 +1036,119 @@ def test_retire_loader_worker_cleans_up_when_finished_fires(qapp):
     worker.finished.emit()
     assert worker not in mw._retiring_loader_workers
     assert worker.deleted is True
+
+
+def test_flow_layout_wraps_when_narrow_and_stays_single_row_when_wide(qapp):
+    """FlowLayout keeps controls on one row when wide and wraps cleanly when narrow."""
+    host = QtWidgets.QWidget()
+    layout = widget_components.FlowLayout(host, margin=0, h_spacing=6, v_spacing=4)
+
+    btn = QtWidgets.QPushButton("Select Folder", host)
+    btn.setFixedHeight(26)
+    cb1 = QtWidgets.QCheckBox("Subfolders", host)
+    cb2 = QtWidgets.QCheckBox("Keep Folders", host)
+    combo = QtWidgets.QComboBox(host)
+    combo.addItems(["Small", "Medium", "Large"])
+    combo.setFixedSize(76, 24)
+
+    widgets = [btn, cb1, cb2, combo]
+    for w in widgets:
+        layout.addWidget(w)
+
+    max_child_min_w = max(w.minimumSizeHint().width() for w in widgets)
+    max_child_w = max(w.sizeHint().width() for w in widgets)
+    sum_widths = sum(w.sizeHint().width() for w in widgets)
+    assert layout.minimumSize().width() <= max_child_min_w + 4
+    assert layout.minimumSize().width() < sum_widths
+
+    host.show()
+    try:
+        # Wide width (enough for all 4 controls on one line) -> single row
+        wide_w = sum(w.sizeHint().width() for w in widgets) + 6 * (len(widgets) - 1) + 20
+        wide_h = layout.heightForWidth(wide_w)
+        host.resize(wide_w, wide_h)
+        qapp.processEvents()
+        layout.activate()
+        assert wide_h <= max(w.sizeHint().height() for w in widgets) + 4
+        y_centers = [w.geometry().center().y() for w in widgets]
+        assert max(y_centers) - min(y_centers) <= 2
+
+        # Narrow width -> wraps onto multiple rows without overlap or horizontal overflow
+        narrow_w = max(max_child_w + 10, 180)
+        narrow_h = layout.heightForWidth(narrow_w)
+        assert narrow_h > wide_h
+        host.resize(narrow_w, narrow_h)
+        qapp.processEvents()
+        layout.activate()
+        rects = [w.geometry() for w in widgets]
+        for r in rects:
+            assert r.left() >= 0
+            assert r.right() < narrow_w
+        for i in range(len(rects)):
+            for j in range(i + 1, len(rects)):
+                assert not rects[i].intersects(rects[j])
+    finally:
+        host.close()
+
+
+def test_left_panels_allow_narrow_dock_width_with_flow_toolbar(qapp):
+    """Both Target Media and Input Faces panels must shrink down to a single
+    toolbar item's width, even when their sort/filter drawer is expanded."""
+    from app.ui.core.main_window import Ui_MainWindow
+    from app.ui.main_ui import MainWindow
+    from app.ui.widgets import sortable_widgets
+
+    class _PanelHarness(QtWidgets.QMainWindow, Ui_MainWindow):
+        theme_changed = QtCore.Signal()
+
+    harness = _PanelHarness()
+    harness.setupUi(harness)
+    harness._make_toggle_icon = MainWindow._make_toggle_icon.__get__(harness)
+
+    MainWindow._rebuild_target_media_panel(harness)
+    MainWindow._rebuild_input_faces_panel(harness)
+
+    harness.targetVideosSortComboBox.clear()
+    for label, mode in sortable_widgets.initialize_combobox_items:
+        harness.targetVideosSortComboBox.addItem(label, mode)
+    harness.inputFacesSortComboBox.clear()
+    for label, mode in sortable_widgets.IMAGE_SORT_COMBOBOX_ITEMS:
+        harness.inputFacesSortComboBox.addItem(label, mode)
+
+    target_container = harness.input_Target_DockWidget.widget()
+    faces_container = harness.input_Faces_DockWidget.widget()
+    assert target_container is not None
+    assert faces_container is not None
+
+    target_row1 = [
+        harness.buttonTargetVideosPath,
+        harness.targetVideosSubfoldersCheckBox,
+        harness.targetVideosKeepFoldersCheckBox,
+        harness.targetVideosSizeComboBox,
+    ]
+    faces_row1 = [
+        harness.buttonInputFacesPath,
+        harness.inputFacesSubfoldersCheckBox,
+        harness.inputFacesKeepFoldersCheckBox,
+        harness.inputFacesSizeComboBox,
+    ]
+    target_max_single = max(w.minimumSizeHint().width() for w in target_row1)
+    target_sum = sum(w.minimumSizeHint().width() for w in target_row1)
+    faces_max_single = max(w.minimumSizeHint().width() for w in faces_row1)
+    faces_sum = sum(w.minimumSizeHint().width() for w in faces_row1)
+
+    # Collapsed filter drawer: min width bounded by single widest Row 1 item + margins
+    target_collapsed_w = target_container.minimumSizeHint().width()
+    faces_collapsed_w = faces_container.minimumSizeHint().width()
+    assert target_collapsed_w <= target_max_single + 16
+    assert target_collapsed_w < target_sum // 2
+    assert faces_collapsed_w <= faces_max_single + 16
+    assert faces_collapsed_w < faces_sum // 2
+
+    # Expanded filter drawer must not snap dock wide
+    harness.targetVideosFilterContainer.setVisible(True)
+    harness.inputFacesFilterContainer.setVisible(True)
+    assert target_container.minimumSizeHint().width() <= target_max_single + 16
+    assert faces_container.minimumSizeHint().width() <= faces_max_single + 16
+
+    harness.close()

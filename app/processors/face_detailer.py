@@ -28,10 +28,14 @@ Design notes:
 import logging
 from typing import TYPE_CHECKING, Any
 
+import kornia.geometry.transform as kgm
 import numpy as np
+from skimage import transform as trans
 import torch
 import torch.nn.functional as nnF
 import torchvision.transforms.v2.functional as F
+
+from app.processors.models_data import FFHQ_KPS
 
 if TYPE_CHECKING:
     from app.processors.models_processor import ModelsProcessor
@@ -313,6 +317,17 @@ class FaceDetailer:
             feather_canvas=feather_px,
             device=frame.device,
         )
+        ffhq_kps = getattr(self.models_processor, "FFHQ_kps", None)
+        if not isinstance(ffhq_kps, np.ndarray) or ffhq_kps.shape != (5, 2):
+            ffhq_kps = FFHQ_KPS
+        ffhq_valid = self._build_ffhq_validity_mask(
+            side,
+            kps_crop / scale,
+            ffhq_kps,
+            frame.device,
+        )
+        if ffhq_valid is not None:
+            mask_crop = mask_crop * ffhq_valid
 
         # Back to source-crop resolution and composite into the frame.
         refined_crop = F.resize(
@@ -370,18 +385,50 @@ class FaceDetailer:
             kernel /= kernel.sum()
             mask = mask[None, None]
             mask = nnF.conv2d(
-                nnF.pad(mask, (radius, radius, 0, 0), mode="replicate"),
+                nnF.pad(mask, (radius, radius, 0, 0), mode="constant", value=0.0),
                 kernel.view(1, 1, 1, -1),
             )
             mask = (
                 nnF.conv2d(
-                    nnF.pad(mask, (0, 0, radius, radius), mode="replicate"),
+                    nnF.pad(mask, (0, 0, radius, radius), mode="constant", value=0.0),
                     kernel.view(1, 1, -1, 1),
                 )
                 .squeeze(0)
                 .squeeze(0)
             )
         return mask
+
+    @staticmethod
+    def _build_ffhq_validity_mask(
+        side: int,
+        kps_in_crop: np.ndarray,
+        ffhq_kps: np.ndarray,
+        device: torch.device,
+    ) -> torch.Tensor | None:
+        """Inverse-warp a 512x512 FFHQ ones-mask into crop space to exclude zero-padded corners."""
+        try:
+            if hasattr(trans.SimilarityTransform, "from_estimate"):
+                tform = trans.SimilarityTransform.from_estimate(kps_in_crop, ffhq_kps)
+            else:
+                tform = trans.SimilarityTransform()
+                tform.estimate(kps_in_crop, ffhq_kps)
+            m_inv = (
+                torch.from_numpy(tform.inverse.params[0:2])
+                .to(device=device, dtype=torch.float32)
+                .unsqueeze(0)
+            )
+            ones_512 = torch.ones((1, 1, 512, 512), dtype=torch.float32, device=device)
+            valid = kgm.warp_affine(
+                ones_512,
+                m_inv,
+                dsize=(side, side),
+                mode="bilinear",
+                padding_mode="zeros",
+                align_corners=True,
+            )
+            return valid.squeeze(0).squeeze(0).clamp_(0.0, 1.0)
+        except Exception:
+            return None
 
     @staticmethod
     def _colour_match_region(
