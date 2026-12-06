@@ -771,6 +771,8 @@ def test_subprocessors_never_hold_model_lock_across_load_model():
 
 
 def test_shared_trt_session_attribute_serializes_concurrent_runs():
+    """Distinct TRT sessions with intra-session context sharing run concurrently,
+    while concurrent calls on the SAME session still serialize via session_lock."""
     import time
 
     from app.processors.workers.function_worker import FunctionWorker
@@ -793,8 +795,9 @@ def test_shared_trt_session_attribute_serializes_concurrent_runs():
                 active += 1
                 max_active = max(max_active, active)
                 self.calls += 1
+                should_block = self._block_first and self.calls == 1
             try:
-                if self._block_first:
+                if should_block:
                     entered_first.set()
                     release_first.wait(timeout=3.0)
                 return ["ok"]
@@ -818,6 +821,7 @@ def test_shared_trt_session_attribute_serializes_concurrent_runs():
     fw._ort_shrink_generation = 0
     fw._ort_shrunk_generation = {}
 
+    # 1. Distinct sessions with _vm_trt_shared_context=True MUST NOT block each other
     t1 = threading.Thread(target=lambda: fw.run_ort_session(s1, None, {}))
     t1.start()
     assert entered_first.wait(timeout=3.0)
@@ -830,16 +834,27 @@ def test_shared_trt_session_attribute_serializes_concurrent_runs():
 
     t2 = threading.Thread(target=_run_s2)
     t2.start()
+    assert s2_done.wait(timeout=2.0)
+    assert max_active == 2
+
+    # 2. A second concurrent call on the SAME session s1 must still wait for s1's session_lock
+    s1_second_done = threading.Event()
+
+    def _run_s1_again():
+        assert fw.run_ort_session(s1, None, {}) == ["ok"]
+        s1_second_done.set()
+
+    t3 = threading.Thread(target=_run_s1_again)
+    t3.start()
     time.sleep(0.05)
-    # While s1 holds _trt_shared_context_lock, s2 must wait despite being a distinct session
-    assert not s2_done.is_set()
+    assert not s1_second_done.is_set()
 
     release_first.set()
     t1.join(timeout=3.0)
     t2.join(timeout=3.0)
-    assert s2_done.is_set()
-    assert s1.calls == 1 and s2.calls == 1
-    assert max_active == 1
+    t3.join(timeout=3.0)
+    assert s1_second_done.is_set()
+    assert s1.calls == 2 and s2.calls == 1
 
 
 def test_load_model_sets_cuda_initializer_allocator_and_rejects_cpu_fallback():

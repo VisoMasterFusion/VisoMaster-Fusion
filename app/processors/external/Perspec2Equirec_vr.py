@@ -8,7 +8,12 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from app.helpers.vr_geometry import VRGeometry, frame_pixel_rays
+from app.helpers.vr_geometry import (
+    VRGeometry,
+    frame_pixel_rays,
+    frame_pixel_rays_roi,
+    vr_rotation_matrix_np,
+)
 
 # P2E-CACHE-01: module-level (grid, mask_out) cache — purely geometric, so the same
 # (theta, phi, fov, crop_h, crop_w, eq_h, eq_w) always produces the same tensors.
@@ -104,54 +109,36 @@ def clear_p2e_caches() -> None:
         _P2E_GRID_MASK_CACHE.clear()
 
 
-# This function should be at the module level
+# Analytical rotation matrix cache: returns (R_inv = R^T, R_fwd = R) so row-vector
+# inverse rotation is a single transpose-free ``torch.matmul(xyz, R_fwd)``.
 @lru_cache(
     maxsize=1024
 )  # Bounded: prevents unbounded GPU tensor accumulation for long videos
 def _get_rotation_matrices_raw(THETA_deg: float, PHI_deg: float, device_str: str):
-    """
-    Calculates and caches rotation matrices.
-    THETA_deg, PHI_deg are in degrees.
-    device_str is the string representation of the torch device.
-    """
+    """Calculates and caches analytical inverse/forward rotation matrices on ``device_str``."""
     device = torch.device(device_str)
-    y_axis_np = np.array([0.0, 1.0, 0.0], np.float32)
-    z_axis_np = np.array([0.0, 0.0, 1.0], np.float32)
-
-    # Convert degrees to radians for Rodrigues
-    theta_rad_val = np.radians(THETA_deg)
-    phi_rad_val = np.radians(PHI_deg)
-
-    # 1. Yaw rotation
-    R1_np, _ = cv2.Rodrigues(z_axis_np * theta_rad_val)
-
-    # 2. Pitch rotation axis and matrix
-    rotated_y_axis_np = np.dot(R1_np, y_axis_np)
-    # PHI is up/down angle. Negative PHI in Rodrigues often means rotating "upwards" from XY plane around the new Y.
-    R2_np, _ = cv2.Rodrigues(rotated_y_axis_np * -phi_rad_val)
-
-    # Orthogonal rotation matrices satisfy R^-1 == R^T (avoids np.linalg.inv).
-    R1_inv_torch = torch.from_numpy(np.ascontiguousarray(R1_np.T)).float().to(device)
-    R2_inv_torch = torch.from_numpy(np.ascontiguousarray(R2_np.T)).float().to(device)
+    R_np = vr_rotation_matrix_np(THETA_deg, PHI_deg)
+    R_inv_torch = torch.from_numpy(np.ascontiguousarray(R_np.T)).float().to(device)
+    R_fwd_torch = torch.from_numpy(np.ascontiguousarray(R_np)).float().to(device)
     ready_event = None
-    if R1_inv_torch.is_cuda:
+    if R_inv_torch.is_cuda:
         ready_event = torch.cuda.Event()
-        ready_event.record(torch.cuda.current_stream(R1_inv_torch.device))
+        ready_event.record(torch.cuda.current_stream(R_inv_torch.device))
 
-    return R1_inv_torch, R2_inv_torch, ready_event
+    return R_inv_torch, R_fwd_torch, ready_event
 
 
 def _get_rotation_matrices_cached(THETA_deg: float, PHI_deg: float, device_str: str):
-    R1_inv_torch, R2_inv_torch, ready_event = _get_rotation_matrices_raw(
+    R_inv_torch, R_fwd_torch, ready_event = _get_rotation_matrices_raw(
         THETA_deg, PHI_deg, device_str
     )
-    if R1_inv_torch.is_cuda:
-        cur_stream = torch.cuda.current_stream(R1_inv_torch.device)
+    if R_inv_torch.is_cuda:
+        cur_stream = torch.cuda.current_stream(R_inv_torch.device)
         if ready_event is not None:
             cur_stream.wait_event(ready_event)
-        R1_inv_torch.record_stream(cur_stream)
-        R2_inv_torch.record_stream(cur_stream)
-    return R1_inv_torch, R2_inv_torch
+        R_inv_torch.record_stream(cur_stream)
+        R_fwd_torch.record_stream(cur_stream)
+    return R_inv_torch, R_fwd_torch
 
 
 _get_rotation_matrices_cached.cache_clear = _get_rotation_matrices_raw.cache_clear  # type: ignore[attr-defined]
@@ -296,31 +283,16 @@ class Perspective:
             if pixel_valid is not None:
                 pixel_valid = pixel_valid.to(self.device)
 
-            # Rotate these 3D points (from equirect space to perspective camera's view space)
-            xyz_flat = xyz_equ_norm.reshape(-1, 3).T  # (3, H*W)
-            # R1, R2 are inverse rotations from _get_rotation_matrices_cached
-            rotated_xyz_flat = R1 @ R2 @ xyz_flat
-            rotated_xyz_persp_view = rotated_xyz_flat.T.reshape(
-                height, width, 3
-            )  # H, W, 3
+            # Rotate 3D equirect rays into perspective camera space (single transpose-free matmul)
+            rotated_xyz_persp_view = torch.matmul(xyz_equ_norm, R2)  # H, W, 3
 
             # Perspective projection: u = x'/z', v = y'/z'
             depth_val = rotated_xyz_persp_view[..., 0]
             is_in_front = depth_val > 1e-5  # Points in front of the camera
 
-            # Normalized screen coordinates (relative to camera's principal axis)
-            u_norm = torch.full_like(depth_val, float("inf"))
-            v_norm = torch.full_like(depth_val, float("inf"))
-
-            safe_depth_divisor = torch.where(
-                is_in_front, depth_val, torch.ones_like(depth_val)
-            )
-            u_norm = torch.where(
-                is_in_front, rotated_xyz_persp_view[..., 1] / safe_depth_divisor, u_norm
-            )
-            v_norm = torch.where(
-                is_in_front, rotated_xyz_persp_view[..., 2] / safe_depth_divisor, v_norm
-            )
+            safe_depth_divisor = depth_val.clamp(min=1e-5)
+            u_norm = rotated_xyz_persp_view[..., 1] / safe_depth_divisor
+            v_norm = rotated_xyz_persp_view[..., 2] / safe_depth_divisor
 
             # Check FOV conditions
             fov_conditions = (
@@ -336,18 +308,9 @@ class Perspective:
                 # to the other eye, hold no direction and must never be written to.
                 mask = mask & pixel_valid
 
-            grid_x_persp = u_norm / self.w_len
-            grid_y_persp = -(
-                v_norm / self.h_len
-            )  # Invert Y-axis for grid_sample convention
-
-            # Clamp out-of-FOV coords to ±1.0 (boundary) and use padding_mode='border'.
-            grid_x_persp = torch.where(
-                mask, grid_x_persp, torch.clamp(grid_x_persp, -1.0, 1.0)
-            )
-            grid_y_persp = torch.where(
-                mask, grid_y_persp, torch.clamp(grid_y_persp, -1.0, 1.0)
-            )
+            # Clamp out-of-FOV coords to +-1.0 (boundary) and use padding_mode='border'.
+            grid_x_persp = (u_norm / self.w_len).clamp(-1.0, 1.0)
+            grid_y_persp = -(v_norm / self.h_len).clamp(-1.0, 1.0)
 
             grid = torch.stack((grid_x_persp, grid_y_persp), dim=2).unsqueeze(
                 0
@@ -378,7 +341,7 @@ class Perspective:
                         total_bytes -= _tensor_tuple_nbytes(evicted)
                     _P2E_GRID_MASK_CACHE[_cache_key] = new_entry
 
-            del xyz_equ_norm, xyz_flat, rotated_xyz_flat, rotated_xyz_persp_view
+            del xyz_equ_norm, rotated_xyz_persp_view
             del depth_val, is_in_front, safe_depth_divisor, u_norm, v_norm
             del fov_conditions, mask, grid_x_persp, grid_y_persp, pixel_valid
 
@@ -409,8 +372,13 @@ class Perspective:
         width: int,
         geometry: "VRGeometry | None" = None,
         persp_alpha_mask: "torch.Tensor | None" = None,
+        margin_px: int = 4,
     ) -> list[tuple[int, int, int, int, torch.Tensor, torch.Tensor]]:
         """Project this perspective crop strictly onto its tight equirect ROI slice(s).
+
+        Phase 5: Computes ROI pixel rays directly on ``self.device`` via
+        ``frame_pixel_rays_roi``, eliminating the 436 MB/eye 8K CPU ray grid and
+        per-face PCIe H2D transfer.
 
         When ``persp_alpha_mask`` is provided, packs RGB + alpha into a 4-channel
         ``(1, 4, H_crop, W_crop)`` tensor and samples both together in a single
@@ -420,7 +388,7 @@ class Perspective:
         - ``rgb_float_roi`` has shape ``(3, y1 - y0, x1 - x0)`` in ``[0.0, 255.0]``
         - ``alpha_float_roi`` has shape ``(1, y1 - y0, x1 - x0)`` in ``[0.0, 1.0]``
         """
-        resolved_geom, R1, R2 = self._resolve_geometry_and_rotations(
+        resolved_geom, _rot_inv, rot_fwd = self._resolve_geometry_and_rotations(
             height, width, geometry
         )
         aspect_ratio = float(self._height) / float(self._width)
@@ -429,7 +397,7 @@ class Perspective:
             theta_deg=self.THETA_deg_for_cache,
             phi_deg=self.PHI_deg_for_cache,
             is_left_eye=self.is_left_eye,
-            margin_px=4,
+            margin_px=margin_px,
             aspect_ratio=aspect_ratio,
         )
         if not rois:
@@ -458,11 +426,6 @@ class Perspective:
                 0
             )  # (1, 3, H_crop, W_crop)
 
-        xyz_equ_norm_cpu, pixel_valid_cpu = _get_frame_xyz_grid_cached(
-            resolved_geom, self.is_left_eye
-        )
-        rot_inv = R1 @ R2  # (3, 3)
-
         results: list[tuple[int, int, int, int, torch.Tensor, torch.Tensor]] = []
         for y0, y1, x0, x1 in rois:
             roi_h = y1 - y0
@@ -470,29 +433,16 @@ class Perspective:
             if roi_h <= 0 or roi_w <= 0:
                 continue
 
-            xyz_roi = xyz_equ_norm_cpu[y0:y1, x0:x1].to(self.device)
-            valid_roi = (
-                pixel_valid_cpu[y0:y1, x0:x1].to(self.device)
-                if pixel_valid_cpu is not None
-                else None
+            xyz_roi, valid_roi = frame_pixel_rays_roi(
+                resolved_geom, self.is_left_eye, y0, y1, x0, x1, self.device
             )
-
-            xyz_flat = xyz_roi.reshape(-1, 3).T
-            rotated_xyz = (rot_inv @ xyz_flat).T.reshape(roi_h, roi_w, 3)
+            rotated_xyz = torch.matmul(xyz_roi, rot_fwd)
 
             depth_val = rotated_xyz[..., 0]
             is_in_front = depth_val > 1e-5
-            safe_depth = torch.where(is_in_front, depth_val, torch.ones_like(depth_val))
-            u_norm = torch.where(
-                is_in_front,
-                rotated_xyz[..., 1] / safe_depth,
-                torch.full_like(depth_val, float("inf")),
-            )
-            v_norm = torch.where(
-                is_in_front,
-                rotated_xyz[..., 2] / safe_depth,
-                torch.full_like(depth_val, float("inf")),
-            )
+            safe_depth = depth_val.clamp(min=1e-5)
+            u_norm = rotated_xyz[..., 1] / safe_depth
+            v_norm = rotated_xyz[..., 2] / safe_depth
 
             mask = (
                 is_in_front
@@ -504,10 +454,8 @@ class Perspective:
             if valid_roi is not None:
                 mask = mask & valid_roi
 
-            grid_x = u_norm / self.w_len
-            grid_y = -(v_norm / self.h_len)
-            grid_x = torch.where(mask, grid_x, torch.clamp(grid_x, -1.0, 1.0))
-            grid_y = torch.where(mask, grid_y, torch.clamp(grid_y, -1.0, 1.0))
+            grid_x = (u_norm / self.w_len).clamp(-1.0, 1.0)
+            grid_y = -(v_norm / self.h_len).clamp(-1.0, 1.0)
             grid = torch.stack((grid_x, grid_y), dim=2).unsqueeze(0)
 
             sampled = F.grid_sample(

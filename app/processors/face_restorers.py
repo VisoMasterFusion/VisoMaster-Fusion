@@ -1,6 +1,7 @@
 import json
 import math
 import threading
+import weakref
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
@@ -35,6 +36,13 @@ class FaceRestorers:
         self._active_extra_slots: dict[int, str] = {}
         self._slot_lock = threading.Lock()
         self._warned_models: set[str] = set()
+        self._ref_ldm_cache_lock = threading.Lock()
+        self._ref_ldm_kv_spec_cache: weakref.WeakKeyDictionary = (
+            weakref.WeakKeyDictionary()
+        )
+        self._ref_ldm_zero_kv_cache: weakref.WeakKeyDictionary = (
+            weakref.WeakKeyDictionary()
+        )
         self.model_map: Dict[str, str] = {
             "GFPGAN-v1.4": "GFPGANv1.4",
             "GFPGAN-1024": "GFPGAN1024",
@@ -817,6 +825,123 @@ class FaceRestorers:
         self._run_model_with_lazy_build_check(model_name, ort_session, io_binding)
         return True
 
+    def _get_ref_ldm_kv_specs(
+        self, ort_session: Any
+    ) -> Dict[str, Tuple[int, ...]]:
+        """Caches RefLDM UNet external K/V input name -> static shape mapping per ORT session."""
+        cache_lock = getattr(self, "_ref_ldm_cache_lock", None)
+        spec_cache = getattr(self, "_ref_ldm_kv_spec_cache", None)
+        if cache_lock is not None and spec_cache is not None:
+            try:
+                with cache_lock:
+                    cached = spec_cache.get(ort_session)
+                if cached is not None:
+                    return cached
+            except TypeError:
+                pass
+
+        onnx_model_inputs = ort_session.get_inputs()
+        specs: Dict[str, Tuple[int, ...]] = {
+            inp.name: tuple(
+                dim if isinstance(dim, int) and dim > 0 else 1 for dim in inp.shape
+            )
+            for inp in onnx_model_inputs
+            if inp.name.endswith("_k_ext") or inp.name.endswith("_v_ext")
+        }
+        if cache_lock is not None and spec_cache is not None:
+            try:
+                with cache_lock:
+                    spec_cache[ort_session] = specs
+            except TypeError:
+                pass
+        return specs
+
+    def prepare_ref_ldm_kv_tensors(
+        self,
+        ort_session: Any,
+        kv_tensor_map: Optional[Dict[str, Dict[str, torch.Tensor]]],
+        bind_device: Any,
+    ) -> Dict[str, torch.Tensor]:
+        """Formats external K/V tensors once for reuse across all DDIM steps."""
+        if not kv_tensor_map or ort_session is None:
+            return {}
+        onnx_kv_input_names_to_shape = self._get_ref_ldm_kv_specs(ort_session)
+        prepared: Dict[str, torch.Tensor] = {}
+        for pt_module_name, kv_pair in kv_tensor_map.items():
+            onnx_base_name = pt_module_name.replace(".", "_")
+            k_name_onnx = f"{onnx_base_name}_k_ext"
+            v_name_onnx = f"{onnx_base_name}_v_ext"
+
+            k_tensor_original = kv_pair.get("k")
+            v_tensor_original = kv_pair.get("v")
+
+            if (
+                k_tensor_original is not None
+                and k_name_onnx in onnx_kv_input_names_to_shape
+            ):
+                prepared[k_name_onnx] = (
+                    k_tensor_original.unsqueeze(0)
+                    .to(device=bind_device, dtype=torch.float32)
+                    .contiguous()
+                )
+
+            if (
+                v_tensor_original is not None
+                and v_name_onnx in onnx_kv_input_names_to_shape
+            ):
+                prepared[v_name_onnx] = (
+                    v_tensor_original.unsqueeze(0)
+                    .to(device=bind_device, dtype=torch.float32)
+                    .contiguous()
+                )
+        return prepared
+
+    def _get_ref_ldm_zero_kv_tensors(
+        self,
+        ort_session: Any,
+        onnx_kv_input_names_to_shape: Dict[str, Tuple[int, ...]],
+        bind_device: Any,
+    ) -> Dict[str, torch.Tensor]:
+        """Caches read-only zero K/V tensors per (ort_session, device) for unconditional CFG runs."""
+        from app.processors.utils import faceutil
+
+        dev_key = str(bind_device)
+        cache_lock = getattr(self, "_ref_ldm_cache_lock", None)
+        zero_cache = getattr(self, "_ref_ldm_zero_kv_cache", None)
+        cached_entries = None
+        if cache_lock is not None and zero_cache is not None:
+            try:
+                with cache_lock:
+                    per_dev = zero_cache.get(ort_session)
+                    if per_dev is not None:
+                        cached_entries = per_dev.get(dev_key)
+            except TypeError:
+                pass
+
+        if cached_entries is not None:
+            return {
+                name: faceutil._cache_wait_and_record(entry)
+                for name, entry in cached_entries.items()
+            }
+
+        built_tensors: Dict[str, torch.Tensor] = {}
+        built_entries: Dict[str, Any] = {}
+        for onnx_kv_name, expected_shape in onnx_kv_input_names_to_shape.items():
+            t = torch.zeros(
+                expected_shape, dtype=torch.float32, device=bind_device
+            ).contiguous()
+            built_tensors[onnx_kv_name] = t
+            built_entries[onnx_kv_name] = faceutil._cache_record_ready(t)
+
+        if cache_lock is not None and zero_cache is not None:
+            try:
+                with cache_lock:
+                    per_dev = zero_cache.setdefault(ort_session, {})
+                    per_dev[dev_key] = built_entries
+            except TypeError:
+                pass
+        return built_tensors
+
     @torch.no_grad()
     def run_ref_ldm_unet(
         self,
@@ -826,6 +951,9 @@ class FaceRestorers:
         use_reference_exclusive_path_globally_tensor: torch.Tensor,
         kv_tensor_map: Optional[Dict[str, Dict[str, torch.Tensor]]],
         output_unet_tensor: torch.Tensor,
+        *,
+        prepared_kv_tensors: Optional[Dict[str, torch.Tensor]] = None,
+        io_binding: Any = None,
     ) -> bool:
         """Runs the UNet denoiser model with external K/V inputs."""
         model_name = self.models_processor.main_window.fixed_unet_model_name
@@ -838,7 +966,14 @@ class FaceRestorers:
             return False
 
         onnx_output_name = "unet_output"
-        io_binding = ort_session.io_binding()
+        if io_binding is None:
+            io_binding = ort_session.io_binding()
+        else:
+            if hasattr(io_binding, "clear_binding_inputs"):
+                io_binding.clear_binding_inputs()
+            if hasattr(io_binding, "clear_binding_outputs"):
+                io_binding.clear_binding_outputs()
+
         bind_device_type = self.models_processor.device_type
         bind_device = self.models_processor.device
         bind_device_id = self.models_processor.binding_device_id
@@ -877,60 +1012,36 @@ class FaceRestorers:
             buffer_ptr=use_reference_exclusive_path_globally_tensor.data_ptr(),
         )
 
-        onnx_model_inputs = ort_session.get_inputs()
-        onnx_kv_input_names_to_shape: Dict[str, Tuple[int, ...]] = {
-            inp.name: tuple(
-                dim if isinstance(dim, int) and dim > 0 else 1 for dim in inp.shape
+        onnx_kv_input_names_to_shape = self._get_ref_ldm_kv_specs(ort_session)
+
+        if prepared_kv_tensors is not None:
+            actual_kv_tensors_for_binding = prepared_kv_tensors
+        else:
+            actual_kv_tensors_for_binding = self.prepare_ref_ldm_kv_tensors(
+                ort_session, kv_tensor_map, bind_device
             )
-            for inp in onnx_model_inputs
-            if inp.name.endswith("_k_ext") or inp.name.endswith("_v_ext")
-        }
 
-        actual_kv_tensors_for_binding: Dict[str, torch.Tensor] = {}
-        if kv_tensor_map:
-            for pt_module_name, kv_pair in kv_tensor_map.items():
-                onnx_base_name = pt_module_name.replace(".", "_")
-                k_name_onnx = f"{onnx_base_name}_k_ext"
-                v_name_onnx = f"{onnx_base_name}_v_ext"
+        # Fetch cached zero K/V tensors only when at least one required external K/V input is missing
+        zero_kv_tensors: Optional[Dict[str, torch.Tensor]] = None
+        if any(
+            onnx_kv_name not in actual_kv_tensors_for_binding
+            for onnx_kv_name in onnx_kv_input_names_to_shape
+        ):
+            zero_kv_tensors = self._get_ref_ldm_zero_kv_tensors(
+                ort_session, onnx_kv_input_names_to_shape, bind_device
+            )
 
-                k_tensor_original = kv_pair.get("k")
-                v_tensor_original = kv_pair.get("v")
+        # Keep strong references alive for the duration of the ORT call
+        keep_alive_tensors: List[torch.Tensor] = list(
+            actual_kv_tensors_for_binding.values()
+        )
+        if zero_kv_tensors:
+            keep_alive_tensors.extend(zero_kv_tensors.values())
 
-                if (
-                    k_tensor_original is not None
-                    and k_name_onnx in onnx_kv_input_names_to_shape
-                ):
-                    actual_kv_tensors_for_binding[k_name_onnx] = (
-                        k_tensor_original.unsqueeze(0)
-                        .to(device=bind_device, dtype=torch.float32)
-                        .contiguous()
-                    )
-
-                if (
-                    v_tensor_original is not None
-                    and v_name_onnx in onnx_kv_input_names_to_shape
-                ):
-                    actual_kv_tensors_for_binding[v_name_onnx] = (
-                        v_tensor_original.unsqueeze(0)
-                        .to(device=bind_device, dtype=torch.float32)
-                        .contiguous()
-                    )
-
-        # IMPORTANT: Keep references to temporary zero tensors to prevent GC
-        keep_alive_tensors: List[torch.Tensor] = []
-        # FS-MEM-01: also keep actual KV tensors alive to prevent premature GC
-        keep_alive_tensors.extend(actual_kv_tensors_for_binding.values())
-
-        for onnx_kv_name, expected_shape in onnx_kv_input_names_to_shape.items():
+        for onnx_kv_name in onnx_kv_input_names_to_shape:
             tensor_to_bind = actual_kv_tensors_for_binding.get(onnx_kv_name)
             if tensor_to_bind is None:
-                # Create a zero tensor for missing K/V inputs (e.g., unconditional pass)
-                tensor_to_bind = torch.zeros(
-                    expected_shape, dtype=torch.float32, device=bind_device
-                ).contiguous()
-                # We MUST store this tensor in a list that persists for the function scope
-                # Otherwise, it might be garbage collected before .run() is called
-                keep_alive_tensors.append(tensor_to_bind)
+                tensor_to_bind = zero_kv_tensors[onnx_kv_name]  # type: ignore[index]
 
             io_binding.bind_input(
                 name=onnx_kv_name,

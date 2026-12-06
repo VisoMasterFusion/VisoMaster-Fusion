@@ -1,4 +1,6 @@
+import gc
 import json
+from collections.abc import Mapping
 from pathlib import Path
 import copy
 from functools import partial
@@ -8,7 +10,16 @@ import shutil
 import tempfile
 import time
 import hashlib
-from PySide6.QtCore import QThread, Signal, Slot, QMetaObject, Qt, QEventLoop
+from PySide6.QtCore import (
+    Q_ARG,
+    QEventLoop,
+    QMetaObject,
+    QThread,
+    QTimer,
+    Qt,
+    Signal,
+    Slot,
+)
 from PySide6 import QtWidgets
 from PySide6.QtWidgets import QMessageBox
 import numpy as np
@@ -717,9 +728,11 @@ def _restore_batch_refresh_state(main_window: "MainWindow", previous_batch_flag:
 
 
 def _restore_state_and_refresh(main_window: "MainWindow", previous_batch_flag: bool):
-    """Restore suppression flag and run a single final frame refresh."""
+    """Restore suppression flag and run a single final frame refresh when not in an active batch."""
     _restore_batch_refresh_state(main_window, previous_batch_flag)
-    common_widget_actions.refresh_frame(main_window)
+    jp = getattr(main_window, "job_processor", None)
+    if jp is None or not (hasattr(jp, "isRunning") and jp.isRunning()):
+        common_widget_actions.refresh_frame(main_window)
 
 
 def _path_exists_with_timeout(path: str, timeout_sec: float = 2.0) -> tuple[bool, bool]:
@@ -907,7 +920,10 @@ def _validate_job_data_for_loading(data: dict) -> tuple[bool, str | None]:
 
 
 def _wait_for_input_faces_loader(
-    main_window: "MainWindow", timeout_sec: float = 180.0
+    main_window: "MainWindow",
+    timeout_sec: float = 180.0,
+    *,
+    abort_on_batch_cancel: bool = False,
 ) -> None:
     worker = main_window.input_faces_loader_worker
     if (
@@ -918,6 +934,24 @@ def _wait_for_input_faces_loader(
 
     wait_start = time.perf_counter()
     while worker.isRunning():
+        if abort_on_batch_cancel:
+            jp = getattr(main_window, "job_processor", None)
+            cancel_ev = (
+                getattr(jp, "cancel_requested_event", None) if jp is not None else None
+            )
+            if cancel_ev is not None and cancel_ev.is_set():
+                print(
+                    "[INFO] Cancel requested while waiting for InputFacesLoaderWorker; stopping loader."
+                )
+                try:
+                    list_view_actions.clear_stop_loading_input_media(main_window)
+                except Exception:
+                    if hasattr(worker, "stop"):
+                        try:
+                            worker.stop()
+                        except Exception:
+                            pass
+                break
         QtWidgets.QApplication.processEvents()
         if time.perf_counter() - wait_start > timeout_sec:
             raise TimeoutError(
@@ -1758,6 +1792,7 @@ def load_master_assets(main_window: "MainWindow", master_data: dict):
     progress_dialog.show()
     QtWidgets.QApplication.processEvents()
 
+    main_window._loading_master_assets = True
     try:
         progress_dialog.update_progress(1, total_steps, steps[0])
         _clear_main_window_state(main_window)
@@ -1770,7 +1805,15 @@ def load_master_assets(main_window: "MainWindow", master_data: dict):
 
         # We must wait for the InputFacesLoaderWorker to finish before proceeding,
         # otherwise the next job_settings_load might clear its required models.
-        _wait_for_input_faces_loader(main_window)
+        _wait_for_input_faces_loader(main_window, abort_on_batch_cancel=True)
+
+        jp = getattr(main_window, "job_processor", None)
+        cancel_ev = (
+            getattr(jp, "cancel_requested_event", None) if jp is not None else None
+        )
+        if cancel_ev is not None and cancel_ev.is_set():
+            print("[INFO] Master asset loading interrupted by batch cancellation.")
+            return
 
         progress_dialog.update_progress(4, total_steps, steps[3])
         _load_job_embeddings(main_window, master_data)  # Loads all unique embeddings
@@ -1784,16 +1827,21 @@ def load_master_assets(main_window: "MainWindow", master_data: dict):
         traceback.print_exc()
         if main_window.job_processor:
             main_window.job_processor.master_assets_load_error = str(e)
-        QMessageBox.critical(
-            main_window,
-            "Load Error",
-            f"An error occurred while loading batch assets:\n{e}",
-        )
+        else:
+            QMessageBox.critical(
+                main_window,
+                "Load Error",
+                f"An error occurred while loading batch assets:\n{e}",
+            )
     finally:
+        main_window._loading_master_assets = False
         progress_dialog.close()
         # Use the instance event from the job_processor
         if main_window.job_processor:
             main_window.job_processor.master_assets_loaded_event.set()
+        if getattr(main_window, "_pending_batch_completion", False):
+            main_window._pending_batch_completion = False
+            QTimer.singleShot(0, lambda: handle_batch_completion(main_window))
 
 
 @Slot(dict)
@@ -1872,7 +1920,13 @@ def load_job_settings(main_window: "MainWindow", job_data: dict):
             )
             target_face_button.calculate_assigned_input_embedding()
 
-        # Run exactly one refresh with the final restored state.
+        # Reclaim VRAM from models loaded by a previous batch job that are no longer needed
+        try:
+            _unload_unused_models_between_jobs(main_window)
+        except Exception as e:
+            print(f"[WARN] Failed to unload unused models between jobs: {e}")
+
+        # Run exactly one refresh with the final restored state (suppressed while batch runs).
         _restore_state_and_refresh(main_window, previous_batch_flag)
 
         print(
@@ -1884,18 +1938,76 @@ def load_job_settings(main_window: "MainWindow", job_data: dict):
         traceback.print_exc()
         if main_window.job_processor:
             main_window.job_processor.job_settings_load_error = str(e)
-        QMessageBox.critical(
-            main_window,
-            "Load Error",
-            f"An error occurred while loading settings for job:\n{e}",
-        )
+        else:
+            QMessageBox.critical(
+                main_window,
+                "Load Error",
+                f"An error occurred while loading settings for job:\n{e}",
+            )
     finally:
         _restore_batch_refresh_state(main_window, previous_batch_flag)
-        # Allow pending UI events to process before signaling completion
+        # Pump pending UI events BEFORE unblocking JobProcessor so queued recording
+        # start/completion signals cannot execute re-entrantly inside load_job_settings.
         QtWidgets.QApplication.processEvents()
-        # Use the instance event from the job_processor
         if main_window.job_processor:
             main_window.job_processor.job_settings_loaded_event.set()
+
+
+def _unload_unused_models_between_jobs(main_window: "MainWindow") -> int:
+    """Unloads loaded ONNX/DFM/CLIP models not active in the newly loaded job's UI/markers."""
+    mp = getattr(main_window, "models_processor", None)
+    control = getattr(main_window, "control", None)
+    if (
+        mp is None
+        or not isinstance(control, Mapping)
+        or control.get("KeepModelsAliveToggle", False)
+    ):
+        return 0
+
+    exec_deferred = getattr(mp, "execute_all_deferred_unloads", None)
+    if callable(exec_deferred):
+        exec_deferred()
+
+    is_active = getattr(mp, "is_model_active_in_ui", None)
+    if not callable(is_active):
+        return 0
+
+    unloaded_count = 0
+
+    models_dict = getattr(mp, "models", None)
+    if isinstance(models_dict, dict):
+        for model_name, session in list(models_dict.items()):
+            if session is not None and not is_active(model_name):
+                mp.unload_model(model_name, force_immediate=True)
+                unloaded_count += 1
+
+    dfm_dict = getattr(mp, "dfm_models", None)
+    if isinstance(dfm_dict, dict):
+        for dfm_name, inst in list(dfm_dict.items()):
+            if inst is not None and not is_active(dfm_name):
+                mp.unload_dfm_model(dfm_name, force_immediate=True)
+                unloaded_count += 1
+
+    if getattr(mp, "clip_session", None) and not is_active("RD64ClipText"):
+        mp.unload_clip_session(force_immediate=True)
+        unloaded_count += 1
+
+    if unloaded_count > 0:
+        fw = getattr(main_window, "function_worker", None)
+        safe_empty = getattr(fw, "safe_empty_cuda_cache", None) if fw is not None else None
+        if callable(safe_empty):
+            safe_empty(run_gc=True)
+        else:
+            import torch
+
+            gc.collect()
+            if torch.cuda.is_available() and torch.cuda.is_initialized():
+                torch.cuda.empty_cache()
+        print(
+            f"[INFO] Job Manager: Unloaded {unloaded_count} unused model(s) before starting job."
+        )
+
+    return unloaded_count
 
 
 @Slot()
@@ -1907,12 +2019,20 @@ def clear_job_settings(main_window: "MainWindow"):
     print("[INFO] Clear job settings called.")
     try:
         card_actions.clear_target_faces(
-            main_window
-        )  # Clears target faces and parameters
+            main_window, refresh_frame=False
+        )  # Clears target faces and parameters without spawning a preview worker
         video_control_actions.remove_all_markers(
             main_window
         )  # Clear markers from slider and data
         main_window.job_marker_pairs.clear()  # Clear job segments
+        mp = getattr(main_window, "models_processor", None)
+        exec_deferred = (
+            getattr(mp, "execute_all_deferred_unloads", None)
+            if mp is not None
+            else None
+        )
+        if callable(exec_deferred):
+            exec_deferred()
         print("[INFO] Job-specific settings cleared.")
     except Exception as e:
         print(f"[ERROR] Error clearing job settings: {e}")
@@ -1930,6 +2050,10 @@ def handle_batch_completion(main_window: "MainWindow"):
     Restores the workspace to its pre-batch state using a snapshot.
     Shows confirmation and skipped job reports after restoration.
     """
+    if getattr(main_window, "_loading_master_assets", False):
+        main_window._pending_batch_completion = True
+        return
+
     if not main_window.job_processor:
         return
 
@@ -2024,6 +2148,22 @@ def handle_batch_completion(main_window: "MainWindow"):
                     )
                 except Exception as e:
                     print(f"[ERROR] Unexpected error disconnecting {sig_name}: {e}")
+
+        for own_sig_name in (
+            "load_master_assets_signal",
+            "load_job_settings_signal",
+            "clear_job_settings_signal",
+            "stop_processing_signal",
+            "job_completed_signal",
+            "all_jobs_done_signal",
+            "job_failed_signal",
+        ):
+            own_sig = getattr(job_proc, own_sig_name, None)
+            if own_sig is not None and hasattr(own_sig, "disconnect"):
+                try:
+                    own_sig.disconnect()
+                except (RuntimeError, TypeError):
+                    pass
 
         still_running = False
         if hasattr(job_proc, "isRunning") and job_proc.isRunning():
@@ -2182,8 +2322,8 @@ def start_job_processor(main_window: "MainWindow", jobs_to_process: list[str] | 
         lambda: handle_batch_completion(main_window)
     )
     main_window.job_processor.job_failed_signal.connect(
-        lambda job_name, error_msg: QMessageBox.critical(
-            main_window, "Job Failed", f"Job '{job_name}' failed:\n{error_msg}"
+        lambda job_name, error_msg: print(
+            f"[ERROR] Job '{job_name}' failed: {error_msg}"
         )
     )
 
@@ -2200,7 +2340,11 @@ def _stop_processing_on_main_thread(
         record_btn = getattr(main_window, "buttonMediaRecord", None)
         if record_btn is not None and record_btn.isChecked():
             print("[WARN] Toggling record button off on main thread due to timeout.")
-            record_btn.toggle()
+            main_window.job_manager_initiated_record = True
+            try:
+                record_btn.setChecked(False)
+            finally:
+                main_window.job_manager_initiated_record = False
     vp = getattr(main_window, "video_processor", None)
     if vp is not None:
         vp.stop_processing()
@@ -2543,9 +2687,12 @@ class JobProcessor(QThread):
         # Mark that this recording was initiated by the Job Manager
         self.main_window.job_manager_initiated_record = True
 
-        # Toggle the button (thread-safe UI call)
+        # Check the button safely on the GUI thread (never blindly toggle off an already-checked button)
         QMetaObject.invokeMethod(
-            self.main_window.buttonMediaRecord, "toggle", Qt.QueuedConnection
+            self.main_window.buttonMediaRecord,
+            "setChecked",
+            Qt.QueuedConnection,
+            Q_ARG(bool, True),
         )
 
         # --- Wait for Processing to Start ---

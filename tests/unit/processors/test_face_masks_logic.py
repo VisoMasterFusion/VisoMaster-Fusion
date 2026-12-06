@@ -970,3 +970,30 @@ def test_seg_guard_weight_thresholds_and_smooth_ramp():
     w_degraded = FaceMasks._seg_guard_weight(tiny_mask, 70.0, "XSeg", params_on)
     assert 0.5 < w_degraded <= 1.0
     assert FaceMasks._seg_model_degraded(tiny_mask, 70.0, "XSeg", params_on) is True
+
+
+# --- Conditional mouth_debug regression test ---
+from types import SimpleNamespace
+import torch
+
+
+def test_face_masks_skips_mouth_debug_when_toggle_off():
+    from app.processors.face_masks import FaceMasks
+
+    fm = FaceMasks(SimpleNamespace(device="cpu"), SimpleNamespace())
+    fm._faceparser_labels = lambda _img: torch.full((512, 512), 11, dtype=torch.long)
+
+    crop = torch.zeros((3, 512, 512), dtype=torch.uint8)
+    base_params = {
+        "FaceParserEnableToggle": True,
+        "MouthParserSlider": 5,
+        "UpperLipParserSlider": 0,
+        "LowerLipParserSlider": 0,
+        "AutoMouthShowDebugOutlineToggle": False,
+    }
+    res_off = fm.process_masks_and_masks(crop, crop, base_params, {})
+    assert "mouth_debug" not in res_off
+
+    on_params = dict(base_params, AutoMouthShowDebugOutlineToggle=True)
+    res_on = fm.process_masks_and_masks(crop, crop, on_params, {})
+    assert "mouth_debug" in res_on

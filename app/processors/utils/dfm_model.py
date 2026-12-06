@@ -56,11 +56,31 @@ class DFMModel:
 
         def _make_session_options(provider_list):
             sess_opts = onnxruntime.SessionOptions()
-            has_cuda = any(
-                (p[0] if isinstance(p, (list, tuple)) else p) == "CUDAExecutionProvider"
+            sess_opts.log_severity_level = 3
+            sess_opts.inter_op_num_threads = 1
+            try:
+                sess_opts.execution_mode = onnxruntime.ExecutionMode.ORT_SEQUENTIAL
+            except Exception:
+                pass
+            provider_names = {
+                (p[0] if isinstance(p, (list, tuple)) else p)
                 for p in (provider_list or ())
-            )
-            if has_cuda:
+            }
+            if provider_names & {
+                "TensorrtExecutionProvider",
+                "CUDAExecutionProvider",
+                "CoreMLExecutionProvider",
+            }:
+                sess_opts.intra_op_num_threads = 1
+                for cfg_key in (
+                    "session.intra_op.allow_spinning",
+                    "session.inter_op.allow_spinning",
+                ):
+                    try:
+                        sess_opts.add_session_config_entry(cfg_key, "0")
+                    except Exception:
+                        pass
+            if "CUDAExecutionProvider" in provider_names:
                 try:
                     sess_opts.add_session_config_entry(
                         "session.use_device_allocator_for_initializers", "1"
@@ -281,12 +301,33 @@ class DFMModel:
             io_binding.synchronize_outputs()
 
         if has_dynamic_outputs:
-            ort_outputs_cpu = io_binding.copy_outputs_to_cpu()
-            for idx, existing in enumerate(binding_outputs):
-                if existing is None:
-                    binding_outputs[idx] = torch.from_numpy(
-                        np.ascontiguousarray(ort_outputs_cpu[idx])
-                    ).to(self.device)
+            extracted_on_gpu = False
+            if self.device_type == "cuda" and hasattr(io_binding, "get_outputs"):
+                try:
+                    ort_values = io_binding.get_outputs()
+                    if len(ort_values) == len(binding_outputs) and all(
+                        hasattr(ov, "to_dlpack") for ov in ort_values
+                    ):
+                        gpu_extracted: list[torch.Tensor | None] = list(binding_outputs)
+                        for idx, existing in enumerate(gpu_extracted):
+                            if existing is None:
+                                # Clone out of ORT's ephemeral OrtValue buffer so deleting
+                                # io_binding below cannot invalidate the returned tensor.
+                                gpu_extracted[idx] = (
+                                    torch.from_dlpack(ort_values[idx].to_dlpack())
+                                    .to(device=self.device, copy=True)
+                                )
+                        binding_outputs = gpu_extracted
+                        extracted_on_gpu = True
+                except Exception:
+                    extracted_on_gpu = False
+            if not extracted_on_gpu:
+                ort_outputs_cpu = io_binding.copy_outputs_to_cpu()
+                for idx, existing in enumerate(binding_outputs):
+                    if existing is None:
+                        binding_outputs[idx] = torch.from_numpy(
+                            np.ascontiguousarray(ort_outputs_cpu[idx])
+                        ).to(self.device)
 
         # Process outputs (resize, clip channels, and convert back to original dtype)
         out_face_mask = self.to_dtype(

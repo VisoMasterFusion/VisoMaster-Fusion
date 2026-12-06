@@ -8,7 +8,11 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from app.helpers.vr_geometry import VRGeometry, rays_to_frame_pixels
+from app.helpers.vr_geometry import (
+    VRGeometry,
+    rays_to_frame_pixels,
+    vr_rotation_matrix_np,
+)
 
 # E2P-CACHE-01: perspective plane grid cache — (FOV, height, width) → (persp_xx, persp_yy, w_len, h_len).
 # Stores CPU tensors; callers move to device.  Thread-safe: _PERSP_GRID_CACHE_LOCK guards
@@ -47,38 +51,32 @@ def clear_persp_cache() -> None:
     clear_rotation_matrix_cache()
 
 
-# E2P-CACHE-02: rotation matrix cache — same pattern as P2E's _get_rotation_matrices_cached.
-# Avoids 2× cv2.Rodrigues + 2× numpy→GPU transfers on EVERY GetPerspective call.
-# With 24 tiles × multiple faces, this was 48+ redundant Rodrigues calls per detection frame.
+# E2P-CACHE-02: analytical combined rotation matrix cache R^T = (R2 @ R1)^T
+# Eliminates 2x cv2.Rodrigues calls and per-call matrix multiplication/transpose.
 @lru_cache(maxsize=1024)
 def _get_e2p_rotation_matrices_raw(THETA_deg: float, PHI_deg: float, device_str: str):
     device = torch.device(device_str)
-    y_axis_np = np.array([0.0, 1.0, 0.0], np.float32)
-    z_axis_np = np.array([0.0, 0.0, 1.0], np.float32)
-    R1_np, _ = cv2.Rodrigues(z_axis_np * np.radians(THETA_deg))
-    R2_np, _ = cv2.Rodrigues(np.dot(R1_np, y_axis_np) * np.radians(-PHI_deg))
-    R1_torch = torch.from_numpy(R1_np).float().to(device)
-    R2_torch = torch.from_numpy(R2_np).float().to(device)
+    R_np = vr_rotation_matrix_np(THETA_deg, PHI_deg)
+    R_t_torch = torch.from_numpy(np.ascontiguousarray(R_np.T)).float().to(device)
     ready_event = None
-    if R1_torch.is_cuda:
+    if R_t_torch.is_cuda:
         ready_event = torch.cuda.Event()
-        ready_event.record(torch.cuda.current_stream(R1_torch.device))
-    return R1_torch, R2_torch, ready_event
+        ready_event.record(torch.cuda.current_stream(R_t_torch.device))
+    return R_t_torch, ready_event
 
 
 def _get_e2p_rotation_matrices_cached(
     THETA_deg: float, PHI_deg: float, device_str: str
 ):
-    R1_torch, R2_torch, ready_event = _get_e2p_rotation_matrices_raw(
+    R_t_torch, ready_event = _get_e2p_rotation_matrices_raw(
         THETA_deg, PHI_deg, device_str
     )
-    if R1_torch.is_cuda:
-        cur_stream = torch.cuda.current_stream(R1_torch.device)
+    if R_t_torch.is_cuda:
+        cur_stream = torch.cuda.current_stream(R_t_torch.device)
         if ready_event is not None:
             cur_stream.wait_event(ready_event)
-        R1_torch.record_stream(cur_stream)
-        R2_torch.record_stream(cur_stream)
-    return R1_torch, R2_torch
+        R_t_torch.record_stream(cur_stream)
+    return R_t_torch
 
 
 _get_e2p_rotation_matrices_cached.cache_clear = (  # type: ignore[attr-defined]
@@ -192,37 +190,19 @@ class Equirectangular:
         persp_xx = unit_xx * w_len
         persp_yy = unit_yy * h_len
 
-        # Points in 3D space on the perspective image plane (camera looking along X-axis)
-        x_3d = torch.ones_like(persp_xx)
-        y_3d = persp_xx
-        z_3d = -persp_yy  # Negative because image y is top-to-bottom, z is up in 3D
+        # Points in 3D space on the perspective image plane normalized in one rsqrt pass
+        inv_d = torch.rsqrt(1.0 + persp_xx.square() + persp_yy.square())
+        xyz_persp_norm = torch.stack(
+            (inv_d, persp_xx * inv_d, -persp_yy * inv_d), dim=2
+        )  # H, W, 3
 
-        # Normalize to unit vectors
-        D = torch.sqrt(x_3d**2 + y_3d**2 + z_3d**2)
-        xyz_persp_norm = torch.stack((x_3d / D, y_3d / D, z_3d / D), dim=2)  # H, W, 3
-
-        # E2P-CACHE-02: rotation matrices cached by (THETA, PHI, device).
-        # Avoids 2× cv2.Rodrigues + numpy→GPU on every call (was 48+ calls per tile-detect frame).
-        # Rotation happens in the addressed eye's own camera frame, so THETA has the
-        # eye's optical axis subtracted from it.  Doing this in a frame-level sphere
-        # instead would break above 180° coverage, where the two eyes' longitude
-        # ranges pass ±180° and atan2 folds them onto each other.
-        R1_torch, R2_torch = _get_e2p_rotation_matrices_cached(
+        # E2P-CACHE-02: fused analytical rotation matrix cached by (THETA, PHI, device).
+        rot_t = _get_e2p_rotation_matrices_cached(
             float(geometry.rotation_theta(float(THETA), is_left_eye)),
             float(PHI),
             str(self.device),
         )
-
-        # Rotate the 3D points
-        # (H, W, 3) -> (H*W, 3) -> (3, H*W) for matmul
-        xyz_flat = xyz_persp_norm.reshape(-1, 3).T
-        # Apply rotations: R = R2 @ R1
-        # Rotated_xyz = R @ xyz_persp_norm (if xyz_persp_norm is column vectors)
-        # Here, we transform points from perspective camera space to world space, then to equirectangular.
-        # The original code implies rotations to align the perspective view within the equirectangular sphere.
-        # So, we rotate the perspective rays.
-        rotated_xyz_flat = R2_torch @ R1_torch @ xyz_flat
-        rotated_xyz = rotated_xyz_flat.T.reshape(height, width, 3)  # H, W, 3
+        rotated_xyz = torch.matmul(xyz_persp_norm, rot_t)  # H, W, 3
 
         # Project each ray onto the source frame.  Which formula applies depends on
         # the projection, so it lives in vr_geometry alongside its exact inverse
@@ -246,28 +226,64 @@ class Equirectangular:
         # Latitude: clamp within the eye's vertical bounds (protects TB stereo).
         lat_px = torch.clamp(lat_px, eye_y_min, eye_y_max)
 
-        # Create grid for grid_sample (expects N, H_out, W_out, 2) with (x, y) in [-1, 1]
-        grid_x = (lon_px / (equ_w - 1)) * 2.0 - 1.0
-        grid_y = (lat_px / (equ_h - 1)) * 2.0 - 1.0
-        grid = torch.stack((grid_x, grid_y), dim=2).unsqueeze(0)  # 1, H_out, W_out, 2
-
-        # VR-PERF-11: use per-frame float cache to avoid re-converting the full equirect
-        # frame for every tile/crop GetPerspective call.  Cache is invalidated (set to None)
-        # by the caller (frame_worker) via copy_() + _img_float = None each new frame.
+        # Phase 5: ROI-sliced bicubic sampling avoids casting the full 8K equirect
+        # frame (~402 MB float32/worker) when the crop covers a tight sub-region.
+        persp_float = None
         if self._img_float is None:
-            self._img_float = self._img_tensor_cxhxw_rgb_uint8.float() * (1.0 / 255.0)
-        img_float = self._img_float
+            rois = geometry.compute_crop_equirect_rois(
+                fov_deg=wFOV,
+                theta_deg=float(THETA),
+                phi_deg=float(PHI),
+                is_left_eye=is_left_eye,
+                margin_px=8,
+                aspect_ratio=float(height) / float(width),
+            )
+            if len(rois) == 1:
+                y0, y1, x0, x1 = rois[0]
+                roi_h = y1 - y0
+                roi_w = x1 - x0
+                if (
+                    roi_h >= 2
+                    and roi_w >= 2
+                    and (roi_h * roi_w) < int(equ_h * equ_w * 0.65)
+                    and (
+                        not geometry.wraps_longitude
+                        or (x0 > int(eye_x_min) + 2 and x1 < int(eye_x_max) - 2)
+                    )
+                ):
+                    roi_float = (
+                        self._img_tensor_cxhxw_rgb_uint8[:, y0:y1, x0:x1]
+                        .float()
+                        .mul_(1.0 / 255.0)
+                    )
+                    grid_x = ((lon_px - float(x0)) / float(roi_w - 1)) * 2.0 - 1.0
+                    grid_y = ((lat_px - float(y0)) / float(roi_h - 1)) * 2.0 - 1.0
+                    grid = torch.stack((grid_x, grid_y), dim=2).unsqueeze(0)
+                    persp_float = F.grid_sample(
+                        roi_float.unsqueeze(0),
+                        grid,
+                        mode="bicubic",
+                        padding_mode="border",
+                        align_corners=True,
+                    )
+                    del roi_float
 
-        # Sample from the equirectangular image using bicubic interpolation (VR-Q3).
-        # padding_mode='border' replicates edge pixels for any residual out-of-bound coords,
-        # and clamping to [0, 255] prevents bicubic ringing overshoot/undershoot.
-        persp_float = F.grid_sample(
-            img_float.unsqueeze(0),
-            grid,
-            mode="bicubic",
-            padding_mode="border",
-            align_corners=True,
-        )
+        if persp_float is None:
+            # Full-frame fallback (e.g. wrap-straddling 360°, pole-spanning, or already-cached _img_float)
+            grid_x = (lon_px / (equ_w - 1)) * 2.0 - 1.0
+            grid_y = (lat_px / (equ_h - 1)) * 2.0 - 1.0
+            grid = torch.stack((grid_x, grid_y), dim=2).unsqueeze(0)
+            if self._img_float is None:
+                self._img_float = self._img_tensor_cxhxw_rgb_uint8.float() * (
+                    1.0 / 255.0
+                )
+            persp_float = F.grid_sample(
+                self._img_float.unsqueeze(0),
+                grid,
+                mode="bicubic",
+                padding_mode="border",
+                align_corners=True,
+            )
 
         # Use round_() before byte() for nearest-integer rounding (matches P2E convention).
         persp_uint8 = (

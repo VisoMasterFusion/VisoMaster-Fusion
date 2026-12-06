@@ -3,6 +3,7 @@ import sys
 import math
 import json
 import subprocess
+import threading
 from collections import OrderedDict
 from typing import Dict, Any, Optional, Mapping, Tuple, List, Union
 import numpy
@@ -27,6 +28,7 @@ class FFmpegEncoder:
         self.frames_written: int = 0
         self._source_metrics_cache: "OrderedDict[Tuple[str, int, int], Dict[str, Any]]" = OrderedDict()
         self._source_metrics_cache_max: int = 64
+        self._io_lock = threading.RLock()
 
     @property
     def is_gpu_encoder(self) -> bool:
@@ -627,37 +629,44 @@ class FFmpegEncoder:
 
     def write_frame(self, frame: Union[torch.Tensor, numpy.ndarray]) -> bool:
         """Encodes a CUDA RGB CHW tensor directly via NVENC or writes BGR to FFmpeg."""
-        if self._nv_encoder is not None and self._nv_encoder.is_running():
-            if isinstance(frame, torch.Tensor):
-                ok = self._nv_encoder.write_frame_gpu(frame)
-            else:
-                ok = self._nv_encoder.write_frame_cpu_bgr(frame)
-            if ok:
-                self.frames_written += 1
-            return ok
-
-        if (
-            self.recording_sp
-            and self.recording_sp.stdin
-            and not self.recording_sp.stdin.closed
-        ):
-            try:
+        lock = getattr(self, "_io_lock", None)
+        if lock is not None:
+            lock.acquire()
+        try:
+            if self._nv_encoder is not None and self._nv_encoder.is_running():
                 if isinstance(frame, torch.Tensor):
-                    # Fallback conversion: GPU RGB [3, H, W] -> CPU BGR [H, W, 3]
-                    frame_np = (
-                        frame[[2, 1, 0]].permute(1, 2, 0).contiguous().cpu().numpy()
-                    )
-                    self.recording_sp.stdin.write(memoryview(frame_np))
+                    ok = self._nv_encoder.write_frame_gpu(frame)
                 else:
-                    self.recording_sp.stdin.write(
-                        memoryview(numpy.ascontiguousarray(frame))
-                    )
-                self.frames_written += 1
-                return True
-            except OSError as e:
-                print(f"[WARN] Error writing frame to FFmpeg stdin: {e}")
-                return False
-        return False
+                    ok = self._nv_encoder.write_frame_cpu_bgr(frame)
+                if ok:
+                    self.frames_written += 1
+                return ok
+
+            if (
+                self.recording_sp
+                and self.recording_sp.stdin
+                and not self.recording_sp.stdin.closed
+            ):
+                try:
+                    if isinstance(frame, torch.Tensor):
+                        # Fallback conversion: GPU RGB [3, H, W] -> CPU BGR [H, W, 3]
+                        frame_np = (
+                            frame[[2, 1, 0]].permute(1, 2, 0).contiguous().cpu().numpy()
+                        )
+                        self.recording_sp.stdin.write(memoryview(frame_np))
+                    else:
+                        self.recording_sp.stdin.write(
+                            memoryview(numpy.ascontiguousarray(frame))
+                        )
+                    self.frames_written += 1
+                    return True
+                except OSError as e:
+                    print(f"[WARN] Error writing frame to FFmpeg stdin: {e}")
+                    return False
+            return False
+        finally:
+            if lock is not None:
+                lock.release()
 
     def close_process(
         self,
@@ -667,54 +676,61 @@ class FFmpegEncoder:
         skip_vui_remux: bool = False,
     ) -> None:
         """Flushes and closes the active NVENC or FFmpeg encoder session."""
-        self.last_audio_mux_warning: Optional[str] = None
-        if self._nv_encoder is not None:
-            try:
-                self._nv_encoder.close(abort=abort, skip_vui_remux=skip_vui_remux)
-                self.last_audio_mux_warning = getattr(
-                    self._nv_encoder, "last_audio_mux_warning", None
-                )
-            except Exception as e:
-                print(f"[ERROR] Error closing PyNvVideoCodec encoder: {e}")
-            self._nv_encoder = None
-
-        if not self.recording_sp:
-            return
-
-        # 1. Graceful Shutdown Request (Send EOF via stdin)
-        if self.recording_sp.stdin and not self.recording_sp.stdin.closed:
-            try:
-                self.recording_sp.stdin.close()
-            except OSError as e:
-                print(f"[WARN] Error closing FFmpeg stdin: {e}")
-
-        # 2. Wait for natural finalization
+        lock = getattr(self, "_io_lock", None)
+        if lock is not None:
+            lock.acquire()
         try:
-            # Wait up to 'timeout' seconds for FFmpeg to safely flush buffers and write the MOOV atom.
-            # Crucial for 4K/8K/VR180 where I/O flushing takes time.
-            self.recording_sp.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            print(
-                f"[WARN] FFmpeg subprocess timed out after {timeout}s. Attempting graceful terminate..."
-            )
+            self.last_audio_mux_warning: Optional[str] = None
+            if self._nv_encoder is not None:
+                try:
+                    self._nv_encoder.close(abort=abort, skip_vui_remux=skip_vui_remux)
+                    self.last_audio_mux_warning = getattr(
+                        self._nv_encoder, "last_audio_mux_warning", None
+                    )
+                except Exception as e:
+                    print(f"[ERROR] Error closing PyNvVideoCodec encoder: {e}")
+                self._nv_encoder = None
 
-            # 3. Escalation Step 1: SIGTERM (Polite request to stop)
-            self.recording_sp.terminate()
+            if not self.recording_sp:
+                return
+
+            # 1. Graceful Shutdown Request (Send EOF via stdin)
+            if self.recording_sp.stdin and not self.recording_sp.stdin.closed:
+                try:
+                    self.recording_sp.stdin.close()
+                except OSError as e:
+                    print(f"[WARN] Error closing FFmpeg stdin: {e}")
+
+            # 2. Wait for natural finalization
             try:
-                # Give FFmpeg 5 seconds to respond to the terminate signal and write headers
-                self.recording_sp.wait(timeout=5)
-                print("[INFO] FFmpeg closed cleanly after terminate signal.")
+                # Wait up to 'timeout' seconds for FFmpeg to safely flush buffers and write the MOOV atom.
+                # Crucial for 4K/8K/VR180 where I/O flushing takes time.
+                self.recording_sp.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
-                # 4. Escalation Step 2: SIGKILL (Forceful destruction)
                 print(
-                    "[ERROR] FFmpeg ignored terminate signal and is hanging. Forcing kill (SIGKILL)."
+                    f"[WARN] FFmpeg subprocess timed out after {timeout}s. Attempting graceful terminate..."
                 )
-                self.recording_sp.kill()
-                self.recording_sp.wait()
-        except Exception as e:
-            print(f"[ERROR] Error waiting for FFmpeg subprocess: {e}")
 
-        self.recording_sp = None
+                # 3. Escalation Step 1: SIGTERM (Polite request to stop)
+                self.recording_sp.terminate()
+                try:
+                    # Give FFmpeg 5 seconds to respond to the terminate signal and write headers
+                    self.recording_sp.wait(timeout=5)
+                    print("[INFO] FFmpeg closed cleanly after terminate signal.")
+                except subprocess.TimeoutExpired:
+                    # 4. Escalation Step 2: SIGKILL (Forceful destruction)
+                    print(
+                        "[ERROR] FFmpeg ignored terminate signal and is hanging. Forcing kill (SIGKILL)."
+                    )
+                    self.recording_sp.kill()
+                    self.recording_sp.wait()
+            except Exception as e:
+                print(f"[ERROR] Error waiting for FFmpeg subprocess: {e}")
+
+            self.recording_sp = None
+        finally:
+            if lock is not None:
+                lock.release()
 
     def is_running(self) -> bool:
         """Check if either NVENC or the FFmpeg subprocess is currently active."""

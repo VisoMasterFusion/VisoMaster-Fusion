@@ -1,4 +1,6 @@
 from contextlib import contextmanager
+import gc
+import time
 from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple
 import weakref
 
@@ -66,6 +68,12 @@ class FunctionWorker:
         # run of each session releases the unused part of its arena.
         self._ort_shrink_generation = 0
         self._ort_shrunk_generation: dict[int, int] = {}
+
+        # Low-VRAM purge cooldown shared across worker threads to prevent
+        # per-frame gc.collect() + cudaFree storms when models occupy >97% VRAM.
+        self._low_vram_purge_lock = threading.Lock()
+        self._last_low_vram_purge_ts: float = 0.0
+        self._low_vram_purge_cooldown_sec: float = 5.0
 
         # Initialize Sub-Processors centrally.
         # We pass `self.mp` for VRAM management, and `self` so they can route calls through this Facade.
@@ -143,25 +151,45 @@ class FunctionWorker:
     def _ort_run_options(self, session: Any) -> Optional[Any]:
         """Fresh RunOptions that shrink the session's arena, once per shrink request."""
         provider_name = self.mp.provider_name
+        generation = self._ort_shrink_generation
         if (
             provider_name not in {"CUDA", "TensorRT", "TensorRT-Engine"}
-            or self._ort_shrink_generation == 0
+            or generation == 0
         ):
             return None
-        if provider_name in {"TensorRT", "TensorRT-Engine"}:
-            get_providers = getattr(session, "get_providers", None)
-            if not callable(get_providers):
-                return None
-            try:
-                active_providers = set(get_providers() or ())
-            except Exception:
-                return None
-            if (
-                "CUDAExecutionProvider" not in active_providers
-                or "TensorrtExecutionProvider" in active_providers
-            ):
-                return None
         session_id = id(session)
+        with self._session_locks_mutex:
+            generation = self._ort_shrink_generation
+            if generation == 0 or self._ort_shrunk_generation.get(session_id) == generation:
+                return None
+
+        if provider_name in {"TensorRT", "TensorRT-Engine"}:
+            eligible_cuda_fallback = False
+            get_providers = getattr(session, "get_providers", None)
+            if callable(get_providers):
+                try:
+                    active_providers = set(get_providers() or ())
+                    eligible_cuda_fallback = (
+                        "CUDAExecutionProvider" in active_providers
+                        and "TensorrtExecutionProvider" not in active_providers
+                    )
+                except Exception:
+                    eligible_cuda_fallback = False
+            if not eligible_cuda_fallback:
+                # Record skipped TRT session for this shrink generation so we don't
+                # query session.get_providers() on 100% of subsequent TRT calls.
+                with self._session_locks_mutex:
+                    is_new = session_id not in self._ort_shrunk_generation
+                    self._ort_shrunk_generation[session_id] = generation
+                    if is_new and session_id not in self._session_locks:
+                        try:
+                            weakref.finalize(
+                                session, self.release_session_tracking, session_id
+                            )
+                        except TypeError:
+                            pass
+                return None
+
         with self._session_locks_mutex:
             generation = self._ort_shrink_generation
             if self._ort_shrunk_generation.get(session_id) == generation:
@@ -212,48 +240,220 @@ class FunctionWorker:
                     self._ort_gate_readers -= 1
                 self._ort_gate_condition.notify_all()
 
-    def run_ort_with_iobinding(self, session: Any, io_binding: Any) -> None:
-        """Serialize each session, isolate GFPGAN, and serialize shared-context TRT models."""
+    def safe_empty_cuda_cache(
+        self, *, run_gc: bool = False, synchronize: bool = True
+    ) -> None:
+        """Runs optional GC, drains async CUDA streams, and calls ``torch.cuda.empty_cache()``
+        under the exclusive ORT gate.
+
+        ``cudaFree`` inside ``empty_cache()`` triggers an implicit device-wide CUDA
+        synchronization; serializing it through ``_ort_inference_gate(exclusive=True)``
+        and draining in-flight async ``user_compute_stream`` kernels first prevents
+        racing concurrent TensorRT / ORT ``enqueueV3`` calls on sibling streams.
+        """
+        if run_gc:
+            gc.collect()
+        if not (torch.cuda.is_available() and torch.cuda.is_initialized()):
+            return
+        gpu_id = getattr(self.mp, "gpu_id", 0)
+        with self._ort_inference_gate(exclusive=True):
+            if synchronize:
+                try:
+                    torch.cuda.synchronize(gpu_id)
+                except Exception:
+                    pass
+            torch.cuda.empty_cache()
+
+    def request_low_vram_purge(
+        self, gpu_id: int, min_required_vram: int
+    ) -> tuple[bool, int]:
+        """Throttled, pool-wide low-VRAM reclamation under the exclusive ORT gate.
+
+        Returns ``(did_purge, actual_free_vram_bytes)``. Enforces a shared monotonic
+        cooldown (with exponential backoff up to 15s when reclamation recovers <64 MiB)
+        so multi-model workloads legitimately using >97% VRAM do not enter a per-frame
+        ``gc.collect()`` + ``cudaFree`` thrashing loop across all workers.
+        """
+        def _measure_actual_free() -> int:
+            free_vram_os, _ = torch.cuda.mem_get_info(gpu_id)
+            pytorch_cached_free = torch.cuda.memory_reserved(
+                gpu_id
+            ) - torch.cuda.memory_allocated(gpu_id)
+            return int(free_vram_os + max(0, pytorch_cached_free))
+
+        lock = getattr(self, "_low_vram_purge_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._low_vram_purge_lock = lock
+
+        with lock:
+            before_free = _measure_actual_free()
+            if before_free >= min_required_vram:
+                self._low_vram_purge_cooldown_sec = 5.0
+                return False, before_free
+
+            now = time.monotonic()
+            last_ts = float(getattr(self, "_last_low_vram_purge_ts", 0.0) or 0.0)
+            cooldown = float(getattr(self, "_low_vram_purge_cooldown_sec", 5.0) or 5.0)
+            if last_ts > 0.0 and (now - last_ts) < cooldown:
+                return False, before_free
+
+            self._last_low_vram_purge_ts = now
+            self.safe_empty_cuda_cache(run_gc=True)
+            self.request_ort_arena_shrink()
+
+            after_free = _measure_actual_free()
+            reclaimed = after_free - before_free
+            if after_free >= min_required_vram:
+                self._low_vram_purge_cooldown_sec = 5.0
+            elif reclaimed < 64 * 1024 * 1024:
+                self._low_vram_purge_cooldown_sec = min(15.0, cooldown * 2.0)
+            else:
+                self._low_vram_purge_cooldown_sec = 5.0
+            return True, after_free
+
+    def run_ort_with_iobinding(
+        self, session: Any, io_binding: Any, *, sync_outputs: bool = False
+    ) -> None:
+        """Serialize each session and isolate GFPGAN/arena-shrinkage runs.
+
+        When the session owns a dedicated CUDA compute stream (Phase 4A) and no
+        exclusive isolation (GFPGAN / arena-shrinkage) is required, hands off
+        execution via lightweight GPU-to-GPU ``torch.cuda.Event`` synchronization.
+        Pass ``sync_outputs=True`` whenever the caller will immediately read outputs
+        on the CPU (e.g. ``io_binding.copy_outputs_to_cpu()``) so ``ort_stream`` is
+        guaranteed complete before host transfer.
+        """
         session_lock = self._get_session_lock(session)
+        run_options = self._ort_run_options(session)
+        exclusive = (self.mp.models.get("GFPGANv1.4") is session) or (
+            run_options is not None
+        )
+        get_stream = getattr(self.mp, "get_session_cuda_stream", None)
+        ort_stream = get_stream(session) if callable(get_stream) else None
+        use_async_stream = (
+            self.mp.device_type == "cuda"
+            and ort_stream is not None
+            and not exclusive
+            and torch.cuda.is_available()
+        )
+
+        if use_async_stream:
+            caller_stream = torch.cuda.current_stream(self.mp.gpu_id)
+            in_event = torch.cuda.Event()
+            in_event.record(caller_stream)
+            out_event = None
+            with self._ort_inference_gate(False):
+                with session_lock:
+                    ort_stream.wait_event(in_event)
+                    try:
+                        session.run_with_iobinding(io_binding)
+                    finally:
+                        out_event = torch.cuda.Event()
+                        out_event.record(ort_stream)
+            if out_event is not None:
+                if sync_outputs:
+                    out_event.synchronize()
+                else:
+                    caller_stream.wait_event(out_event)
+            return
 
         # 1. PRE-INFERENCE SYNC (Outside the lock)
         # Ensure PyTorch has finished writing inputs to the GPU on the isolated worker_stream.
-        # This occurs outside the lock so other threads aren't blocked during tensor prep.
         if self.mp.device_type == "cuda":
             platform_support.blocking_stream_sync(device=self.mp.gpu_id)
         elif self.mp.device_type != "cpu":
             self.mp.syncvec.cpu()
 
+        # 2. Keep GFPGAN and arena-shrinking runs strictly isolated from all in-flight
+        # GPU work on sibling async streams.
+        with self._ort_inference_gate(exclusive):
+            if (
+                exclusive
+                and self.mp.device_type == "cuda"
+                and torch.cuda.is_available()
+                and torch.cuda.is_initialized()
+            ):
+                torch.cuda.synchronize(self.mp.gpu_id)
+            with session_lock:
+                if run_options is not None:
+                    session.run_with_iobinding(io_binding, run_options)
+                else:
+                    session.run_with_iobinding(io_binding)
+                if ort_stream is not None and hasattr(ort_stream, "synchronize"):
+                    ort_stream.synchronize()
+                io_binding.synchronize_outputs()
+
+    def run_ort_with_iobinding_batch(
+        self,
+        session: Any,
+        io_binding: Any,
+        bind_step_fn: Any,
+        batch_size: int,
+    ) -> None:
+        """Runs a multi-tile batch under one lock cycle using async CUDA events when available."""
+        if batch_size <= 0:
+            return
+        session_lock = self._get_session_lock(session)
         run_options = self._ort_run_options(session)
-        # Arena shrinkage invokes cudaFree (device-wide sync), so serialize it via the
-        # exclusive gate just like GFPGANv1.4 to avoid racing concurrent ORT sessions.
         exclusive = (self.mp.models.get("GFPGANv1.4") is session) or (
             run_options is not None
         )
-        uses_shared_trt_context = bool(
-            getattr(session, "_vm_trt_shared_context", False)
-            or id(session) in getattr(self.mp, "trt_shared_context_sessions", ())
+        get_stream = getattr(self.mp, "get_session_cuda_stream", None)
+        ort_stream = get_stream(session) if callable(get_stream) else None
+        use_async_stream = (
+            self.mp.device_type == "cuda"
+            and ort_stream is not None
+            and not exclusive
+            and torch.cuda.is_available()
         )
 
-        # 2. Keep GFPGAN and arena-shrinking runs isolated from other ORT/TensorRT inference.
-        with self._ort_inference_gate(exclusive):
-            # 3. Heavy TRT sessions sharing the activation scratchpad serialize with each other,
-            # while lightweight independent sessions bypass this lock and run concurrently.
-            if uses_shared_trt_context:
-                with self._trt_shared_context_lock:
-                    with session_lock:
-                        if run_options is not None:
-                            session.run_with_iobinding(io_binding, run_options)
-                        else:
-                            session.run_with_iobinding(io_binding)
-                        io_binding.synchronize_outputs()
-            else:
+        if use_async_stream:
+            caller_stream = torch.cuda.current_stream(self.mp.gpu_id)
+            in_event = torch.cuda.Event()
+            in_event.record(caller_stream)
+            out_event = None
+            launched_any = False
+            with self._ort_inference_gate(False):
                 with session_lock:
-                    if run_options is not None:
+                    ort_stream.wait_event(in_event)
+                    try:
+                        for idx in range(batch_size):
+                            bind_step_fn(idx)
+                            launched_any = True
+                            session.run_with_iobinding(io_binding)
+                    finally:
+                        if launched_any:
+                            out_event = torch.cuda.Event()
+                            out_event.record(ort_stream)
+            if out_event is not None:
+                caller_stream.wait_event(out_event)
+            return
+
+        if self.mp.device_type == "cuda":
+            platform_support.blocking_stream_sync(device=self.mp.gpu_id)
+        elif self.mp.device_type != "cpu":
+            self.mp.syncvec.cpu()
+
+        with self._ort_inference_gate(exclusive):
+            if (
+                exclusive
+                and self.mp.device_type == "cuda"
+                and torch.cuda.is_available()
+                and torch.cuda.is_initialized()
+            ):
+                torch.cuda.synchronize(self.mp.gpu_id)
+            with session_lock:
+                last_idx = batch_size - 1
+                for idx in range(batch_size):
+                    bind_step_fn(idx)
+                    if run_options is not None and idx == last_idx:
                         session.run_with_iobinding(io_binding, run_options)
                     else:
                         session.run_with_iobinding(io_binding)
-                    io_binding.synchronize_outputs()
+                if ort_stream is not None and hasattr(ort_stream, "synchronize"):
+                    ort_stream.synchronize()
+                io_binding.synchronize_outputs()
 
     def run_ort_session(
         self, session: Any, output_names: Any, feeds: dict[str, Any]
@@ -264,23 +464,27 @@ class FunctionWorker:
         exclusive = (self.mp.models.get("GFPGANv1.4") is session) or (
             run_options is not None
         )
-        uses_shared_trt_context = bool(
-            getattr(session, "_vm_trt_shared_context", False)
-            or id(session) in getattr(self.mp, "trt_shared_context_sessions", ())
-        )
+        get_stream = getattr(self.mp, "get_session_cuda_stream", None)
+        ort_stream = get_stream(session) if callable(get_stream) else None
 
         with self._ort_inference_gate(exclusive):
-            if uses_shared_trt_context:
-                with self._trt_shared_context_lock:
-                    with session_lock:
-                        if run_options is not None:
-                            return session.run(output_names, feeds, run_options)
-                        return session.run(output_names, feeds)
-            else:
-                with session_lock:
-                    if run_options is not None:
-                        return session.run(output_names, feeds, run_options)
-                    return session.run(output_names, feeds)
+            if (
+                exclusive
+                and self.mp.device_type == "cuda"
+                and torch.cuda.is_available()
+                and torch.cuda.is_initialized()
+            ):
+                torch.cuda.synchronize(self.mp.gpu_id)
+            with session_lock:
+                if run_options is not None:
+                    result = session.run(output_names, feeds, run_options)
+                else:
+                    result = session.run(output_names, feeds)
+                # Ensure host NumPy arrays returned by session.run() are fully materialized
+                # when session.disable_synchronize_execution_providers="1" is active.
+                if ort_stream is not None and hasattr(ort_stream, "synchronize"):
+                    ort_stream.synchronize()
+                return result
 
     # --- Models Unloaders ---
 
@@ -1111,6 +1315,9 @@ class FunctionWorker:
         use_reference_exclusive_path_globally_tensor: torch.Tensor,
         kv_tensor_map: Dict | None,
         output_unet_tensor: torch.Tensor,
+        *,
+        prepared_kv_tensors: Optional[Dict[str, torch.Tensor]] = None,
+        io_binding: Any = None,
     ) -> bool:
         return bool(
             self.face_restorers.run_ref_ldm_unet(
@@ -1120,6 +1327,8 @@ class FunctionWorker:
                 use_reference_exclusive_path_globally_tensor,
                 kv_tensor_map,
                 output_unet_tensor,
+                prepared_kv_tensors=prepared_kv_tensors,
+                io_binding=io_binding,
             )
         )
 

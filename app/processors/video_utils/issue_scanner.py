@@ -3,7 +3,7 @@ import numpy
 import torch
 from torchvision.transforms import v2
 from collections.abc import Iterable, Mapping
-from typing import TYPE_CHECKING, Any, List, Optional, Tuple, cast
+from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple, cast
 
 # Internal project imports
 from app.processors.workers.frame_worker import FrameWorker
@@ -514,19 +514,10 @@ class IssueScanner:
         return best_target
 
     @torch.no_grad()
-    def _build_issue_scan_target_embedding(
-        self, target_face: Any, recognition_model: str, similarity_type: str
+    def _build_embedding_from_cropped_face(
+        self, cropped_face: numpy.ndarray, recognition_model: str, similarity_type: str
     ) -> numpy.ndarray:
-        """Extracts the high-dimensional feature vector (embedding) for a UI target face using TensorRT/CUDA."""
-        # Prefer already-computed embedding from the target face's plain embedding_store
-        # (avoids calling widget get_embedding() off the GUI thread and avoids BGR/landmark loss).
-        embedding_store = getattr(target_face, "embedding_store", None)
-        if isinstance(embedding_store, Mapping):
-            stored_emb = embedding_store.get(recognition_model)
-            if isinstance(stored_emb, numpy.ndarray) and stored_emb.size > 0:
-                return stored_emb.copy()
-
-        cropped_face = getattr(target_face, "cropped_face", None)
+        """Computes an ArcFace embedding directly from a BGR cropped_face ndarray."""
         if not isinstance(cropped_face, numpy.ndarray) or cropped_face.size == 0:
             return numpy.array([])
         # TargetFaceCardButton.cropped_face is stored in BGR; convert to RGB for ArcFace.
@@ -555,10 +546,73 @@ class IssueScanner:
             ],
             dtype=numpy.float32,
         )
-        face_emb, _ = self.main_window.function_worker.run_recognize_direct(
-            image_tensor, full_face_kps, similarity_type, recognition_model
-        )
+        try:
+            face_emb, _ = self.main_window.function_worker.run_recognize_direct(
+                image_tensor, full_face_kps, similarity_type, recognition_model
+            )
+        finally:
+            del image_tensor
         return face_emb if isinstance(face_emb, numpy.ndarray) else numpy.array([])
+
+    @torch.no_grad()
+    def _build_issue_scan_target_embedding(
+        self, target_face: Any, recognition_model: str, similarity_type: str
+    ) -> numpy.ndarray:
+        """Extracts the high-dimensional feature vector (embedding) for a UI target face using TensorRT/CUDA."""
+        # Prefer already-computed embedding from the target face's plain embedding_store
+        # (avoids calling widget get_embedding() off the GUI thread and avoids BGR/landmark loss).
+        embedding_store = getattr(target_face, "embedding_store", None)
+        if isinstance(embedding_store, Mapping):
+            stored_emb = embedding_store.get(recognition_model)
+            if isinstance(stored_emb, numpy.ndarray) and stored_emb.size > 0:
+                return stored_emb.copy()
+
+        cropped_face = getattr(target_face, "cropped_face", None)
+        return self._build_embedding_from_cropped_face(
+            cropped_face, recognition_model, similarity_type
+        )
+
+    def _resolve_deferred_snapshot_embeddings(
+        self,
+        target_faces_snapshot: IssueScanTargetSnapshot,
+        is_cancelled: Optional[Callable[[], bool]] = None,
+    ) -> bool:
+        """Resolves any ArcFace embeddings deferred from the GUI thread on the worker thread.
+
+        Returns False if aborted early via ``is_cancelled``.
+        """
+        for face_id, raw_entry in list(target_faces_snapshot.items()):
+            if not isinstance(raw_entry, dict):
+                continue
+            if not raw_entry.get("pending_embedding_modes"):
+                continue
+            if is_cancelled is not None and is_cancelled():
+                return False
+            snapshot_entry = dict(raw_entry)
+            target_faces_snapshot[face_id] = snapshot_entry  # type: ignore[assignment]
+            pending_modes = snapshot_entry.pop("pending_embedding_modes", None)
+            pending_crop = snapshot_entry.pop("pending_cropped_face", None)
+            if not pending_modes:
+                continue
+            embeddings_by_model = dict(snapshot_entry.get("embeddings_by_model") or {})
+            snapshot_entry["embeddings_by_model"] = embeddings_by_model
+            for recognition_model, similarity_type in pending_modes:
+                if is_cancelled is not None and is_cancelled():
+                    return False
+                model_embeddings = dict(embeddings_by_model.get(recognition_model) or {})
+                embeddings_by_model[recognition_model] = model_embeddings
+                existing = model_embeddings.get(similarity_type)
+                if isinstance(existing, numpy.ndarray) and existing.size > 0:
+                    continue
+                if isinstance(pending_crop, numpy.ndarray) and pending_crop.size > 0:
+                    model_embeddings[similarity_type] = (
+                        self._build_embedding_from_cropped_face(
+                            pending_crop, recognition_model, similarity_type
+                        )
+                    )
+                else:
+                    model_embeddings[similarity_type] = numpy.array([])
+        return True
 
     def prepare_issue_scan_target_faces_snapshot(
         self,
@@ -566,10 +620,13 @@ class IssueScanner:
         base_control: ControlTypes,
         base_params: FacesParametersTypes,
         control_defaults_snapshot: Optional[ControlTypes] = None,
+        defer_missing_embeddings: bool = False,
     ) -> IssueScanTargetSnapshot:
         """
         Deep copies the target faces and pre-calculates embeddings for all required recognition models.
-        Thread Safety: Prevents crashes if the user deletes a target face in the UI mid-scan.
+        When ``defer_missing_embeddings=True``, only plain cached embeddings and a copy of
+        ``cropped_face`` are captured on the GUI thread, deferring GPU ArcFace inference to
+        the background scanner worker thread.
         """
         live_target_faces = dict(self.main_window.target_faces)
         if not live_target_faces:
@@ -600,17 +657,36 @@ class IssueScanner:
         target_faces_snapshot: IssueScanTargetSnapshot = {}
         for target_id, target_face in live_target_faces.items():
             embeddings_by_model: IssueScanTargetEmbeddings = {}
+            pending_modes: list[tuple[str, str]] = []
+            embedding_store = getattr(target_face, "embedding_store", None)
             for recognition_model, similarity_type in sorted(required_embedding_modes):
                 model_embeddings = embeddings_by_model.setdefault(recognition_model, {})
-                model_embeddings[similarity_type] = (
-                    self._build_issue_scan_target_embedding(
-                        target_face, recognition_model, similarity_type
+                if defer_missing_embeddings:
+                    stored_emb = (
+                        embedding_store.get(recognition_model)
+                        if isinstance(embedding_store, Mapping)
+                        else None
                     )
-                )
-            target_faces_snapshot[str(target_id)] = {
+                    if isinstance(stored_emb, numpy.ndarray) and stored_emb.size > 0:
+                        model_embeddings[similarity_type] = stored_emb.copy()
+                    else:
+                        pending_modes.append((recognition_model, similarity_type))
+                else:
+                    model_embeddings[similarity_type] = (
+                        self._build_issue_scan_target_embedding(
+                            target_face, recognition_model, similarity_type
+                        )
+                    )
+            entry: dict[str, Any] = {
                 "face_id": str(getattr(target_face, "face_id", target_id)),
                 "embeddings_by_model": embeddings_by_model,
             }
+            if pending_modes:
+                cropped_face = getattr(target_face, "cropped_face", None)
+                if isinstance(cropped_face, numpy.ndarray) and cropped_face.size > 0:
+                    entry["pending_cropped_face"] = cropped_face.copy()
+                entry["pending_embedding_modes"] = pending_modes
+            target_faces_snapshot[str(target_id)] = entry
         return target_faces_snapshot
 
     @torch.no_grad()
@@ -675,6 +751,9 @@ class IssueScanner:
         previous_vr_kps_ema_next_id = 0
         vr_ema_lock = None
         used_vr_scan = False
+        frame_tensor = None
+        frame_raw = None
+        vr_detections = None
 
         try:
             mp = getattr(self.main_window, "models_processor", None)
@@ -746,6 +825,15 @@ class IssueScanner:
                 target_faces_snapshot = cast(
                     IssueScanTargetSnapshot, dict(target_faces_snapshot)
                 )
+                if not self._resolve_deferred_snapshot_embeddings(
+                    target_faces_snapshot, is_cancelled=is_cancelled
+                ):
+                    return {
+                        "issue_frames_by_face": {},
+                        "frames_scanned": 0,
+                        "faces_with_issues": 0,
+                        "cancelled": True,
+                    }
 
             # Snapshot the current SequentialDetector state.
             # Since this scanner runs in a background thread, we must not permanently mutate
@@ -853,6 +941,7 @@ class IssueScanner:
                 }
 
             # --- 2. CORE LOOP ---
+            decoder_pos: Optional[int] = None
             for start_frame, end_frame, local_control, local_params in scan_segments:
                 segment_has_resize_state = any(
                     key in local_control
@@ -904,7 +993,9 @@ class IssueScanner:
                     target_faces_snapshot,
                     default_params_snapshot=default_params_snapshot,
                 )
-                misc_helpers.seek_frame(capture, start_frame)
+                if decoder_pos != start_frame:
+                    misc_helpers.seek_frame(capture, start_frame)
+                    decoder_pos = start_frame
                 frame_number = start_frame
 
                 while frame_number <= end_frame:
@@ -922,7 +1013,9 @@ class IssueScanner:
                         frame_number = next_frame
                         if next_frame > end_frame:
                             break
-                        misc_helpers.seek_frame(capture, next_frame)
+                        if decoder_pos != next_frame:
+                            misc_helpers.seek_frame(capture, next_frame)
+                            decoder_pos = next_frame
                         continue
 
                     ret, frame_raw = misc_helpers.read_frame_gpu(
@@ -935,10 +1028,13 @@ class IssueScanner:
                         for face_id in issue_frames_by_face:
                             emit_issue(face_id, frame_number)
                         misc_helpers.seek_frame(capture, frame_number + 1)
+                        decoder_pos = frame_number + 1
+                        frame_raw = None
                         total_frames_scanned += 1
                         emit_progress(frame_number)
                         frame_number += 1
                         continue
+                    decoder_pos = frame_number + 1
 
                     if isinstance(frame_raw, torch.Tensor):
                         # Zero-copy VRAM path from PyNvVideoCodec NVDEC
@@ -981,15 +1077,57 @@ class IssueScanner:
                             )
 
                         used_vr_scan = True
-                        vr_detections = detect_and_embed_vr_faces(
-                            self.main_window.function_worker,
-                            frame_tensor,
-                            local_control,
-                            extract_embeddings=True,
-                            recognition_models=[recognition_model],
-                            deduplicate_stereo=False,
-                            similarity_type=similarity_type,
-                        )
+                        prepared_targets_for_vr = match_context["prepared_targets"]
+                        required_target_ids = {t[0] for t in prepared_targets_for_vr}
+
+                        def _all_targets_matched(vr_dets: list[Any]) -> bool:
+                            if not required_target_ids:
+                                return False
+                            found_ids: set[str] = set()
+                            for det in vr_dets:
+                                emb = det.embeddings.get(recognition_model)
+                                if isinstance(emb, numpy.ndarray) and emb.size > 0:
+                                    matched_id = self._find_best_target_match_for_scan(
+                                        emb, prepared_targets_for_vr
+                                    )
+                                    if matched_id is not None:
+                                        found_ids.add(matched_id)
+                                        if len(found_ids) >= len(required_target_ids):
+                                            return True
+                            return False
+
+                        try:
+                            vr_detections = detect_and_embed_vr_faces(
+                                self.main_window.function_worker,
+                                frame_tensor,
+                                local_control,
+                                extract_embeddings=True,
+                                recognition_models=[recognition_model],
+                                deduplicate_stereo=False,
+                                similarity_type=similarity_type,
+                                is_cancelled=is_cancelled,
+                                skip_tiles_if_all_matched=_all_targets_matched,
+                            )
+                        except TypeError as exc:
+                            if (
+                                "is_cancelled" not in str(exc)
+                                and "skip_tiles_if_all_matched" not in str(exc)
+                            ):
+                                raise
+                            vr_detections = detect_and_embed_vr_faces(
+                                self.main_window.function_worker,
+                                frame_tensor,
+                                local_control,
+                                extract_embeddings=True,
+                                recognition_models=[recognition_model],
+                                deduplicate_stereo=False,
+                                similarity_type=similarity_type,
+                            )
+                        if is_cancelled and is_cancelled():
+                            frame_tensor = None
+                            frame_raw = None
+                            vr_detections = None
+                            return build_result(True)
                         for vr_det in vr_detections:
                             face_emb = vr_det.embeddings.get(recognition_model)
                             if (
@@ -997,6 +1135,7 @@ class IssueScanner:
                                 and face_emb.size > 0
                             ):
                                 detected_embeddings.append(face_emb)
+                        vr_detections = None
                     else:
                         # N-H37: ManualRotationEnableToggle rotates the frame before detection
                         # (matching StandardProcessor), then passes ManualRotationEnableToggle=False
@@ -1129,9 +1268,10 @@ class IssueScanner:
                                     detected_embeddings.append(face_emb)
 
                     # --- 3. VRAM CLEANUP ---
-                    # Strictly delete the heavy frame tensor per frame to prevent CUDA Out of Memory errors
-                    if frame_tensor is not None:
-                        del frame_tensor
+                    # Strictly release heavy per-frame tensors immediately to prevent CUDA OOM
+                    frame_tensor = None
+                    frame_raw = None
+                    vr_detections = None
 
                     # --- 4. IDENTIFICATION MATH ---
                     matched_face_ids: set[str] = set()
@@ -1195,6 +1335,10 @@ class IssueScanner:
                             previous_vr_kps_ema_next_id
                         )
 
+            # Release any live frame/crop tensor references BEFORE empty_cache
+            frame_tensor = None
+            frame_raw = None
+            vr_detections = None
             if tracking_enabled:
                 self.main_window.function_worker.reset_face_tracker()
             if capture is not None:

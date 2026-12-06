@@ -1479,112 +1479,105 @@ class FrameEdits:
                     x_s_info["pitch"], x_s_info["yaw"], x_s_info["roll"]
                 )
 
-                # 2. Extract slider deltas as tensors
+                # 2. Check Python slider floats BEFORE allocating GPU tensors (avoids
+                # 15 H2D tensor allocations + 11 blocking CUDA boolean syncs per face).
                 device = self.models_processor.device
-                delta_pitch = torch.tensor(
-                    [[parameters["HeadPitchSlider"]]],
-                    dtype=torch.float32,
-                    device=device,
-                )
-                delta_yaw = torch.tensor(
-                    [[parameters["HeadYawSlider"]]], dtype=torch.float32, device=device
-                )
-                delta_roll = torch.tensor(
-                    [[parameters["HeadRollSlider"]]], dtype=torch.float32, device=device
-                )
+                head_pitch = float(parameters["HeadPitchSlider"])
+                head_yaw = float(parameters["HeadYawSlider"])
+                head_roll = float(parameters["HeadRollSlider"])
 
-                # 3. Create a rotation matrix strictly for the user's manual adjustments
-                R_sliders = faceutil.get_rotation_matrix(
-                    delta_pitch, delta_yaw, delta_roll
-                )
-
-                # 4. Compose rotations via Matrix Multiplication (R_new = R_sliders @ R_original)
-                # This completely eliminates Euler addition distortion (Gimbal Lock) on extreme angles.
-                R_d_new = R_sliders @ R_s_original
+                if head_pitch == 0.0 and head_yaw == 0.0 and head_roll == 0.0:
+                    R_d_new = R_s_original
+                else:
+                    delta_pitch = torch.tensor(
+                        [[head_pitch]], dtype=torch.float32, device=device
+                    )
+                    delta_yaw = torch.tensor(
+                        [[head_yaw]], dtype=torch.float32, device=device
+                    )
+                    delta_roll = torch.tensor(
+                        [[head_roll]], dtype=torch.float32, device=device
+                    )
+                    # 3. Create a rotation matrix strictly for the user's manual adjustments
+                    R_sliders = faceutil.get_rotation_matrix(
+                        delta_pitch, delta_yaw, delta_roll
+                    )
+                    # 4. Compose rotations via Matrix Multiplication (R_new = R_sliders @ R_original)
+                    # This completely eliminates Euler addition distortion (Gimbal Lock) on extreme angles.
+                    R_d_new = R_sliders @ R_s_original
 
                 f_s_user = self.function_worker.lp_appearance_feature_extractor(
                     original_face_256, parameters["FaceEditorTypeSelection"]
                 )
                 x_s_user = faceutil.transform_keypoint(x_s_info)
 
-                # --- Create Tensors from Manual Sliders ---
-                mov_x = torch.tensor(parameters["XAxisMovementDecimalSlider"]).to(
-                    device
-                )
-                mov_y = torch.tensor(parameters["YAxisMovementDecimalSlider"]).to(
-                    device
-                )
-                mov_z = torch.tensor(parameters["ZAxisMovementDecimalSlider"]).to(
-                    device
-                )
+                # --- Extract Manual Sliders as Python floats ---
+                mov_x_val = float(parameters["XAxisMovementDecimalSlider"])
+                mov_y_val = float(parameters["YAxisMovementDecimalSlider"])
+                mov_z_val = float(parameters["ZAxisMovementDecimalSlider"])
 
-                eyeball_direction_x = torch.tensor(
-                    parameters["EyeGazeHorizontalDecimalSlider"]
-                ).to(device)
-                eyeball_direction_y = torch.tensor(
-                    parameters["EyeGazeVerticalDecimalSlider"]
-                ).to(device)
-                wink = torch.tensor(parameters["EyeWinkDecimalSlider"]).to(device)
-                eyebrow = torch.tensor(parameters["EyeBrowsDirectionDecimalSlider"]).to(
-                    device
-                )
+                eyeball_x_val = float(parameters["EyeGazeHorizontalDecimalSlider"])
+                eyeball_y_val = float(parameters["EyeGazeVerticalDecimalSlider"])
+                wink_val = float(parameters["EyeWinkDecimalSlider"])
+                eyebrow_val = float(parameters["EyeBrowsDirectionDecimalSlider"])
 
-                smile = torch.tensor(parameters["MouthSmileDecimalSlider"]).to(device)
-                lip_variation_zero = torch.tensor(
-                    parameters["MouthPoutingDecimalSlider"]
-                ).to(device)
-                lip_variation_one = torch.tensor(
-                    parameters["MouthPursingDecimalSlider"]
-                ).to(device)
-                lip_variation_two = torch.tensor(
-                    parameters["MouthGrinDecimalSlider"]
-                ).to(device)
-                lip_variation_three = torch.tensor(
-                    parameters["LipsCloseOpenSlider"]
-                ).to(device)
+                smile_val = float(parameters["MouthSmileDecimalSlider"])
+                lip_var_zero_val = float(parameters["MouthPoutingDecimalSlider"])
+                lip_var_one_val = float(parameters["MouthPursingDecimalSlider"])
+                lip_var_two_val = float(parameters["MouthGrinDecimalSlider"])
+                lip_var_three_val = float(parameters["LipsCloseOpenSlider"])
 
                 x_c_s = x_s_info["kp"]
                 delta_new = x_s_info["exp"]
                 scale_new = x_s_info["scale"]
                 t_new = x_s_info["t"]
 
-                # Calculate New Rotation Matrix
-                # R_d_new = (R_d_user @ R_s_user.permute(0, 2, 1)) @ R_s_user
-
-                # --- Apply Modifications to Expression Delta ---
-                if eyeball_direction_x != 0 or eyeball_direction_y != 0:
+                # --- Apply Modifications to Expression Delta (zero GPU syncs) ---
+                if eyeball_x_val != 0.0 or eyeball_y_val != 0.0:
                     delta_new = faceutil.update_delta_new_eyeball_direction(
-                        eyeball_direction_x, eyeball_direction_y, delta_new
+                        torch.tensor(eyeball_x_val, device=device),
+                        torch.tensor(eyeball_y_val, device=device),
+                        delta_new,
                     )
-                if smile != 0:
-                    delta_new = faceutil.update_delta_new_smile(smile, delta_new)
-                if wink != 0:
-                    delta_new = faceutil.update_delta_new_wink(wink, delta_new)
-                if eyebrow != 0:
-                    delta_new = faceutil.update_delta_new_eyebrow(eyebrow, delta_new)
-                if lip_variation_zero != 0:
+                if smile_val != 0.0:
+                    delta_new = faceutil.update_delta_new_smile(
+                        torch.tensor(smile_val, device=device), delta_new
+                    )
+                if wink_val != 0.0:
+                    delta_new = faceutil.update_delta_new_wink(
+                        torch.tensor(wink_val, device=device), delta_new
+                    )
+                if eyebrow_val != 0.0:
+                    delta_new = faceutil.update_delta_new_eyebrow(
+                        torch.tensor(eyebrow_val, device=device), delta_new
+                    )
+                if lip_var_zero_val != 0.0:
                     delta_new = faceutil.update_delta_new_lip_variation_zero(
-                        lip_variation_zero, delta_new
+                        torch.tensor(lip_var_zero_val, device=device), delta_new
                     )
-                if lip_variation_one != 0:
+                if lip_var_one_val != 0.0:
                     delta_new = faceutil.update_delta_new_lip_variation_one(
-                        lip_variation_one, delta_new
+                        torch.tensor(lip_var_one_val, device=device), delta_new
                     )
-                if lip_variation_two != 0:
+                if lip_var_two_val != 0.0:
                     delta_new = faceutil.update_delta_new_lip_variation_two(
-                        lip_variation_two, delta_new
+                        torch.tensor(lip_var_two_val, device=device), delta_new
                     )
-                if lip_variation_three != 0:
+                if lip_var_three_val != 0.0:
                     delta_new = faceutil.update_delta_new_lip_variation_three(
-                        lip_variation_three, delta_new
+                        torch.tensor(lip_var_three_val, device=device), delta_new
                     )
-                if mov_x != 0:
-                    delta_new = faceutil.update_delta_new_mov_x(-mov_x, delta_new)
-                if mov_y != 0:
-                    delta_new = faceutil.update_delta_new_mov_y(mov_y, delta_new)
+                if mov_x_val != 0.0:
+                    delta_new = faceutil.update_delta_new_mov_x(
+                        torch.tensor(-mov_x_val, device=device), delta_new
+                    )
+                if mov_y_val != 0.0:
+                    delta_new = faceutil.update_delta_new_mov_y(
+                        torch.tensor(mov_y_val, device=device), delta_new
+                    )
 
                 # Calculate final driving keypoints
-                x_d_new = mov_z * scale_new * (x_c_s @ R_d_new + delta_new) + t_new
+                x_d_new = mov_z_val * scale_new * (x_c_s @ R_d_new + delta_new) + t_new
                 eyes_delta, lip_delta = None, None
 
                 # --- Retargeting Sliders (Opening/Closing) ---

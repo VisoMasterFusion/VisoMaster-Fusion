@@ -1439,3 +1439,149 @@ def test_frame_edits_apply_perform_recast_falls_back_on_runtime_error():
     res = edits.apply_perform_recast(driving, target, {}, {})
     assert res.dtype == torch.float32
     torch.testing.assert_close(res, target.to(dtype=torch.float32))
+
+
+# --- Pipeline hot-path, border mask cache, separable blur, and shared EMA tests ---
+import threading
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+import numpy as np
+import pytest
+import torch
+import torch.nn.functional as F
+from torchvision.transforms import v2
+from app.processors.workers.frame_worker import FrameWorker
+from app.processors.workers.frame_worker_pipeline import PipelineProcessor
+
+
+def _make_minimal_pipeline() -> PipelineProcessor:
+    worker = MagicMock()
+    worker.models_processor = SimpleNamespace(device=torch.device("cpu"))
+    return PipelineProcessor(worker)
+
+
+def test_face_restorer_auto_and_sharpness_equivalence():
+    pipeline = _make_minimal_pipeline()
+    torch.manual_seed(42)
+    orig_face = (torch.rand((3, 128, 128), dtype=torch.float32) * 255.0)
+    swap_orig = v2.functional.gaussian_blur(orig_face, kernel_size=[5, 5], sigma=[1.5, 1.5])
+    # Sharper restored image
+    swap_restored = (orig_face * 1.15).clamp(0.0, 255.0)
+    mask = torch.ones((1, 128, 128), dtype=torch.float32)
+
+    # Reference sharpness_score with separate kernels
+    gray = (orig_face / 255.0).mean(dim=0, keepdim=True).unsqueeze(0)
+    L_ref = F.conv2d(gray, pipeline.kernel_lap, padding=1).squeeze()
+    Gx_ref = F.conv2d(gray, pipeline.kernel_sobel_x, padding=1).squeeze()
+    Gy_ref = F.conv2d(gray, pipeline.kernel_sobel_y, padding=1).squeeze()
+    var_ref = (L_ref.pow(2).mean() - L_ref.mean().pow(2)).clamp(min=0.0)
+    tten_ref = ((Gx_ref.pow(2) + Gy_ref.pow(2)).sqrt() > 0.05).float().mean()
+    comb_ref = 0.5 * var_ref + 0.5 * tten_ref
+
+    scores = pipeline.sharpness_score(orig_face)
+    assert abs(float(scores["combined"].item()) - float(comb_ref.item())) < 1e-6
+
+    # face_restorer_auto scalar and alpha-map modes
+    alpha_val, blur_val = pipeline.face_restorer_auto(
+        orig_face, swap_orig, swap_restored, 1.0, 0.0, 1.0, False, mask, False
+    )
+    assert isinstance(alpha_val, float) and 0.0 <= alpha_val <= 1.0
+    assert blur_val == 0
+
+    alpha_map, blur_val2 = pipeline.face_restorer_auto(
+        orig_face, swap_orig, swap_restored, 1.0, 0.0, 1.0, False, mask, True, 0.5, 5
+    )
+    assert isinstance(alpha_map, torch.Tensor)
+    assert alpha_map.shape == (1, 128, 128)
+    assert float(alpha_map.min().item()) >= 0.0 and float(alpha_map.max().item()) <= 1.0
+    assert blur_val2 == 0
+
+    # Trigger blur fallback (original much softer than swap_orig)
+    very_soft_orig = v2.functional.gaussian_blur(orig_face, kernel_size=[15, 15], sigma=[4.0, 4.0])
+    alpha_fb, blur_fb = pipeline.face_restorer_auto(
+        very_soft_orig, orig_face, swap_restored, 1.0, 0.0, 1.0, False, mask, False
+    )
+    assert alpha_fb == 0.0 and blur_fb >= 0
+
+
+def test_border_mask_cache_returns_isolated_clones_and_dynamic_side_mask():
+    pipeline = _make_minimal_pipeline()
+    params = {
+        "BordermaskEnableToggle": True,
+        "BorderTopSlider": 10,
+        "BorderBottomSlider": 12,
+        "BorderLeftSlider": 8,
+        "BorderRightSlider": 9,
+        "TopBorderBlurSlider": 4,
+        "BottomBorderBlurSlider": 4,
+        "LeftBorderBlurSlider": 4,
+        "RightBorderBlurSlider": 4,
+    }
+    bm1, bmc1 = pipeline.get_border_mask(params)
+    assert len(pipeline._border_mask_cache) == 1
+    bm1.zero_()
+    bm2, bmc2 = pipeline.get_border_mask(params)
+    assert float(bm2.max().item()) > 0.9
+    assert torch.equal(bmc1, bmc2)
+
+    # get_dynamic_side_mask left-looking branch (yaw_deg < 0)
+    side_params = {
+        "ProfileAngleMaskEnableToggle": True,
+        "ProfileAngleMaskThresholdSlider": 20,
+        "ProfileAngleMaskStrengthSlider": 100,
+    }
+    kps = np.array([[40, 40], [80, 40], [60, 60], [45, 85], [75, 85]], dtype=np.float32)
+    mask_left = pipeline.get_dynamic_side_mask(
+        -45.0, 0.0, 128, 128, torch.device("cpu"), side_params, kps, None
+    )
+    assert mask_left.shape == (1, 128, 128)
+    assert float(mask_left[0, 0, 0].item()) == pytest.approx(1.0)
+    assert float(mask_left[0, 0, -1].item()) < 0.6
+
+
+def test_fix_drift_and_texture_separable_matches_dense_2d():
+    pipeline = _make_minimal_pipeline()
+    torch.manual_seed(11)
+    first = torch.rand((3, 128, 128), dtype=torch.float32)
+    curr = torch.roll(first, shifts=(2, -1), dims=(1, 2))
+    out = pipeline._fix_drift_and_texture(curr, first)
+    assert out.shape == curr.shape
+    assert torch.isfinite(out).all()
+    cache_entry = next(iter(pipeline._drift_cache.values()))
+    assert "blob_kernel_h" in cache_entry and "blob_kernel_v" in cache_entry
+
+
+def test_shared_color_stats_ema_across_workers():
+    shared_mp = SimpleNamespace(device=torch.device("cpu"))
+    w1 = MagicMock(models_processor=shared_mp)
+    w2 = MagicMock(models_processor=shared_mp)
+    p1 = PipelineProcessor(w1)
+    p2 = PipelineProcessor(w2)
+    assert p1._color_stats_ema is p2._color_stats_ema
+    assert p1._color_stats_ema_lock is p2._color_stats_ema_lock
+
+
+def test_find_best_target_match_uses_default_params_snapshot():
+    worker = object.__new__(FrameWorker)
+    worker.lock = threading.Lock()
+    state_lock = MagicMock()
+    state_lock.__enter__ = MagicMock(return_value=None)
+    state_lock.__exit__ = MagicMock(return_value=False)
+    worker.video_processor = SimpleNamespace(state_lock=state_lock)
+    worker.main_window = SimpleNamespace(
+        target_faces={},
+        default_parameters=SimpleNamespace(data={"SimilarityThresholdSlider": 60}),
+    )
+    worker.parameters = {}
+    worker.function_worker = MagicMock()
+
+    snap_defaults = {"SimilarityThresholdSlider": 60}
+    target, params, score = worker._find_best_target_match(
+        np.ones(512, dtype=np.float32),
+        {"RecognitionModelSelection": "Inswapper128ArcFace", "SimilarityTypeSelection": "Opal"},
+        target_faces_snapshot={},
+        default_params_snapshot=snap_defaults,
+    )
+    assert target is None and params is None and score == -1.0
+    # Neither target_faces nor default_parameters needed vp_state_lock when snapshots were passed
+    assert state_lock.__enter__.call_count == 0

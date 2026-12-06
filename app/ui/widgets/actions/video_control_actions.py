@@ -1294,7 +1294,6 @@ def _handle_issue_scan_progress(
     run_button = getattr(main_window, "runScanButton", None)
     if run_button is not None:
         run_button.setText(f"Abort Scan ({processed}/{max(total, 1)})")
-    QtCore.QCoreApplication.processEvents()
 
 
 def _handle_issue_scan_issue_found(
@@ -1303,9 +1302,49 @@ def _handle_issue_scan_issue_found(
     add_issue_frame_for_face(main_window, face_id, frame_number)
 
 
+def _handle_issue_scan_issues_batch(
+    main_window: "MainWindow", batch: list[tuple[str, int]]
+) -> None:
+    """Merges a batch of issue findings and refreshes the selected face at most once."""
+    if not batch:
+        return
+    selected_id = str(getattr(main_window, "selected_target_face_id", None))
+    selected_changed = False
+    for face_id, frame_number in batch:
+        if face_id is None:
+            continue
+        normalized_face_id = str(face_id)
+        face_frames = main_window.issue_frames_by_face.setdefault(
+            normalized_face_id, set()
+        )
+        normalized_frame = int(frame_number)
+        if normalized_frame not in face_frames:
+            face_frames.add(normalized_frame)
+            if normalized_face_id == selected_id:
+                selected_changed = True
+    if selected_changed:
+        refresh_issue_frames_for_selected_face(main_window)
+
+
 def _cleanup_issue_scan_worker(main_window: "MainWindow"):
     worker = getattr(main_window, "scan_issue_worker", None)
     if worker is not None:
+        # Disconnect custom signals immediately so a timed-out retired worker can
+        # never emit late progress/issue/completion events into a subsequent scan.
+        for sig_name in (
+            "progress",
+            "issue_found",
+            "issues_batch_found",
+            "completed",
+            "cancelled",
+            "failed",
+        ):
+            sig = getattr(worker, sig_name, None)
+            if sig is not None and hasattr(sig, "disconnect"):
+                try:
+                    sig.disconnect()
+                except (RuntimeError, TypeError):
+                    pass
         is_running = hasattr(worker, "isRunning") and worker.isRunning()
         if is_running:
             if hasattr(worker, "cancel"):
@@ -1490,6 +1529,10 @@ def run_issue_scan(main_window: "MainWindow"):
             main_window, face_id, frame_number
         )
     )
+    if hasattr(worker, "issues_batch_found"):
+        worker.issues_batch_found.connect(
+            lambda batch: _handle_issue_scan_issues_batch(main_window, batch)
+        )
     worker.completed.connect(
         lambda issue_frames_by_face, frames_scanned, faces_with_issues, completed_scope_text, elapsed_seconds, cancelled: (
             _handle_issue_scan_completed(

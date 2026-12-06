@@ -19,9 +19,13 @@ from app.helpers.miscellaneous import (
     keypoints_adjustments,
     paint_landmarks_on_image,
 )
-from app.helpers.vr_geometry import VRGeometry, rays_to_frame_pixels
+from app.helpers.vr_geometry import (
+    VRGeometry,
+    rays_to_frame_pixels,
+    vr_rotation_matrix_np,
+)
 from app.helpers.vr_utils import EquirectangularConverter, PerspectiveConverter
-from app.processors.utils import platform_support
+from app.processors.utils import faceutil, platform_support
 from .frame_worker_pipeline import ensure_target_face_kv_map
 
 if TYPE_CHECKING:
@@ -98,9 +102,7 @@ class VRProcessor:
         if ramp_radius > 0:
             k_blur = 2 * ramp_radius + 1
             sigma = max(float(ramp_radius) * 0.5, 0.5)
-            work = v2.functional.gaussian_blur(
-                work, kernel_size=[k_blur, k_blur], sigma=[sigma, sigma]
-            )
+            work = faceutil.gaussian_blur_fast(work, k_blur, sigma)
         return work.squeeze(0).clamp_(0.0, 1.0)
 
     @staticmethod
@@ -136,14 +138,10 @@ class VRProcessor:
         Returns (x1, y1, x2, y2) float32 in frame pixel space, or None if the
         resulting box is degenerate (<2 px on either side).
         """
-        y_axis = np.array([0.0, 1.0, 0.0], np.float64)
-        z_axis = np.array([0.0, 0.0, 1.0], np.float64)
         # Same longitude convention as E2P: frame-level for equirectangular,
         # eye-relative for a fisheye.
         rot_theta = geometry.rotation_theta(theta, is_left_eye)
-        R1 = VRProcessor._rodrigues_np(z_axis * math.radians(rot_theta))
-        R2 = VRProcessor._rodrigues_np(np.dot(R1, y_axis) * math.radians(-phi))
-        R = R2 @ R1
+        R = vr_rotation_matrix_np(rot_theta, phi)
 
         w_len = math.tan(math.radians(fov / 2.0))
 
@@ -545,12 +543,18 @@ class VRProcessor:
                             fw.request_ort_arena_shrink()
                         except Exception:
                             pass
-                    gc.collect()
-                    if torch.cuda.is_available() and torch.cuda.is_initialized():
+                    if fw is not None and hasattr(fw, "safe_empty_cuda_cache"):
                         try:
-                            torch.cuda.empty_cache()
+                            fw.safe_empty_cuda_cache(run_gc=True)
                         except Exception:
                             pass
+                    else:
+                        gc.collect()
+                        if torch.cuda.is_available() and torch.cuda.is_initialized():
+                            try:
+                                torch.cuda.empty_cache()
+                            except Exception:
+                                pass
                     vp = getattr(self.worker, "video_processor", None)
                     mw = getattr(self.worker, "main_window", None)
                     now_t = time.monotonic()
@@ -679,10 +683,6 @@ class VRProcessor:
                         else None
                     )
 
-                persp_final_combined_mask_3x512x512_float_for_paste = (
-                    persp_final_combined_mask_1x512x512_float_for_paste.repeat(3, 1, 1)
-                )
-
                 _, source_grid_normalized_xy_persp = get_grid_for_pasting(
                     tform_persp_to_512template,
                     crop_h,
@@ -709,8 +709,8 @@ class VRProcessor:
                         padding_mode="border",
                         align_corners=True,
                     ).squeeze(0)
-                    transformed_mask_on_persp_float = torch.nn.functional.grid_sample(
-                        persp_final_combined_mask_3x512x512_float_for_paste.unsqueeze(
+                    transformed_mask_on_persp_1hw = torch.nn.functional.grid_sample(
+                        persp_final_combined_mask_1x512x512_float_for_paste.unsqueeze(
                             0
                         ),
                         source_grid_mask_persp,
@@ -719,39 +719,38 @@ class VRProcessor:
                         align_corners=True,
                     ).squeeze(0)
                     pasted_face_on_persp_float = (
-                        unmasked_face_on_persp_float * transformed_mask_on_persp_float
+                        unmasked_face_on_persp_float * transformed_mask_on_persp_1hw
                     )
                 else:
                     masked_swapped_face_to_paste_float = (
                         swapped_face_512_torch_rgb_uint8.float()
-                        * persp_final_combined_mask_3x512x512_float_for_paste
+                        * persp_final_combined_mask_1x512x512_float_for_paste
                     )
-                    pasted_face_on_persp_float = torch.nn.functional.grid_sample(
-                        masked_swapped_face_to_paste_float.unsqueeze(0),
-                        source_grid_normalized_xy_persp,
-                        mode="bilinear",
-                        padding_mode="zeros",
-                        align_corners=True,
-                    ).squeeze(0)
-                    transformed_mask_on_persp_float = torch.nn.functional.grid_sample(
-                        persp_final_combined_mask_3x512x512_float_for_paste.unsqueeze(
-                            0
+                    packed_4ch = torch.cat(
+                        (
+                            masked_swapped_face_to_paste_float,
+                            persp_final_combined_mask_1x512x512_float_for_paste,
                         ),
+                        dim=0,
+                    ).unsqueeze(0)
+                    warped_4ch = torch.nn.functional.grid_sample(
+                        packed_4ch,
                         source_grid_normalized_xy_persp,
                         mode="bilinear",
                         padding_mode="zeros",
                         align_corners=True,
                     ).squeeze(0)
+                    pasted_face_on_persp_float = warped_4ch[:3]
+                    transformed_mask_on_persp_1hw = warped_4ch[3:4]
                 # VR-Q1: build a dilated 1xHxW support mask for P2E stitch so the
                 # already-blended crop is never alpha-blended a second time (alpha**2).
-                transformed_mask_on_persp_1hw = transformed_mask_on_persp_float[0:1]
                 stitch_alpha_mask = self._build_vr_stitch_support_mask(
                     transformed_mask_on_persp_1hw
                 )
                 blended_persp_crop_float = (
                     pasted_face_on_persp_float
                     + perspective_crop_torch_rgb_uint8.float()
-                    * (1.0 - transformed_mask_on_persp_float)
+                    * (1.0 - transformed_mask_on_persp_1hw)
                 )
                 # VR-Q2: round_() before byte() to eliminate truncation bias
                 processed_crop_torch_rgb_uint8 = (
@@ -855,12 +854,18 @@ class VRProcessor:
                             fw.request_ort_arena_shrink()
                         except Exception:
                             pass
-                    gc.collect()
-                    if torch.cuda.is_available() and torch.cuda.is_initialized():
+                    if fw is not None and hasattr(fw, "safe_empty_cuda_cache"):
                         try:
-                            torch.cuda.empty_cache()
+                            fw.safe_empty_cuda_cache(run_gc=True)
                         except Exception:
                             pass
+                    else:
+                        gc.collect()
+                        if torch.cuda.is_available() and torch.cuda.is_initialized():
+                            try:
+                                torch.cuda.empty_cache()
+                            except Exception:
+                                pass
                 print(
                     f"[ERROR] Error in VR post-swap paste/edit for {eye_side_for_debug} "
                     f"(skipping face): {e_post}"
@@ -955,20 +960,32 @@ class VRProcessor:
         # instance and update its image data in-place directly from GPU VRAM
         # (avoiding redundant CPU->GPU re-uploads).
         if self._vr_converter is None or self._vr_geometry != geometry:
-            self._vr_converter = EquirectangularConverter(
-                original_equirect_tensor_for_vr,
-                device=self.worker.models_processor.device,
-                geometry=geometry,
-            )
+            try:
+                self._vr_converter = EquirectangularConverter(
+                    original_equirect_tensor_for_vr,
+                    device=self.worker.models_processor.device,
+                    geometry=geometry,
+                    copy_tensor=False,
+                )
+            except TypeError:
+                self._vr_converter = EquirectangularConverter(
+                    original_equirect_tensor_for_vr,
+                    device=self.worker.models_processor.device,
+                    geometry=geometry,
+                )
             self._vr_geometry = geometry
         else:
-            # VR-MEM-01: update in-place directly in VRAM to avoid new GPU allocation per frame.
-            self._vr_converter.equirect_tensor_cxhxw_rgb_uint8.copy_(
-                original_equirect_tensor_for_vr
-            )
-            # VR-PERF-11: invalidate the per-frame float cache so GetPerspective
-            # recomputes it once from the fresh uint8 data (instead of 24+ times).
-            self._vr_converter.e2p_instance._img_float = None
+            if isinstance(EquirectangularConverter, type) and isinstance(
+                self._vr_converter, EquirectangularConverter
+            ):
+                # Phase 5: zero-copy frame pointer rebind (saves ~100 MB/worker @ 8K)
+                self._vr_converter.update_frame(original_equirect_tensor_for_vr)
+            else:
+                # Fallback for test mocks/fakes
+                self._vr_converter.equirect_tensor_cxhxw_rgb_uint8.copy_(
+                    original_equirect_tensor_for_vr
+                )
+                self._vr_converter.e2p_instance._img_float = None
         equirect_converter = self._vr_converter
         assert equirect_converter is not None, (
             "VR converter must be initialized before use"
@@ -1058,6 +1075,12 @@ class VRProcessor:
         _state_lock = getattr(_vp, "state_lock", None) or self.worker.lock
         with _state_lock:
             target_faces_snapshot = dict(self.worker.main_window.target_faces)
+            _dp = getattr(self.worker.main_window, "default_parameters", None)
+            default_params_snapshot = (
+                dict(_dp.data)
+                if hasattr(_dp, "data")
+                else (dict(_dp) if isinstance(_dp, dict) else None)
+            )
 
         show_bboxes = control.get(
             "ShowAllDetectedFacesBBoxToggle", False
@@ -1154,20 +1177,18 @@ class VRProcessor:
                     if _tile_arr.ndim == 1 and _tile_arr.shape[0] in (4, 5):
                         _tile_arr = _tile_arr.reshape(1, -1)
                     if _tile_arr.ndim == 2 and _tile_arr.shape[0] > 0:
-                        _dev = self.worker.models_processor.device
                         _tile_boxes_t = torch.from_numpy(
-                            _tile_arr[:, :4].astype(np.float32)
-                        ).to(_dev)
+                            _tile_arr[:, :4].astype(np.float32, copy=False)
+                        )
 
-                        # Step 1 — intra-tile NMS: the same face is often detected by
-                        # multiple overlapping tiles (90° FOV with 60° spacing gives 30°
-                        # of overlap).  Run a tight NMS to merge these near-duplicates
-                        # before comparing against the equirect detections.
+                        # Step 1 — intra-tile NMS on CPU (no CUDA H2D/D2H sync for tiny arrays):
+                        # the same face is often detected by multiple overlapping tiles (90° FOV
+                        # with 60° spacing gives 30° of overlap).
                         if _tile_arr.shape[0] > 1:
                             _t_scores = (
-                                torch.from_numpy(_tile_arr[:, 4].astype(np.float32))
-                                .to(_dev)
-                                .clamp(min=1e-6)
+                                torch.from_numpy(
+                                    _tile_arr[:, 4].astype(np.float32, copy=False)
+                                ).clamp(min=1e-6)
                                 if _tile_arr.shape[1] >= 5
                                 else (
                                     (_tile_boxes_t[:, 2] - _tile_boxes_t[:, 0])
@@ -1177,10 +1198,10 @@ class VRProcessor:
                             _t_keep = torchvision.ops.nms(
                                 _tile_boxes_t, _t_scores, iou_threshold=0.3
                             )
-                            _tile_arr = _tile_arr[_t_keep.cpu().numpy()]
+                            _tile_arr = _tile_arr[_t_keep.numpy()]
                             _tile_boxes_t = torch.from_numpy(
-                                _tile_arr[:, :4].astype(np.float32)
-                            ).to(_dev)
+                                _tile_arr[:, :4].astype(np.float32, copy=False)
+                            )
 
                         # Step 2 — suppress tile detections that already have a
                         # corresponding equirect detection.  If a tile bbox overlaps any
@@ -1191,15 +1212,15 @@ class VRProcessor:
                         # bboxes) are merged into the candidate list.
                         if bboxes_eq_np.ndim == 2 and bboxes_eq_np.shape[0] > 0:
                             _eq_boxes_t = torch.from_numpy(
-                                bboxes_eq_np[:, :4].astype(np.float32)
-                            ).to(_dev)
+                                bboxes_eq_np[:, :4].astype(np.float32, copy=False)
+                            )
                             # pairwise IoU matrix: shape (N_tile, N_equirect)
                             _iou_tile_vs_eq = torchvision.ops.box_iou(
                                 _tile_boxes_t, _eq_boxes_t
                             )
                             _novel_mask = (
-                                (_iou_tile_vs_eq.max(dim=1).values < 0.3).cpu().numpy()
-                            )
+                                _iou_tile_vs_eq.max(dim=1).values < 0.3
+                            ).numpy()
                             _novel_tile = _tile_arr[_novel_mask]
                             if _novel_tile.shape[0] > 0:
                                 # Pad score column with 0.9 default where missing
@@ -1243,16 +1264,14 @@ class VRProcessor:
         # falling back to bbox area only when scores are not present.
         try:
             if bboxes_eq_np.ndim == 2 and bboxes_eq_np.shape[0] > 1:
-                _boxes_t = torch.from_numpy(bboxes_eq_np[:, :4].astype(np.float32)).to(
-                    self.worker.models_processor.device
+                _boxes_t = torch.from_numpy(
+                    bboxes_eq_np[:, :4].astype(np.float32, copy=False)
                 )
                 if bboxes_eq_np.shape[1] >= 5:
                     # Use detector confidence score — keeps the highest-confidence detection
-                    _scores_t = (
-                        torch.from_numpy(bboxes_eq_np[:, 4].astype(np.float32))
-                        .to(self.worker.models_processor.device)
-                        .clamp(min=1e-6)
-                    )
+                    _scores_t = torch.from_numpy(
+                        bboxes_eq_np[:, 4].astype(np.float32, copy=False)
+                    ).clamp(min=1e-6)
                 else:
                     # Fall back to area when no confidence score column is present
                     _scores_t = (
@@ -1260,7 +1279,7 @@ class VRProcessor:
                         * (_boxes_t[:, 3] - _boxes_t[:, 1])
                     ).clamp(min=0.0)
                 _keep = torchvision.ops.nms(_boxes_t, _scores_t, iou_threshold=0.5)
-                bboxes_eq_np = bboxes_eq_np[_keep.cpu().numpy()]
+                bboxes_eq_np = bboxes_eq_np[_keep.numpy()]
         except Exception:
             if (
                 hasattr(equirect_converter, "e2p_instance")
@@ -1684,13 +1703,23 @@ class VRProcessor:
             try:
                 best_target_button_vr, best_params_for_target_vr, match_score_vr = (
                     self.worker._find_best_target_match(
-                        face_emb_crop, control, target_faces_snapshot
+                        face_emb_crop,
+                        control,
+                        target_faces_snapshot,
+                        default_params_snapshot=default_params_snapshot,
                     )
                 )
             except TypeError:
-                best_target_button_vr, best_params_for_target_vr, match_score_vr = (
-                    self.worker._find_best_target_match(face_emb_crop, control)
-                )
+                try:
+                    best_target_button_vr, best_params_for_target_vr, match_score_vr = (
+                        self.worker._find_best_target_match(
+                            face_emb_crop, control, target_faces_snapshot
+                        )
+                    )
+                except TypeError:
+                    best_target_button_vr, best_params_for_target_vr, match_score_vr = (
+                        self.worker._find_best_target_match(face_emb_crop, control)
+                    )
 
             _recognized_faces.append(
                 {
@@ -2212,10 +2241,27 @@ class VRProcessor:
         # staggers flushes across 8 pool workers so they don't all flush simultaneously.
         # empty_cache() returns fragmented free blocks to CUDA; gc.collect() clears
         # Python cyclic garbage that may hold tensor references.
+        # Release per-frame 8K tensor references held by the zero-copy E2P converter
+        # so periodic GC / idle workers never pin ~100-400 MB VRAM between frames.
+        if isinstance(EquirectangularConverter, type) and isinstance(
+            self._vr_converter, EquirectangularConverter
+        ):
+            self._vr_converter.equirect_tensor_cxhxw_rgb_uint8 = None  # type: ignore[assignment]
+            if self._vr_converter.e2p_instance is not None:
+                self._vr_converter.e2p_instance._img_tensor_cxhxw_rgb_uint8 = None  # type: ignore[assignment]
+                self._vr_converter.e2p_instance._img_float = None
+
         self._vr_processed_count += 1
         if self._vr_processed_count % 300 == 0:
-            gc.collect()
-            platform_support.empty_cache()
+            fw = getattr(self.worker, "function_worker", None)
+            if fw is not None and hasattr(fw, "safe_empty_cuda_cache"):
+                try:
+                    fw.safe_empty_cuda_cache(run_gc=True)
+                except Exception:
+                    pass
+            else:
+                gc.collect()
+                platform_support.empty_cache()
 
         # --- VR Compare/Mask view ---
         # Build side-by-side crop strips when Face Compare or Face Mask is active.

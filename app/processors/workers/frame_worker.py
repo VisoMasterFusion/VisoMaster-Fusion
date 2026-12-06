@@ -287,7 +287,6 @@ class FrameWorker(threading.Thread):
 
             # VRAM check throttling state
             vram_check_counter: int = 0
-            was_vram_throttled: bool = False
 
             while not self.stop_event.is_set():
                 task = None  # Ensure task is defined for 'finally'
@@ -340,11 +339,9 @@ class FrameWorker(threading.Thread):
                     self.local_control_state_from_feeder = local_control_from_feeder
 
                     # --- Prevent Unified Memory Thrashing (VRAM Paging) ---
-                    # Throttled VRAM Probe: Query driver every 8th frame or if recently throttled
+                    # Throttled VRAM Probe: Query driver every 8th frame per worker.
                     vram_check_counter += 1
-                    should_check_vram: bool = (
-                        vram_check_counter % 8 == 0
-                    ) or was_vram_throttled
+                    should_check_vram: bool = vram_check_counter % 8 == 0
 
                     if (
                         should_check_vram
@@ -360,61 +357,46 @@ class FrameWorker(threading.Thread):
                         pytorch_cached_free = torch.cuda.memory_reserved(
                             device_id
                         ) - torch.cuda.memory_allocated(device_id)
-                        actual_free_vram = free_vram_os + pytorch_cached_free
+                        actual_free_vram = free_vram_os + max(0, pytorch_cached_free)
 
                         # Dynamic operational headroom: 3% of total VRAM or at least 384 MB
                         min_required_vram: int = max(int(total_vram * 0.03), 402653184)
 
                         if actual_free_vram < min_required_vram:
-                            was_vram_throttled = True
-
-                            # Active reclamation: force GC sweep and return PyTorch cache blocks to driver
-                            gc.collect()
-                            if (
-                                torch.cuda.is_available()
-                                and torch.cuda.is_initialized()
+                            fw = getattr(self, "function_worker", None)
+                            if fw is not None and callable(
+                                getattr(fw, "request_low_vram_purge", None)
                             ):
-                                torch.cuda.empty_cache()
-                            # ...and the unused ORT arena memory, on the next run of each session
-                            self.function_worker.request_ort_arena_shrink()
-
-                            # Re-sample actual free VRAM post-purge
-                            free_vram_os, _ = torch.cuda.mem_get_info(device_id)
-                            pytorch_cached_free = torch.cuda.memory_reserved(
-                                device_id
-                            ) - torch.cuda.memory_allocated(device_id)
-                            actual_free_vram = free_vram_os + pytorch_cached_free
-
-                            # Bounded retry backoff (maximum 5 attempts, ~250ms total ceiling)
-                            max_retries: int = 5
-                            retry_count: int = 0
-                            backoff_delay: float = 0.02
-
-                            while (
-                                actual_free_vram < min_required_vram
-                                and retry_count < max_retries
-                            ):
-                                if self.stop_event.is_set():
-                                    break
-                                time.sleep(backoff_delay)
-                                retry_count += 1
-                                backoff_delay = min(0.08, backoff_delay * 1.5)
-
+                                did_purge, actual_free_vram = fw.request_low_vram_purge(
+                                    device_id, min_required_vram
+                                )
+                            else:
+                                did_purge = True
+                                gc.collect()
+                                if (
+                                    torch.cuda.is_available()
+                                    and torch.cuda.is_initialized()
+                                ):
+                                    torch.cuda.empty_cache()
+                                if fw is not None and hasattr(
+                                    fw, "request_ort_arena_shrink"
+                                ):
+                                    fw.request_ort_arena_shrink()
                                 free_vram_os, _ = torch.cuda.mem_get_info(device_id)
                                 pytorch_cached_free = torch.cuda.memory_reserved(
                                     device_id
                                 ) - torch.cuda.memory_allocated(device_id)
-                                actual_free_vram = free_vram_os + pytorch_cached_free
+                                actual_free_vram = free_vram_os + max(
+                                    0, pytorch_cached_free
+                                )
 
-                            if actual_free_vram < min_required_vram:
+                            if did_purge and actual_free_vram < min_required_vram:
                                 print(
                                     f"[WARN] {self.name}: Free VRAM low after active purge "
                                     f"({actual_free_vram / (1024**2):.1f} MB free, "
                                     f"threshold: {min_required_vram / (1024**2):.1f} MB). "
                                     f"Proceeding without blocking pipeline."
                                 )
-                        else:
-                            was_vram_throttled = False
 
                     if not self.stop_event.is_set():
                         # Process the frame
@@ -499,20 +481,51 @@ class FrameWorker(threading.Thread):
                 self.pipeline_processor._gabor_kernels_cache.clear()
             if hasattr(self.pipeline_processor, "_gabor_kernels_expanded_cache"):
                 self.pipeline_processor._gabor_kernels_expanded_cache.clear()
-            if hasattr(self.pipeline_processor, "_color_stats_ema"):
-                self.pipeline_processor._color_stats_ema.clear()
+            if hasattr(self.pipeline_processor, "_vr_last_color_stats_ema"):
+                self.pipeline_processor._vr_last_color_stats_ema.clear()
+            if hasattr(self.pipeline_processor, "_border_mask_cache"):
+                self.pipeline_processor._border_mask_cache.clear()
             self.pipeline_processor._kernel_lap = None
             self.pipeline_processor._kernel_sobel_x = None
             self.pipeline_processor._kernel_sobel_y = None
+            self.pipeline_processor._kernel_lap_sobel = None
         if hasattr(self, "vr_processor"):
             self.vr_processor._vr_converter = None
             self.vr_processor._vr_p2e_converter = None
         if hasattr(self, "_resize_cache"):
             self._resize_cache.clear()
+        self._d2h_pinned_buf = None
         self.frame = None
         self.precomputed_embeddings = None
         self.parameters = {}
         self.local_control_state_from_feeder = {}
+
+    def _gpu_rgb_chw_to_cpu_bgr_hwc(self, tensor_rgb_chw: torch.Tensor) -> np.ndarray:
+        """Converts RGB [3, H, W] uint8 tensor to C-contiguous CPU BGR [H, W, 3] ndarray.
+
+        Uses ``flip(0)`` (zero-copy channel view) and a reusable per-worker page-locked
+        CPU staging buffer for fast DMA D2H transfers on CUDA, returning an owned copy
+        so downstream queues never alias subsequent worker frames.
+        """
+        bgr_hwc = tensor_rgb_chw.flip(0).permute(1, 2, 0).contiguous()
+        if bgr_hwc.is_cuda:
+            try:
+                pinned = getattr(self, "_d2h_pinned_buf", None)
+                if (
+                    pinned is None
+                    or pinned.shape != bgr_hwc.shape
+                    or pinned.dtype != bgr_hwc.dtype
+                ):
+                    pinned = torch.empty(
+                        bgr_hwc.shape, dtype=bgr_hwc.dtype, pin_memory=True
+                    )
+                    self._d2h_pinned_buf = pinned
+                pinned.copy_(bgr_hwc, non_blocking=False)
+                return pinned.numpy().copy()
+            except (RuntimeError, MemoryError, OSError):
+                self._d2h_pinned_buf = None
+                return np.ascontiguousarray(bgr_hwc.cpu().numpy())
+        return bgr_hwc.numpy().copy()
 
     def process_and_emit_task(self) -> None:
         """
@@ -625,14 +638,8 @@ class FrameWorker(threading.Thread):
                 else:
                     if isinstance(self.frame, torch.Tensor):
                         if not keep_output_on_gpu:
-                            # Convert GPU RGB [3, H, W] -> CPU BGR [H, W, 3] directly
-                            self.frame = (
-                                self.frame[[2, 1, 0]]
-                                .permute(1, 2, 0)
-                                .contiguous()
-                                .cpu()
-                                .numpy()
-                            )
+                            # Convert GPU RGB [3, H, W] -> CPU BGR [H, W, 3] via pinned staging
+                            self.frame = self._gpu_rgb_chw_to_cpu_bgr_hwc(self.frame)
                     else:
                         # If no processing on CPU frame, convert RGB to BGR for display
                         self.frame = self.frame[..., ::-1]
@@ -654,24 +661,33 @@ class FrameWorker(threading.Thread):
                 self.video_processor.webcam_frame_processed_signal.emit(self.frame)
             elif not self.is_single_frame:
                 media_pipeline = getattr(self.video_processor, "media_pipeline", None)
-                marked = False
-                if media_pipeline is not None and hasattr(
-                    media_pipeline, "mark_frame_signal_queued"
+                if (
+                    media_pipeline is not None
+                    and hasattr(media_pipeline, "is_recording_writer_active")
+                    and media_pipeline.is_recording_writer_active()
                 ):
-                    media_pipeline.mark_frame_signal_queued()
-                    marked = True
-                try:
-                    self.video_processor.frame_processed_signal.emit(
+                    media_pipeline.enqueue_recording_frame(
                         self.frame_number, self.frame
                     )
-                except Exception:
-                    if (
-                        marked
-                        and media_pipeline is not None
-                        and hasattr(media_pipeline, "unmark_frame_signal_queued")
+                else:
+                    marked = False
+                    if media_pipeline is not None and hasattr(
+                        media_pipeline, "mark_frame_signal_queued"
                     ):
-                        media_pipeline.unmark_frame_signal_queued()
-                    raise
+                        media_pipeline.mark_frame_signal_queued()
+                        marked = True
+                    try:
+                        self.video_processor.frame_processed_signal.emit(
+                            self.frame_number, self.frame
+                        )
+                    except Exception:
+                        if (
+                            marked
+                            and media_pipeline is not None
+                            and hasattr(media_pipeline, "unmark_frame_signal_queued")
+                        ):
+                            media_pipeline.unmark_frame_signal_queued()
+                        raise
             else:  # Single frame processing (image or paused video)
                 self.video_processor.single_frame_processed_signal.emit(
                     getattr(self, "preview_generation", 0),
@@ -710,9 +726,14 @@ class FrameWorker(threading.Thread):
                     fw = getattr(self, "function_worker", None)
                     if fw is not None and hasattr(fw, "request_ort_arena_shrink"):
                         fw.request_ort_arena_shrink()
-                    gc.collect()
-                    if torch.cuda.is_available() and torch.cuda.is_initialized():
-                        torch.cuda.empty_cache()
+                    if fw is not None and callable(
+                        getattr(fw, "safe_empty_cuda_cache", None)
+                    ):
+                        fw.safe_empty_cuda_cache(run_gc=True)
+                    else:
+                        gc.collect()
+                        if torch.cuda.is_available() and torch.cuda.is_initialized():
+                            torch.cuda.empty_cache()
                 except Exception:
                     pass
             elif _is_cuda_error:
@@ -750,12 +771,8 @@ class FrameWorker(threading.Thread):
             ):
                 try:
                     if isinstance(_fallback_frame_rgb, torch.Tensor):
-                        fallback_bgr = (
-                            _fallback_frame_rgb[[2, 1, 0]]
-                            .permute(1, 2, 0)
-                            .contiguous()
-                            .cpu()
-                            .numpy()
+                        fallback_bgr = self._gpu_rgb_chw_to_cpu_bgr_hwc(
+                            _fallback_frame_rgb
                         )
                     else:
                         fallback_bgr = np.ascontiguousarray(
@@ -769,26 +786,35 @@ class FrameWorker(threading.Thread):
                         media_pipeline = getattr(
                             self.video_processor, "media_pipeline", None
                         )
-                        marked = False
-                        if media_pipeline is not None and hasattr(
-                            media_pipeline, "mark_frame_signal_queued"
+                        if (
+                            media_pipeline is not None
+                            and hasattr(media_pipeline, "is_recording_writer_active")
+                            and media_pipeline.is_recording_writer_active()
                         ):
-                            media_pipeline.mark_frame_signal_queued()
-                            marked = True
-                        try:
-                            self.video_processor.frame_processed_signal.emit(
+                            media_pipeline.enqueue_recording_frame(
                                 self.frame_number, fallback_bgr
                             )
-                        except Exception:
-                            if (
-                                marked
-                                and media_pipeline is not None
-                                and hasattr(
-                                    media_pipeline, "unmark_frame_signal_queued"
-                                )
+                        else:
+                            marked = False
+                            if media_pipeline is not None and hasattr(
+                                media_pipeline, "mark_frame_signal_queued"
                             ):
-                                media_pipeline.unmark_frame_signal_queued()
-                            raise
+                                media_pipeline.mark_frame_signal_queued()
+                                marked = True
+                            try:
+                                self.video_processor.frame_processed_signal.emit(
+                                    self.frame_number, fallback_bgr
+                                )
+                            except Exception:
+                                if (
+                                    marked
+                                    and media_pipeline is not None
+                                    and hasattr(
+                                        media_pipeline, "unmark_frame_signal_queued"
+                                    )
+                                ):
+                                    media_pipeline.unmark_frame_signal_queued()
+                                raise
                 except Exception as fb_err:
                     print(
                         f"[WARN] Fallback emit also failed for frame "
@@ -801,6 +827,7 @@ class FrameWorker(threading.Thread):
         control_global,
         target_faces_snapshot: dict | None = None,
         is_sequentially_tracked: bool = False,
+        default_params_snapshot: Mapping[str, Any] | None = None,
     ):
         """Finds the best matching source face for a detected target face.
 
@@ -810,6 +837,8 @@ class FrameWorker(threading.Thread):
             target_faces_snapshot: Optional pre-snapshotted copy of target_faces dict
                 taken under self.lock.  If None, falls back to reading the live dict
                 (single-frame / legacy callers).
+            default_params_snapshot: Optional pre-snapshotted copy of default_parameters.data
+                taken once per frame to avoid per-face vp_state_lock acquisition.
         """
         vp = getattr(self, "video_processor", None)
         vp_state_lock = getattr(vp, "state_lock", None) or self.lock
@@ -821,9 +850,12 @@ class FrameWorker(threading.Thread):
             with vp_state_lock:
                 faces_to_iterate = dict(self.main_window.target_faces)
 
-        # FW-RACE-05: snapshot default_parameters under lock once
-        with vp_state_lock:
-            default_params_dict = dict(self.main_window.default_parameters.data)
+        # FW-RACE-05: reuse per-frame default_parameters snapshot when provided
+        if default_params_snapshot is not None:
+            default_params_dict = dict(default_params_snapshot)
+        else:
+            with vp_state_lock:
+                default_params_dict = dict(self.main_window.default_parameters.data)
 
         # FW-ARCH-FIX / N-M28: Trust the Sequential Detector without full deepcopy
         current_params: Mapping[str, Any]
@@ -872,7 +904,7 @@ class FrameWorker(threading.Thread):
             if isinstance(self.frame, torch.Tensor):
                 if keep_output_on_gpu:
                     return self.frame
-                return self.frame[[2, 1, 0]].permute(1, 2, 0).contiguous().cpu().numpy()
+                return self._gpu_rgb_chw_to_cpu_bgr_hwc(self.frame)
             return self.frame[..., ::-1]  # Return original BGR frame
 
         # Keep last frame number for reference (this is the single-frame path read; pool
@@ -982,13 +1014,7 @@ class FrameWorker(threading.Thread):
             if stop_event.is_set():
                 if keep_output_on_gpu:
                     return processed_tensor_rgb_uint8
-                return (
-                    processed_tensor_rgb_uint8[[2, 1, 0]]
-                    .permute(1, 2, 0)
-                    .contiguous()
-                    .cpu()
-                    .numpy()
-                )
+                return self._gpu_rgb_chw_to_cpu_bgr_hwc(processed_tensor_rgb_uint8)
 
             processed_tensor_rgb_uint8 = self.function_worker.enhance_core(
                 processed_tensor_rgb_uint8, control=control
@@ -997,14 +1023,9 @@ class FrameWorker(threading.Thread):
         if keep_output_on_gpu:
             return processed_tensor_rgb_uint8.contiguous()
 
-        # Convert RGB [3, H, W] -> BGR [H, W, 3] on GPU before downloading once (skips CPU cvtColor).
-        return (
-            processed_tensor_rgb_uint8[[2, 1, 0]]
-            .permute(1, 2, 0)
-            .contiguous()
-            .cpu()
-            .numpy()
-            .astype(np.uint8, copy=False)
+        # Convert RGB [3, H, W] -> BGR [H, W, 3] on GPU before pinned D2H download (skips CPU cvtColor).
+        return self._gpu_rgb_chw_to_cpu_bgr_hwc(processed_tensor_rgb_uint8).astype(
+            np.uint8, copy=False
         )
 
     def get_face_similarity_tform(

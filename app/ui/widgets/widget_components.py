@@ -1442,9 +1442,10 @@ class TargetFaceCardButton(CardButton):
                 all_embedding_swap_models.update(embedding_store.keys())
                 all_input_embeddings.append(embedding_store)  # Aggiungi l'intero store
 
-        # Calcolo degli embedding se presenti
+        # Build embedding dictionary locally and assign atomically so concurrent
+        # worker threads never observe a half-populated or cleared dict.
+        new_assigned_input_embedding: dict[str, np.ndarray] = {}
         if len(all_input_embeddings) > 0:
-            self.assigned_input_embedding = {}
             merge_method = control.get("EmbMergeMethodSelection", "Mean")
             for model in all_embedding_swap_models:
                 # Gather all embeddings for the current swap model
@@ -1456,17 +1457,16 @@ class TargetFaceCardButton(CardButton):
 
                 # Isolate spatial keypoints to prevent L2 normalization (which destroys pixel coordinates)
                 if model == "kps_5":
-                    self.assigned_input_embedding[model] = np.mean(
+                    new_assigned_input_embedding[model] = np.mean(
                         embeddings_to_merge, axis=0
                     )
                     continue
 
-                self.assigned_input_embedding[model] = misc_helpers.merge_embeddings(
+                new_assigned_input_embedding[model] = misc_helpers.merge_embeddings(
                     embeddings_to_merge, merge_type=merge_method
                 )
 
-        else:
-            self.assigned_input_embedding = {}
+        self.assigned_input_embedding = new_assigned_input_embedding
 
         # --- New KV Map Logic ---
         main_window = self.main_window
@@ -1479,8 +1479,9 @@ class TargetFaceCardButton(CardButton):
         # 1. READ THE NEW TOGGLE
         average_kv_maps = control.get("AverageKVToggle", True)
 
-        self.assigned_kv_map = None
-        self._assigned_kv_average_mode = None
+        # Build the K/V map completely locally and publish atomically at the end so
+        # sibling worker threads never see assigned_kv_map=None mid-recalculation.
+        new_kv_map: dict[str, dict[str, Any]] | None = None
         self.kv_data_color_transferred = False
 
         if denoiser_on and (
@@ -1572,11 +1573,12 @@ class TargetFaceCardButton(CardButton):
 
                 if len(all_kv_maps) == 1:
                     # Make sure even single cached maps are pushed to the GPU
-                    self.assigned_kv_map = {}
+                    local_kv_map: dict[str, dict[str, torch.Tensor]] = {}
                     for layer_key, layer_dict in all_kv_maps[0].items():
-                        self.assigned_kv_map[layer_key] = {
+                        local_kv_map[layer_key] = {
                             k: v.to(target_device) for k, v in layer_dict.items()
                         }
+                    new_kv_map = local_kv_map
                 else:
                     merge_mode_str = "Averaging" if average_kv_maps else "Concatenating"
                     print(
@@ -1610,15 +1612,32 @@ class TargetFaceCardButton(CardButton):
 
                                 merged_kv_map[layer_key][kv_key] = merged_tensor
 
-                    self.assigned_kv_map = merged_kv_map
-                self._assigned_kv_average_mode = bool(average_kv_maps)
-            else:
-                self.assigned_kv_map = None
+                    new_kv_map = merged_kv_map
+
+        if (
+            new_kv_map is not None
+            and torch.cuda.is_available()
+            and torch.cuda.is_initialized()
+        ):
+            try:
+                _dev = torch.device(target_device)
+                if _dev.type == "cuda":
+                    torch.cuda.current_stream(_dev).synchronize()
+            except Exception:
+                pass
+
+        new_kv_avg_mode = bool(average_kv_maps) if new_kv_map is not None else None
+        self._kv_absent_sig = None
+        self._assigned_kv_average_mode = new_kv_avg_mode
+        # Publish assigned_kv_map BEFORE _kv_state so concurrent workers observing
+        # _kv_state immediately see the finished map rather than stale None.
+        self.assigned_kv_map = new_kv_map
+        self._kv_state = (new_kv_map, new_kv_avg_mode)
 
         if getattr(main_window, "selected_target_face_id", None) == getattr(
             self, "face_id", None
         ):
-            main_window.current_kv_tensors_map = self.assigned_kv_map
+            main_window.current_kv_tensors_map = new_kv_map
 
         # Dirty Flag (only for UI-initiated updates, not lazy worker promotion)
         if (

@@ -1365,3 +1365,155 @@ def test_issue_scanner_prefers_embedding_store_and_converts_bgr_to_rgb():
     assert int(seen_tensors[0][0, 0, 0]) == 30  # R
     assert int(seen_tensors[0][1, 0, 0]) == 20  # G
     assert int(seen_tensors[0][2, 0, 0]) == 10  # B
+
+
+# --- Contiguous decode, deferred embeddings, and VR early tile skip tests ---
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+import numpy as np
+import torch
+from app.processors.video_utils.issue_scanner import IssueScanner
+from app.processors.video_utils import vr_detection
+
+
+def test_issue_scanner_contiguous_decode_deferred_embeddings_and_vr_early_tile_skip():
+    # 1. Deferred embeddings: snapshot does NOT invoke run_recognize_direct; worker resolves it
+    crop = np.full((64, 64, 3), 128, dtype=np.uint8)
+    target_face = SimpleNamespace(face_id="1", embedding_store={}, cropped_face=crop)
+    fw = MagicMock()
+    fw.run_recognize_direct.return_value = (np.ones(512, dtype=np.float32), None)
+    mw = SimpleNamespace(
+        target_faces={"1": target_face},
+        markers={},
+        control={"RecognitionModelSelection": "Inswapper128ArcFace"},
+        parameters={"1": {}},
+        default_parameters=SimpleNamespace(data={"SimilarityThresholdSlider": 50}),
+        models_processor=SimpleNamespace(device="cpu", device_type="cpu"),
+        function_worker=fw,
+    )
+    vp = SimpleNamespace(
+        main_window=mw,
+        media_path="fake.mp4",
+        media_rotation=0,
+        max_frame_number=5,
+        sequential_detector=MagicMock(
+            last_detected_faces=[],
+            _smoothed_kps={},
+            _smoothed_dense_kps={},
+            _smoothed_dense_kps_203={},
+        ),
+    )
+    scanner = IssueScanner(
+        mw,
+        vp.sequential_detector,
+        media_path="fake.mp4",
+        max_frame_number=5,
+        media_rotation=0,
+    )
+
+    snap = scanner.prepare_issue_scan_target_faces_snapshot(
+        [(0, 5)],
+        mw.control,
+        mw.parameters,
+        defer_missing_embeddings=True,
+    )
+    assert fw.run_recognize_direct.call_count == 0
+    assert "pending_cropped_face" in snap["1"]
+
+    scanner._resolve_deferred_snapshot_embeddings(snap)
+    assert fw.run_recognize_direct.call_count == 1
+    assert "pending_cropped_face" not in snap["1"]
+    assert snap["1"]["embeddings_by_model"]["Inswapper128ArcFace"]["Auto"].shape == (512,)
+
+    # 2. Contiguous marker segments skip redundant seek_frame
+    mw.markers = {
+        3: {"control": {"RecognitionModelSelection": "Inswapper128ArcFace"}, "parameters": {"1": {}}}
+    }
+    vp.sequential_detector.run.return_value = (np.empty((0, 4)), np.empty((0, 5, 2)), None, None)
+    vp.sequential_detector._last_frame_embeddings = None
+    fake_cap = SimpleNamespace(isOpened=lambda: True)
+    frame_img = np.zeros((32, 32, 3), dtype=np.uint8)
+
+    with (
+        patch("app.processors.video_utils.issue_scanner.misc_helpers.open_video_capture", return_value=fake_cap),
+        patch("app.processors.video_utils.issue_scanner.misc_helpers.release_capture"),
+        patch("app.processors.video_utils.issue_scanner.misc_helpers.seek_frame") as mock_seek,
+        patch(
+            "app.processors.video_utils.issue_scanner.misc_helpers.read_frame_gpu",
+            return_value=(True, frame_img),
+        ),
+    ):
+        scanner.scan_issue_frames(
+            scan_ranges=[(0, 5)],
+            base_control=mw.control,
+            base_params=mw.parameters,
+            target_faces_snapshot=snap,
+            markers_snapshot=mw.markers,
+            dropped_frames_snapshot_override=set(),
+            default_params_snapshot={"SimilarityThresholdSlider": 50},
+            is_master_edit_snapshot=False,
+        )
+
+    # Segments [0..2] and [3..5] are contiguous -> seek_frame called ONCE at frame 0 only!
+    assert [c.args[1] for c in mock_seek.call_args_list] == [0]
+
+    # 3. VR early tile-skip when equirectangular pass matches all targets
+    det_calls = 0
+
+    class FakeVRRunner:
+        def run_detect(self, tensor, *_a, **_kw):
+            nonlocal det_calls
+            det_calls += 1
+            if det_calls == 1:
+                return np.array([[100.0, 80.0, 180.0, 160.0, 0.99]], dtype=np.float32), None, None
+            return np.empty((0, 4), dtype=np.float32), None, None
+
+        def run_detect_landmark(self, **_kw):
+            kps = np.array([[10, 10], [20, 10], [15, 15], [12, 20], [18, 20]], dtype=np.float32)
+            return kps, kps, None
+
+        def run_recognize_direct(self, *_a, **_kw):
+            return np.ones(512, dtype=np.float32), None
+
+    vr_img = torch.zeros((3, 256, 512), dtype=torch.uint8)
+    vr_ctrl = {
+        "VR180ModeEnableToggle": True,
+        "VR180EyeModeSelection": "Left Eye",
+        "VR180TileDetectionToggle": True,
+        "VR180CropResolutionSelection": "128",
+        "RecognitionModelSelection": "Inswapper128ArcFace",
+    }
+
+    fake_conv = MagicMock()
+    fake_conv.calculate_theta_phi_from_bbox.return_value = (0.0, 0.0)
+    fake_conv.get_perspective_crop.return_value = torch.zeros((3, 128, 128), dtype=torch.uint8)
+    fake_conv.e2p_instance = SimpleNamespace(_img_float=None)
+
+    with patch("app.processors.video_utils.vr_detection.EquirectangularConverter", return_value=fake_conv):
+        res = vr_detection.detect_and_embed_vr_faces(
+            FakeVRRunner(),
+            vr_img,
+            vr_ctrl,
+            extract_embeddings=True,
+            recognition_models=["Inswapper128ArcFace"],
+            deduplicate_stereo=False,
+            skip_tiles_if_all_matched=lambda dets: len(dets) >= 1,
+        )
+
+    assert len(res) == 1
+    # Only the 2 per-eye equirectangular detections ran; the tile loop was skipped!
+    assert det_calls == 2
+
+    # When skip_tiles_if_all_matched returns False, the tile loop MUST execute
+    det_calls = 0
+    with patch("app.processors.video_utils.vr_detection.EquirectangularConverter", return_value=fake_conv):
+        vr_detection.detect_and_embed_vr_faces(
+            FakeVRRunner(),
+            vr_img,
+            vr_ctrl,
+            extract_embeddings=True,
+            recognition_models=["Inswapper128ArcFace"],
+            deduplicate_stereo=False,
+            skip_tiles_if_all_matched=lambda _dets: False,
+        )
+    assert det_calls > 2

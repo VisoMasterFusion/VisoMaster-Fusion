@@ -695,3 +695,213 @@ def test_vr_cache_byte_budget_evicts_while_keeping_at_least_one_entry(monkeypatc
         assert list(p2e_mod._FRAME_XYZ_GRID_CACHE.keys()) == [(geom2, True)]
     finally:
         clear_p2e_caches()
+
+
+# --- VR 8K ROI-sliced E2P, GPU-direct P2E, ROI-only stitch, and zero-copy converter tests ---
+from unittest.mock import patch
+import numpy as np
+import pytest
+import torch
+from app.helpers.vr_geometry import VRGeometry
+from app.helpers.vr_utils import EquirectangularConverter, PerspectiveConverter
+from app.processors.external import Equirec2Perspec_vr as E2P
+from app.processors.external import Perspec2Equirec_vr as P2E
+
+
+def _make_textured_frame(h: int, w: int, seed: int = 42) -> torch.Tensor:
+    rng = np.random.default_rng(seed)
+    yy, xx = np.meshgrid(
+        np.linspace(0, 255, h, dtype=np.float32),
+        np.linspace(0, 255, w, dtype=np.float32),
+        indexing="ij",
+    )
+    r = (0.5 * xx + 0.5 * yy + rng.integers(0, 16, size=(h, w))).clip(0, 255)
+    g = (
+        127.5
+        + 100.0 * np.sin(xx * 0.04) * np.cos(yy * 0.04)
+        + rng.integers(0, 12, size=(h, w))
+    ).clip(0, 255)
+    b = (255.0 - 0.7 * xx + rng.integers(0, 12, size=(h, w))).clip(0, 255)
+    arr = np.stack([r, g, b], axis=0).astype(np.uint8)
+    return torch.from_numpy(arr)
+
+
+@pytest.mark.parametrize(
+    "projection,fov_sel,theta,phi",
+    [
+        ("Equirectangular", "180°", -90.0, 5.0),
+        ("Fisheye (Equidistant)", "200°", -85.0, -10.0),
+    ],
+)
+def test_e2p_roi_sliced_avoids_full_img_float_and_matches_full(
+    projection, fov_sel, theta, phi
+):
+    frame = _make_textured_frame(512, 1024, seed=7)
+    geom = VRGeometry.from_control(
+        {
+            "VR180EyeModeSelection": "Both Eyes (SBS)",
+            "VR180ProjectionSelection": projection,
+            "VR180FOVSelection": fov_sel,
+        },
+        frame_height=512,
+        frame_width=1024,
+    )
+
+    e2p_roi = E2P.Equirectangular(frame)
+    assert e2p_roi._img_float is None
+    out_roi = e2p_roi.GetPerspective(
+        FOV=45.0,
+        THETA=theta,
+        PHI=phi,
+        height=128,
+        width=128,
+        geometry=geom,
+        is_left_eye=True,
+    )
+    # ROI-sliced path must NOT materialize full-frame _img_float!
+    assert e2p_roi._img_float is None
+
+    # Force full-frame reference by pre-warming _img_float (3D C×H×W float32 in [0, 1])
+    e2p_full = E2P.Equirectangular(frame)
+    e2p_full._img_float = frame.float() * (1.0 / 255.0)
+    out_full = e2p_full.GetPerspective(
+        FOV=45.0,
+        THETA=theta,
+        PHI=phi,
+        height=128,
+        width=128,
+        geometry=geom,
+        is_left_eye=True,
+    )
+
+    assert out_roi.shape == out_full.shape == (3, 128, 128)
+    assert out_roi.dtype == torch.uint8
+    diff = (out_roi.int() - out_full.int()).abs().max().item()
+    assert diff <= 1, f"ROI-sliced E2P differed from full-frame E2P by {diff} LSB"
+
+
+def test_p2e_roi_gpu_direct_no_cpu_xyz_cache_and_matches_full():
+    P2E.clear_p2e_caches()
+    geom = VRGeometry.from_control(
+        {
+            "VR180EyeModeSelection": "Both Eyes (SBS)",
+            "VR180ProjectionSelection": "Equirectangular",
+            "VR180FOVSelection": "180°",
+        },
+        frame_height=256,
+        frame_width=512,
+    )
+    crop = _make_textured_frame(128, 128, seed=13)
+    p2e = P2E.Perspective(
+        crop, FOV=50.0, THETA=-90.0, PHI=10.0, geometry=geom, is_left_eye=True
+    )
+
+    rois = p2e.GetEquirecROI(256, 512, margin_px=12)
+    assert len(rois) == 1
+    y0, y1, x0, x1, out_roi, mask_roi = rois[0]
+    # GPU-direct ROI rays must NOT populate the legacy full-frame CPU XYZ cache
+    assert len(P2E._FRAME_XYZ_GRID_CACHE) == 0
+
+    full_img, full_mask = p2e.GetEquirec(256, 512)
+    full_img_roi = full_img[:, y0:y1, x0:x1]
+    full_mask_roi = full_mask[:, y0:y1, x0:x1]
+
+    assert torch.allclose(mask_roi.float(), full_mask_roi.float(), atol=1e-5)
+    valid = full_mask_roi.float() > 0.5
+    assert valid.any()
+    diff = (
+        (out_roi[:, valid[0]].round().int() - full_img_roi[:, valid[0]].int())
+        .abs()
+        .max()
+        .item()
+    )
+    assert diff <= 1, f"GetEquirecROI differed from GetEquirec by {diff} LSB"
+
+
+@pytest.mark.parametrize("theta,phi", [(-90.0, 0.0), (-15.0, 10.0)])
+def test_stitch_single_perspective_no_mask_uses_roi_only_and_matches_legacy(theta, phi):
+    geom = VRGeometry.from_control(
+        {
+            "VR180EyeModeSelection": "Both Eyes (SBS)",
+            "VR180ProjectionSelection": "Equirectangular",
+            "VR180FOVSelection": "180°",
+        },
+        frame_height=256,
+        frame_width=512,
+    )
+    base_frame = _make_textured_frame(256, 512, seed=21)
+    crop = _make_textured_frame(128, 128, seed=99)
+
+    pc = PerspectiveConverter(base_frame, device="cpu", geometry=geom)
+
+    # New ROI-only path must never invoke full-frame GetEquirec
+    target_roi = base_frame.clone()
+    with patch.object(
+        P2E.Perspective, "GetEquirec", side_effect=AssertionError("GetEquirec called!")
+    ):
+        pc.stitch_single_perspective(
+            target_roi,
+            crop,
+            theta=theta,
+            phi=phi,
+            fov=50.0,
+            is_left_eye=True,
+            persp_alpha_mask=None,
+        )
+
+    # Opposite eye (right half x >= 256) must be strictly untouched
+    assert torch.equal(target_roi[:, :, 256:], base_frame[:, :, 256:])
+
+    # Compare against legacy full-frame GetEquirec + full-frame feathering + blend
+    p2e_ref = P2E.Perspective(
+        crop, FOV=50.0, THETA=theta, PHI=phi, geometry=geom, is_left_eye=True
+    )
+    eq_img_full, eq_mask_full = p2e_ref.GetEquirec(256, 512)
+    feathered_full = pc._apply_feathering(
+        eq_mask_full,
+        feather_radius=12,
+        blur_sigma_factor=0.5,
+        erosion_kernel_size=25,
+    )
+    if geom.both_eyes:
+        eye_mask = torch.zeros_like(feathered_full)
+        eye_mask[:, :, :256] = 1.0
+        feathered_full = feathered_full * eye_mask
+    target_ref = (
+        (
+            eq_img_full.float() * feathered_full
+            + base_frame.float() * (1.0 - feathered_full)
+        )
+        .clamp_(0, 255)
+        .round_()
+        .byte()
+    )
+
+    diff = (target_roi.int() - target_ref.int()).abs().max().item()
+    assert diff <= 1, f"ROI-only stitch differed from full-frame stitch by {diff} LSB"
+
+
+def test_equirect_converter_zero_copy_and_update_frame():
+    frame_a = _make_textured_frame(128, 256, seed=1)
+    frame_b = _make_textured_frame(128, 256, seed=2)
+    geom = VRGeometry.from_control(
+        {
+            "VR180EyeModeSelection": "Both Eyes (SBS)",
+            "VR180ProjectionSelection": "Equirectangular",
+            "VR180FOVSelection": "180°",
+        },
+        frame_height=128,
+        frame_width=256,
+    )
+    conv = EquirectangularConverter(
+        frame_a, device="cpu", geometry=geom, copy_tensor=False
+    )
+    assert conv.equirect_tensor_cxhxw_rgb_uint8 is frame_a
+    assert conv.e2p_instance._img_tensor_cxhxw_rgb_uint8 is frame_a
+
+    # Simulate warmed float cache then zero-copy frame swap
+    conv.e2p_instance._img_float = frame_a.unsqueeze(0).float()
+    conv.update_frame(frame_b)
+    assert conv.equirect_tensor_cxhxw_rgb_uint8 is frame_b
+    assert conv.e2p_instance._img_tensor_cxhxw_rgb_uint8 is frame_b
+    assert conv.e2p_instance._img_float is None

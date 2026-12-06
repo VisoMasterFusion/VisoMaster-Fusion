@@ -1326,3 +1326,65 @@ def test_control_actions_restorer_enhancer_and_face_editor_state_changes(monkeyp
         )
         fw.unload_face_editor_models.assert_called_once()
         fw.unload_perform_recast_models.assert_called_once()
+
+
+# --- BGR888 pixmap, detached thumbnail QImage, and VRAM bar dedup tests ---
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+import numpy as np
+from app.ui.widgets.actions import common_actions
+
+
+def test_common_actions_bgr888_pixmap_and_vram_bar_dedup():
+    from PySide6 import QtWidgets
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    _ = app
+
+    frame_bgr = np.zeros((16, 16, 3), dtype=np.uint8)
+    frame_bgr[:, :, 0] = 10   # B
+    frame_bgr[:, :, 1] = 120  # G
+    frame_bgr[:, :, 2] = 240  # R
+
+    pixmap = common_actions.get_pixmap_from_frame(SimpleNamespace(), frame_bgr)
+    img = pixmap.toImage()
+    c = img.pixelColor(4, 4)
+    assert (c.red(), c.green(), c.blue()) == (240, 120, 10)
+
+    # VRAM bar dedup
+    bar = MagicMock()
+    bar.palette.return_value.color.return_value.name.return_value = "#ffffff"
+    mw = SimpleNamespace(vramProgressBar=bar)
+    common_actions.set_gpu_memory_progressbar_value(mw, 1024, 8192)
+    assert bar.setValue.call_count == 1
+    common_actions.set_gpu_memory_progressbar_value(mw, 1024, 8192)
+    assert bar.setValue.call_count == 1
+    common_actions.set_gpu_memory_progressbar_value(mw, 2048, 8192)
+    assert bar.setValue.call_count == 2
+
+
+def test_extract_frame_as_image_detaches_same_size_thumbnail(tmp_path):
+    """QImage.scaled returns a shallow view when target size == input size; must detach."""
+    import cv2
+    from PySide6 import QtWidgets
+
+    _ = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    img_path = tmp_path / "thumb.png"
+    bgr = np.zeros((32, 32, 3), dtype=np.uint8)
+    bgr[:, :, 0] = 20
+    bgr[:, :, 1] = 150
+    bgr[:, :, 2] = 230
+    cv2.imwrite(str(img_path), bgr)
+
+    mw = SimpleNamespace(
+        thumbnail_manager=SimpleNamespace(
+            find_existing_thumbnail=lambda _p: str(img_path),
+            create_thumbnail=lambda _a, _p: None,
+        )
+    )
+    qimg = common_actions.extract_frame_as_image(
+        mw, str(img_path), file_type="image", scale=(32, 32)
+    )
+    assert qimg is not None and not qimg.isNull()
+    c = qimg.pixelColor(10, 10)
+    assert (c.red(), c.green(), c.blue()) == (230, 150, 20)

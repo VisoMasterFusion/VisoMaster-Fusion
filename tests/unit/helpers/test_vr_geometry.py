@@ -708,3 +708,110 @@ def test_tb_flag_and_adaptive_fisheye_roi_bounds():
     for y0, y1, x0, x1 in rois_edge:
         assert lx0 <= x0 < x1 <= lx1 + 1
         assert 0 <= y0 < y1 <= geom_fe.frame_height
+
+
+# --- Analytical VR rotation & GPU-direct ROI rays tests ---
+import math
+import cv2
+import numpy as np
+import pytest
+import torch
+from app.helpers.vr_geometry import (
+    VRGeometry,
+    frame_pixel_rays,
+    frame_pixel_rays_roi,
+    vr_rotation_matrix_np,
+)
+
+
+def _rodrigues_ref(rot_theta_deg: float, phi_deg: float) -> np.ndarray:
+    y_axis = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    z_axis = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    r1, _ = cv2.Rodrigues(z_axis * math.radians(rot_theta_deg))
+    r2, _ = cv2.Rodrigues(np.dot(r1, y_axis) * math.radians(-phi_deg))
+    return r2 @ r1
+
+
+def test_vr_rotation_matrix_matches_cv2_rodrigues():
+    for theta in (-180.0, -135.0, -90.0, -37.5, 0.0, 22.3, 90.0, 145.0, 180.0):
+        for phi in (-89.0, -45.0, -12.5, 0.0, 18.7, 60.0, 89.0):
+            got = vr_rotation_matrix_np(theta, phi)
+            ref = _rodrigues_ref(theta, phi)
+            assert got.dtype == np.float64
+            assert got.shape == (3, 3)
+            assert np.max(np.abs(got - ref)) < 1e-12
+            # Orthogonality check: R^T R == I
+            assert np.max(np.abs(got.T @ got - np.eye(3))) < 1e-12
+
+
+@pytest.mark.parametrize(
+    "geometry,is_left,roi",
+    [
+        (
+            VRGeometry.from_control(
+                {
+                    "VR180EyeModeSelection": "Both Eyes (SBS)",
+                    "VR180ProjectionSelection": "Equirectangular",
+                    "VR180FOVSelection": "180°",
+                },
+                frame_height=256,
+                frame_width=512,
+            ),
+            True,
+            (32, 160, 40, 210),
+        ),
+        (
+            VRGeometry.from_control(
+                {
+                    "VR180EyeModeSelection": "Both Eyes (TB)",
+                    "VR180ProjectionSelection": "Equirectangular",
+                    "VR180FOVSelection": "180°",
+                },
+                frame_height=512,
+                frame_width=256,
+            ),
+            False,
+            (300, 450, 20, 200),
+        ),
+        (
+            VRGeometry.from_control(
+                {
+                    "VR180EyeModeSelection": "Single Eye (Mono)",
+                    "VR180ProjectionSelection": "Equirectangular",
+                    "VR180FOVSelection": "360°",
+                },
+                frame_height=256,
+                frame_width=512,
+            ),
+            None,
+            (40, 180, 100, 350),
+        ),
+        (
+            VRGeometry.from_control(
+                {
+                    "VR180EyeModeSelection": "Both Eyes (SBS)",
+                    "VR180ProjectionSelection": "Fisheye (Equidistant)",
+                    "VR180FOVSelection": "200°",
+                },
+                frame_height=256,
+                frame_width=512,
+            ),
+            False,
+            (20, 220, 270, 490),
+        ),
+    ],
+)
+def test_frame_pixel_rays_roi_matches_full_frame(geometry, is_left, roi):
+    y0, y1, x0, x1 = roi
+    full_rays, full_valid = frame_pixel_rays(geometry, is_left, device="cpu")
+    roi_rays, roi_valid = frame_pixel_rays_roi(
+        geometry, is_left, y0, y1, x0, x1, device="cpu"
+    )
+    assert roi_rays.shape == (y1 - y0, x1 - x0, 3)
+    if full_valid is None:
+        assert roi_valid is None
+    else:
+        assert roi_valid is not None
+        assert roi_valid.shape == (y1 - y0, x1 - x0)
+        assert torch.equal(roi_valid, full_valid[y0:y1, x0:x1])
+    assert torch.allclose(roi_rays, full_rays[y0:y1, x0:x1], atol=1e-6)

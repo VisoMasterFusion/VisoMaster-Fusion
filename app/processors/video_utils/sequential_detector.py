@@ -7,11 +7,13 @@ import cv2
 import numpy
 import torch
 import torch.nn.functional as F
+from torchvision.transforms import v2
 
 from app.helpers.miscellaneous import (
     find_best_target_match,
     is_detected_face_eligible_for_matching,
 )
+from app.helpers.vr_geometry import vr_rotation_matrix_np
 from app.processors.utils import faceutil
 
 
@@ -81,11 +83,7 @@ class SequentialDetector:
     @staticmethod
     def _vr_rotation_matrix(rot_theta_deg: float, phi_deg: float) -> numpy.ndarray:
         """Build the 3x3 orthogonal rotation matrix matching Equirec2Perspec_vr."""
-        y_axis = numpy.array([0.0, 1.0, 0.0], dtype=numpy.float64)
-        z_axis = numpy.array([0.0, 0.0, 1.0], dtype=numpy.float64)
-        r1, _ = cv2.Rodrigues(z_axis * math.radians(float(rot_theta_deg)))
-        r2, _ = cv2.Rodrigues(numpy.dot(r1, y_axis) * math.radians(-float(phi_deg)))
-        return r2 @ r1
+        return vr_rotation_matrix_np(rot_theta_deg, phi_deg)
 
     @classmethod
     def _crop_kps_to_world_rays(
@@ -95,6 +93,8 @@ class SequentialDetector:
         crop_size: int,
         rot_theta_deg: float,
         phi_deg: float,
+        *,
+        rot: Optional[numpy.ndarray] = None,
     ) -> Optional[numpy.ndarray]:
         """Project perspective-crop pixel landmarks (N, 2) onto 3D unit rays in eye world space."""
         w_len = math.tan(math.radians(float(fov_deg) / 2.0))
@@ -109,7 +109,8 @@ class SequentialDetector:
         ray_cam = numpy.stack((numpy.ones_like(px), px, -py), axis=-1)
         norms = numpy.linalg.norm(ray_cam, axis=-1, keepdims=True)
         ray_cam = ray_cam / numpy.maximum(norms, 1e-9)
-        rot = cls._vr_rotation_matrix(rot_theta_deg, phi_deg)
+        if rot is None:
+            rot = cls._vr_rotation_matrix(rot_theta_deg, phi_deg)
         ray_world = ray_cam @ rot.T
         w_norms = numpy.linalg.norm(ray_world, axis=-1, keepdims=True)
         return (ray_world / numpy.maximum(w_norms, 1e-9)).astype(numpy.float32)
@@ -122,13 +123,16 @@ class SequentialDetector:
         crop_size: int,
         rot_theta_deg: float,
         phi_deg: float,
+        *,
+        rot: Optional[numpy.ndarray] = None,
     ) -> Optional[numpy.ndarray]:
         """Project 3D eye-world unit rays (N, 3) back into perspective-crop pixel coords (N, 2)."""
         w_len = math.tan(math.radians(float(fov_deg) / 2.0))
         if w_len <= 1e-6 or crop_size <= 1:
             return None
         denom = float(crop_size - 1)
-        rot = cls._vr_rotation_matrix(rot_theta_deg, phi_deg)
+        if rot is None:
+            rot = cls._vr_rotation_matrix(rot_theta_deg, phi_deg)
         ray_cam = numpy.asarray(rays_world, dtype=numpy.float64) @ rot
         if numpy.any(ray_cam[:, 0] <= 1e-4):
             return None
@@ -186,10 +190,12 @@ class SequentialDetector:
             and kps_f.shape[1] == 2
         )
         rot_theta_f = float(theta_f if rot_theta is None else rot_theta)
+        rot_mat: Optional[numpy.ndarray] = None
         cur_rays: Optional[numpy.ndarray] = None
         if use_spherical and fov is not None and crop_size is not None:
+            rot_mat = self._vr_rotation_matrix(rot_theta_f, phi_f)
             cur_rays = self._crop_kps_to_world_rays(
-                kps_f, float(fov), int(crop_size), rot_theta_f, phi_f
+                kps_f, float(fov), int(crop_size), rot_theta_f, phi_f, rot=rot_mat
             )
             if cur_rays is None:
                 use_spherical = False
@@ -268,6 +274,7 @@ class SequentialDetector:
                         int(crop_size),
                         rot_theta_f,
                         phi_f,
+                        rot=rot_mat,
                     )
                     if projected is None:
                         self._vr_kps_ema[best_key] = {
@@ -505,17 +512,23 @@ class SequentialDetector:
             det_h = max(1, int(round(orig_h * pre_scale)))
             det_scale_x = det_w / float(orig_w)
             det_scale_y = det_h / float(orig_h)
-            det_tensor = (
-                F.interpolate(
-                    frame_tensor.unsqueeze(0).float(),
-                    size=(det_h, det_w),
-                    mode="area",
+            if frame_tensor.dtype == torch.uint8:
+                # Phase 5: uint8 antialiased GPU resize avoids full-frame float32 cast (~400 MB @ 8K)
+                det_tensor = v2.functional.resize(
+                    frame_tensor, [det_h, det_w], antialias=True
+                ).contiguous()
+            else:
+                det_tensor = (
+                    F.interpolate(
+                        frame_tensor.unsqueeze(0).float(),
+                        size=(det_h, det_w),
+                        mode="area",
+                    )
+                    .squeeze(0)
+                    .clamp_(0, 255)
+                    .to(torch.uint8)
+                    .contiguous()
                 )
-                .squeeze(0)
-                .clamp_(0, 255)
-                .to(torch.uint8)
-                .contiguous()
-            )
             detect_input_tensor = det_tensor
         else:
             if frame_tensor is None:

@@ -312,18 +312,25 @@ class FaceDetectors:
         # ----------------------------------------------------------------------
         # 1. TENSOR CREATION & THREAD SAFETY
         # ----------------------------------------------------------------------
-        # Direct tensor creation with 'device' forces a strict memory copy to VRAM.
-        # This prevents Race Conditions if numpy arrays are mutated by CPU threads concurrently.
-        device = self.models_processor.device
+        # Keep small candidate sets (N <= 512) on CPU tensors to eliminate 3 H2D
+        # uploads + 5 blocking D2H CUDA syncs per frame while running exact
+        # torchvision.ops.nms.
+        bboxes_np = np.vstack(bboxes_list)
+        if bboxes_np.size == 0:
+            return None, None, None
+
+        scores_np = np.vstack(scores_list)
+        kpss_np = np.vstack(kpss_list)
+        target_device = "cpu" if bboxes_np.shape[0] <= 512 else self.models_processor.device
 
         scores_tensor = torch.tensor(
-            np.vstack(scores_list), dtype=torch.float32, device=device
+            scores_np, dtype=torch.float32, device=target_device
         ).squeeze()
         bboxes_tensor = torch.tensor(
-            np.vstack(bboxes_list), dtype=torch.float32, device=device
+            bboxes_np, dtype=torch.float32, device=target_device
         )
         kpss_tensor = torch.tensor(
-            np.vstack(kpss_list), dtype=torch.float32, device=device
+            kpss_np, dtype=torch.float32, device=target_device
         )
 
         if bboxes_tensor.numel() == 0:
@@ -423,7 +430,11 @@ class FaceDetectors:
         # ----------------------------------------------------------------------
         # 5. CPU TRANSFER & FINAL SCALING
         # ----------------------------------------------------------------------
-        det_scale_val = det_scale.cpu().item()
+        det_scale_val = (
+            float(det_scale.cpu().item())
+            if isinstance(det_scale, torch.Tensor)
+            else float(det_scale)
+        )
 
         det = det_boxes.cpu().numpy() / det_scale_val
         kpss_final = det_kpss.cpu().numpy() / det_scale_val
@@ -512,7 +523,12 @@ class FaceDetectors:
             )
 
         try:
-            self.function_worker.run_ort_with_iobinding(ort_session, io_binding)
+            try:
+                self.function_worker.run_ort_with_iobinding(
+                    ort_session, io_binding, sync_outputs=True
+                )
+            except TypeError:
+                self.function_worker.run_ort_with_iobinding(ort_session, io_binding)
 
             net_outs = io_binding.copy_outputs_to_cpu()
         finally:
@@ -944,36 +960,40 @@ class FaceDetectors:
                         if len(self.center_cache) < 100:
                             self.center_cache[key] = anchor_centers
 
-                # Filter detections by score
+                # Filter detections by score BEFORE decoding anchors (avoids decoding ~16,800 boxes)
                 pos_inds = np.where(scores >= score)[0]
+                if pos_inds.size == 0:
+                    continue
 
-                # Calculate bounding boxes from anchor centers and predictions
-                bboxes = np.stack(
+                ac = anchor_centers[pos_inds]
+                bp = bbox_preds[pos_inds]
+                kp = kps_preds[pos_inds]
+                pos_scores = scores[pos_inds]
+
+                pos_bboxes = np.stack(
                     [
-                        anchor_centers[:, 0] - bbox_preds[:, 0],
-                        anchor_centers[:, 1] - bbox_preds[:, 1],
-                        anchor_centers[:, 0] + bbox_preds[:, 2],
-                        anchor_centers[:, 1] + bbox_preds[:, 3],
+                        ac[:, 0] - bp[:, 0],
+                        ac[:, 1] - bp[:, 1],
+                        ac[:, 0] + bp[:, 2],
+                        ac[:, 1] + bp[:, 3],
                     ],
                     axis=-1,
                 )
-                pos_scores, pos_bboxes = scores[pos_inds], bboxes[pos_inds]
 
                 # If rotated, transform bboxes back to original orientation
                 if angle != 0 and len(pos_bboxes) > 0:
                     pos_bboxes = self._unrotate_bboxes(pos_bboxes, IM)
 
-                # Calculate keypoints from anchor centers and predictions
+                # Calculate keypoints from filtered anchor centers and predictions
                 preds = [
                     item
-                    for i in range(0, kps_preds.shape[1], 2)
+                    for i in range(0, kp.shape[1], 2)
                     for item in (
-                        anchor_centers[:, i % 2] + kps_preds[:, i],
-                        anchor_centers[:, i % 2 + 1] + kps_preds[:, i + 1],
+                        ac[:, i % 2] + kp[:, i],
+                        ac[:, i % 2 + 1] + kp[:, i + 1],
                     )
                 ]
-                kpss = np.stack(preds, axis=-1).reshape((-1, 5, 2))
-                pos_kpss = kpss[pos_inds]
+                pos_kpss = np.stack(preds, axis=-1).reshape((-1, 5, 2))
 
                 # Handle multi-rotation logic (filtering by face orientation)
                 if do_rotation:
@@ -1107,36 +1127,40 @@ class FaceDetectors:
                         if len(self.center_cache) < 100:
                             self.center_cache[key] = anchor_centers
 
-                # Filter detections by score
+                # Filter detections by score BEFORE decoding anchors (avoids decoding ~16,800 boxes)
                 pos_inds = np.where(scores >= score)[0]
+                if pos_inds.size == 0:
+                    continue
 
-                # Calculate bounding boxes from anchor centers and predictions
-                bboxes = np.stack(
+                ac = anchor_centers[pos_inds]
+                bp = bbox_preds[pos_inds]
+                kp = kps_preds[pos_inds]
+                pos_scores = scores[pos_inds]
+
+                pos_bboxes = np.stack(
                     [
-                        anchor_centers[:, 0] - bbox_preds[:, 0],
-                        anchor_centers[:, 1] - bbox_preds[:, 1],
-                        anchor_centers[:, 0] + bbox_preds[:, 2],
-                        anchor_centers[:, 1] + bbox_preds[:, 3],
+                        ac[:, 0] - bp[:, 0],
+                        ac[:, 1] - bp[:, 1],
+                        ac[:, 0] + bp[:, 2],
+                        ac[:, 1] + bp[:, 3],
                     ],
                     axis=-1,
                 )
-                pos_scores, pos_bboxes = scores[pos_inds], bboxes[pos_inds]
 
                 # If rotated, transform bboxes back to original orientation
                 if angle != 0 and len(pos_bboxes) > 0:
                     pos_bboxes = self._unrotate_bboxes(pos_bboxes, IM)
 
-                # Calculate keypoints from anchor centers and predictions
+                # Calculate keypoints from filtered anchor centers and predictions
                 preds = [
                     item
-                    for i in range(0, kps_preds.shape[1], 2)
+                    for i in range(0, kp.shape[1], 2)
                     for item in (
-                        anchor_centers[:, i % 2] + kps_preds[:, i],
-                        anchor_centers[:, i % 2 + 1] + kps_preds[:, i + 1],
+                        ac[:, i % 2] + kp[:, i],
+                        ac[:, i % 2 + 1] + kp[:, i + 1],
                     )
                 ]
-                kpss = np.stack(preds, axis=-1).reshape((-1, 5, 2))
-                pos_kpss = kpss[pos_inds]
+                pos_kpss = np.stack(preds, axis=-1).reshape((-1, 5, 2))
 
                 # Handle multi-rotation logic (filtering by face orientation)
                 if do_rotation:

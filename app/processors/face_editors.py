@@ -129,6 +129,8 @@ class FaceEditors:
         Manages loading and unloading of model groups for different face editor types.
         If the editor type changes, it unloads the models of the previous type.
         """
+        if self.current_face_editor_type == face_editor_type:
+            return
         models_to_unload = []
         with self.editor_lock:
             if (

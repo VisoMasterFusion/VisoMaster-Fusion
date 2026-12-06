@@ -48,6 +48,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+import numpy as np
 import torch
 
 PROJECTION_EQUIRECTANGULAR = "Equirectangular"
@@ -701,22 +702,45 @@ def rays_to_frame_pixels(
     return x_px, y_px
 
 
-def frame_pixel_rays(
+def vr_rotation_matrix_np(rot_theta_deg: float, phi_deg: float) -> np.ndarray:
+    """Analytical 3x3 orthogonal rotation matrix ``R = Rz(rot_theta) @ Ry(-phi)``.
+
+    Matches ``cv2.Rodrigues(z * rot_theta)`` followed by
+    ``cv2.Rodrigues((R1 @ y) * (-phi))`` to machine precision without OpenCV calls.
+    """
+    t_rad = math.radians(float(rot_theta_deg))
+    p_rad = math.radians(float(phi_deg))
+    ct, st = math.cos(t_rad), math.sin(t_rad)
+    cp, sp = math.cos(p_rad), math.sin(p_rad)
+    return np.array(
+        [
+            [ct * cp, -st, -ct * sp],
+            [st * cp, ct, -st * sp],
+            [sp, 0.0, cp],
+        ],
+        dtype=np.float64,
+    )
+
+
+def frame_pixel_rays_roi(
     geometry: VRGeometry,
     is_left_eye: bool | None,
+    y0: int,
+    y1: int,
+    x0: int,
+    x1: int,
     device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Unit direction for every pixel of the frame — the inverse mapping.
+    """Unit direction for pixels in ROI slice ``[y0:y1, x0:x1]`` computed directly on ``device``.
 
-    Returns ``(rays, valid)`` where ``rays`` is ``(H, W, 3)`` and ``valid`` is
-    ``(H, W)`` bool, or None when every pixel of the frame carries a usable
-    direction for this eye.  Directions are expressed in the eye's own camera
-    frame, i.e. the frame :meth:`VRGeometry.rotation_theta` rotates out of.
+    Eliminates full-frame 8K CPU ray grid allocation (~436 MB/eye) and PCIe H2D transfer
+    while remaining bit-identical to ``frame_pixel_rays(...)[y0:y1, x0:x1]``.
     """
-    height, width = geometry.frame_height, geometry.frame_width
+    roi_h = int(y1) - int(y0)
+    roi_w = int(x1) - int(x0)
 
-    columns = torch.arange(width, dtype=torch.float32).unsqueeze(0)
-    rows = torch.arange(height, dtype=torch.float32).unsqueeze(1)
+    columns = torch.arange(x0, x1, device=device, dtype=torch.float32).unsqueeze(0)
+    rows = torch.arange(y0, y1, device=device, dtype=torch.float32).unsqueeze(1)
     du = columns - geometry.eye_pixel_center(is_left_eye)
     dv = rows - geometry.eye_pixel_center_y(is_left_eye)
     half_eye_px = geometry.eye_pixel_span(is_left_eye) / 2.0
@@ -729,33 +753,29 @@ def frame_pixel_rays(
         lat_rad = torch.deg2rad(-dv / half_frame_px * (geometry.lat_span_deg / 2.0))
         cos_lat = torch.cos(lat_rad)
         rays = torch.stack(
-            torch.broadcast_tensors(
+            (
                 cos_lat * torch.cos(lon_rad),
                 cos_lat * torch.sin(lon_rad),
-                torch.broadcast_to(torch.sin(lat_rad), (height, width)),
+                torch.sin(lat_rad).expand(roi_h, roi_w),
             ),
             dim=2,
         )
         if is_left_eye is None or not geometry.both_eyes:
-            # One view spanning the whole frame — every pixel belongs to it.
-            return rays.to(device), None
-        # Mask strictly using eye_x_bounds / eye_y_bounds so odd frame widths
-        # and top-bottom stereo partition the frame cleanly with no dropped
-        # boundary pixels or cross-eye overlap.
+            return rays, None
         x_min, x_max = geometry.eye_x_bounds(is_left_eye)
         y_min, y_max = geometry.eye_y_bounds(is_left_eye)
         valid = (
             (columns >= x_min) & (columns <= x_max) & (rows >= y_min) & (rows <= y_max)
-        ).expand(height, width)
-        return rays.to(device), valid.to(device)
+        ).expand(roi_h, roi_w)
+        return rays, valid
 
-    radius = torch.sqrt(du**2 + dv**2)
+    radius = torch.sqrt(du.square() + dv.square())
     alpha = radius / geometry.fisheye_pixels_per_radian(is_left_eye)
 
     safe_radius = radius.clamp(min=1e-12)
     sin_a = torch.sin(alpha)
     rays = torch.stack(
-        torch.broadcast_tensors(
+        (
             torch.cos(alpha),
             sin_a * (du / safe_radius),
             sin_a * (-dv / safe_radius),
@@ -763,9 +783,6 @@ def frame_pixel_rays(
         dim=2,
     )
 
-    # Outside the lens circle there is no image data, and in Both-Eyes mode the
-    # other eye's region belongs to a different optical axis entirely.  Both are
-    # marked invalid so the caller can reject them rather than sampling garbage.
     valid = alpha <= math.radians(eye_coverage / 2.0)
     if geometry.both_eyes and is_left_eye is not None:
         x_min, x_max = geometry.eye_x_bounds(is_left_eye)
@@ -777,6 +794,28 @@ def frame_pixel_rays(
             & (rows >= y_min)
             & (rows <= y_max)
         )
-    valid = valid.expand(height, width)
+    valid = valid.expand(roi_h, roi_w)
+    return rays, valid
 
-    return rays.to(device), valid.to(device)
+
+def frame_pixel_rays(
+    geometry: VRGeometry,
+    is_left_eye: bool | None,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Unit direction for every pixel of the frame — the inverse mapping.
+
+    Returns ``(rays, valid)`` where ``rays`` is ``(H, W, 3)`` and ``valid`` is
+    ``(H, W)`` bool, or None when every pixel of the frame carries a usable
+    direction for this eye.  Directions are expressed in the eye's own camera
+    frame, i.e. the frame :meth:`VRGeometry.rotation_theta` rotates out of.
+    """
+    return frame_pixel_rays_roi(
+        geometry,
+        is_left_eye,
+        0,
+        geometry.frame_height,
+        0,
+        geometry.frame_width,
+        device,
+    )

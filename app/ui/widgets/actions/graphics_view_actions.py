@@ -120,7 +120,8 @@ def update_graphics_view(
 
     display_item = get_display_pixmap_item(main_window) or pixmap_item
     scene_rect = display_item.boundingRect()
-    main_window.graphicsViewFrame.setSceneRect(scene_rect)
+    if reset_fit or main_window.graphicsViewFrame.sceneRect() != scene_rect:
+        main_window.graphicsViewFrame.setSceneRect(scene_rect)
 
     if reset_fit:
         fit_image_to_view(main_window, display_item, scene_rect)

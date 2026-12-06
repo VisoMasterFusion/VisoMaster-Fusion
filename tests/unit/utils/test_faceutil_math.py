@@ -257,3 +257,219 @@ def test_convert_face_landmarks_106_203_478_to_5():
     out478_mean = faceutil.convert_face_landmark_478_to_5(lm478, use_mean_eyes=True)
     np.testing.assert_allclose(out478_mean[0], lm478[[472, 471, 470, 469]].mean(axis=0))
     np.testing.assert_allclose(out478_mean[1], lm478[[477, 476, 475, 474]].mean(axis=0))
+
+
+# --- Fast GPU warp/blur, Umeyama, and zero-sync color transfer regression tests ---
+import kornia.geometry.transform as kgm
+import numpy as np
+import pytest
+from skimage import transform as trans
+import torch
+from torchvision.transforms import v2
+from app.processors.utils import faceutil
+
+
+def _make_affine_matrix(cx: float, cy: float, scale: float, angle_deg: float, dst_size: int) -> np.ndarray:
+    t = (
+        trans.SimilarityTransform(translation=(-cx, -cy))
+        + trans.SimilarityTransform(rotation=np.deg2rad(angle_deg), scale=scale)
+        + trans.SimilarityTransform(translation=(dst_size / 2.0, dst_size / 2.0))
+    )
+    return t.params[:2, :].astype(np.float32)
+
+
+@pytest.mark.parametrize(
+    ("mode", "padding_mode", "align_corners"),
+    [
+        ("bilinear", "zeros", True),
+        ("bilinear", "border", True),
+        ("bicubic", "zeros", True),
+        ("bilinear", "zeros", False),
+    ],
+)
+def test_warp_affine_fast_matches_kornia(mode: str, padding_mode: str, align_corners: bool):
+    rng = np.random.default_rng(123)
+    img = torch.from_numpy(rng.uniform(0.0, 255.0, size=(4, 512, 512)).astype(np.float32))
+    M = _make_affine_matrix(240.0, 260.0, scale=1.18, angle_deg=-19.5, dst_size=320)
+
+    ref = kgm.warp_affine(
+        img.unsqueeze(0),
+        torch.from_numpy(M).unsqueeze(0),
+        dsize=(320, 320),
+        mode=mode,
+        padding_mode=padding_mode,
+        align_corners=align_corners,
+    ).squeeze(0)
+
+    out = faceutil.warp_affine_fast(
+        img,
+        M,
+        dsize=(320, 320),
+        mode=mode,
+        padding_mode=padding_mode,
+        align_corners=align_corners,
+    )
+
+    assert out.shape == ref.shape
+    # Float64 inverse in warp_affine_fast vs float32 inverse in kornia: < 0.03 on [0..255] random noise (<= 1 LSB uint8)
+    max_diff = float((out - ref).abs().max().item())
+    assert max_diff < 0.05, f"max_diff={max_diff}"
+    assert int((out.round().int() - ref.round().int()).abs().max().item()) <= 1
+
+
+@pytest.mark.parametrize(("k", "sigma"), [(1, 0.5), (3, 0.8), (11, 2.2), (25, 5.0)])
+def test_gaussian_blur_fast_matches_torchvision(k: int, sigma: float):
+    torch.manual_seed(7)
+    x3 = torch.rand((3, 128, 128), dtype=torch.float32)
+    x4 = torch.rand((2, 1, 64, 64), dtype=torch.float32)
+
+    ref3 = v2.functional.gaussian_blur(x3, kernel_size=[k, k], sigma=[sigma, sigma])
+    out3 = faceutil.gaussian_blur_fast(x3, kernel_size=k, sigma=sigma)
+    assert float((out3 - ref3).abs().max().item()) < 1e-5
+
+    ref4 = v2.functional.gaussian_blur(x4, kernel_size=[k, k], sigma=[sigma, sigma])
+    out4 = faceutil.gaussian_blur_fast(x4, kernel_size=k, sigma=sigma)
+    assert float((out4 - ref4).abs().max().item()) < 1e-5
+
+
+def test_estimate_norm_matches_skimage_umeyama():
+    rng = np.random.default_rng(99)
+    base_kps = np.array(
+        [[190.0, 210.0], [310.0, 205.0], [252.0, 268.0], [208.0, 330.0], [298.0, 326.0]],
+        dtype=np.float32,
+    )
+    for _ in range(10):
+        jitter = rng.normal(0.0, 8.0, size=base_kps.shape).astype(np.float32)
+        lmk = base_kps + jitter
+
+        M_fast, idx_fast = faceutil.estimate_norm(lmk, 256, mode="arcfacemap")
+
+        # Reference via skimage.transform.SimilarityTransform loop
+        best_err = float("inf")
+        best_M = None
+        best_idx = 0
+        ratio = 256.0 / 112.0
+        for i in range(faceutil.src_map[112].shape[0]):
+            dst = faceutil.src_map[112][i] * ratio
+            if hasattr(trans.SimilarityTransform, "from_estimate"):
+                t = trans.SimilarityTransform.from_estimate(lmk, dst)
+            else:
+                t = trans.SimilarityTransform()
+                t.estimate(lmk, dst)
+            M_cand = t.params[0:2, :]
+            pred = np.hstack([lmk, np.ones((5, 1))]) @ M_cand.T
+            err = float(np.sum(np.sqrt(np.sum((pred - dst) ** 2, axis=1))))
+            if err < best_err:
+                best_err = err
+                best_M = M_cand
+                best_idx = i
+
+        assert idx_fast == best_idx
+        assert np.allclose(M_fast, best_M, atol=1e-4)
+
+
+def test_warp_face_by_bounding_box_and_landmark_variants():
+    rng = np.random.default_rng(17)
+    img = torch.from_numpy(rng.integers(0, 256, size=(3, 720, 1280), dtype=np.uint8))
+    bbox = np.array([420.0, 180.0, 660.0, 440.0], dtype=np.float32)
+
+    crop68, M68 = faceutil.warp_face_by_bounding_box_for_landmark_68(img, bbox, (256, 256))
+    assert crop68.shape == (3, 256, 256)
+    assert M68.shape == (2, 3)
+
+    crop98, box98 = faceutil.warp_face_by_bounding_box_for_landmark_98(img, bbox, (256, 256))
+    assert crop98.shape == (3, 256, 256)
+    assert len(box98) == 5
+    assert crop98.dtype == torch.uint8
+
+    # Also check warp_face_by_bounding_box ROI-sliced vs full warp
+    crop_bb, M_bb = faceutil.warp_face_by_bounding_box(img, bbox, image_size=256)
+    ref_bb = kgm.warp_affine(
+        img.unsqueeze(0).float(),
+        torch.from_numpy(M_bb).float().unsqueeze(0),
+        dsize=(256, 256),
+        mode="bilinear",
+        padding_mode="zeros",
+        align_corners=True,
+    ).squeeze(0).to(torch.uint8)
+    assert int((crop_bb.int() - ref_bb.int()).abs().max().item()) <= 1
+
+
+def test_paste_back_adv_packed_warp_matches_unpacked():
+    rng = np.random.default_rng(31)
+    target = torch.from_numpy(rng.integers(0, 256, size=(3, 480, 640), dtype=np.uint8))
+    crop = torch.from_numpy(rng.integers(0, 256, size=(3, 256, 256), dtype=np.uint8))
+    yy, xx = torch.meshgrid(torch.linspace(-1, 1, 256), torch.linspace(-1, 1, 256), indexing="ij")
+    mask = ((1.0 - (xx**2 + yy**2)).clamp(0.0, 1.0)).unsqueeze(0)
+
+    M = _make_affine_matrix(320.0, 240.0, scale=1.1, angle_deg=14.0, dst_size=256)
+    IM = faceutil.invertAffineTransform(M)
+    out = faceutil.paste_back_adv(crop, IM, target.clone(), mask)
+
+    IM_t = torch.from_numpy(IM).float().unsqueeze(0)
+    w_crop = kgm.warp_affine(
+        crop.float().unsqueeze(0), IM_t, dsize=(480, 640), mode="bilinear", padding_mode="zeros", align_corners=True
+    ).squeeze(0)
+    w_mask = kgm.warp_affine(
+        mask.float().unsqueeze(0), IM_t, dsize=(480, 640), mode="bilinear", padding_mode="zeros", align_corners=True
+    ).squeeze(0)
+    ref = (w_mask * w_crop + (1.0 - w_mask) * target.float()).clamp(0, 255).to(torch.uint8)
+
+    assert int((out.int() - ref.int()).abs().max().item()) <= 1
+
+
+def test_color_transfer_functions_zero_sync_and_edge_masks():
+    rng = np.random.default_rng(55)
+    src = torch.from_numpy(rng.integers(20, 235, size=(3, 128, 128), dtype=np.uint8))
+    dst = torch.from_numpy(rng.integers(20, 235, size=(3, 128, 128), dtype=np.uint8))
+    mask_valid = torch.zeros((1, 128, 128), dtype=torch.float32)
+    mask_valid[:, 32:96, 32:96] = 1.0
+    mask_empty = torch.zeros((1, 128, 128), dtype=torch.float32)
+
+    # Histogram matching unmasked & masked vs numpy reference CDF
+    h_out = faceutil.histogram_matching(src, dst, 100)
+    assert h_out.shape == dst.shape and h_out.dtype == torch.uint8
+    assert torch.isfinite(h_out.float()).all()
+
+    hm_out = faceutil.histogram_matching_withmask(src, dst, mask_valid, 100)
+    assert hm_out.shape == dst.shape and hm_out.dtype == torch.uint8
+    # Verify exact match against reference 1024-bin linear-RGB masked CDF LUT
+    num_bins = 1024
+    scale = float(num_bins - 1)
+    s_lin = faceutil.gamma_decode_srgb_to_linear_rgb(src.float() / 255.0)
+    d_lin = faceutil.gamma_decode_srgb_to_linear_rgb(dst.float() / 255.0)
+    mask_bool = mask_valid[0].numpy() > 0.05
+    s_valid = mask_bool & (s_lin.sum(dim=0).numpy() > 0.01)
+    d_valid = mask_bool & (d_lin.sum(dim=0).numpy() > 0.01)
+    ref_lin_channels = []
+    for c in range(3):
+        s_bins = np.clip((s_lin[c].numpy() * scale).astype(np.int64), 0, num_bins - 1)
+        d_bins = np.clip((d_lin[c].numpy() * scale).astype(np.int64), 0, num_bins - 1)
+        s_hist = np.bincount(s_bins[s_valid], minlength=num_bins).astype(np.float64) + 1e-6
+        d_hist = np.bincount(d_bins[d_valid], minlength=num_bins).astype(np.float64) + 1e-6
+        s_cdf = np.cumsum(s_hist)
+        s_cdf /= s_cdf[-1]
+        d_cdf = np.cumsum(d_hist)
+        d_cdf /= d_cdf[-1]
+        lut = np.searchsorted(s_cdf, d_cdf).clip(0, num_bins - 1).astype(np.float32) / scale
+        ref_lin_channels.append(np.where(d_valid, lut[d_bins], d_lin[c].numpy()))
+    ref_lin = torch.from_numpy(np.stack(ref_lin_channels, axis=0))
+    ref_hm = (faceutil.gamma_encode_linear_rgb_to_srgb(ref_lin) * 255.0).clamp(0, 255).to(torch.uint8)
+    assert int((hm_out.int() - ref_hm.int()).abs().max().item()) <= 1
+    # Empty mask must be a clean no-op
+    hm_empty = faceutil.histogram_matching_withmask(src, dst, mask_empty, 100)
+    assert torch.equal(hm_empty, dst)
+
+    # Reinhard unmasked, masked, and empty mask
+    r_out = faceutil.apply_reinhard_color_transfer(src, dst, 80)
+    assert r_out.shape == dst.shape and torch.isfinite(r_out.float()).all()
+    rm_out = faceutil.apply_reinhard_color_transfer(src, dst, 80, mask=mask_valid)
+    assert rm_out.shape == dst.shape and torch.isfinite(rm_out.float()).all()
+    rm_empty = faceutil.apply_reinhard_color_transfer(src, dst, 80, mask=mask_empty)
+    assert torch.isfinite(rm_empty.float()).all()
+
+    # AdaIN valid & empty mask
+    a_out = faceutil.apply_adain_color_transfer(dst, src, mask_valid, 80, calc_mask=mask_valid)
+    assert a_out.shape == dst.shape and torch.isfinite(a_out.float()).all()
+    a_empty = faceutil.apply_adain_color_transfer(dst, src, mask_empty, 80, calc_mask=mask_empty)
+    assert torch.equal(a_empty, dst)

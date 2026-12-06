@@ -594,11 +594,11 @@ def get_pixmap_from_frame(main_window: "MainWindow", frame: np.ndarray):
             QtGui.QImage.Format.Format_Grayscale8,
         )
     else:
-        # Frame in color
+        # Frame in color (BGR888 directly avoids full-frame CPU .rgbSwapped() copy)
         bytes_per_line = 3 * width
         q_img = QtGui.QImage(
-            frame.data, width, height, bytes_per_line, QtGui.QImage.Format.Format_RGB888
-        ).rgbSwapped()
+            frame.data, width, height, bytes_per_line, QtGui.QImage.Format.Format_BGR888
+        )
     pixmap = QtGui.QPixmap.fromImage(q_img)
     return pixmap
 
@@ -634,6 +634,10 @@ def set_gpu_memory_progressbar_value(
 ):
     memory_total = max(0, int(memory_total))
     memory_used = max(0, int(memory_used))
+    last_vals = getattr(main_window, "_last_vram_progressbar_vals", None)
+    if last_vals == (memory_used, memory_total):
+        return
+    main_window._last_vram_progressbar_vals = (memory_used, memory_total)
     display_used = min(memory_used, memory_total) if memory_total > 0 else 0
     main_window.vramProgressBar.setMaximum(max(memory_total, 1))
     main_window.vramProgressBar.setValue(display_used)
@@ -708,21 +712,22 @@ def extract_frame_as_image(
         height, width, _ = frame.shape
         bytes_per_line = 3 * width
 
-        # Format_RGB888 strictly respects PySide6 enums
+        # Format_BGR888 avoids full-frame CPU .rgbSwapped() copy on OpenCV BGR frames
         q_img = QtGui.QImage(
-            frame.data, width, height, bytes_per_line, QtGui.QImage.Format.Format_RGB888
-        ).rgbSwapped()
+            frame.data, width, height, bytes_per_line, QtGui.QImage.Format.Format_BGR888
+        )
 
         if scale is None:
-            # .copy() decouples the QImage from the numpy array memory, which
-            # .scaled() would otherwise have done for us.
+            # .copy() decouples the QImage from the numpy array memory.
             return q_img.copy()
-        # .scaled() returns a deep copy, completely decoupling from the numpy array memory!
-        return q_img.scaled(
+        scaled_img = q_img.scaled(
             *scale,
             QtCore.Qt.AspectRatioMode.KeepAspectRatio,
             QtCore.Qt.TransformationMode.SmoothTransformation,
         )
+        # Qt's QImage.scaled() returns *this (a shallow view into frame.data) when the
+        # image already matches target size (e.g. cached thumbnails); always detach!
+        return scaled_img.copy() if scaled_img.size() == q_img.size() else scaled_img
 
     # For images and videos, first check for a cached thumbnail.
     if file_type in ["image", "video"]:

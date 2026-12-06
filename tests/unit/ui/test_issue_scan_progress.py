@@ -2036,3 +2036,77 @@ def test_target_face_refresh_display_label_updates_live_context_menu_header():
 
     assert display_label.text == "Face 2"
     assert face_header_action.text == "Face 2"
+
+
+# --- Throttled progress & batched issue handler tests ---
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+from app.ui.widgets.actions import video_control_actions
+
+
+def test_issue_scan_worker_throttling_and_batched_issue_handler():
+    from app.ui.widgets.ui_workers import IssueScanWorker
+
+    # 1. _handle_issue_scan_issues_batch refreshes selected face at most once per batch
+    mw = SimpleNamespace(
+        issue_frames_by_face={},
+        selected_target_face_id="1",
+    )
+    with patch.object(
+        video_control_actions, "refresh_issue_frames_for_selected_face"
+    ) as mock_refresh:
+        video_control_actions._handle_issue_scan_issues_batch(
+            mw, [("1", 10), ("1", 12), ("2", 15), ("1", 10)]
+        )
+        assert mw.issue_frames_by_face == {"1": {10, 12}, "2": {15}}
+        assert mock_refresh.call_count == 1
+
+    # 2. IssueScanWorker throttles rapid progress ticks (< 0.05s) and batches issues
+    progress_emitted: list[tuple[int, int, int, float]] = []
+    batches_emitted: list[list[tuple[str, int]]] = []
+    completed_emitted: list[tuple] = []
+
+    def fake_scan(progress_callback=None, issue_found_callback=None, **_kw):
+        for i in range(1, 6):
+            issue_found_callback("1", i * 10)
+            progress_callback(i, 5, i * 10)
+        return {
+            "issue_frames_by_face": {"1": [10, 20, 30, 40, 50]},
+            "frames_scanned": 5,
+            "faces_with_issues": 1,
+            "cancelled": False,
+        }
+
+    fake_mw = SimpleNamespace(
+        video_processor=SimpleNamespace(
+            _get_issue_scan_ranges=lambda: [(0, 50)],
+            describe_issue_scan_scope=lambda _r: "Scanning full clip",
+            prepare_issue_scan_target_faces_snapshot=lambda *a, **kw: {},
+            scan_issue_frames=fake_scan,
+        ),
+        control={},
+        parameters={},
+        target_faces={},
+        parameter_widgets={},
+        markers={},
+        dropped_frames=set(),
+        default_parameters=SimpleNamespace(data={}),
+        editFacesButton=SimpleNamespace(isChecked=lambda: False),
+        videoSeekSlider=SimpleNamespace(value=lambda: 0),
+    )
+
+    worker = IssueScanWorker(fake_mw)
+    worker.progress.connect(lambda p, t, f, fps: progress_emitted.append((p, t, f, fps)))
+    worker.issues_batch_found.connect(lambda batch: batches_emitted.append(batch))
+    worker.completed.connect(lambda *a: completed_emitted.append(a))
+
+    # start_time=10.0, frames 1..5 at +0.01, +0.02, +0.03, +0.07, +0.08, final=10.10
+    # Only frame 1 (first), frame 4 (>=0.05s since frame 1), and frame 5 (final) should emit!
+    mono_vals = iter([10.00, 10.01, 10.02, 10.03, 10.07, 10.08, 10.10])
+    with patch("app.ui.widgets.ui_workers.time.monotonic", side_effect=lambda: next(mono_vals)):
+        worker.run()
+
+    assert [p for p, _t, _f, _fps in progress_emitted] == [1, 4, 5]
+    all_batched = [item for batch in batches_emitted for item in batch]
+    assert all_batched == [("1", 10), ("1", 20), ("1", 30), ("1", 40), ("1", 50)]
+    assert len(completed_emitted) == 1

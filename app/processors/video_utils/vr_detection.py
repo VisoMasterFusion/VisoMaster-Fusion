@@ -9,13 +9,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 import torch
 import torchvision
 
-from app.helpers.vr_geometry import VRGeometry, rays_to_frame_pixels
+from app.helpers.vr_geometry import (
+    VRGeometry,
+    rays_to_frame_pixels,
+    vr_rotation_matrix_np,
+)
 from app.helpers.vr_utils import EquirectangularConverter
 
 VR_FOV_SCALE_FACTOR: float = 1.5
@@ -141,12 +145,8 @@ def _project_crop_bbox_to_frame(
     is_left_eye: bool | None,
 ) -> np.ndarray | None:
     """Project a crop-space bounding box back to frame pixel coordinates."""
-    y_axis = np.array([0.0, 1.0, 0.0], np.float64)
-    z_axis = np.array([0.0, 0.0, 1.0], np.float64)
     rot_theta = geometry.rotation_theta(theta, is_left_eye)
-    R1 = _rodrigues_np(z_axis * math.radians(rot_theta))
-    R2 = _rodrigues_np(np.dot(R1, y_axis) * math.radians(-phi))
-    R = R2 @ R1
+    R = vr_rotation_matrix_np(rot_theta, phi)
 
     w_len = math.tan(math.radians(fov / 2.0))
     x1_c, y1_c, x2_c, y2_c = (
@@ -238,20 +238,20 @@ def _is_top_bottom_mode(control: Mapping[str, Any], geometry: VRGeometry) -> boo
 def _run_nms(
     bboxes: np.ndarray, device: torch.device | str, iou_threshold: float
 ) -> np.ndarray:
-    """Run torchvision NMS on (N, 4|5) bboxes, using score column if present else area."""
+    """Run torchvision NMS on (N, 4|5) bboxes on CPU (avoids CUDA H2D/D2H sync)."""
     if bboxes.ndim != 2 or bboxes.shape[0] <= 1:
         return bboxes
-    boxes_t = torch.from_numpy(bboxes[:, :4].astype(np.float32)).to(device)
+    boxes_t = torch.from_numpy(bboxes[:, :4].astype(np.float32, copy=False))
     if bboxes.shape[1] >= 5:
-        scores_t = (
-            torch.from_numpy(bboxes[:, 4].astype(np.float32)).to(device).clamp(min=1e-6)
-        )
+        scores_t = torch.from_numpy(
+            bboxes[:, 4].astype(np.float32, copy=False)
+        ).clamp(min=1e-6)
     else:
         scores_t = (
             (boxes_t[:, 2] - boxes_t[:, 0]) * (boxes_t[:, 3] - boxes_t[:, 1])
         ).clamp(min=0.0)
     keep = torchvision.ops.nms(boxes_t, scores_t, iou_threshold=iou_threshold)
-    return bboxes[keep.cpu().numpy()]
+    return bboxes[keep.numpy()]
 
 
 def _deduplicate_stereo_detections(
@@ -332,6 +332,8 @@ def detect_and_embed_vr_faces(
     deduplicate_stereo: bool = True,
     function_worker: Any = None,
     similarity_type: str = "Auto",
+    is_cancelled: Callable[[], bool] | None = None,
+    skip_tiles_if_all_matched: Callable[[list[VRFaceDetection]], bool] | None = None,
 ) -> list[VRFaceDetection]:
     """Detect faces in a VR spherical frame, extract undistorted perspective crops,
     refine 5-point landmarks on the undistorted crops, and optionally compute ArcFace embeddings.
@@ -416,66 +418,266 @@ def detect_and_embed_vr_faces(
     else:
         bboxes_eq_np = _run_det(img_rgb_chw)
 
-    converter = EquirectangularConverter(
-        img_rgb_chw,
-        device=device,
-        geometry=geometry,
-    )
+    if recognition_models is None:
+        default_rec_model = str(
+            control_dict.get("RecognitionModelSelection", "Inswapper128ArcFace")
+        )
+        rec_models = [default_rec_model]
+    else:
+        rec_models = [str(m) for m in recognition_models if m]
 
-    extracted_crops: list[dict[str, Any]] = []
-    try:
-        # 2. Optional tiled perspective detection (N-M18: cap tile crops to 512px)
-        if control_dict.get("VR180TileDetectionToggle", False):
-            tile_crop_size = min(512, _resolve_crop_resolution(control_dict, geometry))
-            tile_found: list[np.ndarray] = []
-            for tile_theta, tile_phi in geometry.tile_grid(
-                tile_fov_deg=VR_TILE_FOV_DEG
-            ):
-                tile_is_left = geometry.eye_of_theta(tile_theta)
-                tile_crop = converter.get_perspective_crop(
-                    VR_TILE_FOV_DEG,
+    lm_score_retry = max(0.05, lm_score * 0.5)
+
+    def _extract_crops_for_bboxes(
+        conv: EquirectangularConverter, bboxes_arr: np.ndarray
+    ) -> list[dict[str, Any]]:
+        crops: list[dict[str, Any]] = []
+        for row in bboxes_arr:
+            if is_cancelled is not None and is_cancelled():
+                return []
+            bbox_4 = row[:4].astype(np.float32, copy=True)
+            score = float(row[4]) if row.shape[0] >= 5 else 1.0
+
+            theta, phi = conv.calculate_theta_phi_from_bbox(bbox_4)
+            cx = (float(bbox_4[0]) + float(bbox_4[2])) / 2.0
+            cy = (float(bbox_4[1]) + float(bbox_4[3])) / 2.0
+            is_left_eye: bool | None = geometry.eye_of_pixel(cx, cy)
+
+            ang_w_deg, ang_h_deg = geometry.bbox_angular_size_deg(bbox_4, phi)
+            dynamic_fov = float(
+                np.clip(
+                    max(ang_w_deg, ang_h_deg) * VR_FOV_SCALE_FACTOR,
+                    15.0,
+                    vr_max_fov,
+                )
+            )
+            crop_size = _resolve_crop_resolution(
+                control_dict, geometry, dynamic_fov_deg=dynamic_fov
+            )
+
+            face_crop = conv.get_perspective_crop(
+                dynamic_fov,
+                theta,
+                phi,
+                crop_size,
+                crop_size,
+                is_left_eye=is_left_eye,
+            )
+            if face_crop is None or face_crop.numel() == 0:
+                continue
+            crops.append(
+                {
+                    "bbox_4": bbox_4,
+                    "score": score,
+                    "theta": float(theta),
+                    "phi": float(phi),
+                    "is_left_eye": is_left_eye,
+                    "dynamic_fov": float(dynamic_fov),
+                    "crop_size": int(crop_size),
+                    "face_crop": face_crop,
+                }
+            )
+        return crops
+
+    def _embed_extracted_crops(crops: list[dict[str, Any]]) -> list[VRFaceDetection]:
+        out: list[VRFaceDetection] = []
+        for item in crops:
+            if is_cancelled is not None and is_cancelled():
+                return []
+            bbox_4 = item["bbox_4"]
+            score = item["score"]
+            theta = item["theta"]
+            phi = item["phi"]
+            is_left_eye = item["is_left_eye"]
+            dynamic_fov = item["dynamic_fov"]
+            crop_size = item["crop_size"]
+            face_crop = item["face_crop"]
+
+            pad = int(crop_size * 0.025)
+            dummy_bbox = np.array(
+                [pad, pad, crop_size - pad, crop_size - pad], dtype=np.float32
+            )
+
+            kps_5_raw, kps_all_raw, _ = runner.run_detect_landmark(
+                img=face_crop,
+                bbox=dummy_bbox,
+                det_kpss=[],
+                detect_mode=lm_mode,
+                score=lm_score,
+                from_points=False,
+                use_mean_eyes=use_mean_eyes,
+            )
+            if len(kps_5_raw) == 0:
+                kps_5_raw, kps_all_raw, _ = runner.run_detect_landmark(
+                    img=face_crop,
+                    bbox=dummy_bbox,
+                    det_kpss=[],
+                    detect_mode=lm_mode,
+                    score=lm_score_retry,
+                    from_points=False,
+                    use_mean_eyes=use_mean_eyes,
+                )
+            if len(kps_5_raw) == 0:
+                continue
+
+            kps_5_np = np.asarray(kps_5_raw, dtype=np.float32)
+            if kps_5_np.ndim == 3 and kps_5_np.shape[0] > 0:
+                kps_5_np = kps_5_np[0]
+            if kps_5_np.shape != (5, 2):
+                continue
+
+            kps_all_np: np.ndarray | None = None
+            if len(kps_all_raw) > 0:
+                kps_all_np = np.asarray(kps_all_raw, dtype=np.float32)
+
+            embeddings: dict[str, np.ndarray] = {}
+            thumbnail_hwc: torch.Tensor | None = None
+            if extract_embeddings:
+                for rec_model in rec_models:
+                    emb, cropped_thumb = runner.run_recognize_direct(
+                        face_crop,
+                        kps_5_np,
+                        similarity_type,
+                        rec_model,
+                    )
+                    if isinstance(emb, np.ndarray) and emb.size > 0:
+                        embeddings[rec_model] = emb
+                    if thumbnail_hwc is None and isinstance(
+                        cropped_thumb, torch.Tensor
+                    ):
+                        thumbnail_hwc = cropped_thumb
+
+            out.append(
+                VRFaceDetection(
+                    bbox=bbox_4,
+                    kps_5=kps_5_np,
+                    cropped_face_rgb_chw=face_crop,
+                    embeddings=embeddings,
+                    theta=float(theta),
+                    phi=float(phi),
+                    fov=float(dynamic_fov),
+                    is_left_eye=is_left_eye,
+                    score=score,
+                    kps_all=kps_all_np,
+                    cropped_thumbnail_hwc=thumbnail_hwc,
+                )
+            )
+        return out
+
+    def _run_tile_detection(
+        conv: EquirectangularConverter, existing_eq_bboxes: np.ndarray
+    ) -> np.ndarray:
+        tile_crop_size = min(512, _resolve_crop_resolution(control_dict, geometry))
+        tile_found: list[np.ndarray] = []
+        for tile_theta, tile_phi in geometry.tile_grid(tile_fov_deg=VR_TILE_FOV_DEG):
+            if is_cancelled is not None and is_cancelled():
+                return np.empty((0, 4), dtype=np.float32)
+            tile_is_left = geometry.eye_of_theta(tile_theta)
+            tile_crop = conv.get_perspective_crop(
+                VR_TILE_FOV_DEG,
+                tile_theta,
+                tile_phi,
+                tile_crop_size,
+                tile_crop_size,
+                is_left_eye=tile_is_left,
+            )
+            if tile_crop is None or tile_crop.numel() == 0:
+                continue
+            bboxes_tile = _run_det(tile_crop)
+            for bbox_tile in bboxes_tile:
+                eq_bbox = _project_crop_bbox_to_frame(
+                    bbox_tile[:4],
                     tile_theta,
                     tile_phi,
+                    VR_TILE_FOV_DEG,
                     tile_crop_size,
-                    tile_crop_size,
-                    is_left_eye=tile_is_left,
+                    geometry,
+                    tile_is_left,
                 )
-                if tile_crop is None or tile_crop.numel() == 0:
+                if eq_bbox is None:
                     continue
-                bboxes_tile = _run_det(tile_crop)
-                for bbox_tile in bboxes_tile:
-                    eq_bbox = _project_crop_bbox_to_frame(
-                        bbox_tile[:4],
-                        tile_theta,
-                        tile_phi,
-                        VR_TILE_FOV_DEG,
-                        tile_crop_size,
-                        geometry,
-                        tile_is_left,
+                if bboxes_tile.shape[1] >= 5:
+                    tile_found.append(
+                        np.append(eq_bbox, float(bbox_tile[4])).astype(np.float32)
                     )
-                    if eq_bbox is None:
-                        continue
-                    if bboxes_tile.shape[1] >= 5:
-                        tile_found.append(
-                            np.append(eq_bbox, float(bbox_tile[4])).astype(np.float32)
-                        )
-                    else:
-                        tile_found.append(eq_bbox)
+                else:
+                    tile_found.append(eq_bbox)
 
-            if tile_found:
-                tile_arr = _norm_bboxes(np.array(tile_found, dtype=np.float32))
-                tile_arr = _run_nms(tile_arr, device=device, iou_threshold=0.3)
-                if bboxes_eq_np.shape[0] > 0 and tile_arr.shape[0] > 0:
-                    tile_boxes_t = torch.from_numpy(
-                        tile_arr[:, :4].astype(np.float32)
-                    ).to(device)
-                    eq_boxes_t = torch.from_numpy(
-                        bboxes_eq_np[:, :4].astype(np.float32)
-                    ).to(device)
-                    iou_mat = torchvision.ops.box_iou(tile_boxes_t, eq_boxes_t)
-                    novel_mask = (iou_mat.max(dim=1).values < 0.3).cpu().numpy()
-                    novel_tile = tile_arr[novel_mask]
-                    if novel_tile.shape[0] > 0:
+        if not tile_found:
+            return np.empty((0, 4), dtype=np.float32)
+        tile_arr = _norm_bboxes(np.array(tile_found, dtype=np.float32))
+        tile_arr = _run_nms(tile_arr, device=device, iou_threshold=0.3)
+        if existing_eq_bboxes.shape[0] > 0 and tile_arr.shape[0] > 0:
+            tile_boxes_t = torch.from_numpy(
+                tile_arr[:, :4].astype(np.float32, copy=False)
+            )
+            eq_boxes_t = torch.from_numpy(
+                existing_eq_bboxes[:, :4].astype(np.float32, copy=False)
+            )
+            iou_mat = torchvision.ops.box_iou(tile_boxes_t, eq_boxes_t)
+            novel_mask = (iou_mat.max(dim=1).values < 0.3).numpy()
+            return tile_arr[novel_mask]
+        return tile_arr
+
+    try:
+        converter = EquirectangularConverter(
+            img_rgb_chw,
+            device=device,
+            geometry=geometry,
+            copy_tensor=False,
+        )
+    except TypeError:
+        converter = EquirectangularConverter(
+            img_rgb_chw,
+            device=device,
+            geometry=geometry,
+        )
+
+    use_tile_detection = bool(control_dict.get("VR180TileDetectionToggle", False))
+    extracted_crops: list[dict[str, Any]] = []
+    eq_results: list[VRFaceDetection] = []
+    novel_tile_crops: list[dict[str, Any]] = []
+    early_matched = False
+    try:
+        if is_cancelled is not None and is_cancelled():
+            return []
+
+        if use_tile_detection and skip_tiles_if_all_matched is not None:
+            # Phase 4C: Run equirectangular Pass 1 + Pass 2 first; if every target face
+            # already matches, skip the expensive 24-tile perspective detection loop.
+            bboxes_eq_nms = _run_nms(bboxes_eq_np, device=device, iou_threshold=0.5)
+            if bboxes_eq_nms.shape[0] > 0:
+                eq_crops = _extract_crops_for_bboxes(converter, bboxes_eq_nms)
+                # Release any full-frame float cache before landmark/ArcFace inference
+                if (
+                    hasattr(converter, "e2p_instance")
+                    and converter.e2p_instance is not None
+                ):
+                    converter.e2p_instance._img_float = None
+                if is_cancelled is not None and is_cancelled():
+                    return []
+                eq_results = _embed_extracted_crops(eq_crops)
+                del eq_crops
+                if is_cancelled is not None and is_cancelled():
+                    return []
+                if eq_results and skip_tiles_if_all_matched(eq_results):
+                    early_matched = True
+
+            if not early_matched:
+                novel_tile = _run_tile_detection(converter, bboxes_eq_nms)
+                if is_cancelled is not None and is_cancelled():
+                    return []
+                if novel_tile.shape[0] > 0:
+                    novel_tile = _run_nms(novel_tile, device=device, iou_threshold=0.5)
+                    novel_tile_crops = _extract_crops_for_bboxes(converter, novel_tile)
+        else:
+            # 2. Optional tiled perspective detection (N-M18: cap tile crops to 512px)
+            if use_tile_detection:
+                novel_tile = _run_tile_detection(converter, bboxes_eq_np)
+                if is_cancelled is not None and is_cancelled():
+                    return []
+                if novel_tile.shape[0] > 0:
+                    if bboxes_eq_np.shape[0] > 0:
                         n_cols = max(bboxes_eq_np.shape[1], novel_tile.shape[1])
                         if bboxes_eq_np.shape[1] < n_cols:
                             bboxes_eq_np = np.hstack(
@@ -506,156 +708,38 @@ def detect_and_embed_vr_faces(
                                 ]
                             )
                         bboxes_eq_np = np.vstack([bboxes_eq_np, novel_tile])
-                elif tile_arr.shape[0] > 0:
-                    bboxes_eq_np = tile_arr
+                    else:
+                        bboxes_eq_np = novel_tile
 
-        # 3. Post-merge NMS
-        bboxes_eq_np = _run_nms(bboxes_eq_np, device=device, iou_threshold=0.5)
-        if bboxes_eq_np.shape[0] == 0:
-            return []
+            # 3. Post-merge NMS
+            bboxes_eq_np = _run_nms(bboxes_eq_np, device=device, iou_threshold=0.5)
+            if bboxes_eq_np.shape[0] == 0:
+                return []
 
-        # 4a. Pass 1: extract all undistorted perspective crops, then immediately
-        # release converter._img_float (~354 MB at 8K) before landmark/ArcFace passes.
-        for row in bboxes_eq_np:
-            bbox_4 = row[:4].astype(np.float32, copy=True)
-            score = float(row[4]) if row.shape[0] >= 5 else 1.0
-
-            theta, phi = converter.calculate_theta_phi_from_bbox(bbox_4)
-            cx = (float(bbox_4[0]) + float(bbox_4[2])) / 2.0
-            cy = (float(bbox_4[1]) + float(bbox_4[3])) / 2.0
-            is_left_eye: bool | None = geometry.eye_of_pixel(cx, cy)
-
-            ang_w_deg, ang_h_deg = geometry.bbox_angular_size_deg(bbox_4, phi)
-            dynamic_fov = float(
-                np.clip(
-                    max(ang_w_deg, ang_h_deg) * VR_FOV_SCALE_FACTOR,
-                    15.0,
-                    vr_max_fov,
-                )
-            )
-            crop_size = _resolve_crop_resolution(
-                control_dict, geometry, dynamic_fov_deg=dynamic_fov
-            )
-
-            face_crop = converter.get_perspective_crop(
-                dynamic_fov,
-                theta,
-                phi,
-                crop_size,
-                crop_size,
-                is_left_eye=is_left_eye,
-            )
-            if face_crop is None or face_crop.numel() == 0:
-                continue
-            extracted_crops.append(
-                {
-                    "bbox_4": bbox_4,
-                    "score": score,
-                    "theta": float(theta),
-                    "phi": float(phi),
-                    "is_left_eye": is_left_eye,
-                    "dynamic_fov": float(dynamic_fov),
-                    "crop_size": int(crop_size),
-                    "face_crop": face_crop,
-                }
-            )
+            # 4a. Pass 1: extract all undistorted perspective crops, then immediately
+            # release converter._img_float (~354 MB at 8K) before landmark/ArcFace passes.
+            extracted_crops = _extract_crops_for_bboxes(converter, bboxes_eq_np)
     finally:
         if hasattr(converter, "e2p_instance") and converter.e2p_instance is not None:
             converter.e2p_instance._img_float = None
         del converter
 
-    if not extracted_crops:
+    if is_cancelled is not None and is_cancelled():
         return []
 
-    if recognition_models is None:
-        default_rec_model = str(
-            control_dict.get("RecognitionModelSelection", "Inswapper128ArcFace")
-        )
-        rec_models = [default_rec_model]
+    if use_tile_detection and skip_tiles_if_all_matched is not None:
+        if early_matched:
+            results = eq_results
+        else:
+            novel_results = (
+                _embed_extracted_crops(novel_tile_crops) if novel_tile_crops else []
+            )
+            results = eq_results + novel_results
     else:
-        rec_models = [str(m) for m in recognition_models if m]
-
-    # 4b. Pass 2: detect landmarks and compute embeddings on extracted crops
-    results: list[VRFaceDetection] = []
-    lm_score_retry = max(0.05, lm_score * 0.5)
-
-    for item in extracted_crops:
-        bbox_4 = item["bbox_4"]
-        score = item["score"]
-        theta = item["theta"]
-        phi = item["phi"]
-        is_left_eye = item["is_left_eye"]
-        dynamic_fov = item["dynamic_fov"]
-        crop_size = item["crop_size"]
-        face_crop = item["face_crop"]
-
-        pad = int(crop_size * 0.025)
-        dummy_bbox = np.array(
-            [pad, pad, crop_size - pad, crop_size - pad], dtype=np.float32
-        )
-
-        kps_5_raw, kps_all_raw, _ = runner.run_detect_landmark(
-            img=face_crop,
-            bbox=dummy_bbox,
-            det_kpss=[],
-            detect_mode=lm_mode,
-            score=lm_score,
-            from_points=False,
-            use_mean_eyes=use_mean_eyes,
-        )
-        if len(kps_5_raw) == 0:
-            kps_5_raw, kps_all_raw, _ = runner.run_detect_landmark(
-                img=face_crop,
-                bbox=dummy_bbox,
-                det_kpss=[],
-                detect_mode=lm_mode,
-                score=lm_score_retry,
-                from_points=False,
-                use_mean_eyes=use_mean_eyes,
-            )
-        if len(kps_5_raw) == 0:
-            continue
-
-        kps_5_np = np.asarray(kps_5_raw, dtype=np.float32)
-        if kps_5_np.ndim == 3 and kps_5_np.shape[0] > 0:
-            kps_5_np = kps_5_np[0]
-        if kps_5_np.shape != (5, 2):
-            continue
-
-        kps_all_np: np.ndarray | None = None
-        if len(kps_all_raw) > 0:
-            kps_all_np = np.asarray(kps_all_raw, dtype=np.float32)
-
-        embeddings: dict[str, np.ndarray] = {}
-        thumbnail_hwc: torch.Tensor | None = None
-        if extract_embeddings:
-            for rec_model in rec_models:
-                emb, cropped_thumb = runner.run_recognize_direct(
-                    face_crop,
-                    kps_5_np,
-                    similarity_type,
-                    rec_model,
-                )
-                if isinstance(emb, np.ndarray) and emb.size > 0:
-                    embeddings[rec_model] = emb
-                if thumbnail_hwc is None and isinstance(cropped_thumb, torch.Tensor):
-                    thumbnail_hwc = cropped_thumb
-
-        results.append(
-            VRFaceDetection(
-                bbox=bbox_4,
-                kps_5=kps_5_np,
-                cropped_face_rgb_chw=face_crop,
-                embeddings=embeddings,
-                theta=float(theta),
-                phi=float(phi),
-                fov=float(dynamic_fov),
-                is_left_eye=is_left_eye,
-                score=score,
-                kps_all=kps_all_np,
-                cropped_thumbnail_hwc=thumbnail_hwc,
-            )
-        )
+        if not extracted_crops:
+            return []
+        # 4b. Pass 2: detect landmarks and compute embeddings on extracted crops
+        results = _embed_extracted_crops(extracted_crops)
 
     if deduplicate_stereo:
         results = _deduplicate_stereo_detections(results, geometry)

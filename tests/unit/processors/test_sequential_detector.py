@@ -373,3 +373,86 @@ def test_vr_kps_ema_spherical_invariance_seam_wrap_and_frame_order():
     det.smooth_vr_crop_landmarks("single", 179.0, 0.0, a, alpha=0.25)
     out_seam = det.smooth_vr_crop_landmarks("single", -179.0, 0.0, b, alpha=0.25)
     np.testing.assert_allclose(out_seam, np.full((5, 2), 125.0, dtype=np.float32))
+
+
+# --- SequentialDetector single rotation matrix & uint8 GPU downscale tests ---
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+import numpy as np
+import torch
+from app.helpers.miscellaneous import ParametersDict
+from app.processors.video_utils.sequential_detector import SequentialDetector
+
+
+def test_sequential_detector_single_rotation_and_uint8_downscale():
+    mw = SimpleNamespace(
+        function_worker=MagicMock(),
+        models_processor=SimpleNamespace(device="cpu"),
+        target_faces={},
+        control={},
+        parameters={},
+        default_parameters=ParametersDict({}, {}),
+    )
+    det = SequentialDetector(mw)
+    kps_1 = np.array(
+        [[180, 200], [330, 200], [256, 270], [200, 350], [310, 350]], dtype=np.float32
+    )
+    kps_2 = kps_1 + 2.0
+
+    # Prime track on frame 1
+    det.smooth_vr_crop_landmarks(
+        "left",
+        -90.0,
+        5.0,
+        kps_1,
+        alpha=0.5,
+        frame_number=1,
+        fov=60.0,
+        crop_size=512,
+        rot_theta=-90.0,
+    )
+    # Frame 2 computes rotation matrix ONCE (shared by forward + inverse projection)
+    with patch.object(
+        SequentialDetector,
+        "_vr_rotation_matrix",
+        wraps=SequentialDetector._vr_rotation_matrix,
+    ) as spy_rot:
+        out = det.smooth_vr_crop_landmarks(
+            "left",
+            -90.0,
+            5.0,
+            kps_2,
+            alpha=0.5,
+            frame_number=2,
+            fov=60.0,
+            crop_size=512,
+            rot_theta=-90.0,
+        )
+        assert spy_rot.call_count == 1
+        assert out.shape == (5, 2)
+        assert np.all(np.isfinite(out))
+
+    # uint8 GPU downscale uses v2.functional.resize directly (no full-frame float cast)
+    mw.function_worker.run_detect.return_value = (
+        np.empty((0, 5), dtype=np.float32),
+        np.empty((0, 5, 2), dtype=np.float32),
+        [],
+    )
+    big_uint8 = torch.randint(0, 256, (3, 1024, 1024), dtype=torch.uint8)
+    with patch(
+        "app.processors.video_utils.sequential_detector.F.interpolate",
+        side_effect=AssertionError("F.interpolate should not run for uint8 tensor!"),
+    ):
+        det.run(
+            frame_rgb=None,
+            local_control_for_worker={
+                "DetectorModelSelection": "RetinaFace",
+                "DetectorScoreSlider": 50,
+                "ShowAllDetectedFacesBBoxToggle": True,
+            },
+            frame_tensor=big_uint8,
+        )
+    assert mw.function_worker.run_detect.call_count == 1
+    passed_tensor = mw.function_worker.run_detect.call_args.args[0]
+    assert passed_tensor.dtype == torch.uint8
+    assert max(passed_tensor.shape[1], passed_tensor.shape[2]) <= 640

@@ -1,7 +1,8 @@
+from collections.abc import Mapping
 import math
 import threading
 import time
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Optional, cast
 
 import cv2
 import numpy as np
@@ -24,6 +25,23 @@ from .frame_worker_pipeline import ensure_target_face_kv_map
 if TYPE_CHECKING:
     # Forward reference to the main FrameWorker orchestrator
     from .frame_worker import FrameWorker
+
+
+def _extract_first_source_kps(target_face: Any, params: Any) -> Optional[np.ndarray]:
+    """Safely fetches source kps_5 without TOCTOU dict-key indexing races."""
+    if target_face is None or not params.get("FaceKeypointsReplaceEnableToggle", False):
+        return None
+    assigned_inputs = getattr(target_face, "assigned_input_faces", None)
+    if isinstance(assigned_inputs, Mapping):
+        store = next(iter(assigned_inputs.values()), None)
+        if isinstance(store, Mapping):
+            return store.get("kps_5")
+    assigned_embeds = getattr(target_face, "assigned_merged_embeddings", None)
+    if isinstance(assigned_embeds, Mapping):
+        store = next(iter(assigned_embeds.values()), None)
+        if isinstance(store, Mapping):
+            return store.get("kps_5")
+    return None
 
 
 class StandardProcessor:
@@ -56,7 +74,9 @@ class StandardProcessor:
             fw = getattr(self.worker, "function_worker", None)
             if fw is not None and hasattr(fw, "request_ort_arena_shrink"):
                 fw.request_ort_arena_shrink()
-            if torch.cuda.is_available() and torch.cuda.is_initialized():
+            if fw is not None and callable(getattr(fw, "safe_empty_cuda_cache", None)):
+                fw.safe_empty_cuda_cache()
+            elif torch.cuda.is_available() and torch.cuda.is_initialized():
                 torch.cuda.empty_cache()
         except Exception:
             pass
@@ -515,6 +535,14 @@ class StandardProcessor:
 
         # Swapping / Editing Loop
         if det_faces_data_for_display:
+            _dp_obj = getattr(self.worker.main_window, "default_parameters", None)
+            _dp_data = getattr(_dp_obj, "data", None)
+            if isinstance(_dp_data, dict):
+                with state_lock:
+                    _frame_default_params: dict[str, Any] | None = dict(_dp_data)
+            else:
+                _frame_default_params = None
+
             if control["SwapOnlyBestMatchEnableToggle"]:
                 # --- Branch: Swap Only Best Match ---
                 # N-M28: Compute each detected face's best target match ONCE (O(F) instead of O(T*F))
@@ -525,16 +553,20 @@ class StandardProcessor:
                         control,
                         target_faces_snapshot,
                         is_sequentially_tracked=is_sequentially_tracked,
+                        default_params_snapshot=_frame_default_params,
                     )
                     for fface in det_faces_data_for_display
                 ]
                 for fface in det_faces_data_for_display:
                     fface["matched_target"] = None
 
-                with state_lock:
-                    _default_params = dict(
-                        self.worker.main_window.default_parameters.data
-                    )
+                if _frame_default_params is not None:
+                    _default_params = _frame_default_params
+                else:
+                    with state_lock:
+                        _default_params = dict(
+                            self.worker.main_window.default_parameters.data
+                        )
 
                 # FW-RACE-01: iterate the snapshot, not the live dict
                 for _, target_face in target_faces_snapshot.items():
@@ -572,25 +604,7 @@ class StandardProcessor:
                         ensure_target_face_kv_map(self.worker, target_face, control)
 
                         # --- MORPHING: Swap Only Best Match ---
-                        source_kps = None
-                        if target_face:
-                            if target_face.assigned_input_faces:
-                                first_input_id = list(
-                                    target_face.assigned_input_faces.keys()
-                                )[0]
-                                store = target_face.assigned_input_faces[first_input_id]
-                                source_kps = store.get("kps_5")
-                            elif (
-                                hasattr(target_face, "assigned_merged_embeddings")
-                                and target_face.assigned_merged_embeddings
-                            ):
-                                first_embed_id = list(
-                                    target_face.assigned_merged_embeddings.keys()
-                                )[0]
-                                store = target_face.assigned_merged_embeddings[
-                                    first_embed_id
-                                ]
-                                source_kps = store.get("kps_5")
+                        source_kps = _extract_first_source_kps(target_face, params)
 
                         best_fface["kps_5"] = keypoints_adjustments(
                             best_fface["kps_5"],
@@ -703,6 +717,7 @@ class StandardProcessor:
                         control,
                         target_faces_snapshot,
                         is_sequentially_tracked=is_sequentially_tracked,
+                        default_params_snapshot=_frame_default_params,
                     )
                     # FW-BUG-09: cache matched target so downstream helpers can reuse it
                     fface["matched_target"] = best_target
@@ -713,25 +728,7 @@ class StandardProcessor:
                         ensure_target_face_kv_map(self.worker, best_target, control)
 
                         # --- MORPHING: Branch Swap All Matches ---
-                        source_kps = None
-                        if best_target:
-                            if best_target.assigned_input_faces:
-                                first_input_id = list(
-                                    best_target.assigned_input_faces.keys()
-                                )[0]
-                                store = best_target.assigned_input_faces[first_input_id]
-                                source_kps = store.get("kps_5")
-                            elif (
-                                hasattr(best_target, "assigned_merged_embeddings")
-                                and best_target.assigned_merged_embeddings
-                            ):
-                                first_embed_id = list(
-                                    best_target.assigned_merged_embeddings.keys()
-                                )[0]
-                                store = best_target.assigned_merged_embeddings[
-                                    first_embed_id
-                                ]
-                                source_kps = store.get("kps_5")
+                        source_kps = _extract_first_source_kps(best_target, params)
 
                         fface["kps_5"] = keypoints_adjustments(
                             fface["kps_5"], params, source_kps=source_kps
@@ -1708,32 +1705,18 @@ class StandardProcessor:
         if not det_faces_data_for_display:
             return cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
 
-        out_rgb: np.ndarray | None = None
+        out_bgr: np.ndarray | None = None
 
         def _run_face_swap_roi(
             fface: dict[str, Any],
             target_face: Any,
             params: Any,
         ) -> None:
-            nonlocal out_rgb
+            nonlocal out_bgr
 
             ensure_target_face_kv_map(self.worker, target_face, control)
 
-            source_kps = None
-            if target_face:
-                if target_face.assigned_input_faces:
-                    first_input_id = list(target_face.assigned_input_faces.keys())[0]
-                    store = target_face.assigned_input_faces[first_input_id]
-                    source_kps = store.get("kps_5")
-                elif (
-                    hasattr(target_face, "assigned_merged_embeddings")
-                    and target_face.assigned_merged_embeddings
-                ):
-                    first_embed_id = list(
-                        target_face.assigned_merged_embeddings.keys()
-                    )[0]
-                    store = target_face.assigned_merged_embeddings[first_embed_id]
-                    source_kps = store.get("kps_5")
+            source_kps = _extract_first_source_kps(target_face, params)
 
             fface["kps_5"] = keypoints_adjustments(
                 fface["kps_5"], cast(dict, params), source_kps=source_kps
@@ -1800,10 +1783,13 @@ class StandardProcessor:
                 return
 
             ux1, uy1, ux2, uy2 = union_roi
-            if out_rgb is None:
-                out_rgb = frame_rgb.copy()
-
-            roi_gpu = self._upload_cpu_roi(out_rgb, ux1, uy1, ux2, uy2, device)
+            if out_bgr is None:
+                roi_gpu = self._upload_cpu_roi(frame_rgb, ux1, uy1, ux2, uy2, device)
+            else:
+                src_roi_rgb = np.ascontiguousarray(out_bgr[uy1:uy2, ux1:ux2, ::-1])
+                roi_gpu = self._upload_cpu_roi(
+                    src_roi_rgb, 0, 0, ux2 - ux1, uy2 - uy1, device
+                )
             kps_5_local = self._shift_points(fface["kps_5"], -ux1, -uy1)
             kps_all_local = self._shift_points(fface.get("kps_all"), -ux1, -uy1)
             kps_203_local = self._shift_points(raw_kps_203, -ux1, -uy1)
@@ -1834,12 +1820,26 @@ class StandardProcessor:
                     )
                 ):
                     mk_kps_local = kps_203_local if has_valid_kps_203 else kps_5_local
-                    roi_gpu = self.worker.function_worker.swap_edit_face_core_makeup(
-                        roi_gpu, mk_kps_local, params, control
-                    )
+                    try:
+                        roi_gpu = (
+                            self.worker.function_worker.swap_edit_face_core_makeup(
+                                roi_gpu, mk_kps_local, params, control
+                            )
+                        )
+                    except Exception as mk_err:
+                        print(
+                            f"[WARN] Makeup pass failed in ROI mode (preserving swapped face): {mk_err}"
+                        )
 
-                out_rgb[uy1:uy2, ux1:ux2] = (
-                    roi_gpu.permute(1, 2, 0).cpu().numpy().astype(np.uint8)
+                if out_bgr is None:
+                    out_bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
+                out_bgr[uy1:uy2, ux1:ux2] = (
+                    roi_gpu.flip(0)
+                    .permute(1, 2, 0)
+                    .contiguous()
+                    .to(torch.uint8)
+                    .cpu()
+                    .numpy()
                 )
             except Exception as e:
                 self._handle_swap_core_exception(e, "ROI face")
@@ -1847,6 +1847,14 @@ class StandardProcessor:
                 del roi_gpu
 
         # --- Swapping / Editing Loop ---
+        _dp_obj_roi = getattr(self.worker.main_window, "default_parameters", None)
+        _dp_data_roi = getattr(_dp_obj_roi, "data", None)
+        if isinstance(_dp_data_roi, dict):
+            with state_lock:
+                _frame_default_params_roi: dict[str, Any] | None = dict(_dp_data_roi)
+        else:
+            _frame_default_params_roi = None
+
         if control["SwapOnlyBestMatchEnableToggle"]:
             # N-M28: Precompute per-face matches once and clear runner-up matched_target
             per_face_matches = [
@@ -1855,14 +1863,20 @@ class StandardProcessor:
                     control,
                     target_faces_snapshot,
                     is_sequentially_tracked=is_sequentially_tracked,
+                    default_params_snapshot=_frame_default_params_roi,
                 )
                 for fface in det_faces_data_for_display
             ]
             for fface in det_faces_data_for_display:
                 fface["matched_target"] = None
 
-            with state_lock:
-                _default_params = dict(self.worker.main_window.default_parameters.data)
+            if _frame_default_params_roi is not None:
+                _default_params = _frame_default_params_roi
+            else:
+                with state_lock:
+                    _default_params = dict(
+                        self.worker.main_window.default_parameters.data
+                    )
 
             for _, target_face in target_faces_snapshot.items():
                 if stop_event.is_set():
@@ -1902,6 +1916,7 @@ class StandardProcessor:
                     control,
                     target_faces_snapshot,
                     is_sequentially_tracked=is_sequentially_tracked,
+                    default_params_snapshot=_frame_default_params_roi,
                 )
                 fface["matched_target"] = best_target
                 if best_target and (
@@ -1909,5 +1924,6 @@ class StandardProcessor:
                 ):
                     _run_face_swap_roi(fface, best_target, params)
 
-        final_rgb = out_rgb if out_rgb is not None else frame_rgb
-        return cv2.cvtColor(final_rgb, cv2.COLOR_RGB2BGR)
+        return (
+            out_bgr if out_bgr is not None else cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
+        )

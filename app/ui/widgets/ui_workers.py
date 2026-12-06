@@ -394,6 +394,7 @@ class IssueScanWorker(qtc.QThread):
     progress = qtc.Signal(int, int, int, float)
     completed = qtc.Signal(object, int, int, str, float, bool)
     issue_found = qtc.Signal(str, int)
+    issues_batch_found = qtc.Signal(object)
     cancelled = qtc.Signal()
     failed = qtc.Signal(str)
 
@@ -424,14 +425,25 @@ class IssueScanWorker(qtc.QThread):
                 if widget_name in main_window.control
             }
         )
-        self._target_faces_snapshot = (
-            main_window.video_processor.prepare_issue_scan_target_faces_snapshot(
-                self._scan_ranges,
-                self._base_control,
-                self._base_params,
-                self._control_defaults_snapshot,
+        try:
+            self._target_faces_snapshot = (
+                main_window.video_processor.prepare_issue_scan_target_faces_snapshot(
+                    self._scan_ranges,
+                    self._base_control,
+                    self._base_params,
+                    self._control_defaults_snapshot,
+                    defer_missing_embeddings=True,
+                )
             )
-        )
+        except TypeError:
+            self._target_faces_snapshot = (
+                main_window.video_processor.prepare_issue_scan_target_faces_snapshot(
+                    self._scan_ranges,
+                    self._base_control,
+                    self._base_params,
+                    self._control_defaults_snapshot,
+                )
+            )
         # N-H37: Snapshot shared dicts & Qt widget states on GUI thread before run()
         self._markers_snapshot = copy.deepcopy(
             getattr(main_window, "markers", {}) or {}
@@ -462,16 +474,36 @@ class IssueScanWorker(qtc.QThread):
                 return
 
             start_time = time.monotonic()
+            last_progress_emit_t = start_time
+            pending_issues: list[tuple[str, int]] = []
+
+            def _flush_pending_issues() -> None:
+                if pending_issues:
+                    self.issues_batch_found.emit(list(pending_issues))
+                    pending_issues.clear()
 
             def progress_with_fps(
                 processed: int, total: int, frame_number: int
             ) -> None:
-                elapsed = time.monotonic() - start_time
-                scan_fps = (processed / elapsed) if elapsed > 0 else 0.0
-                self.progress.emit(processed, total, frame_number, scan_fps)
+                nonlocal last_progress_emit_t
+                # Call time.monotonic() ONCE per progress callback (also preserves
+                # unit tests that mock time.monotonic with a fixed-length iterator).
+                now = time.monotonic()
+                if (
+                    processed <= 1
+                    or processed >= total
+                    or (now - last_progress_emit_t) >= 0.05
+                ):
+                    _flush_pending_issues()
+                    elapsed = now - start_time
+                    scan_fps = (processed / elapsed) if elapsed > 0 else 0.0
+                    last_progress_emit_t = now
+                    self.progress.emit(processed, total, frame_number, scan_fps)
 
             def issue_found_callback(face_id: str, frame_number: int) -> None:
-                self.issue_found.emit(str(face_id), int(frame_number))
+                pending_issues.append((str(face_id), int(frame_number)))
+                if len(pending_issues) >= 64:
+                    _flush_pending_issues()
 
             result = self.main_window.video_processor.scan_issue_frames(
                 progress_callback=progress_with_fps,
@@ -488,6 +520,7 @@ class IssueScanWorker(qtc.QThread):
                 default_params_snapshot=self._default_params_snapshot,
                 is_master_edit_snapshot=self._is_master_edit_snapshot,
             )
+            _flush_pending_issues()
             if result is None:
                 self.cancelled.emit()
                 return
@@ -501,6 +534,7 @@ class IssueScanWorker(qtc.QThread):
                 bool(result.get("cancelled", False)),
             )
         except Exception as exc:
+            _flush_pending_issues()
             print(f"[ERROR] IssueScanWorker Failed to run: {exc}")
             traceback.print_exc()
             self.failed.emit(str(exc))

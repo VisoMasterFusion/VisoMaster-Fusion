@@ -522,8 +522,13 @@ class FaceLandmarkDetectors:
             )
 
         try:
-            # Run inference
-            self.function_worker.run_ort_with_iobinding(model, io_binding)
+            # Run inference (sync_outputs=True ensures async ort_stream drains before CPU copy)
+            try:
+                self.function_worker.run_ort_with_iobinding(
+                    model, io_binding, sync_outputs=True
+                )
+            except TypeError:
+                self.function_worker.run_ort_with_iobinding(model, io_binding)
 
             # Copy results back to CPU safely
             net_outs = io_binding.copy_outputs_to_cpu()

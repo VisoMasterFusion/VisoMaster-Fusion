@@ -79,8 +79,9 @@ class FaceMattings:
                 )
                 self._warned = True
             return None
-        with self.models_processor.model_lock:
-            self.active_models.add(MODNET_MODEL_NAME)
+        if MODNET_MODEL_NAME not in self.active_models:
+            with self.models_processor.model_lock:
+                self.active_models.add(MODNET_MODEL_NAME)
 
         _, in_h, in_w = img_chw.shape
         try:
@@ -162,8 +163,9 @@ class FaceMattings:
             crop.unsqueeze(0), size=(512, 512), mode="bilinear", align_corners=False
         ).squeeze(0)
         labels = self.function_worker.face_masks._faceparser_labels(crop)
-        with self.models_processor.model_lock:
-            self.active_models.add("FaceParser")
+        if "FaceParser" not in self.active_models:
+            with self.models_processor.model_lock:
+                self.active_models.add("FaceParser")
         return labels
 
     @staticmethod
@@ -248,7 +250,9 @@ class FaceMattings:
                 labels = labels_orig
             else:
                 labels = self.run_hair_labels(target_face_crop)
-            if labels.ndim != 2 or not torch.isfinite(labels).all():
+            if labels.ndim != 2 or (
+                labels.is_floating_point() and not torch.isfinite(labels).all()
+            ):
                 return swap_mask
             hair = self.compute_hair_region(
                 matte,

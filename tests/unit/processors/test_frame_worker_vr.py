@@ -1516,3 +1516,122 @@ def test_vr_detection_stereo_dedup_keeps_distinct_nearby_people_when_embeddings_
     )
     kept = _deduplicate_stereo_detections([person_a_left, person_b_right], geom)
     assert len(kept) == 2
+
+
+# --- VR 4-channel packed paste-back & AlphaFace shrink 1ch mask warp tests ---
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+import numpy as np
+import torch
+import torch.nn.functional as F
+from app.helpers.miscellaneous import ParametersDict
+from app.processors.workers.frame_worker_vr import VRProcessor
+
+
+def _make_textured_frame(h: int, w: int, seed: int = 42) -> torch.Tensor:
+    rng = np.random.default_rng(seed)
+    yy, xx = np.meshgrid(
+        np.linspace(0, 255, h, dtype=np.float32),
+        np.linspace(0, 255, w, dtype=np.float32),
+        indexing="ij",
+    )
+    r = (0.5 * xx + 0.5 * yy + rng.integers(0, 16, size=(h, w))).clip(0, 255)
+    g = (
+        127.5
+        + 100.0 * np.sin(xx * 0.04) * np.cos(yy * 0.04)
+        + rng.integers(0, 12, size=(h, w))
+    ).clip(0, 255)
+    b = (255.0 - 0.7 * xx + rng.integers(0, 12, size=(h, w))).clip(0, 255)
+    arr = np.stack([r, g, b], axis=0).astype(np.uint8)
+    return torch.from_numpy(arr)
+
+
+def test_vr_crop_paste_4ch_packed_and_alphaface_shrink():
+    """Verify 4ch packed single grid_sample in normal mode and 1ch mask warp in shrink mode."""
+    worker = SimpleNamespace(
+        models_processor=SimpleNamespace(device="cpu"),
+        function_worker=MagicMock(),
+        is_view_face_mask=False,
+        is_view_face_compare=False,
+        t512_mask=lambda x: x,
+        _apply_auto_mouth=lambda p, *a, **kw: p,
+    )
+    worker.function_worker.get_arcface_model.return_value = "Inswapper128ArcFace"
+    worker.get_face_similarity_tform = MagicMock(
+        return_value=SimpleNamespace(params=np.eye(3, dtype=np.float32))
+    )
+
+    swapped_512 = _make_textured_frame(512, 512, seed=55)
+    mask_1hw = torch.zeros((1, 512, 512), dtype=torch.float32)
+    mask_1hw[:, 128:384, 128:384] = 0.8
+    worker.swap_core = MagicMock(return_value=(swapped_512, mask_1hw, mask_1hw))
+
+    vr_proc = VRProcessor(worker)  # type: ignore[arg-type]
+    persp_crop = _make_textured_frame(512, 512, seed=77)
+    kps_5 = np.array(
+        [[180, 200], [330, 200], [256, 270], [200, 350], [310, 350]], dtype=np.float32
+    )
+    target_btn = SimpleNamespace(
+        assigned_input_embedding={"Inswapper128ArcFace": np.ones(512, dtype=np.float32)},
+        assigned_input_faces={},
+        get_embedding=lambda _m: np.ones(512, dtype=np.float32),
+    )
+    control = {
+        "RecognitionModelSelection": "Inswapper128ArcFace",
+        "DetectorModelSelection": "RetinaFace",
+        "DetectorScoreSlider": 50,
+        "LandmarkDetectScoreSlider": 50,
+    }
+
+    # 1. Normal path: exactly 1 F.grid_sample call (4ch packed RGB+mask)
+    params_normal = ParametersDict(
+        {"SwapModelSelection": "Inswapper128", "DFMModelSelection": ""}, {}
+    )
+    with patch(
+        "torch.nn.functional.grid_sample", wraps=F.grid_sample
+    ) as spy_grid_sample:
+        out_crop, _, stitch_mask = vr_proc._process_single_vr_perspective_crop_multi(
+            persp_crop,
+            target_btn,  # type: ignore[arg-type]
+            params_normal,
+            control,
+            kps_5,
+            None,
+            swap_button_is_checked_global=True,
+            edit_button_is_checked_global=False,
+        )
+        assert spy_grid_sample.call_count == 1
+        assert spy_grid_sample.call_args.args[0].shape == (1, 4, 512, 512)
+        assert out_crop.shape == (3, 512, 512)
+        assert stitch_mask is not None and stitch_mask.shape == (1, 512, 512)
+
+    # 2. AlphaFace shrink path: 2 grid_sample calls, second one is 1ch mask (not 3ch!)
+    params_shrink = ParametersDict(
+        {
+            "SwapModelSelection": "AlphaFace",
+            "DFMModelSelection": "",
+            "FaceAdjEnableToggle": True,
+            "FaceScaleAmountSlider": -10,
+        },
+        {},
+    )
+    with patch(
+        "torch.nn.functional.grid_sample", wraps=F.grid_sample
+    ) as spy_grid_sample:
+        out_shrink, _, stitch_mask_shrink = (
+            vr_proc._process_single_vr_perspective_crop_multi(
+                persp_crop,
+                target_btn,  # type: ignore[arg-type]
+                params_shrink,
+                control,
+                kps_5,
+                None,
+                swap_button_is_checked_global=True,
+                edit_button_is_checked_global=False,
+            )
+        )
+        assert spy_grid_sample.call_count == 2
+        assert spy_grid_sample.call_args_list[0].args[0].shape == (1, 3, 512, 512)
+        assert spy_grid_sample.call_args_list[1].args[0].shape == (1, 1, 512, 512)
+        assert out_shrink.shape == (3, 512, 512)
+        assert stitch_mask_shrink is not None

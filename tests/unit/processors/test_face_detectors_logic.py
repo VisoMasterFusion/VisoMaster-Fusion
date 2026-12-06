@@ -352,3 +352,46 @@ def test_synthesize_kps_from_bboxes_and_reset_tracker():
     assert fd._scene_cut_baseline_ids == set()
     assert fd.track_history == {}
     assert BaseTrack._count == 0
+
+
+# --- CPU NMS & filtered anchor decode regression test ---
+from types import SimpleNamespace
+import numpy as np
+import torch
+
+
+def test_face_detectors_filter_detections_cpu_path_matches_expected():
+    from app.processors.face_detectors import FaceDetectors
+
+    fd = FaceDetectors.__new__(FaceDetectors)
+    fd.models_processor = SimpleNamespace(device="cpu")
+
+    scores = [np.array([[0.95], [0.80], [0.90]], dtype=np.float32)]
+    bboxes = [
+        np.array(
+            [
+                [10.0, 10.0, 110.0, 110.0],
+                [12.0, 12.0, 108.0, 108.0],  # overlaps box 0 -> suppressed by NMS
+                [200.0, 200.0, 300.0, 300.0],
+            ],
+            dtype=np.float32,
+        )
+    ]
+    kpss = [
+        np.array(
+            [
+                [[30, 40], [80, 40], [55, 65], [35, 85], [75, 85]],
+                [[30, 40], [80, 40], [55, 65], [35, 85], [75, 85]],
+                [[230, 240], [280, 240], [255, 265], [235, 285], [275, 285]],
+            ],
+            dtype=np.float32,
+        )
+    ]
+
+    det, kpss_out, score_out = fd._filter_detections_gpu(
+        scores, bboxes, kpss, 512, 512, torch.tensor(0.5), max_num=10
+    )
+    assert det is not None and len(det) == 2
+    assert np.allclose(score_out, [0.95, 0.90])
+    assert np.allclose(det[0], [20.0, 20.0, 220.0, 220.0])
+    assert kpss_out.shape == (2, 5, 2)

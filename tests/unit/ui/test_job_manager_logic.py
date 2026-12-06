@@ -615,3 +615,102 @@ def test_prompt_job_name_guards_missing_media_path_and_snapshot_spill_cleanup(
     assert restored == [{"control": {"k": 1}}]
     assert mw_batch.workspace_snapshot_before_batch is None
     assert not snap_file.exists()
+
+
+# --- Job manager lifecycle & cancellation regression tests ---
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+
+def test_unload_unused_models_between_jobs_and_keep_alive():
+    from app.ui.widgets.actions import job_manager_actions as jma
+
+    unloaded_onnx: list[str] = []
+    unloaded_dfm: list[str] = []
+    unloaded_clip: list[bool] = []
+    safe_empty_calls: list[bool] = []
+
+    active_set = {"RetinaFace", "active.dfm"}
+    mp = SimpleNamespace(
+        models={"RetinaFace": object(), "GFPGANv1.4": object(), "Empty": None},
+        dfm_models={"active.dfm": object(), "stale.dfm": object()},
+        clip_session=["clip_model"],
+        execute_all_deferred_unloads=MagicMock(),
+        is_model_active_in_ui=lambda name: name in active_set,
+        unload_model=lambda name, force_immediate=False: unloaded_onnx.append(
+            f"{name}:{force_immediate}"
+        ),
+        unload_dfm_model=lambda name, force_immediate=False: unloaded_dfm.append(
+            f"{name}:{force_immediate}"
+        ),
+        unload_clip_session=lambda force_immediate=False: unloaded_clip.append(
+            force_immediate
+        ),
+    )
+    mw = SimpleNamespace(
+        models_processor=mp,
+        control={"KeepModelsAliveToggle": False},
+        function_worker=SimpleNamespace(
+            safe_empty_cuda_cache=lambda run_gc=False: safe_empty_calls.append(run_gc)
+        ),
+    )
+
+    count = jma._unload_unused_models_between_jobs(mw)
+    assert count == 3
+    assert unloaded_onnx == ["GFPGANv1.4:True"]
+    assert unloaded_dfm == ["stale.dfm:True"]
+    assert unloaded_clip == [True]
+    assert safe_empty_calls == [True]
+
+    # When KeepModelsAliveToggle is True, nothing is unloaded
+    mw.control["KeepModelsAliveToggle"] = True
+    assert jma._unload_unused_models_between_jobs(mw) == 0
+
+
+def test_stop_processing_on_main_thread_sets_job_manager_flag_before_uncheck(qapp):
+    from PySide6 import QtWidgets
+    from app.ui.widgets.actions import job_manager_actions as jma
+
+    btn = QtWidgets.QPushButton()
+    btn.setCheckable(True)
+    btn.setChecked(True)
+
+    observed_flag_on_toggle: list[bool] = []
+    mw = SimpleNamespace(
+        buttonMediaRecord=btn,
+        job_manager_initiated_record=False,
+        video_processor=SimpleNamespace(stop_processing=MagicMock()),
+    )
+    btn.toggled.connect(
+        lambda checked: observed_flag_on_toggle.append(
+            (checked, mw.job_manager_initiated_record)
+        )
+    )
+
+    jma._stop_processing_on_main_thread(mw, untoggle_record_button=True)
+
+    assert btn.isChecked() is False
+    assert observed_flag_on_toggle == [(False, True)]
+    mw.video_processor.stop_processing.assert_called_once()
+
+
+def test_handle_batch_completion_defers_while_loading_master_assets(monkeypatch):
+    from app.ui.widgets.actions import job_manager_actions as jma
+
+    scheduled: list[object] = []
+    monkeypatch.setattr(
+        jma.QTimer, "singleShot", lambda _ms, cb: scheduled.append(cb)
+    )
+
+    mw = SimpleNamespace(
+        _loading_master_assets=True,
+        job_processor=SimpleNamespace(
+            batch_succeeded=False, batch_cancelled=True, skipped_jobs=[]
+        ),
+    )
+
+    jma.handle_batch_completion(mw)
+
+    assert getattr(mw, "_pending_batch_completion", False) is True
+    assert len(scheduled) == 0
+    assert mw.job_processor is not None

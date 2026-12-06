@@ -53,6 +53,7 @@ class MouthActionDetector:
     _instance: Optional["MouthActionDetector"] = None
     _class_lock = threading.Lock()
     _unload_epoch: int = 0
+    supports_cuda_tensor: bool = True
 
     # ------------------------------------------------------------------
     def __init__(self) -> None:
@@ -216,16 +217,34 @@ class MouthActionDetector:
             try:
                 session_options = ort.SessionOptions()
                 session_options.log_severity_level = 4
+                session_options.inter_op_num_threads = 1
+                try:
+                    session_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+                except Exception:
+                    pass
                 gpu_id = int(getattr(models_processor, "gpu_id", 0) or 0)
                 providers = self._providers(gpu_id=gpu_id)
                 if not providers:
                     raise RuntimeError("no ONNX Runtime execution providers available")
-                has_cuda = any(
+                provider_names = {
                     (p[0] if isinstance(p, (list, tuple)) else p)
-                    == "CUDAExecutionProvider"
                     for p in providers
-                )
-                if has_cuda:
+                }
+                if provider_names & {
+                    "TensorrtExecutionProvider",
+                    "CUDAExecutionProvider",
+                    "CoreMLExecutionProvider",
+                }:
+                    session_options.intra_op_num_threads = 1
+                    for cfg_key in (
+                        "session.intra_op.allow_spinning",
+                        "session.inter_op.allow_spinning",
+                    ):
+                        try:
+                            session_options.add_session_config_entry(cfg_key, "0")
+                        except Exception:
+                            pass
+                if "CUDAExecutionProvider" in provider_names:
                     try:
                         session_options.add_session_config_entry(
                             "session.use_device_allocator_for_initializers", "1"
@@ -321,6 +340,28 @@ class MouthActionDetector:
         gc.collect()
         logger.info("Mouth action detector unloaded.")
 
+    @classmethod
+    def detach_session(cls, session_obj: Any) -> None:
+        """Detach a session unloaded externally by ModelsProcessor so no stale session runs."""
+        with cls._class_lock:
+            inst = cls._instance
+            if inst is None:
+                return
+            should_clear_singleton = False
+            with inst._infer_lock:
+                if inst._session is session_obj:
+                    inst._session = None
+                    inst._models_processor = None
+                    inst._managed_by_mp = False
+                    inst._input_name = None
+                    inst._boxes_name = None
+                    inst._scores_name = None
+                    inst._classes_name = None
+                    should_clear_singleton = True
+            if should_clear_singleton and cls._instance is inst:
+                cls._instance = None
+                cls._unload_epoch += 1
+
     # ------------------------------------------------------------------
     @property
     def available(self) -> bool:
@@ -333,11 +374,11 @@ class MouthActionDetector:
         return self._load_error
 
     # ------------------------------------------------------------------
-    def score(self, frame_chw_uint8: np.ndarray) -> float:
+    def score(self, frame_chw_uint8: Any) -> float:
         """Return the highest detection confidence for the trigger label.
 
         Args:
-            frame_chw_uint8: Frame as a ``(C, H, W)`` uint8 NumPy array (RGB).
+            frame_chw_uint8: Frame as a ``(C, H, W)`` uint8 NumPy array or CUDA ``torch.Tensor`` (RGB).
 
         Returns:
             Float in ``[0.0, 1.0]``. Returns ``0.0`` when the model is
@@ -347,14 +388,6 @@ class MouthActionDetector:
             return 0.0
 
         try:
-            import cv2
-
-            # CHW RGB -> HWC BGR -> resize to model input size
-            hwc_rgb = np.transpose(frame_chw_uint8, (1, 2, 0))
-            hwc_bgr = hwc_rgb[..., ::-1]
-            resized = cv2.resize(hwc_bgr, _DETECTION_INPUT_SIZE).astype(np.float32)
-            batch = resized[np.newaxis, ...]  # (1, H, W, 3)
-
             import contextlib
 
             run_options = None
@@ -400,33 +433,126 @@ class MouthActionDetector:
                 else None
             )
             gate_fn = getattr(fw, "_ort_inference_gate", None)
-            trt_lock = getattr(fw, "_trt_shared_context_lock", None)
-            uses_shared_trt = bool(
-                getattr(session, "_vm_trt_shared_context", False)
-                or (
-                    mp is not None
-                    and id(session) in getattr(mp, "trt_shared_context_sessions", ())
-                )
-            )
+            get_session_lock = getattr(fw, "_get_session_lock", None)
+
+            # Zero-PCIe GPU input path when caller supplies a CUDA CHW tensor
+            # and the ORT session runs on CUDA/TensorRT with io_binding support.
+            use_gpu_iobinding = False
+            gpu_batch = None
+            gpu_device_id = 0
+            try:
+                import torch
+                import torch.nn.functional as F
+
+                if isinstance(frame_chw_uint8, torch.Tensor) and frame_chw_uint8.is_cuda:
+                    get_providers = getattr(session, "get_providers", None)
+                    active_eps = (
+                        set(get_providers() or ())
+                        if callable(get_providers)
+                        else set()
+                    )
+                    if (
+                        hasattr(session, "io_binding")
+                        and hasattr(session, "run_with_iobinding")
+                        and bool(
+                            active_eps
+                            & {"CUDAExecutionProvider", "TensorrtExecutionProvider"}
+                        )
+                    ):
+                        # CHW RGB -> resize on GPU -> BGR -> NHWC float32 contiguous
+                        resized_chw = F.interpolate(
+                            frame_chw_uint8.unsqueeze(0).float(),
+                            size=(_DETECTION_INPUT_SIZE[1], _DETECTION_INPUT_SIZE[0]),
+                            mode="bilinear",
+                            align_corners=False,
+                        ).squeeze(0)
+                        gpu_batch = (
+                            resized_chw.flip(0)
+                            .permute(1, 2, 0)
+                            .unsqueeze(0)
+                            .contiguous()
+                        )
+                        gpu_device_id = int(
+                            frame_chw_uint8.device.index
+                            if frame_chw_uint8.device.index is not None
+                            else 0
+                        )
+                        use_gpu_iobinding = True
+            except Exception:
+                use_gpu_iobinding = False
+                gpu_batch = None
+
+            batch = None
+            if not use_gpu_iobinding:
+                import cv2
+
+                if not isinstance(frame_chw_uint8, np.ndarray):
+                    frame_chw_np = (
+                        frame_chw_uint8.detach().contiguous().cpu().numpy().astype(np.uint8)
+                    )
+                else:
+                    frame_chw_np = frame_chw_uint8
+
+                # CHW RGB -> HWC BGR -> resize to model input size
+                hwc_rgb = np.transpose(frame_chw_np, (1, 2, 0))
+                hwc_bgr = hwc_rgb[..., ::-1]
+                resized = cv2.resize(hwc_bgr, _DETECTION_INPUT_SIZE).astype(np.float32)
+                batch = resized[np.newaxis, ...]  # (1, H, W, 3)
+
+            if use_gpu_iobinding and gpu_batch is not None:
+                from app.processors.utils import platform_support
+
+                platform_support.blocking_stream_sync(device=gpu_device_id)
+
             with contextlib.ExitStack() as stack:
                 if callable(gate_fn):
                     stack.enter_context(gate_fn(exclusive=(run_options is not None)))
-                if uses_shared_trt and trt_lock is not None:
-                    stack.enter_context(trt_lock)
+                if callable(get_session_lock):
+                    stack.enter_context(get_session_lock(session))
                 stack.enter_context(self._infer_lock)
                 if self._session is not session:
                     return 0.0
-                if run_options is not None:
+                if use_gpu_iobinding and gpu_batch is not None:
+                    io_binding = session.io_binding()
+                    io_binding.bind_input(
+                        name=input_name,
+                        device_type="cuda",
+                        device_id=gpu_device_id,
+                        element_type=np.float32,
+                        shape=tuple(gpu_batch.shape),
+                        buffer_ptr=gpu_batch.data_ptr(),
+                    )
+                    io_binding.bind_output(scores_name, "cpu")
+                    io_binding.bind_output(classes_name, "cpu")
+                    if run_options is not None:
+                        session.run_with_iobinding(io_binding, run_options)
+                    else:
+                        session.run_with_iobinding(io_binding)
+                    get_stream = getattr(mp, "get_session_cuda_stream", None)
+                    ort_stream = get_stream(session) if callable(get_stream) else None
+                    if ort_stream is not None and hasattr(ort_stream, "synchronize"):
+                        ort_stream.synchronize()
+                    io_binding.synchronize_outputs()
+                    scores, classes = io_binding.copy_outputs_to_cpu()
+                elif run_options is not None:
                     scores, classes = session.run(
                         [scores_name, classes_name],
                         {input_name: batch},
                         run_options=run_options,
                     )
+                    get_stream = getattr(mp, "get_session_cuda_stream", None)
+                    ort_stream = get_stream(session) if callable(get_stream) else None
+                    if ort_stream is not None and hasattr(ort_stream, "synchronize"):
+                        ort_stream.synchronize()
                 else:
                     scores, classes = session.run(
                         [scores_name, classes_name],
                         {input_name: batch},
                     )
+                    get_stream = getattr(mp, "get_session_cuda_stream", None)
+                    ort_stream = get_stream(session) if callable(get_stream) else None
+                    if ort_stream is not None and hasattr(ort_stream, "synchronize"):
+                        ort_stream.synchronize()
 
         except Exception as exc:  # noqa: BLE001
             logger.debug("Mouth action inference error: %s", exc)

@@ -143,7 +143,7 @@ class FaceSwappers:
         return model
 
     def _run_model_with_lazy_build_check(
-        self, model_name: str, ort_session, io_binding
+        self, model_name: str, ort_session, io_binding, *, sync_outputs: bool = False
     ):
         """
         Runs the ONNX session with IOBinding, handling TensorRT lazy build dialogs.
@@ -154,6 +154,9 @@ class FaceSwappers:
             model_name (str): The name of the model being run.
             ort_session: The ONNX Runtime session instance.
             io_binding: The pre-configured IOBinding object.
+            sync_outputs: If True, synchronize the session's async CUDA stream before
+                returning (required whenever the caller immediately invokes
+                ``io_binding.copy_outputs_to_cpu()``).
         """
         is_lazy_build = self.models_processor.check_and_clear_pending_build(model_name)
         if is_lazy_build:
@@ -163,7 +166,15 @@ class FaceSwappers:
             )
 
         try:
-            self.function_worker.run_ort_with_iobinding(ort_session, io_binding)
+            if sync_outputs:
+                try:
+                    self.function_worker.run_ort_with_iobinding(
+                        ort_session, io_binding, sync_outputs=True
+                    )
+                except TypeError:
+                    self.function_worker.run_ort_with_iobinding(ort_session, io_binding)
+            else:
+                self.function_worker.run_ort_with_iobinding(ort_session, io_binding)
         finally:
             if is_lazy_build:
                 self.models_processor.hide_build_dialog.emit()
@@ -311,7 +322,9 @@ class FaceSwappers:
                 self.models_processor.binding_device_id,
             )
 
-        self._run_model_with_lazy_build_check(arcface_model, ort_session, io_binding)
+        self._run_model_with_lazy_build_check(
+            arcface_model, ort_session, io_binding, sync_outputs=True
+        )
 
         return np.array(io_binding.copy_outputs_to_cpu()).flatten(), cropped_image
 
@@ -391,7 +404,9 @@ class FaceSwappers:
             device_id=self.models_processor.binding_device_id,
         )
 
-        self._run_model_with_lazy_build_check(model_name, model, io_binding)
+        self._run_model_with_lazy_build_check(
+            model_name, model, io_binding, sync_outputs=True
+        )
 
         output = io_binding.copy_outputs_to_cpu()[0]
 
@@ -441,7 +456,9 @@ class FaceSwappers:
             device_id=self.models_processor.binding_device_id,
         )
 
-        self._run_model_with_lazy_build_check(model_name, model, io_binding)
+        self._run_model_with_lazy_build_check(
+            model_name, model, io_binding, sync_outputs=True
+        )
 
         output = io_binding.copy_outputs_to_cpu()[0]
 
@@ -702,14 +719,22 @@ class FaceSwappers:
         device_id: int = self.models_processor.binding_device_id
 
         io_binding = model.io_binding()
+        io_binding.clear_binding_inputs()
+        io_binding.clear_binding_outputs()
 
-        for idx in range(batch_size):
+        # Bind static source_embedding once outside the tile loop
+        io_binding.bind_input(
+            name="source_embedding",
+            device_type=device_type,
+            device_id=device_id,
+            element_type=np.float32,
+            shape=(1, 512),
+            buffer_ptr=embedding.data_ptr(),
+        )
+
+        def _bind_tile(idx: int) -> None:
             img_tile: torch.Tensor = images[idx : idx + 1]
             out_tile: torch.Tensor = out_buf[idx : idx + 1]
-
-            io_binding.clear_binding_inputs()
-            io_binding.clear_binding_outputs()
-
             io_binding.bind_input(
                 name="target",
                 device_type=device_type,
@@ -717,14 +742,6 @@ class FaceSwappers:
                 element_type=np.float32,
                 shape=(1, 3, 256, 256),
                 buffer_ptr=img_tile.data_ptr(),
-            )
-            io_binding.bind_input(
-                name="source_embedding",
-                device_type=device_type,
-                device_id=device_id,
-                element_type=np.float32,
-                shape=(1, 512),
-                buffer_ptr=embedding.data_ptr(),
             )
             io_binding.bind_output(
                 name="output",
@@ -735,7 +752,25 @@ class FaceSwappers:
                 buffer_ptr=out_tile.data_ptr(),
             )
 
-            self._run_model_with_lazy_build_check(model_name, model, io_binding)
+        run_batch = getattr(self.function_worker, "run_ort_with_iobinding_batch", None)
+        if callable(run_batch):
+            is_lazy_build = self.models_processor.check_and_clear_pending_build(
+                model_name
+            )
+            if is_lazy_build:
+                self.models_processor.show_build_dialog.emit(
+                    "Finalizing TensorRT Build",
+                    f"Performing first-run inference for:\n{model_name}\n\nThis may take several minutes.",
+                )
+            try:
+                run_batch(model, io_binding, _bind_tile, batch_size)
+            finally:
+                if is_lazy_build:
+                    self.models_processor.hide_build_dialog.emit()
+        else:
+            for idx in range(batch_size):
+                _bind_tile(idx)
+                self._run_model_with_lazy_build_check(model_name, model, io_binding)
 
         if out_buf is not caller_output:
             caller_output.copy_(out_buf)
@@ -826,16 +861,22 @@ class FaceSwappers:
         device_type: str = self.models_processor.device_type
         device_id: int = self.models_processor.binding_device_id
 
-        # Reuse a single IOBinding instance across tiles
+        # Reuse a single IOBinding instance across tiles; bind static source once
         io_binding = model.io_binding()
+        io_binding.clear_binding_inputs()
+        io_binding.clear_binding_outputs()
+        io_binding.bind_input(
+            name="source",
+            device_type=device_type,
+            device_id=device_id,
+            element_type=np.float32,
+            shape=(1, 512),
+            buffer_ptr=embedding.data_ptr(),
+        )
 
-        for idx in range(batch_size):
+        def _bind_tile(idx: int) -> None:
             img_tile: torch.Tensor = images[idx : idx + 1]
             out_tile: torch.Tensor = out_buf[idx : idx + 1]
-
-            io_binding.clear_binding_inputs()
-            io_binding.clear_binding_outputs()
-
             io_binding.bind_input(
                 name="target",
                 device_type=device_type,
@@ -843,14 +884,6 @@ class FaceSwappers:
                 element_type=np.float32,
                 shape=(1, 3, 128, 128),
                 buffer_ptr=img_tile.data_ptr(),
-            )
-            io_binding.bind_input(
-                name="source",
-                device_type=device_type,
-                device_id=device_id,
-                element_type=np.float32,
-                shape=(1, 512),
-                buffer_ptr=embedding.data_ptr(),
             )
             io_binding.bind_output(
                 name="output",
@@ -861,7 +894,25 @@ class FaceSwappers:
                 buffer_ptr=out_tile.data_ptr(),
             )
 
-            self._run_model_with_lazy_build_check(model_name, model, io_binding)
+        run_batch = getattr(self.function_worker, "run_ort_with_iobinding_batch", None)
+        if callable(run_batch):
+            is_lazy_build = self.models_processor.check_and_clear_pending_build(
+                model_name
+            )
+            if is_lazy_build:
+                self.models_processor.show_build_dialog.emit(
+                    "Finalizing TensorRT Build",
+                    f"Performing first-run inference for:\n{model_name}\n\nThis may take several minutes.",
+                )
+            try:
+                run_batch(model, io_binding, _bind_tile, batch_size)
+            finally:
+                if is_lazy_build:
+                    self.models_processor.hide_build_dialog.emit()
+        else:
+            for idx in range(batch_size):
+                _bind_tile(idx)
+                self._run_model_with_lazy_build_check(model_name, model, io_binding)
 
         if out_buf is not caller_output:
             caller_output.copy_(out_buf)

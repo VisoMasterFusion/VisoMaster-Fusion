@@ -117,7 +117,7 @@ class FaceMasks:
         ort_session = self.models_processor.models.get(model_name)
         if not ort_session:
             ort_session = self.models_processor.load_model(model_name)
-        if ort_session:
+        if ort_session and model_name not in self.active_models:
             with self.models_processor.model_lock:
                 self.active_models.add(model_name)
 
@@ -866,7 +866,10 @@ class FaceMasks:
             )
 
         # Debug mouth-region mask (inner mouth + lips), used only for preview contour.
-        if labels_swap is not None:
+        show_mouth_debug = bool(
+            parameters.get("AutoMouthShowDebugOutlineToggle", False)
+        )
+        if show_mouth_debug and labels_swap is not None:
             mouth_debug = self._mask_from_labels_lut(labels_swap, [11, 12, 13])
             result["mouth_debug"] = (
                 resize_to_target(mouth_debug.unsqueeze(0)).clamp(0, 1).squeeze()
@@ -924,7 +927,7 @@ class FaceMasks:
                     labels_swap, swap_restorecalc
                 )
 
-            if upper_teeth_keep_mask is not None:
+            if show_mouth_debug and upper_teeth_keep_mask is not None:
                 result["mouth_debug_teeth"] = (
                     resize_to_target(upper_teeth_keep_mask.unsqueeze(0))
                     .clamp(0, 1)
@@ -964,22 +967,23 @@ class FaceMasks:
             if upper_teeth_keep_mask is not None:
                 fp = fp * (1.0 - upper_teeth_keep_mask)
 
-            # Recompute mouth-only dilated mask to reflect actual slider values in debug outline.
-            _fp_mouth = torch.zeros((512, 512), device=device, dtype=torch.float32)
-            for _cls, _pname in [
-                (11, "MouthParserSlider"),
-                (12, "UpperLipParserSlider"),
-                (13, "LowerLipParserSlider"),
-            ]:
-                _val = int(parameters.get(_pname, 0))
-                if _val > 0:
-                    _m = self._mask_from_labels_lut(labels_swap, [_cls])
-                    _m = self._dilate_binary(_m, _val, mode)
-                    _fp_mouth = torch.maximum(_fp_mouth, _m)
-            if _fp_mouth.sum() > 0:
-                result["mouth_debug"] = (
-                    resize_to_target(_fp_mouth.unsqueeze(0)).clamp(0, 1).squeeze()
-                )
+            # Recompute mouth-only dilated mask ONLY when debug outline is enabled.
+            if show_mouth_debug:
+                _fp_mouth = torch.zeros((512, 512), device=device, dtype=torch.float32)
+                for _cls, _pname in [
+                    (11, "MouthParserSlider"),
+                    (12, "UpperLipParserSlider"),
+                    (13, "LowerLipParserSlider"),
+                ]:
+                    _val = int(parameters.get(_pname, 0))
+                    if _val > 0:
+                        _m = self._mask_from_labels_lut(labels_swap, [_cls])
+                        _m = self._dilate_binary(_m, _val, mode)
+                        _fp_mouth = torch.maximum(_fp_mouth, _m)
+                if _fp_mouth.sum() > 0:
+                    result["mouth_debug"] = (
+                        resize_to_target(_fp_mouth.unsqueeze(0)).clamp(0, 1).squeeze()
+                    )
 
             face_blur = int(parameters.get("FaceBlurParserSlider", 0) or 0)
             if face_blur > 0:
@@ -1462,7 +1466,7 @@ class FaceMasks:
 
         if not ort_session:
             ort_session = self.models_processor.load_model(model_name)
-        if ort_session:
+        if ort_session and model_name not in self.active_models:
             with self.models_processor.model_lock:
                 self.active_models.add(model_name)
 
@@ -1789,7 +1793,7 @@ class FaceMasks:
         ort_session = self.models_processor.models.get(model_name)
         if not ort_session:
             ort_session = self.models_processor.load_model(model_name)
-        if ort_session:
+        if ort_session and model_name not in self.active_models:
             with self.models_processor.model_lock:
                 self.active_models.add(model_name)
 
@@ -1833,7 +1837,7 @@ class FaceMasks:
         sess = self.models_processor.models.get(model_key)
         if sess is None:
             sess = self.models_processor.load_model(model_key)
-        if sess is not None:
+        if sess is not None and model_key not in self.active_models:
             with self.models_processor.model_lock:
                 self.active_models.add(model_key)
 
@@ -2230,7 +2234,7 @@ class FaceMasks:
         sess = self.models_processor.models.get(model_key)
         if sess is None:
             sess = self.models_processor.load_model(model_key)
-        if sess is not None:
+        if sess is not None and model_key not in self.active_models:
             with self.models_processor.model_lock:
                 self.active_models.add(model_key)
 

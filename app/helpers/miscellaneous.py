@@ -468,7 +468,13 @@ class ParametersDict(UserDict):
         return copy.deepcopy(val)
 
     def copy(self):
-        return ParametersDict(copy.deepcopy(self.data), self._default_parameters)
+        new_data = {
+            k: v
+            if isinstance(v, (int, float, str, bool, bytes, type(None)))
+            else copy.deepcopy(v)
+            for k, v in self.data.items()
+        }
+        return ParametersDict(new_data, self._default_parameters)
 
     def __copy__(self):
         return self.copy()

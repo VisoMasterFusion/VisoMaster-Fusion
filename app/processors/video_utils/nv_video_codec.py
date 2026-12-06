@@ -33,6 +33,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from app.processors.utils import platform_support
+
 _PYNV_CHECK_LOCK = threading.Lock()
 _PYNV_AVAILABLE: Optional[bool] = None
 _PYNV_MODULE: Any = None
@@ -544,6 +546,12 @@ class NvVideoCapture:
                 return False, None
 
             try:
+                if (
+                    torch.cuda.is_available()
+                    and torch.cuda.current_device() != self.gpu_id
+                ):
+                    torch.cuda.set_device(self.gpu_id)
+
                 if self._needs_seek:
                     self._decoder.seek_to_index(self._pos)
                     self._needs_seek = False
@@ -576,9 +584,9 @@ class NvVideoCapture:
                         tensor_chw = resize_gpu_chw(tensor_chw, int(target_height))
 
                 # Ensure all decode/clone/rotate/resize ops finish before handing
-                # the tensor across threads/CUDA streams.
+                # the tensor across threads/CUDA streams without CPU spin-wait.
                 if self._stream is not None:
-                    self._stream.synchronize()
+                    platform_support.blocking_stream_sync(stream=self._stream)
                 self._pos += 1
                 if self._pos > self._num_frames:
                     self._num_frames = self._pos
@@ -601,7 +609,7 @@ class NvVideoCapture:
                 bgr_hwc = tensor_chw[[2, 1, 0]].permute(1, 2, 0).contiguous()
                 frame_bgr = bgr_hwc.cpu().numpy()
             if self._stream is not None:
-                self._stream.synchronize()
+                platform_support.blocking_stream_sync(stream=self._stream)
             del tensor_chw, bgr_hwc
             return True, frame_bgr
 
@@ -618,7 +626,7 @@ class NvVideoCapture:
             self._decoder = None
             if stream is not None and hasattr(stream, "synchronize"):
                 try:
-                    stream.synchronize()
+                    platform_support.blocking_stream_sync(stream=stream)
                 except Exception:
                     pass
             if dec is not None:

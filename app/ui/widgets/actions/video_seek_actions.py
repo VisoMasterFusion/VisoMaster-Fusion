@@ -113,8 +113,7 @@ class TimelineSeekSlider(QtWidgets.QSlider):
     ) -> bool:
         if value not in marker_set:
             marker_set.add(value)
-            marker_list.append(value)
-            marker_list.sort()
+            bisect.insort(marker_list, value)
             return True
         return False
 
@@ -343,28 +342,68 @@ class TimelineSeekSlider(QtWidgets.QSlider):
             painter.setPen(QtGui.QPen(QtGui.QColor("#e5c07b"), 3))
             painter.drawLine(int(start_x), groove_y, int(end_x), groove_y)
 
-        # 3. Issue markers
+        clip_rect = event.rect()
+        val_min = self.minimum()
+        val_max = self.maximum()
+        val_span = max(1, val_max - val_min)
+        if groove_width > 0:
+            vis_min_val = max(
+                val_min,
+                int(
+                    math.floor(
+                        val_min
+                        + ((clip_rect.left() - 4 - groove_start) / groove_width)
+                        * val_span
+                    )
+                ),
+            )
+            vis_max_val = min(
+                val_max,
+                int(
+                    math.ceil(
+                        val_min
+                        + ((clip_rect.right() + 4 - groove_start) / groove_width)
+                        * val_span
+                    )
+                ),
+            )
+        else:
+            vis_min_val, vis_max_val = val_min, val_max
+
+        # 3. Issue markers (viewport-clipped + pixel-column deduplicated)
         if self.issue_markers:
             issue_pen = QtGui.QPen(QtGui.QColor("#ff9800"), 3)
             issue_pen.setCapStyle(QtCore.Qt.PenCapStyle.SquareCap)
             painter.setPen(issue_pen)
             issue_top = groove_y - 2
             issue_bottom = groove_y + 2
-            for value in self.issue_markers_sorted:
+            lo = bisect.bisect_left(self.issue_markers_sorted, vis_min_val)
+            hi = bisect.bisect_right(self.issue_markers_sorted, vis_max_val)
+            last_x = None
+            for value in self.issue_markers_sorted[lo:hi]:
                 if value in self.dropped_markers:
                     continue
-                marker_x = marker_x_for_value(value)
-                painter.drawLine(int(marker_x), issue_top, int(marker_x), issue_bottom)
+                marker_px = int(marker_x_for_value(value))
+                if marker_px == last_x:
+                    continue
+                last_x = marker_px
+                painter.drawLine(marker_px, issue_top, marker_px, issue_bottom)
 
-        # 4. Dropped markers
+        # 4. Dropped markers (viewport-clipped + pixel-column deduplicated)
         if self.dropped_markers:
             painter.setPen(QtGui.QPen(QtGui.QColor("#e8483c"), 3))
-            for value in self.dropped_markers_sorted:
-                marker_x = marker_x_for_value(value)
+            lo = bisect.bisect_left(self.dropped_markers_sorted, vis_min_val)
+            hi = bisect.bisect_right(self.dropped_markers_sorted, vis_max_val)
+            last_x = None
+            for value in self.dropped_markers_sorted[lo:hi]:
+                marker_px = int(marker_x_for_value(value))
+                if marker_px == last_x:
+                    continue
+                last_x = marker_px
                 painter.drawLine(
-                    int(marker_x),
+                    marker_px,
                     groove_rect.top(),
-                    int(marker_x),
+                    marker_px,
                     groove_rect.bottom(),
                 )
 
@@ -612,10 +651,23 @@ class ThumbnailTrackWidget(QtWidgets.QWidget):
 
     def setup(self, main_window):
         self.main_window = main_window
+        self._pending_refresh_after_processing = False
         # Connect the scrollbar to our debounce timer so scrolling loads new thumbnails
         scroll_area = getattr(main_window, "timelineScrollArea", None)
         if scroll_area:
             scroll_area.horizontalScrollBar().valueChanged.connect(self.on_scroll)
+        vp = getattr(main_window, "video_processor", None)
+        stop_sig = getattr(vp, "processing_stopped_signal", None) if vp is not None else None
+        if stop_sig is not None and hasattr(stop_sig, "connect"):
+            try:
+                stop_sig.connect(self._on_processing_stopped)
+            except Exception:
+                pass
+
+    def _on_processing_stopped(self):
+        if getattr(self, "_pending_refresh_after_processing", False):
+            self._pending_refresh_after_processing = False
+            self.request_thumbnails()
 
     def on_scroll(self, value):
         if self.main_window:
@@ -643,6 +695,15 @@ class ThumbnailTrackWidget(QtWidgets.QWidget):
         self.setVisible(True)
 
         vp = self.main_window.video_processor
+        if getattr(vp, "processing", False) or getattr(
+            vp, "is_processing_segments", False
+        ):
+            # Avoid spawning concurrent thumbnail decoders while playing or recording;
+            # retire any in-flight worker and refresh once processing stops.
+            self._pending_refresh_after_processing = True
+            self._retire_active_worker()
+            return
+        self._pending_refresh_after_processing = False
         if vp.file_type != "video" or not vp.media_path or vp.max_frame_number <= 0:
             self._retire_active_worker()
             self._clear_thumbnail_cache()

@@ -379,6 +379,17 @@ class WorkerPoolManager(QObject):
 
     def _try_start_pending_single_frame_worker(self) -> None:
         """Timer callback: Launches the pending frame if the previous worker has finished."""
+        vp = getattr(self.main_window, "video_processor", None)
+        if vp is not None and (
+            getattr(vp, "processing", False)
+            or getattr(vp, "recording", False)
+            or getattr(vp, "is_processing_segments", False)
+            or getattr(vp, "_finalizing_depth", 0) > 0
+        ):
+            self.pending_single_frame_request = None
+            self.single_frame_handoff_timer.stop()
+            return
+
         if self.pending_single_frame_request is None:
             self.single_frame_handoff_timer.stop()
             return

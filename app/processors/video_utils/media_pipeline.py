@@ -16,7 +16,7 @@ os.environ["QT_LOGGING_RULES"] = "qt.multimedia.*=false"
 os.environ["FFMPEG_LOG_LEVEL"] = "quiet"
 os.environ["AV_LOG_LEVEL"] = "quiet"
 
-from PySide6.QtCore import QObject, QTimer, Qt, Slot, QUrl
+from PySide6.QtCore import QObject, QTimer, Qt, Signal, Slot, QUrl
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 
 from app.helpers.typing_helper import ControlTypes, FacesParametersTypes
@@ -84,6 +84,9 @@ class MediaPipeline(QObject):
     - Safety: Strictly guards the UI state using Locks and `fast_state_copy` to prevent Thread Bleed.
     """
 
+    recording_preview_signal = Signal(int, int, int, object)
+    recording_drain_complete_signal = Signal(int, bool)
+
     def __init__(self, vp: "VideoProcessor", main_window: "MainWindow"):
         super().__init__()
         self.vp = vp
@@ -112,6 +115,14 @@ class MediaPipeline(QObject):
 
         # --- State Lock & Feeder dictionaries (Producer) ---
         self.state_lock = threading.Lock()
+        self._recording_cv = threading.Condition(self.state_lock)
+        self._recording_writer_thread: Optional[threading.Thread] = None
+        self._recording_writer_stop = threading.Event()
+        self._recording_writer_active: bool = False
+        self._recording_session_id: int = 0
+        self._last_recording_ui_update_sec: float = 0.0
+        self.recording_preview_signal.connect(self._on_recording_preview_update)
+        self.recording_drain_complete_signal.connect(self._on_recording_drain_complete)
         self.feeder_parameters: Optional[FacesParametersTypes] = None
         self.feeder_control: Optional[ControlTypes] = None
         self.ui_state_is_dirty: bool = True
@@ -354,36 +365,69 @@ class MediaPipeline(QObject):
                     del frame
                     return
 
-        self.frames_to_display[frame_number] = frame
+        with self.state_lock:
+            if not (self.vp.processing or self.vp.is_processing_segments):
+                del frame
+                return
+            if self.vp.file_type == "video" and not has_nonlinear_path:
+                curr = self.vp.next_frame_to_display
+                if frame_number < curr:
+                    del frame
+                    return
+            self.frames_to_display[frame_number] = frame
 
-        # Evict only genuinely stale frames when the buffer exceeds the soft cap.
-        if (
-            len(self.frames_to_display) > self.max_frames_to_display_size
-            and not draining_tail
-        ):
-            # Phase 4c: Compute stale keys ONCE outside the eviction loop to achieve O(N) removal
-            stale_keys: list[int] = []
-            if self.vp.file_type == "video" and has_nonlinear_path:
-                stale_keys = [
-                    k
-                    for k in self.frames_to_display.keys()
-                    if k not in valid_future_path
-                    and (linear_tail_start is None or k < linear_tail_start)
-                ]
-            else:
-                stale_keys = [k for k in self.frames_to_display.keys() if k < curr]
-
-            while (
+            # Evict only genuinely stale frames when the buffer exceeds the soft cap.
+            if (
                 len(self.frames_to_display) > self.max_frames_to_display_size
-                and stale_keys
+                and not draining_tail
             ):
-                oldest: int = min(stale_keys)
-                stale_keys.remove(oldest)
-                if oldest in self.frames_to_display:
-                    arr: Union[numpy.ndarray, torch.Tensor] = (
-                        self.frames_to_display.pop(oldest)
-                    )
-                    del arr
+                # Phase 4c: Compute stale keys ONCE outside the eviction loop to achieve O(N) removal
+                stale_keys: list[int] = []
+                if self.vp.file_type == "video" and has_nonlinear_path:
+                    stale_keys = [
+                        k
+                        for k in self.frames_to_display.keys()
+                        if k not in valid_future_path
+                        and (linear_tail_start is None or k < linear_tail_start)
+                    ]
+                else:
+                    stale_keys = [
+                        k for k in self.frames_to_display.keys() if k < curr
+                    ]
+
+                while (
+                    len(self.frames_to_display) > self.max_frames_to_display_size
+                    and stale_keys
+                ):
+                    oldest: int = min(stale_keys)
+                    stale_keys.remove(oldest)
+                    if oldest in self.frames_to_display:
+                        arr: Union[numpy.ndarray, torch.Tensor] = (
+                            self.frames_to_display.pop(oldest)
+                        )
+                        del arr
+
+            if getattr(self, "_recording_writer_active", False):
+                self._recording_cv.notify_all()
+
+    def is_recording_writer_active(self) -> bool:
+        """Returns True while the dedicated off-GUI recording writer thread is active."""
+        return bool(getattr(self, "_recording_writer_active", False))
+
+    def enqueue_recording_frame(
+        self, frame_number: int, frame: Union[numpy.ndarray, torch.Tensor]
+    ) -> None:
+        """Hands a processed frame directly from a worker thread to the recording writer thread."""
+        with self.state_lock:
+            if (
+                not self._recording_writer_active
+                or not (self.vp.processing or self.vp.is_processing_segments)
+                or frame_number < self.vp.next_frame_to_display
+            ):
+                del frame
+                return
+            self.frames_to_display[frame_number] = frame
+            self._recording_cv.notify_all()
 
     def store_webcam_frame_to_display(self, frame: numpy.ndarray) -> None:
         """Stores a processed webcam frame. Overwrites stale frames so the UI is always real-time."""
@@ -400,11 +444,20 @@ class MediaPipeline(QObject):
 
     def reset_skip_tracking(self) -> None:
         """Clears per-run/per-segment skipped frame counters and tracking set."""
-        self.consecutive_read_errors = 0
-        self.skipped_frames.clear()
-        self.total_skipped_frames = 0
-        self.manual_dropped_skip_count = 0
-        self.read_error_skip_count = 0
+        lock = getattr(self, "state_lock", None)
+        if lock is not None:
+            with lock:
+                self.consecutive_read_errors = 0
+                self.skipped_frames.clear()
+                self.total_skipped_frames = 0
+                self.manual_dropped_skip_count = 0
+                self.read_error_skip_count = 0
+        else:
+            self.consecutive_read_errors = 0
+            self.skipped_frames.clear()
+            self.total_skipped_frames = 0
+            self.manual_dropped_skip_count = 0
+            self.read_error_skip_count = 0
 
     def start_feeder(
         self, mode: str, recording: bool, preserve_skip_counts: bool = False
@@ -926,13 +979,24 @@ class MediaPipeline(QObject):
 
     def _mark_skipped_frame(self, frame_number: int, reason: str) -> None:
         """Tracks corrupted/skipped frames to ensure the PostProcessor can perfectly sync the audio later."""
-        self.skipped_frames.add(frame_number)
-        self.total_skipped_frames += 1
-
-        if reason == "manual_drop":
-            self.manual_dropped_skip_count += 1
-        elif reason == "read_error":
-            self.read_error_skip_count += 1
+        lock = getattr(self, "state_lock", None)
+        if lock is not None:
+            with lock:
+                self.skipped_frames.add(frame_number)
+                self.total_skipped_frames += 1
+                if reason == "manual_drop":
+                    self.manual_dropped_skip_count += 1
+                elif reason == "read_error":
+                    self.read_error_skip_count += 1
+                if getattr(self, "_recording_writer_active", False):
+                    self._recording_cv.notify_all()
+        else:
+            self.skipped_frames.add(frame_number)
+            self.total_skipped_frames += 1
+            if reason == "manual_drop":
+                self.manual_dropped_skip_count += 1
+            elif reason == "read_error":
+                self.read_error_skip_count += 1
 
     def _allocate_ring_buffer(
         self, frame_shape: Tuple[int, ...], count: int
@@ -1097,8 +1161,15 @@ class MediaPipeline(QObject):
                                 and torch.cuda.is_available()
                                 and torch.cuda.is_initialized()
                             ):
-                                free_vram, _ = torch.cuda.mem_get_info(gpu_id)
-                                is_vram_safe = free_vram >= 1073741824
+                                free_vram_os, _ = torch.cuda.mem_get_info(gpu_id)
+                                pytorch_cached_free = max(
+                                    0,
+                                    torch.cuda.memory_reserved(gpu_id)
+                                    - torch.cuda.memory_allocated(gpu_id),
+                                )
+                                is_vram_safe = (
+                                    free_vram_os + pytorch_cached_free
+                                ) >= 1073741824
 
                             last_mem_check_time = current_time
 
@@ -1670,7 +1741,9 @@ class MediaPipeline(QObject):
         self._display_fps_ema = 0.0
         self._set_playback_fps_text(0.0)
 
-    def _update_playback_fps_display(self, now_sec: float | None = None) -> None:
+    def _update_playback_fps_display(
+        self, now_sec: float | None = None, *, increment: bool = True
+    ) -> None:
         """Counts displayed frames and refreshes the readout ~1.3x per second.
 
         Measuring over a window (rather than per-frame deltas) keeps the number
@@ -1678,23 +1751,450 @@ class MediaPipeline(QObject):
         from flickering between adjacent integers.
         """
         now = time.perf_counter() if now_sec is None else float(now_sec)
-        if self._fps_window_start_sec <= 0.0:
-            self._fps_window_start_sec = now
+        measured_fps: float | None = None
+        lock = getattr(self, "state_lock", None)
+        if lock is not None:
+            with lock:
+                if self._fps_window_start_sec <= 0.0:
+                    self._fps_window_start_sec = now
+                if increment:
+                    self._fps_window_frames += 1
+                elapsed = now - self._fps_window_start_sec
+                if elapsed >= 0.75:
+                    measured_fps = self._fps_window_frames / max(elapsed, 1e-6)
+                    self._fps_window_start_sec = now
+                    self._fps_window_frames = 0
+        else:
+            if self._fps_window_start_sec <= 0.0:
+                self._fps_window_start_sec = now
+            if increment:
+                self._fps_window_frames += 1
+            elapsed = now - self._fps_window_start_sec
+            if elapsed >= 0.75:
+                measured_fps = self._fps_window_frames / max(elapsed, 1e-6)
+                self._fps_window_start_sec = now
+                self._fps_window_frames = 0
 
-        self._fps_window_frames += 1
-        elapsed = now - self._fps_window_start_sec
-        if elapsed < 0.75:
+        if measured_fps is None:
             return
 
-        measured_fps = self._fps_window_frames / max(elapsed, 1e-6)
         if self._display_fps_ema > 0.0:
             self._display_fps_ema = 0.65 * self._display_fps_ema + 0.35 * measured_fps
         else:
             self._display_fps_ema = measured_fps
 
         self._set_playback_fps_text(self._display_fps_ema)
-        self._fps_window_start_sec = now
-        self._fps_window_frames = 0
+
+    def start_recording_writer(self, is_first_start: bool = True) -> None:
+        """Starts the dedicated off-GUI recording writer thread for zero-Qt-overhead encoding."""
+        self.stop_recording_writer()
+        self._reset_playback_fps_display()
+
+        gpu_timer = getattr(self.vp, "gpu_memory_update_timer", None)
+        if gpu_timer is not None and hasattr(gpu_timer, "start"):
+            gpu_timer.start(5000)
+
+        if is_first_start:
+            sig = getattr(self.vp, "processing_started_signal", None)
+            if sig is not None:
+                sig.emit()
+            self.playback_display_start_time = time.perf_counter()
+            self.absolute_frames_processed = 0
+
+        self.last_display_schedule_time_sec = time.perf_counter()
+        self.heartbeat_frame_counter = 0
+        self._last_gpu_preview_update_sec = 0.0
+        self._last_recording_ui_update_sec = 0.0
+        self._consecutive_write_failures = 0
+
+        self._recording_writer_stop.clear()
+        with self.state_lock:
+            self._recording_session_id = getattr(self, "_recording_session_id", 0) + 1
+            session_id = self._recording_session_id
+            self._recording_writer_active = True
+        writer_thread = threading.Thread(
+            target=self._recording_writer_loop,
+            args=(session_id,),
+            name="RecordingWriterThread",
+            daemon=True,
+        )
+        self._recording_writer_thread = writer_thread
+        writer_thread.start()
+
+    def stop_recording_writer(self, timeout: float = 10.0) -> None:
+        """Signals and joins the dedicated recording writer thread cleanly."""
+        self._recording_writer_stop.set()
+        with self.state_lock:
+            self._recording_session_id = getattr(self, "_recording_session_id", 0) + 1
+            self._recording_writer_active = False
+            self._recording_cv.notify_all()
+        writer_thread = self._recording_writer_thread
+        if (
+            writer_thread is not None
+            and writer_thread.is_alive()
+            and threading.current_thread() is not writer_thread
+        ):
+            writer_thread.join(timeout=timeout)
+            if writer_thread.is_alive():
+                print(
+                    f"[WARN] RecordingWriterThread did not exit within {timeout:.1f}s timeout."
+                )
+        self._recording_writer_thread = None
+
+    def _recording_writer_loop(self, session_id: int = 0) -> None:
+        """Background consumer draining ordered frames directly to FFmpeg/NVENC off the GUI thread."""
+        while not self._recording_writer_stop.is_set() and (
+            self.vp.processing or self.vp.is_processing_segments
+        ):
+            frame = None
+            frame_number_to_display = 0
+            should_emit_drain_complete = False
+            is_segment_mode = False
+            fatal_error_msg: Optional[str] = None
+
+            with self.state_lock:
+                if not self._recording_writer_active:
+                    return
+                is_segment_mode = bool(self.vp.is_processing_segments)
+
+                # 1. End-of-media / end-of-segment check
+                hit_eof = False
+                if is_segment_mode:
+                    if (
+                        self.vp.current_segment_end_frame is not None
+                        and self.vp.next_frame_to_display
+                        > self.vp.current_segment_end_frame
+                    ):
+                        hit_eof = True
+                else:
+                    if self.vp.next_frame_to_display > self.vp.max_frame_number:
+                        hit_eof = True
+
+                if hit_eof:
+                    pending_tasks = self.vp._safe_unfinished_tasks()
+                    pending_signals = getattr(self, "_pending_display_signals", 0)
+                    is_drain_complete = (not self.frames_to_display) and (
+                        (pending_tasks == 0 and pending_signals == 0)
+                        or self.vp.tail_force_finalize_due_to_stall
+                    )
+                    if is_drain_complete:
+                        self._recording_writer_active = False
+                        should_emit_drain_complete = True
+
+                if not should_emit_drain_complete:
+                    draining_tail = self.is_draining_tail()
+                    frame_number_to_display = self.vp.next_frame_to_display
+                    if (
+                        draining_tail
+                        and self.frames_to_display
+                        and frame_number_to_display not in self.frames_to_display
+                    ):
+                        pending_signals_now = getattr(
+                            self, "_pending_display_signals", 0
+                        )
+                        if (
+                            self.vp._safe_unfinished_tasks() == 0
+                            and pending_signals_now == 0
+                        ) or self.vp.tail_force_finalize_due_to_stall:
+                            frame_number_to_display = min(self.frames_to_display)
+
+                    original_frame = frame_number_to_display
+                    upper_bound = (
+                        self.vp.current_segment_end_frame
+                        if (
+                            is_segment_mode
+                            and self.vp.current_segment_end_frame is not None
+                        )
+                        else self.vp.max_frame_number
+                    )
+                    while (
+                        frame_number_to_display in self.skipped_frames
+                        and frame_number_to_display <= upper_bound
+                    ):
+                        frame_number_to_display += 1
+                    if frame_number_to_display > original_frame:
+                        self.vp.next_frame_to_display = frame_number_to_display
+
+                    if frame_number_to_display not in self.frames_to_display:
+                        if draining_tail:
+                            pending_tasks = self.vp._safe_unfinished_tasks()
+                            pending_signals = getattr(
+                                self, "_pending_display_signals", 0
+                            )
+                            has_work_in_flight = (pending_tasks > 0) or (
+                                pending_signals > 0
+                            )
+                            still_waiting = False
+                            if (
+                                has_work_in_flight
+                                and not self.vp.tail_force_finalize_due_to_stall
+                            ):
+                                now_sec = time.perf_counter()
+                                if self.vp.tail_pending_stall_start_sec <= 0.0:
+                                    self.vp.tail_pending_stall_start_sec = now_sec
+                                    still_waiting = True
+                                elif (
+                                    now_sec - self.vp.tail_pending_stall_start_sec
+                                    >= TAIL_PENDING_STALL_TIMEOUT_SEC
+                                ):
+                                    self.vp.tail_force_finalize_due_to_stall = True
+                                    self.vp.tail_pending_stall_start_sec = 0.0
+                                    print(
+                                        f"[WARN] Tail-drain stalled for too long ({TAIL_PENDING_STALL_TIMEOUT_SEC:.1f}s). Forcing finalization."
+                                    )
+                                else:
+                                    still_waiting = True
+                            else:
+                                self.vp.tail_pending_stall_start_sec = 0.0
+
+                            if still_waiting:
+                                self._recording_cv.wait(timeout=0.05)
+                                continue
+                            if self.frames_to_display:
+                                frame_number_to_display = min(self.frames_to_display)
+                            elif frame_number_to_display > upper_bound or hit_eof:
+                                self._recording_writer_active = False
+                                should_emit_drain_complete = True
+                            else:
+                                # Producer threads exited before reaching upper_bound (e.g. mid-video crash).
+                                fatal_error_msg = (
+                                    "Processing pipeline stopped before producing required frame "
+                                    f"{frame_number_to_display} of {upper_bound}; "
+                                    f"pending_tasks={pending_tasks}."
+                                )
+                                self.vp.last_processing_error = fatal_error_msg
+                                self._recording_writer_active = False
+                        else:
+                            feeder_alive = bool(
+                                self.feeder_thread and self.feeder_thread.is_alive()
+                            )
+                            detector_alive = bool(
+                                self.detector_thread and self.detector_thread.is_alive()
+                            )
+                            pending_signals = getattr(
+                                self, "_pending_display_signals", 0
+                            )
+                            wpm = getattr(self.vp, "worker_pool_manager", None)
+                            workers = list(getattr(wpm, "worker_threads", []) or [])
+                            workers_alive = bool(
+                                workers and any(w.is_alive() for w in workers)
+                            )
+                            if (
+                                not feeder_alive
+                                and not detector_alive
+                                and self.vp.frame_queue.qsize() == 0
+                                and pending_signals == 0
+                                and not workers_alive
+                            ):
+                                pending_tasks = self.vp._safe_unfinished_tasks()
+                                fatal_error_msg = (
+                                    "Processing pipeline stopped before producing required frame "
+                                    f"{frame_number_to_display}; pending_tasks={pending_tasks}."
+                                )
+                                self.vp.last_processing_error = fatal_error_msg
+                                self._recording_writer_active = False
+                            else:
+                                self._recording_cv.wait(timeout=0.05)
+                                continue
+
+                    if not should_emit_drain_complete and fatal_error_msg is None:
+                        frame = self.frames_to_display.pop(frame_number_to_display)
+                        self.vp.next_frame_to_display = max(
+                            self.vp.next_frame_to_display + 1,
+                            frame_number_to_display + 1,
+                        )
+                        self.vp.tail_pending_stall_start_sec = 0.0
+
+            if should_emit_drain_complete:
+                if is_segment_mode:
+                    print(
+                        f"[INFO] Segment {self.vp.current_segment_index + 1} end frame ({self.vp.current_segment_end_frame}) reached."
+                    )
+                else:
+                    print("[INFO] End of media reached.")
+                self.recording_drain_complete_signal.emit(session_id, is_segment_mode)
+                return
+
+            if fatal_error_msg is not None:
+                print(f"[ERROR] {fatal_error_msg}")
+                if hasattr(self.vp, "fatal_processing_error_signal"):
+                    self.vp.fatal_processing_error_signal.emit(fatal_error_msg)
+                return
+
+            if frame is None:
+                continue
+
+            # 2. Encode frame OUTSIDE state_lock so workers enqueue in parallel
+            is_gpu_output_tensor = isinstance(frame, torch.Tensor)
+            log_prefix = (
+                f"segment {self.vp.current_segment_index + 1}"
+                if is_segment_mode
+                else "recording"
+            )
+            if self.vp.encoder.is_running():
+                if self.vp.encoder.write_frame(frame):
+                    self._consecutive_write_failures = 0
+                    with self.state_lock:
+                        self.vp.frames_written += 1
+                        self.vp.last_displayed_frame = frame_number_to_display
+                else:
+                    self._consecutive_write_failures = (
+                        getattr(self, "_consecutive_write_failures", 0) + 1
+                    )
+                    print(
+                        f"[WARN] Error writing frame {frame_number_to_display} to video encoder during {log_prefix} ({self._consecutive_write_failures}/5)."
+                    )
+                    if self._consecutive_write_failures >= 5:
+                        err_msg = (
+                            f"Video encoder failed {self._consecutive_write_failures} consecutive times "
+                            f"during {log_prefix} (last frame {frame_number_to_display}). Aborting recording."
+                        )
+                        print(f"[ERROR] {err_msg}")
+                        with self.state_lock:
+                            self._recording_writer_active = False
+                        del frame
+                        if hasattr(self.vp, "fatal_processing_error_signal"):
+                            self.vp.fatal_processing_error_signal.emit(err_msg)
+                        return
+            else:
+                err_msg = (
+                    f"Video encoder stopped unexpectedly during {log_prefix} "
+                    f"at frame {frame_number_to_display}. Aborting recording."
+                )
+                print(f"[ERROR] {err_msg}")
+                with self.state_lock:
+                    self._recording_writer_active = False
+                del frame
+                if hasattr(self.vp, "fatal_processing_error_signal"):
+                    self.vp.fatal_processing_error_signal.emit(err_msg)
+                return
+
+            if hasattr(self, "absolute_frames_processed"):
+                self.absolute_frames_processed += 1
+            else:
+                self.absolute_frames_processed = 1
+
+            with self.state_lock:
+                self._fps_window_frames += 1
+
+            self.heartbeat_frame_counter += 1
+            if self.heartbeat_frame_counter >= 500:
+                self.heartbeat_frame_counter = 0
+                if hasattr(self.vp, "processing_heartbeat_signal"):
+                    self.vp.processing_heartbeat_signal.emit()
+
+            if not is_gpu_output_tensor and getattr(self.vp, "virtcam", None):
+                self.vp.send_frame_to_virtualcam(frame)
+
+            slider_display_frame = frame_number_to_display
+            if (
+                self.vp._used_ffmpeg_cap
+                and self.vp.fps > 0
+                and self.vp.recording_source_fps > 0
+            ):
+                slider_display_frame = self.vp.output_to_source_frame(
+                    frame_number_to_display
+                )
+
+            # 3. Throttled ~10 Hz preview / UI progress signal (<= 960p)
+            now_preview = time.perf_counter()
+            should_refresh_preview = (
+                self._last_gpu_preview_update_sec <= 0.0
+                or (now_preview - self._last_gpu_preview_update_sec) >= 0.10
+            )
+            if should_refresh_preview:
+                self._last_gpu_preview_update_sec = now_preview
+                self._last_recording_ui_update_sec = now_preview
+                if is_gpu_output_tensor:
+                    preview_tensor = frame
+                    if int(preview_tensor.shape[1]) > 960:
+                        from app.processors.video_utils.nv_video_codec import (
+                            resize_gpu_chw,
+                        )
+
+                        preview_tensor = resize_gpu_chw(preview_tensor, 960)
+                    preview_bgr = (
+                        preview_tensor.flip(0)
+                        .permute(1, 2, 0)
+                        .contiguous()
+                        .cpu()
+                        .numpy()
+                    )
+                else:
+                    if frame.shape[0] > 960:
+                        new_w = max(
+                            1, int(round(frame.shape[1] * (960.0 / frame.shape[0])))
+                        )
+                        preview_bgr = cv2.resize(
+                            frame, (new_w, 960), interpolation=cv2.INTER_AREA
+                        )
+                    else:
+                        preview_bgr = frame.copy()
+                self.recording_preview_signal.emit(
+                    session_id,
+                    frame_number_to_display,
+                    slider_display_frame,
+                    preview_bgr,
+                )
+
+            del frame
+
+    @Slot(int, int, int, object)
+    def _on_recording_preview_update(
+        self,
+        session_id: int,
+        frame_number: int,
+        slider_display_frame: int,
+        preview_bgr: Any,
+    ) -> None:
+        """GUI-thread slot handling throttled preview, slider, FPS readout, and deferred unloads."""
+        if session_id != getattr(self, "_recording_session_id", 0):
+            return
+        if not (self.vp.processing or self.vp.is_processing_segments):
+            return
+
+        slider = getattr(self.main_window, "videoSeekSlider", None)
+        if slider is not None:
+            slider_display_frame = min(slider_display_frame, slider.maximum())
+
+        if preview_bgr is not None:
+            self.vp.current_frame = preview_bgr
+            pixmap = common_widget_actions.get_pixmap_from_frame(
+                self.main_window, preview_bgr
+            )
+            graphics_view_actions.update_graphics_view(
+                self.main_window, pixmap, slider_display_frame
+            )
+        else:
+            if slider is not None and slider.value() != slider_display_frame:
+                slider.blockSignals(True)
+                slider.setValue(slider_display_frame)
+                slider.blockSignals(False)
+            line_edit = getattr(self.main_window, "videoSeekLineEdit", None)
+            if line_edit is not None and line_edit.text() != str(slider_display_frame):
+                line_edit.setText(str(slider_display_frame))
+            video_control_actions.update_video_time_line_edit(
+                self.main_window, slider_display_frame
+            )
+
+        self._update_playback_fps_display(increment=False)
+        mp = getattr(self.main_window, "models_processor", None)
+        if mp is not None and hasattr(mp, "check_deferred_unloads"):
+            mp.check_deferred_unloads(frame_number)
+
+    @Slot(int, bool)
+    def _on_recording_drain_complete(self, session_id: int, is_segment: bool) -> None:
+        """GUI-thread slot finalizing a completed recording or advancing to the next segment."""
+        if session_id != getattr(self, "_recording_session_id", 0):
+            return
+        if getattr(self.vp, "_finalizing_depth", 0) > 0:
+            return
+        if is_segment:
+            if self.vp.is_processing_segments:
+                self.vp.stop_current_segment()
+        else:
+            if self.vp.recording and self.vp.processing:
+                self.vp._finalize_default_style_recording()
 
     def start_metronome(self, target_fps: float, is_first_start: bool = True) -> None:
         """Starts the hyper-precise Qt Timer that pulls completed frames and updates the UI."""
@@ -1798,8 +2298,7 @@ class MediaPipeline(QObject):
     def _abort_if_pipeline_cannot_produce_frame(
         self, frame_number_to_display: int
     ) -> bool:
-        if not (self.vp.recording or self.vp.is_processing_segments):
-            return False
+        is_export = bool(self.vp.recording or self.vp.is_processing_segments)
 
         feeder_alive = bool(self.feeder_thread and self.feeder_thread.is_alive())
         detector_alive = bool(self.detector_thread and self.detector_thread.is_alive())
@@ -1807,9 +2306,43 @@ class MediaPipeline(QObject):
         if feeder_alive or detector_alive or self.vp.frame_queue.qsize() > 0:
             return False
 
+        lock = getattr(self, "state_lock", None)
+        if lock is not None:
+            with lock:
+                pending_signals = getattr(self, "_pending_display_signals", 0)
+        else:
+            pending_signals = getattr(self, "_pending_display_signals", 0)
+        if pending_signals > 0:
+            return False
+
         workers = list(self.vp.worker_pool_manager.worker_threads)
         if workers and any(worker.is_alive() for worker in workers):
             return False
+
+        if not is_export:
+            future_keys = [
+                k for k in self.frames_to_display.keys() if k > frame_number_to_display
+            ]
+            if future_keys:
+                next_avail = min(future_keys)
+                for stale_k in [
+                    k
+                    for k in list(self.frames_to_display.keys())
+                    if k < frame_number_to_display
+                ]:
+                    self.frames_to_display.pop(stale_k, None)
+                print(
+                    f"[WARN] Playback pipeline stopped before producing frame "
+                    f"{frame_number_to_display}; advancing to buffered frame {next_avail}."
+                )
+                self.vp.next_frame_to_display = next_avail
+                return False
+            print(
+                f"[WARN] Playback pipeline stopped before producing frame "
+                f"{frame_number_to_display}; stopping playback."
+            )
+            self.vp.stop_processing()
+            return True
 
         pending_tasks = self.vp._safe_unfinished_tasks()
         error_msg = (
@@ -2078,8 +2611,9 @@ class MediaPipeline(QObject):
             if self.vp.encoder.is_running():
                 if self.vp.encoder.write_frame(frame):
                     self._consecutive_write_failures = 0
-                    self.vp.frames_written += 1
-                    self.vp.last_displayed_frame = frame_number_to_display
+                    with self.state_lock:
+                        self.vp.frames_written += 1
+                        self.vp.last_displayed_frame = frame_number_to_display
                 else:
                     self._consecutive_write_failures = (
                         getattr(self, "_consecutive_write_failures", 0) + 1
@@ -2125,10 +2659,10 @@ class MediaPipeline(QObject):
                     video_control_actions.update_parameters_and_control_from_marker(
                         self.main_window, marker_key
                     )
-                    if not self.vp.recording and not self.vp.is_processing_segments:
-                        video_control_actions.update_widget_values_from_markers(
-                            self.main_window, marker_key
-                        )
+                if not self.vp.recording and not self.vp.is_processing_segments:
+                    video_control_actions.update_widget_values_from_markers(
+                        self.main_window, marker_key
+                    )
 
         slider_display_frame = frame_number_to_display
         if (
@@ -2159,7 +2693,7 @@ class MediaPipeline(QObject):
 
                     preview_tensor = resize_gpu_chw(preview_tensor, 960)
                 preview_bgr = (
-                    preview_tensor[[2, 1, 0]]
+                    preview_tensor.flip(0)
                     .permute(1, 2, 0)
                     .contiguous()
                     .cpu()
@@ -2190,13 +2724,58 @@ class MediaPipeline(QObject):
             # Release VRAM frame reference immediately after NVENC + optional preview
             del frame
         else:
-            # CREATE QPIXMAP JUST-IN-TIME (GUI Thread safety)
-            pixmap = common_widget_actions.get_pixmap_from_frame(
-                self.main_window, frame
-            )
-            graphics_view_actions.update_graphics_view(
-                self.main_window, pixmap, slider_display_frame
-            )
+            if self.vp.recording or self.vp.is_processing_segments:
+                # Throttle CPU recording previews to ~10 Hz and <= 960p
+                now_preview = time.perf_counter()
+                should_refresh_preview = (
+                    self._last_gpu_preview_update_sec <= 0.0
+                    or (now_preview - self._last_gpu_preview_update_sec) >= 0.10
+                )
+                if should_refresh_preview:
+                    self._last_gpu_preview_update_sec = now_preview
+                    preview_frame = frame
+                    if (
+                        isinstance(frame, numpy.ndarray)
+                        and frame.ndim == 3
+                        and frame.shape[0] > 960
+                    ):
+                        new_w = max(
+                            1, int(round(frame.shape[1] * (960.0 / frame.shape[0])))
+                        )
+                        preview_frame = cv2.resize(
+                            frame, (new_w, 960), interpolation=cv2.INTER_AREA
+                        )
+                    pixmap = common_widget_actions.get_pixmap_from_frame(
+                        self.main_window, preview_frame
+                    )
+                    graphics_view_actions.update_graphics_view(
+                        self.main_window, pixmap, slider_display_frame
+                    )
+                else:
+                    if (
+                        self.main_window.videoSeekSlider.value()
+                        != slider_display_frame
+                    ):
+                        self.main_window.videoSeekSlider.blockSignals(True)
+                        self.main_window.videoSeekSlider.setValue(slider_display_frame)
+                        self.main_window.videoSeekSlider.blockSignals(False)
+                    if self.main_window.videoSeekLineEdit.text() != str(
+                        slider_display_frame
+                    ):
+                        self.main_window.videoSeekLineEdit.setText(
+                            str(slider_display_frame)
+                        )
+                    video_control_actions.update_video_time_line_edit(
+                        self.main_window, slider_display_frame
+                    )
+            else:
+                # CREATE QPIXMAP JUST-IN-TIME (GUI Thread safety)
+                pixmap = common_widget_actions.get_pixmap_from_frame(
+                    self.main_window, frame
+                )
+                graphics_view_actions.update_graphics_view(
+                    self.main_window, pixmap, slider_display_frame
+                )
         self._update_playback_fps_display()
 
         self.main_window.models_processor.check_deferred_unloads(
