@@ -536,8 +536,18 @@ class FaceRestorers:
             return session
 
         def _rollback_osd_stages() -> None:
-            for stage_name in reversed(newly_loaded):
-                self.models_processor.unload_model(stage_name, force_immediate=True)
+            if not newly_loaded:
+                return
+            scope_fn = getattr(self.models_processor, "_force_unload_scope", None)
+            if callable(scope_fn):
+                with scope_fn():
+                    for stage_name in reversed(newly_loaded):
+                        self.models_processor.unload_model(
+                            stage_name, force_immediate=True
+                        )
+            else:
+                for stage_name in reversed(newly_loaded):
+                    self.models_processor.unload_model(stage_name, force_immediate=True)
 
         try:
             # 1. Prompt Encoder (Maps image [-1, 1] to [0, 1])

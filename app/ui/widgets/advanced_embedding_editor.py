@@ -1369,7 +1369,10 @@ class EmbeddingGUI(QWidget):
         self._stop_loading_thread()
         retiring = getattr(self, "_retiring_threads", None)
         if isinstance(retiring, list):
-            for t in list(retiring):
+            for entry in list(retiring):
+                if entry is None:
+                    continue
+                t = entry[0] if isinstance(entry, tuple) else entry
                 if t is None:
                     continue
                 try:

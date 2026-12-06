@@ -602,6 +602,7 @@ def handle_emb_merge_method_change(
         ctrl[control_name] = new_value
 
     if getattr(main_window, "_batch_update_in_progress", False):
+        main_window._batch_kv_recalc_needed = True
         return
 
     target_faces = getattr(main_window, "target_faces", None)

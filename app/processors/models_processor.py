@@ -1683,6 +1683,8 @@ class ModelsProcessor(QtCore.QObject):
                             del model_instance
                             model_instance = None
                             gc.collect()
+                            if torch.cuda.is_available():
+                                torch.cuda.empty_cache()
                         return None
 
                     existing_loaded = self.models.get(canonical_name)
