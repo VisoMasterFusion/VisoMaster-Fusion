@@ -230,6 +230,8 @@ detection_model_mapping = {
     "SCRFD": "SCRFD2.5g",
     "Yolov8": "YoloFace8n",
     "Yunet": "YunetN",
+    "Yolov11 VR180": "YoloFace11nVR180",
+    "Yolov12 VR180": "YoloFace12nVR180",
 }
 
 landmark_model_mapping = {
@@ -327,7 +329,6 @@ fp16_safe_models_list = [
     "LivePortraitAppearanceFeatureExtractor",
     "LivePortraitWarpingSpade",
     "PerformRecastAppearanceFeatureExtractor",
-    "PerformRecastSpadeGenerator",
     # --- Masking & Matting ---
     "FaceParser",
     "Occluder",
@@ -383,7 +384,6 @@ trt_context_memory_sharing_models = [
     # --- LivePortrait & PerformRecast Heavy Modules ---
     "LivePortraitAppearanceFeatureExtractor",
     "LivePortraitWarpingSpade",
-    "LivePortraitWarpingSpadeFix",
     "PerformRecastAppearanceFeatureExtractor",
     "PerformRecastWarpingModule",
     "PerformRecastSpadeGenerator",
@@ -1059,12 +1059,6 @@ models_list: list[dict[str, Any]] = [
         "local_path": f"{models_dir}/ref_ldm_unet_external_kv.onnx",
         "hash": "56edbea2aaf0361607645bbe0f35ce07ff8ddce80ee0ef617af305d50d251154",
         "url": "https://github.com/Glat0s/ref-ldm-onnx/releases/download/v0.0.1/ref_ldm_unet_external_kv.onnx",
-    },
-    {
-        "model_name": "LivePortraitWarpingSpadeFix",
-        "local_path": f"{models_dir}/liveportrait_onnx/warping_spade-fix.onnx",
-        "hash": "a6164debbf1e851c3dcefa622111c42a78afd9bb8f1540e7d01172ddf642c3b5",
-        "url": f"{assets_repo}/v0.1.0_lp/warping_spade-fix.onnx",
     },
     {
         "model_name": "RefLdm",

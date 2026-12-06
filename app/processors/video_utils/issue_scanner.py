@@ -1,12 +1,14 @@
 import copy
 import numpy
 import torch
+from torchvision.transforms import v2
 from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any, List, Optional, Tuple, cast
 
 # Internal project imports
 from app.processors.workers.frame_worker import FrameWorker
 import app.helpers.miscellaneous as misc_helpers
+from app.processors.utils import faceutil
 from app.ui.widgets.actions import video_control_actions
 from app.helpers.typing_helper import (
     ControlTypes,
@@ -38,6 +40,9 @@ SCAN_CONTROL_ALLOWLIST = frozenset(
         "LandmarkDetectScoreSlider",
         "DetectFromPointsToggle",
         "AutoRotationToggle",
+        "ManualRotationEnableToggle",
+        "ManualRotationAngleSlider",
+        "PyNvVideoCodecDecodeToggle",
         "LandmarkMeanEyesToggle",
         "FaceTrackingEnableToggle",
         "ByteTrackTrackThreshSlider",
@@ -151,36 +156,6 @@ class IssueScanner:
             filtered[face_id_str] = cast(ParametersTypes, filtered_face_params)
 
         return filtered
-
-    @staticmethod
-    def _marker_control_data_for_position(
-        markers: Mapping[Any, Any] | None, frame_number: int
-    ) -> Mapping[str, Any] | None:
-        """Locates the closest preceding keyframe marker to apply local parameter overrides."""
-        if not isinstance(markers, Mapping) or not markers:
-            return None
-
-        latest_key: Any = None
-        latest_frame = None
-        for raw_key in markers.keys():
-            try:
-                marker_frame = int(raw_key)
-            except (TypeError, ValueError):
-                continue
-            if marker_frame > frame_number:
-                continue
-            if latest_frame is None or marker_frame > latest_frame:
-                latest_frame = marker_frame
-                latest_key = raw_key
-
-        if latest_key is None:
-            return None
-
-        marker_data = markers.get(latest_key)
-        if not isinstance(marker_data, Mapping):
-            return None
-        control_data = marker_data.get("control")
-        return control_data if isinstance(control_data, Mapping) else None
 
     @staticmethod
     def _issue_scan_vr180_enabled(control: Mapping[str, Any] | None) -> bool:
@@ -321,14 +296,27 @@ class IssueScanner:
         base_params: FacesParametersTypes,
         target_faces_snapshot: Optional[dict] = None,
         control_defaults_snapshot: Optional[ControlTypes] = None,
+        markers_snapshot: Optional[dict] = None,
+        default_params_snapshot: Optional[dict] = None,
     ) -> tuple[ControlTypes, FacesParametersTypes]:
         """
         Calculates the active parameter/control state for a specific frame.
         Emulates playback behaviour where UI markers override the base state.
         """
-        marker_data = video_control_actions._get_marker_data_for_position(
-            self.main_window, frame_number
-        )
+        marker_data = None
+        if markers_snapshot is not None:
+            if frame_number in markers_snapshot:
+                marker_data = markers_snapshot.get(frame_number)
+            else:
+                relevant_keys = [
+                    k for k in markers_snapshot.keys() if k <= frame_number
+                ]
+                if relevant_keys:
+                    marker_data = markers_snapshot.get(max(relevant_keys))
+        else:
+            marker_data = video_control_actions._get_marker_data_for_position(
+                self.main_window, frame_number
+            )
         if not marker_data:
             return (
                 self._filter_scan_control(copy.deepcopy(base_control)),
@@ -361,11 +349,18 @@ class IssueScanner:
             if target_faces_snapshot is not None
             else self.main_window.target_faces
         )
+        raw_default_params = (
+            default_params_snapshot
+            if default_params_snapshot is not None
+            else getattr(
+                getattr(self.main_window, "default_parameters", None), "data", {}
+            )
+        )
         default_scan_face_params = cast(
             ParametersTypes,
-            self._filter_scan_face_params(
-                {"__default__": self.main_window.default_parameters.data}
-            ).get("__default__", {}),
+            self._filter_scan_face_params({"__default__": raw_default_params}).get(
+                "__default__", {}
+            ),
         )
         for face_id in active_target_faces.keys():
             face_id_str = str(face_id)
@@ -385,15 +380,21 @@ class IssueScanner:
         base_params: FacesParametersTypes,
         target_faces_snapshot: dict,
         control_defaults_snapshot: Optional[ControlTypes] = None,
+        markers_snapshot: Optional[dict] = None,
+        default_params_snapshot: Optional[dict] = None,
     ) -> list[tuple[int, int, ControlTypes, FacesParametersTypes]]:
         """
         Breaks continuous scan ranges into smaller uniform segments divided by UI markers.
         Impact on performance: Drastically reduces overhead by allowing the core loop to reuse
         the exact same parameter dictionary for thousands of frames until a marker is hit.
         """
+        markers_src = (
+            markers_snapshot
+            if markers_snapshot is not None
+            else getattr(self.main_window, "markers", {})
+        )
         marker_positions = sorted(
-            int(frame_number)
-            for frame_number in getattr(self.main_window, "markers", {}).keys()
+            int(frame_number) for frame_number in markers_src.keys()
         )
         segments: list[tuple[int, int, ControlTypes, FacesParametersTypes]] = []
 
@@ -410,6 +411,8 @@ class IssueScanner:
                 base_params,
                 target_faces_snapshot,
                 control_defaults_snapshot,
+                markers_snapshot=markers_src,
+                default_params_snapshot=default_params_snapshot,
             )
 
             for next_marker_frame in range_markers + [end_frame + 1]:
@@ -426,6 +429,8 @@ class IssueScanner:
                         base_params,
                         target_faces_snapshot,
                         control_defaults_snapshot,
+                        markers_snapshot=markers_src,
+                        default_params_snapshot=default_params_snapshot,
                     )
 
         return segments
@@ -439,6 +444,7 @@ class IssueScanner:
         local_control: ControlTypes,
         local_params: FacesParametersTypes,
         target_faces_snapshot: IssueScanTargetSnapshot,
+        default_params_snapshot: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         """
         Preloads ArcFace embeddings into a structured context dict.
@@ -446,10 +452,14 @@ class IssueScanner:
         thresholds during the hot-path execution of `scan_issue_frames`.
         """
         recognition_model = str(
-            local_control.get("RecognitionModelSelection", "arcface_128")
+            local_control.get("RecognitionModelSelection", "Inswapper128ArcFace")
         )
         similarity_type = str("Auto")
-        default_params = dict(self.main_window.default_parameters.data)
+        default_params = (
+            dict(default_params_snapshot)
+            if isinstance(default_params_snapshot, Mapping)
+            else dict(self.main_window.default_parameters.data)
+        )
         prepared_targets: list[tuple[str, float, numpy.ndarray]] = []
 
         for target_id, target_face_snapshot in target_faces_snapshot.items():
@@ -508,10 +518,22 @@ class IssueScanner:
         self, target_face: Any, recognition_model: str, similarity_type: str
     ) -> numpy.ndarray:
         """Extracts the high-dimensional feature vector (embedding) for a UI target face using TensorRT/CUDA."""
+        # Prefer already-computed embedding from the target face's plain embedding_store
+        # (avoids calling widget get_embedding() off the GUI thread and avoids BGR/landmark loss).
+        embedding_store = getattr(target_face, "embedding_store", None)
+        if isinstance(embedding_store, Mapping):
+            stored_emb = embedding_store.get(recognition_model)
+            if isinstance(stored_emb, numpy.ndarray) and stored_emb.size > 0:
+                return stored_emb.copy()
+
         cropped_face = getattr(target_face, "cropped_face", None)
         if not isinstance(cropped_face, numpy.ndarray) or cropped_face.size == 0:
             return numpy.array([])
-        image = numpy.ascontiguousarray(cropped_face)
+        # TargetFaceCardButton.cropped_face is stored in BGR; convert to RGB for ArcFace.
+        if cropped_face.ndim == 3 and cropped_face.shape[2] >= 3:
+            image = numpy.ascontiguousarray(cropped_face[..., :3][..., ::-1])
+        else:
+            image = numpy.ascontiguousarray(cropped_face)
         image_uint8 = (
             image if image.dtype == numpy.uint8 else image.astype("uint8", copy=False)
         )
@@ -563,13 +585,17 @@ class IssueScanner:
         # Determine all required embedding formats across all segments (some markers might change the model)
         required_embedding_modes = {
             (
-                str(local_control.get("RecognitionModelSelection", "arcface_128")),
+                str(
+                    local_control.get(
+                        "RecognitionModelSelection", "Inswapper128ArcFace"
+                    )
+                ),
                 str("Auto"),
             )
             for _start_frame, _end_frame, local_control, _local_params in scan_segments
         }
         if not required_embedding_modes:
-            required_embedding_modes = {("arcface_128", "Auto")}
+            required_embedding_modes = {("Inswapper128ArcFace", "Auto")}
 
         target_faces_snapshot: IssueScanTargetSnapshot = {}
         for target_id, target_face in live_target_faces.items():
@@ -599,6 +625,10 @@ class IssueScanner:
         base_params: Optional[dict] = None,
         target_faces_snapshot: Optional[IssueScanTargetSnapshot] = None,
         control_defaults_snapshot: Optional[dict] = None,
+        markers_snapshot: Optional[dict] = None,
+        dropped_frames_snapshot_override: Optional[set[int]] = None,
+        default_params_snapshot: Optional[dict] = None,
+        is_master_edit_snapshot: Optional[bool] = None,
     ) -> Optional[dict]:
         """
         The core analytical loop. Runs high-speed sequential detection on specified frame ranges
@@ -609,10 +639,15 @@ class IssueScanner:
         """
         # --- 1. SETUP & VALIDATION ---
         scan_ranges = scan_ranges or self._get_issue_scan_ranges()
+        resolved_markers = (
+            markers_snapshot
+            if markers_snapshot is not None
+            else getattr(self.main_window, "markers", None)
+        )
         unsupported_reason = self.get_issue_scan_unavailable_reason(
             base_control if base_control is not None else self.main_window.control,
             scan_ranges=scan_ranges,
-            markers=getattr(self.main_window, "markers", None),
+            markers=resolved_markers,
             fallback_control=getattr(self.main_window, "control", None),
         )
         if unsupported_reason:
@@ -626,84 +661,147 @@ class IssueScanner:
                 base_control if base_control is not None else self.main_window.control
             ).get("PyNvVideoCodecDecodeToggle", True)
         )
-        capture = misc_helpers.open_video_capture(
-            self.media_path, prefer_gpu=prefer_gpu_decode
-        )
-        if not capture or not capture.isOpened():
-            raise RuntimeError("Could not open the selected video for scanning.")
-
-        # Ignore manually dropped frames so we don't flag them as "issues"
-        dropped_frames_snapshot = {
-            int(frame) for frame in getattr(self.main_window, "dropped_frames", set())
-        }
-        total_frames = misc_helpers.count_issue_scan_frames(
-            scan_ranges, dropped_frames_snapshot
-        )
-
-        # Deep copy all control variables to achieve total isolation from UI modifications
-        base_control = cast(
-            ControlTypes,
-            self._filter_scan_control(
-                copy.deepcopy(
-                    base_control
-                    if base_control is not None
-                    else self.main_window.control
-                )
-            ),
-        )
-        base_params = cast(
-            FacesParametersTypes,
-            self._filter_scan_face_params(
-                copy.deepcopy(
-                    base_params
-                    if base_params is not None
-                    else self.main_window.parameters
-                )
-            ),
-        )
-        initial_target_height = (
-            target_height
-            if target_height is not None
-            else self._get_target_input_height_for_control(base_control)
-        )
-
-        if target_faces_snapshot is None:
-            target_faces_snapshot = self.prepare_issue_scan_target_faces_snapshot(
-                scan_ranges,
-                base_control,
-                base_params,
-                cast(Optional[ControlTypes], control_defaults_snapshot),
-            )
-        else:
-            target_faces_snapshot = cast(
-                IssueScanTargetSnapshot, dict(target_faces_snapshot)
-            )
-
-        # Snapshot the current SequentialDetector state.
-        # Since this scanner runs in a background thread, we must not permanently mutate
-        # the user's live tracking state. We will restore these in the 'finally' block.
-        previous_last_detected_faces = copy.deepcopy(
-            self.sequential_detector.last_detected_faces
-        )
-        previous_smoothed_kps = copy.deepcopy(self.sequential_detector._smoothed_kps)
-        previous_smoothed_dense_kps = copy.deepcopy(
-            self.sequential_detector._smoothed_dense_kps
-        )
-        previous_smoothed_dense_kps_203 = copy.deepcopy(
-            self.sequential_detector._smoothed_dense_kps_203
-        )
-        previous_temporal_memory = copy.deepcopy(
-            getattr(self.sequential_detector, "_temporal_memory", [])
-        )
-        is_master_edit_snapshot = self.main_window.editFacesButton.isChecked()
-
-        total_frames_scanned = 0
+        capture = None
+        state_snapshotted = False
         tracking_enabled = False
-        issue_frames_by_face: dict[str, set[int]] = {
-            str(face_id): set() for face_id in target_faces_snapshot.keys()
-        }
+        previous_last_detected_faces: list[dict[str, Any]] = []
+        previous_smoothed_kps: dict[int, Any] = {}
+        previous_smoothed_dense_kps: dict[int, Any] = {}
+        previous_smoothed_dense_kps_203: dict[int, Any] = {}
+        previous_temporal_memory: list[dict[str, Any]] = []
+        previous_last_frame_embeddings = None
+        previous_last_frame_face_embeddings = None
+        previous_vr_kps_ema: dict[tuple[str, int], dict[str, Any]] = {}
+        previous_vr_kps_ema_next_id = 0
+        vr_ema_lock = None
+        used_vr_scan = False
 
         try:
+            mp = getattr(self.main_window, "models_processor", None)
+            gpu_id = getattr(mp, "gpu_id", None)
+            if (
+                gpu_id is not None
+                and getattr(mp, "device_type", "") == "cuda"
+                and torch.cuda.is_available()
+            ):
+                try:
+                    torch.cuda.set_device(int(gpu_id))
+                except Exception:
+                    pass
+            capture = misc_helpers.open_video_capture(
+                self.media_path, prefer_gpu=prefer_gpu_decode, gpu_id=gpu_id
+            )
+            if not capture or not capture.isOpened():
+                raise RuntimeError("Could not open the selected video for scanning.")
+
+            # Ignore manually dropped frames so we don't flag them as "issues"
+            if dropped_frames_snapshot_override is not None:
+                dropped_frames_snapshot = {
+                    int(f) for f in dropped_frames_snapshot_override
+                }
+            else:
+                dropped_frames_snapshot = {
+                    int(frame)
+                    for frame in getattr(self.main_window, "dropped_frames", set())
+                }
+            total_frames = misc_helpers.count_issue_scan_frames(
+                scan_ranges, dropped_frames_snapshot
+            )
+
+            # Deep copy all control variables to achieve total isolation from UI modifications
+            base_control = cast(
+                ControlTypes,
+                self._filter_scan_control(
+                    copy.deepcopy(
+                        base_control
+                        if base_control is not None
+                        else self.main_window.control
+                    )
+                ),
+            )
+            base_params = cast(
+                FacesParametersTypes,
+                self._filter_scan_face_params(
+                    copy.deepcopy(
+                        base_params
+                        if base_params is not None
+                        else self.main_window.parameters
+                    )
+                ),
+            )
+            initial_target_height = (
+                target_height
+                if target_height is not None
+                else self._get_target_input_height_for_control(base_control)
+            )
+
+            if target_faces_snapshot is None:
+                target_faces_snapshot = self.prepare_issue_scan_target_faces_snapshot(
+                    scan_ranges,
+                    base_control,
+                    base_params,
+                    cast(Optional[ControlTypes], control_defaults_snapshot),
+                )
+            else:
+                target_faces_snapshot = cast(
+                    IssueScanTargetSnapshot, dict(target_faces_snapshot)
+                )
+
+            # Snapshot the current SequentialDetector state.
+            # Since this scanner runs in a background thread, we must not permanently mutate
+            # the user's live tracking state. We will restore these in the 'finally' block.
+            previous_last_detected_faces = copy.deepcopy(
+                self.sequential_detector.last_detected_faces
+            )
+            previous_smoothed_kps = copy.deepcopy(
+                self.sequential_detector._smoothed_kps
+            )
+            previous_smoothed_dense_kps = copy.deepcopy(
+                self.sequential_detector._smoothed_dense_kps
+            )
+            previous_smoothed_dense_kps_203 = copy.deepcopy(
+                self.sequential_detector._smoothed_dense_kps_203
+            )
+            previous_temporal_memory = copy.deepcopy(
+                getattr(self.sequential_detector, "_temporal_memory", [])
+            )
+            previous_last_frame_embeddings = getattr(
+                self.sequential_detector, "_last_frame_embeddings", None
+            )
+            previous_last_frame_face_embeddings = getattr(
+                self.sequential_detector, "_last_frame_face_embeddings", None
+            )
+            vr_ema_lock = getattr(self.sequential_detector, "_vr_kps_ema_lock", None)
+            if vr_ema_lock is not None:
+                with vr_ema_lock:
+                    previous_vr_kps_ema = copy.deepcopy(
+                        getattr(self.sequential_detector, "_vr_kps_ema", {})
+                    )
+                    previous_vr_kps_ema_next_id = getattr(
+                        self.sequential_detector, "_vr_kps_ema_next_id", 0
+                    )
+            else:
+                previous_vr_kps_ema = copy.deepcopy(
+                    getattr(self.sequential_detector, "_vr_kps_ema", {})
+                )
+                previous_vr_kps_ema_next_id = getattr(
+                    self.sequential_detector, "_vr_kps_ema_next_id", 0
+                )
+            state_snapshotted = True
+            if is_master_edit_snapshot is None:
+                if "edit_enabled" in base_control:
+                    is_master_edit_snapshot = bool(base_control["edit_enabled"])
+                else:
+                    edit_btn = getattr(self.main_window, "editFacesButton", None)
+                    is_master_edit_snapshot = bool(
+                        edit_btn.isChecked() if edit_btn is not None else False
+                    )
+
+            total_frames_scanned = 0
+            issue_frames_by_face: dict[str, set[int]] = {
+                str(face_id): set() for face_id in target_faces_snapshot.keys()
+            }
+
             self._reset_issue_scan_sequential_state()
             scan_segments = self._build_issue_scan_state_segments(
                 scan_ranges,
@@ -711,6 +809,8 @@ class IssueScanner:
                 base_params,
                 target_faces_snapshot,
                 cast(Optional[ControlTypes], control_defaults_snapshot),
+                markers_snapshot=resolved_markers,
+                default_params_snapshot=default_params_snapshot,
             )
 
             tracking_enabled = any(
@@ -799,7 +899,10 @@ class IssueScanner:
                     self._reset_issue_scan_sequential_state()
 
                 match_context = self._prepare_issue_scan_match_context(
-                    local_control, local_params, target_faces_snapshot
+                    local_control,
+                    local_params,
+                    target_faces_snapshot,
+                    default_params_snapshot=default_params_snapshot,
                 )
                 misc_helpers.seek_frame(capture, start_frame)
                 frame_number = start_frame
@@ -816,8 +919,10 @@ class IssueScanner:
                             and next_frame in dropped_frames_snapshot
                         ):
                             next_frame += 1
-                        misc_helpers.seek_frame(capture, next_frame)
                         frame_number = next_frame
+                        if next_frame > end_frame:
+                            break
+                        misc_helpers.seek_frame(capture, next_frame)
                         continue
 
                     ret, frame_raw = misc_helpers.read_frame_gpu(
@@ -839,30 +944,22 @@ class IssueScanner:
                         # Zero-copy VRAM path from PyNvVideoCodec NVDEC
                         frame_rgb = None
                         frame_tensor = frame_raw
-                        if (
-                            frame_tensor.device
-                            != self.main_window.models_processor.device
-                        ):
+                        target_dev = torch.device(
+                            self.main_window.models_processor.device
+                        )
+                        if frame_tensor.device != target_dev:
                             frame_tensor = frame_tensor.to(
-                                self.main_window.models_processor.device,
+                                target_dev,
                                 non_blocking=True,
                             )
                     else:
-                        # CPU fallback path from OpenCV VideoCapture
+                        # CPU fallback path from OpenCV VideoCapture (MEM-14): keep full frame
+                        # on CPU so SequentialDetector can use its CPU ROI path without uploading
+                        # an 8K/4K tensor to VRAM on every scanned frame.
                         frame_rgb = numpy.ascontiguousarray(frame_raw[..., ::-1])
-                        frame_rgb_uint8 = (
-                            frame_rgb
-                            if frame_rgb.dtype == numpy.uint8
-                            else frame_rgb.astype("uint8", copy=False)
-                        )
-                        frame_tensor = (
-                            torch.from_numpy(frame_rgb_uint8)
-                            .to(
-                                self.main_window.models_processor.device,
-                                non_blocking=True,
-                            )
-                            .permute(2, 0, 1)
-                        )
+                        if frame_rgb.dtype != numpy.uint8:
+                            frame_rgb = frame_rgb.astype("uint8", copy=False)
+                        frame_tensor = None
 
                     detected_embeddings: list[numpy.ndarray] = []
                     recognition_model = match_context["recognition_model"]
@@ -873,6 +970,17 @@ class IssueScanner:
                             detect_and_embed_vr_faces,
                         )
 
+                        if frame_tensor is None and frame_rgb is not None:
+                            frame_tensor = (
+                                torch.from_numpy(frame_rgb)
+                                .to(
+                                    self.main_window.models_processor.device,
+                                    non_blocking=True,
+                                )
+                                .permute(2, 0, 1)
+                            )
+
+                        used_vr_scan = True
                         vr_detections = detect_and_embed_vr_faces(
                             self.main_window.function_worker,
                             frame_tensor,
@@ -890,14 +998,45 @@ class IssueScanner:
                             ):
                                 detected_embeddings.append(face_emb)
                     else:
+                        # N-H37: ManualRotationEnableToggle rotates the frame before detection
+                        # (matching StandardProcessor), then passes ManualRotationEnableToggle=False
+                        # so SequentialDetector does not short-circuit to (None, None, None, None).
+                        scan_control = local_control
+                        if bool(local_control.get("ManualRotationEnableToggle", False)):
+                            rot_angle = float(
+                                local_control.get("ManualRotationAngleSlider", 0) or 0
+                            )
+                            if rot_angle != 0.0:
+                                if frame_tensor is not None:
+                                    frame_tensor = v2.functional.rotate(
+                                        frame_tensor,
+                                        angle=rot_angle,
+                                        interpolation=v2.InterpolationMode.BILINEAR,
+                                        expand=True,
+                                    )
+                                    frame_rgb = None
+                                elif frame_rgb is not None:
+                                    rot_t = torch.from_numpy(frame_rgb).permute(2, 0, 1)
+                                    rot_t = v2.functional.rotate(
+                                        rot_t,
+                                        angle=rot_angle,
+                                        interpolation=v2.InterpolationMode.BILINEAR,
+                                        expand=True,
+                                    )
+                                    frame_rgb = (
+                                        rot_t.permute(1, 2, 0).contiguous().numpy()
+                                    )
+                            scan_control = cast(ControlTypes, dict(local_control))
+                            scan_control["ManualRotationEnableToggle"] = False
+
                         # Trigger the sequential tracker
                         run_kwargs = dict(
                             frame_rgb=frame_rgb,
-                            local_control_for_worker=local_control,
+                            local_control_for_worker=scan_control,
                             local_params_for_worker=local_params,
                             is_master_edit_active=is_master_edit_snapshot,
                             frame_tensor=frame_tensor,
-                            detector_control_override=local_control,
+                            detector_control_override=scan_control,
                             frame_number=frame_number,
                         )
                         try:
@@ -912,7 +1051,19 @@ class IssueScanner:
                                 **run_kwargs
                             )
 
-                        if (
+                        cached_scan_embs = getattr(
+                            self.sequential_detector, "_last_frame_embeddings", None
+                        )
+                        reused_seq_embs = (
+                            isinstance(cached_scan_embs, tuple)
+                            and len(cached_scan_embs) == 3
+                            and cached_scan_embs[0] == int(frame_number)
+                            and cached_scan_embs[1] == str(recognition_model)
+                            and isinstance(cached_scan_embs[2], list)
+                        )
+                        if reused_seq_embs and isinstance(cached_scan_embs, tuple):
+                            detected_embeddings.extend(cached_scan_embs[2])
+                        elif (
                             isinstance(bboxes, numpy.ndarray)
                             and bboxes.shape[0] > 0
                             and isinstance(kpss_5, numpy.ndarray)
@@ -928,14 +1079,49 @@ class IssueScanner:
                                     face_kps, face_bbox, FrameWorker._MIN_FACE_PIXELS
                                 ):
                                     continue
-                                face_emb, _ = (
-                                    self.main_window.function_worker.run_recognize_direct(
-                                        frame_tensor,
-                                        face_kps,
-                                        similarity_type,
-                                        recognition_model,
+                                if frame_tensor is not None:
+                                    face_emb, _ = (
+                                        self.main_window.function_worker.run_recognize_direct(
+                                            frame_tensor,
+                                            face_kps,
+                                            similarity_type,
+                                            recognition_model,
+                                        )
                                     )
-                                )
+                                elif frame_rgb is not None:
+                                    fh, fw = frame_rgb.shape[:2]
+                                    rx1, ry1, rx2, ry2 = faceutil.compute_face_box_roi(
+                                        fh, fw, bbox=face_bbox, kps=face_kps
+                                    )
+                                    roi_cpu = numpy.ascontiguousarray(
+                                        frame_rgb[ry1:ry2, rx1:rx2]
+                                    )
+                                    roi_tensor = (
+                                        torch.from_numpy(roi_cpu)
+                                        .to(
+                                            self.main_window.models_processor.device,
+                                            non_blocking=True,
+                                        )
+                                        .permute(2, 0, 1)
+                                    )
+                                    shifted_kps = numpy.asarray(
+                                        face_kps, dtype=numpy.float32
+                                    ).copy()
+                                    shifted_kps[:, 0] -= float(rx1)
+                                    shifted_kps[:, 1] -= float(ry1)
+                                    try:
+                                        face_emb, _ = (
+                                            self.main_window.function_worker.run_recognize_direct(
+                                                roi_tensor,
+                                                shifted_kps,
+                                                similarity_type,
+                                                recognition_model,
+                                            )
+                                        )
+                                    finally:
+                                        del roi_tensor
+                                else:
+                                    face_emb = None
                                 if (
                                     isinstance(face_emb, numpy.ndarray)
                                     and face_emb.size > 0
@@ -944,7 +1130,8 @@ class IssueScanner:
 
                     # --- 3. VRAM CLEANUP ---
                     # Strictly delete the heavy frame tensor per frame to prevent CUDA Out of Memory errors
-                    del frame_tensor
+                    if frame_tensor is not None:
+                        del frame_tensor
 
                     # --- 4. IDENTIFICATION MATH ---
                     matched_face_ids: set[str] = set()
@@ -973,16 +1160,56 @@ class IssueScanner:
 
         # --- 5. TEARDOWN ---
         finally:
-            # Safely restore the real-time tracking states back to the live UI instance
-            self.sequential_detector.last_detected_faces = previous_last_detected_faces
-            self.sequential_detector._smoothed_kps = previous_smoothed_kps
-            self.sequential_detector._smoothed_dense_kps = previous_smoothed_dense_kps
-            self.sequential_detector._smoothed_dense_kps_203 = (
-                previous_smoothed_dense_kps_203
-            )
-            if hasattr(self.sequential_detector, "_temporal_memory"):
-                self.sequential_detector._temporal_memory = previous_temporal_memory
+            if state_snapshotted:
+                # Safely restore the real-time tracking states back to the live UI instance
+                self.sequential_detector.last_detected_faces = (
+                    previous_last_detected_faces
+                )
+                self.sequential_detector._smoothed_kps = previous_smoothed_kps
+                self.sequential_detector._smoothed_dense_kps = (
+                    previous_smoothed_dense_kps
+                )
+                self.sequential_detector._smoothed_dense_kps_203 = (
+                    previous_smoothed_dense_kps_203
+                )
+                if hasattr(self.sequential_detector, "_temporal_memory"):
+                    self.sequential_detector._temporal_memory = previous_temporal_memory
+                if hasattr(self.sequential_detector, "_last_frame_embeddings"):
+                    self.sequential_detector._last_frame_embeddings = (
+                        previous_last_frame_embeddings
+                    )
+                if hasattr(self.sequential_detector, "_last_frame_face_embeddings"):
+                    self.sequential_detector._last_frame_face_embeddings = (
+                        previous_last_frame_face_embeddings
+                    )
+                if hasattr(self.sequential_detector, "_vr_kps_ema"):
+                    if vr_ema_lock is not None:
+                        with vr_ema_lock:
+                            self.sequential_detector._vr_kps_ema = previous_vr_kps_ema
+                            self.sequential_detector._vr_kps_ema_next_id = (
+                                previous_vr_kps_ema_next_id
+                            )
+                    else:
+                        self.sequential_detector._vr_kps_ema = previous_vr_kps_ema
+                        self.sequential_detector._vr_kps_ema_next_id = (
+                            previous_vr_kps_ema_next_id
+                        )
 
             if tracking_enabled:
                 self.main_window.function_worker.reset_face_tracker()
-            misc_helpers.release_capture(capture)
+            if capture is not None:
+                misc_helpers.release_capture(capture)
+            if used_vr_scan or bool(
+                (base_control if isinstance(base_control, Mapping) else {}).get(
+                    "VR180ModeEnableToggle", False
+                )
+            ):
+                from app.processors.utils import platform_support
+
+                platform_support.clear_all_vram_caches(
+                    getattr(
+                        getattr(self.main_window, "models_processor", None),
+                        "device_type",
+                        "",
+                    )
+                )

@@ -26,7 +26,15 @@ from app.processors.external.Perspec2Equirec_vr import Perspective as P2E_Perspe
 # slow GPU→CPU copy (~30 MB per entry) which would block all 8 pool workers.
 _FEATHERED_MASK_CACHE: OrderedDict = OrderedDict()
 _FEATHERED_MASK_CACHE_MAX = 8
+_FEATHERED_MASK_CACHE_MAX_BYTES = 384 * 1024 * 1024  # 384 MiB soft VRAM budget (MEM-03)
 _FEATHERED_MASK_CACHE_LOCK = threading.Lock()
+
+
+def _feathered_entry_nbytes(entry) -> int:
+    tensor = entry[0] if entry else None
+    if isinstance(tensor, torch.Tensor):
+        return tensor.element_size() * tensor.nelement()
+    return 0
 
 
 def clear_feathered_mask_cache() -> None:
@@ -368,12 +376,22 @@ class PerspectiveConverter:
             # job teardown prevents unbounded GPU memory growth.
             with _FEATHERED_MASK_CACHE_LOCK:
                 if _fmask_key not in _FEATHERED_MASK_CACHE:
-                    if len(_FEATHERED_MASK_CACHE) >= _FEATHERED_MASK_CACHE_MAX:
-                        _FEATHERED_MASK_CACHE.popitem(last=False)
-                    _FEATHERED_MASK_CACHE[_fmask_key] = (
+                    new_entry = (
                         feathered_mask_torch_float_1hw,
                         _fmask_ready_event,
                     )
+                    new_bytes = _feathered_entry_nbytes(new_entry)
+                    total_bytes = sum(
+                        _feathered_entry_nbytes(v)
+                        for v in _FEATHERED_MASK_CACHE.values()
+                    )
+                    while len(_FEATHERED_MASK_CACHE) >= _FEATHERED_MASK_CACHE_MAX or (
+                        len(_FEATHERED_MASK_CACHE) > 0
+                        and total_bytes + new_bytes > _FEATHERED_MASK_CACHE_MAX_BYTES
+                    ):
+                        _, evicted = _FEATHERED_MASK_CACHE.popitem(last=False)
+                        total_bytes -= _feathered_entry_nbytes(evicted)
+                    _FEATHERED_MASK_CACHE[_fmask_key] = new_entry
 
             del eye_region_mask, eye_specific_mask_torch_original_shape
 

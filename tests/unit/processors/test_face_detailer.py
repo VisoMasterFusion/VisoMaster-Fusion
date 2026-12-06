@@ -417,3 +417,55 @@ def test_standard_postpass_uses_display_coordinates_before_overlays(
     )
     assert out.shape == frame.shape
     assert calls == (["detailer", "overlay"] if view == "normal" else ["overlay"])
+
+
+def test_face_detailer_constant_zero_pad_and_ffhq_validity_mask():
+    mask = FaceDetailer._build_face_mask(
+        64,
+        (0.0, 0.0, 64.0, 64.0),
+        dilation_canvas=0.0,
+        feather_canvas=12.0,
+        device=torch.device("cpu"),
+    )
+    assert float(mask[0, 32]) < 0.75
+
+    kps = np.array([[26, 26], [38, 26], [32, 32], [28, 40], [36, 40]], dtype=np.float32)
+    valid = FaceDetailer._build_ffhq_validity_mask(
+        64,
+        kps,
+        np.array(
+            [
+                [192.98, 239.95],
+                [318.90, 240.19],
+                [256.63, 314.02],
+                [201.26, 371.41],
+                [313.09, 371.15],
+            ],
+            dtype=np.float32,
+        ),
+        torch.device("cpu"),
+    )
+    assert valid is not None
+    assert float(valid[32, 32]) == pytest.approx(1.0, abs=1e-3)
+    assert float(valid[0, 0]) == 0.0
+
+
+def test_face_detailer_prefilters_before_allocating_float_copy():
+    fw = SimpleNamespace(
+        run_detect=lambda *_a, **_kw: (
+            np.array([[0.0, 0.0, 500.0, 500.0]], dtype=np.float32),
+            np.zeros((1, 5, 2), dtype=np.float32),
+            None,
+        )
+    )
+    fd = FaceDetailer(SimpleNamespace(), fw)  # type: ignore[arg-type]
+    img = torch.zeros((3, 64, 64), dtype=torch.uint8)
+    out = fd.apply(
+        img,
+        {
+            "FaceDetailerEnableToggle": True,
+            "FaceDetailerMinSizeSlider": 16,
+            "FaceDetailerMaxSizeSlider": 200,
+        },
+    )
+    assert out is img

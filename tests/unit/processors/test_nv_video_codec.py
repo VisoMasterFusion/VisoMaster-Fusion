@@ -819,3 +819,79 @@ def test_nv_video_encoder_passes_gpu_id_to_create_encoder(monkeypatch, tmp_path)
     )
     assert ok is False
     assert captured_kwargs.get("gpu_id") == 2
+
+
+def test_stripped_rgb_to_nv12_matches_bt709_across_strip_boundaries():
+    from app.processors.video_utils.nv_video_codec import _rgb_chw_to_nv12_bt709
+
+    # Height > 512 (strip boundary) and even -> verifies multi-strip stitching
+    h, w = 520, 64
+    rgb = torch.randint(0, 256, (3, h, w), dtype=torch.uint8)
+    nv12 = torch.empty((h * 3 // 2, w), dtype=torch.uint8)
+
+    with torch.enable_grad():
+        _rgb_chw_to_nv12_bt709(rgb, nv12)
+
+    src_f = rgb.float()
+    y_ref = (
+        (
+            16.0
+            + (0.2126 * src_f[0] + 0.7152 * src_f[1] + 0.0722 * src_f[2])
+            * (219.0 / 255.0)
+        )
+        .round()
+        .clamp(16.0, 235.0)
+        .to(torch.uint8)
+    )
+    assert torch.max(torch.abs(nv12[:h, :].int() - y_ref.int())).item() <= 1
+
+    chroma_rgb = torch.nn.functional.avg_pool2d(
+        src_f.unsqueeze(0), kernel_size=2, stride=2
+    ).squeeze(0)
+    c_scale = 224.0 / 255.0
+    u_ref = (
+        (
+            128.0
+            + (
+                -0.114572 * chroma_rgb[0]
+                - 0.385428 * chroma_rgb[1]
+                + 0.5 * chroma_rgb[2]
+            )
+            * c_scale
+        )
+        .round()
+        .clamp(16.0, 240.0)
+        .to(torch.uint8)
+    )
+    v_ref = (
+        (
+            128.0
+            + (
+                0.5 * chroma_rgb[0]
+                - 0.454153 * chroma_rgb[1]
+                - 0.045847 * chroma_rgb[2]
+            )
+            * c_scale
+        )
+        .round()
+        .clamp(16.0, 240.0)
+        .to(torch.uint8)
+    )
+    uv_plane = nv12[h:, :]
+    assert torch.max(torch.abs(uv_plane[:, 0::2].int() - u_ref.int())).item() <= 1
+    assert torch.max(torch.abs(uv_plane[:, 1::2].int() - v_ref.int())).item() <= 1
+
+
+def test_nvenc_remux_timeout_minimum_and_large_file_scaling(tmp_path, monkeypatch):
+    import os
+    from app.processors.video_utils.nv_video_codec import NvVideoEncoder
+
+    small = tmp_path / "small.mp4"
+    small.write_bytes(b"\x00" * 1024)
+    t_small = NvVideoEncoder._remux_timeout_for_file(str(small))
+    assert t_small >= 120
+
+    # Simulated 20 GiB file scales timeout strictly above the minimum floor
+    monkeypatch.setattr(os.path, "getsize", lambda _p: 20 * 1024 * 1024 * 1024)
+    t_large = NvVideoEncoder._remux_timeout_for_file(str(small))
+    assert t_large > t_small

@@ -1,3 +1,4 @@
+from collections import OrderedDict
 import threading
 from typing import TYPE_CHECKING, Any
 
@@ -42,20 +43,62 @@ class FrameEdits:
         self.function_worker = function_worker
 
         # Transforms will be updated per frame/settings via set_transforms
+        self._transforms_lock = threading.Lock()
         self.t256_face: v2.Resize = v2.Resize(
             (256, 256),
             interpolation=v2.InterpolationMode.BILINEAR,
         )
         self.interpolation_expression_faceeditor_back = None
 
-        # Persistent VRAM cache for Recast feather masks to avoid per-frame allocation
-        self._recast_feather_masks: dict = {}
+        # Persistent VRAM caches for Recast masks (thread-safe, device-keyed & bounded)
+        self._recast_cache_lock = threading.Lock()
+        self._recast_feather_masks: OrderedDict[tuple[int, str], torch.Tensor] = (
+            OrderedDict()
+        )
+        self._recast_feather_masks_max_size = 16
+        self._recast_base_warp_masks: dict[str, torch.Tensor] = {}
 
         # Thread-safe caches for lip array and Face Shaping GPU grids (keyed by device)
         self._lp_lip_cache_lock = threading.Lock()
         self._cached_lp_lip_tensor: dict[str, torch.Tensor] = {}
         self._shaping_cache_lock = threading.Lock()
-        self._shaping_cache: dict[tuple[int, int, str], dict[str, Any]] = {}
+        self._shaping_cache: OrderedDict[tuple[int, int, str], dict[str, Any]] = (
+            OrderedDict()
+        )
+        self._shaping_cache_max_size = 8
+
+    def unload_models(self) -> None:
+        """Clears device-bound GPU caches held by FrameEdits (safe across provider switches)."""
+        recast_lock = getattr(self, "_recast_cache_lock", None)
+        if recast_lock is not None:
+            with recast_lock:
+                if hasattr(self, "_recast_feather_masks"):
+                    self._recast_feather_masks.clear()
+                if hasattr(self, "_recast_base_warp_masks"):
+                    self._recast_base_warp_masks.clear()
+                if hasattr(self, "_recast_base_warp_mask"):
+                    self._recast_base_warp_mask = None
+        else:
+            if hasattr(self, "_recast_feather_masks"):
+                self._recast_feather_masks.clear()
+            if hasattr(self, "_recast_base_warp_masks"):
+                self._recast_base_warp_masks.clear()
+            if hasattr(self, "_recast_base_warp_mask"):
+                self._recast_base_warp_mask = None
+
+        shaping_lock = getattr(self, "_shaping_cache_lock", None)
+        if shaping_lock is not None:
+            with shaping_lock:
+                self._shaping_cache.clear()
+        elif hasattr(self, "_shaping_cache"):
+            self._shaping_cache.clear()
+
+        lip_lock = getattr(self, "_lp_lip_cache_lock", None)
+        if lip_lock is not None:
+            with lip_lock:
+                self._cached_lp_lip_tensor.clear()
+        elif hasattr(self, "_cached_lp_lip_tensor"):
+            self._cached_lp_lip_tensor.clear()
 
     def set_transforms(self, t256_face, interpolation_expression_faceeditor_back):
         """
@@ -65,17 +108,45 @@ class FrameEdits:
         Always sets self.t256_face so callers never fall back to a lazy init that
         ignores the requested interpolation mode.
         """
-        if t256_face is not None:
-            self.t256_face = t256_face
+        lock = getattr(self, "_transforms_lock", None)
+        if lock is not None:
+            with lock:
+                if t256_face is not None:
+                    self.t256_face = t256_face
+                else:
+                    self.t256_face = v2.Resize(
+                        (256, 256),
+                        interpolation=v2.InterpolationMode.BILINEAR,
+                        antialias=False,
+                    )
+                self.interpolation_expression_faceeditor_back = (
+                    interpolation_expression_faceeditor_back
+                )
         else:
-            self.t256_face = v2.Resize(
-                (256, 256),
-                interpolation=v2.InterpolationMode.BILINEAR,
-                antialias=False,
+            if t256_face is not None:
+                self.t256_face = t256_face
+            else:
+                self.t256_face = v2.Resize(
+                    (256, 256),
+                    interpolation=v2.InterpolationMode.BILINEAR,
+                    antialias=False,
+                )
+            self.interpolation_expression_faceeditor_back = (
+                interpolation_expression_faceeditor_back
             )
-        self.interpolation_expression_faceeditor_back = (
-            interpolation_expression_faceeditor_back
-        )
+
+    def _get_transforms(self):
+        """Atomically snapshot (t256_face, interpolation_mode) under _transforms_lock (N-M27)."""
+        lock = getattr(self, "_transforms_lock", None)
+        if lock is not None:
+            with lock:
+                t256_face = self.t256_face
+                interp = self.interpolation_expression_faceeditor_back
+        else:
+            t256_face = self.t256_face
+            interp = self.interpolation_expression_faceeditor_back
+        interp_mode = interp if interp is not None else v2.InterpolationMode.BILINEAR
+        return t256_face, interp_mode
 
     def _apply_kornia_warp(
         self, out: torch.Tensor, M_c2o: np.ndarray, dsize: tuple[int, int]
@@ -146,8 +217,12 @@ class FrameEdits:
 
         # VRAM Leak: Creating a new cuda.Stream() per frame fragments the Caching Allocator
         # and explodes VRAM. We use the current stream (inherited from FrameWorker) instead.
+        mp = getattr(self, "models_processor", None)
         local_stream = (
-            torch.cuda.current_stream() if torch.cuda.is_available() else None
+            torch.cuda.current_stream(getattr(mp, "gpu_id", 0))
+            if getattr(mp, "device_type", "cuda") == "cuda"
+            and torch.cuda.is_available()
+            else None
         )
         stream_context = (
             torch.cuda.stream(local_stream)
@@ -155,7 +230,7 @@ class FrameEdits:
             else contextlib.nullcontext()
         )
 
-        with stream_context, torch.inference_mode():
+        with stream_context, torch.no_grad():
             # --- CONFIGURATION ---
             use_mean_eyes = control.get("LandmarkMeanEyesToggle", False)
             # Sanitized Mode Selection
@@ -200,11 +275,7 @@ class FrameEdits:
             ):
                 return target
 
-            interp_mode = (
-                self.interpolation_expression_faceeditor_back
-                if self.interpolation_expression_faceeditor_back is not None
-                else v2.InterpolationMode.BILINEAR
-            )
+            t256_face, interp_mode = self._get_transforms()
 
             # Warp driving face
             driving_face_512, _, _ = faceutil.warp_face_by_face_landmark_x(
@@ -218,7 +289,7 @@ class FrameEdits:
                 interpolation=interp_mode,
             )
 
-            driving_face_256 = self.t256_face(driving_face_512)
+            driving_face_256 = t256_face(driving_face_512)
 
             # Calculate Raw Ratios (Eyes/Lips openness)
             c_d_eyes_lst = faceutil.calc_eye_close_ratio(driving_lmk_crop[None])
@@ -260,7 +331,7 @@ class FrameEdits:
                 ),
                 interpolation=interp_mode,
             )
-            target_face_256 = self.t256_face(target_face_512)
+            target_face_256 = t256_face(target_face_512)
             x_s_info = self.function_worker.lp_motion_extractor(
                 target_face_256, "Human-Face"
             )
@@ -623,20 +694,30 @@ class FrameEdits:
                 has_lips = "lips" in animation_region or "all" in animation_region
 
                 # Lip Normalization Logic (Optional)
+                # Closes an already-open source mouth to neutral (0.0) before adding
+                # relative driving motion so open-mouth deltas do not stack ("joker mouth").
                 flag_normalize_lip = parameters.get(
                     "FaceExpressionNormalizeLipsEnableToggle", True
                 )
-                lip_normalize_threshold = parameters.get(
-                    "FaceExpressionNormalizeLipsThresholdDecimalSlider", 0.03
-                )
-                lips_retarget_delta = 0
-                if flag_normalize_lip and source_lmk is not None:
-                    combined_lip_ratio = faceutil.calc_combined_lip_ratio(
-                        c_d_lip_lst, source_lmk, device=self.models_processor.device
+                lip_normalize_threshold = float(
+                    parameters.get(
+                        "FaceExpressionNormalizeLipsThresholdDecimalSlider", 0.03
                     )
-                    if combined_lip_ratio[0][0] >= lip_normalize_threshold:
-                        lips_retarget_delta = self.function_worker.lp_retarget_lip(
-                            x_s, combined_lip_ratio
+                )
+                lip_norm_delta = 0
+                if flag_normalize_lip and source_lmk is not None:
+                    c_s_lip_val = float(
+                        faceutil.calc_lip_close_ratio(source_lmk[None])[0][0]
+                    )
+                    if (
+                        np.isfinite(c_s_lip_val)
+                        and c_s_lip_val >= lip_normalize_threshold
+                    ):
+                        combined_lip_ratio_zero = faceutil.calc_combined_lip_ratio(
+                            [0.0], source_lmk, device=self.models_processor.device
+                        )
+                        lip_norm_delta = self.function_worker.lp_retarget_lip(
+                            x_s, combined_lip_ratio_zero, face_editor_type
                         )
 
                 if has_eyes:
@@ -654,7 +735,7 @@ class FrameEdits:
                         lip_indices,
                         x_d_i_info["exp"],
                         driving_multiplier,
-                        extra_delta=lips_retarget_delta,
+                        extra_delta=lip_norm_delta,
                         is_relative=True,
                         neutral_ref=lp_lip_array,
                         use_boost=False,
@@ -771,8 +852,17 @@ class FrameEdits:
                         left_input = ratio_left * eye_mult
                         right_input = ratio_right * eye_mult
                         if eye_bias != 0.0:
-                            left_input = torch.clamp(left_input + eye_bias, min=0.0)
-                            right_input = torch.clamp(right_input + eye_bias, min=0.0)
+                            # Apply additive openness bias ONLY to the target driving column
+                            # (col 2), leaving source eye openness ratios (cols 0:2) intact
+                            # so the retargeting MLP produces the intended open/close shift.
+                            left_input = left_input.clone()
+                            right_input = right_input.clone()
+                            left_input[:, 2] = torch.clamp(
+                                left_input[:, 2] + eye_bias, min=0.0
+                            )
+                            right_input[:, 2] = torch.clamp(
+                                right_input[:, 2] + eye_bias, min=0.0
+                            )
 
                         # 2. Double MLP Inference
                         delta_left_sym = self.function_worker.lp_retarget_eye(
@@ -835,11 +925,43 @@ class FrameEdits:
 
                 if flag_activate_lips:
                     lips_retarget_delta = 0
+                    lip_norm_delta = 0
                     flag_retarget_lips = parameters.get(
                         "FaceExpressionRetargetingLipsBothEnableToggle", False
                     )
+                    flag_normalize_lip_both = parameters.get(
+                        "FaceExpressionNormalizeLipsBothEnableToggle", False
+                    )
+                    lip_normalize_threshold_both = float(
+                        parameters.get(
+                            "FaceExpressionNormalizeLipsThresholdBothDecimalSlider",
+                            0.03,
+                        )
+                    )
 
-                    if flag_retarget_lips:
+                    # Normalize Lips closes an already-open source mouth toward neutral (0.0)
+                    # before relative driving motion is added, preventing stacked/joker mouths.
+                    # Pure absolute retargeting already maps c_s_lip -> c_d_lip directly.
+                    if (
+                        flag_normalize_lip_both
+                        and source_lmk is not None
+                        and (flag_relative_lips or not flag_retarget_lips)
+                    ):
+                        c_s_lip_val = float(
+                            faceutil.calc_lip_close_ratio(source_lmk[None])[0][0]
+                        )
+                        if (
+                            np.isfinite(c_s_lip_val)
+                            and c_s_lip_val >= lip_normalize_threshold_both
+                        ):
+                            combined_lip_ratio_zero = faceutil.calc_combined_lip_ratio(
+                                [0.0], source_lmk, device=self.models_processor.device
+                            )
+                            lip_norm_delta = self.function_worker.lp_retarget_lip(
+                                x_s, combined_lip_ratio_zero, face_editor_type
+                            )
+
+                    if flag_retarget_lips and source_lmk is not None:
                         lip_mult = parameters.get(
                             "FaceExpressionRetargetingLipsMultiplierBothDecimalSlider",
                             1.0,
@@ -857,7 +979,7 @@ class FrameEdits:
                             lip_indices,
                             x_d_i_info["exp"],
                             1.0,
-                            extra_delta=0,  # No retargeting here
+                            extra_delta=lip_norm_delta,
                             is_relative=True,
                             neutral_ref=lp_lip_array,
                             use_boost=True,
@@ -897,11 +1019,16 @@ class FrameEdits:
                         )
                     else:
                         # Standard behavior if only one mode (or neither) is used
+                        lip_extra_delta = (
+                            lips_retarget_delta
+                            if flag_retarget_lips
+                            else lip_norm_delta
+                        )
                         accumulated_motion += get_component_motion(
                             lip_indices,
                             x_d_i_info["exp"],
                             driving_multiplier_lips,
-                            extra_delta=lips_retarget_delta,
+                            extra_delta=lip_extra_delta,
                             is_relative=flag_relative_lips,
                             neutral_ref=lp_lip_array,
                             use_boost=True,
@@ -990,8 +1117,12 @@ class FrameEdits:
 
         # Use the current stream (see apply_face_expression_restorer for why a
         # per-frame cuda.Stream() fragments the allocator).
+        mp = getattr(self, "models_processor", None)
         local_stream = (
-            torch.cuda.current_stream() if torch.cuda.is_available() else None
+            torch.cuda.current_stream(getattr(mp, "gpu_id", 0))
+            if getattr(mp, "device_type", "cuda") == "cuda"
+            and torch.cuda.is_available()
+            else None
         )
         stream_context = (
             torch.cuda.stream(local_stream)
@@ -1002,9 +1133,25 @@ class FrameEdits:
         # Eagerly load (and build TensorRT engines for) all four sub-networks so
         # the build dialog is shown for every PerformRecast model, not just the
         # ones that happen to need a lazy first-run build.
-        self.function_worker.perform_recast_prewarm()
+        try:
+            self.function_worker.perform_recast_prewarm()
+            with stream_context, torch.no_grad():
+                return self._apply_perform_recast_body(
+                    driving, target, parameters, control, driving_kps=driving_kps
+                )
+        except RuntimeError as e:
+            print(f"[WARN] PerformRecast failed ({e}); returning unmodified face.")
+            return target.to(dtype=torch.float32)
 
-        with stream_context, torch.inference_mode():
+    def _apply_perform_recast_body(
+        self,
+        driving: torch.Tensor,
+        target: torch.Tensor,
+        parameters: dict,
+        control: dict,
+        driving_kps: np.ndarray | None = None,
+    ) -> torch.Tensor:
+        if True:
             use_mean_eyes = control.get("LandmarkMeanEyesToggle", False)
 
             mode = parameters.get("RecastModeSelection", "Enhancement")
@@ -1039,11 +1186,7 @@ class FrameEdits:
             vy_ratio = float(
                 parameters.get("FaceExpressionVYRatioBothDecimalSlider", -0.125)
             )
-            interp_mode = (
-                self.interpolation_expression_faceeditor_back
-                if self.interpolation_expression_faceeditor_back is not None
-                else v2.InterpolationMode.BILINEAR
-            )
+            t256_face, interp_mode = self._get_transforms()
 
             # Detection bboxes are derived from the actual tensor size rather
             # than hardcoded to 512. In VR180 mode the face tensor handed to
@@ -1089,7 +1232,7 @@ class FrameEdits:
                 # extends past the image (the VR180 black-crop bug).
                 padding_mode="border",
             )
-            driving_face_256 = self.t256_face(driving_face_512)
+            driving_face_256 = t256_face(driving_face_512)
 
             x_d_info = self.function_worker.perform_recast_motion(driving_face_256)
             exp_d = x_d_info["exp"]
@@ -1118,9 +1261,9 @@ class FrameEdits:
                 scale=crop_scale,
                 vy_ratio=vy_ratio,
                 interpolation=interp_mode,
-                padding_mode="zeros",
+                padding_mode="border",
             )
-            target_face_256 = self.t256_face(target_face_512)
+            target_face_256 = t256_face(target_face_512)
 
             # Source motion + appearance. Appearance (F) takes the 512 crop.
             x_s_info = self.function_worker.perform_recast_motion(target_face_256)
@@ -1165,21 +1308,41 @@ class FrameEdits:
             # the surrounding swap instead of showing a hard 512-crop seam. The
             # border falls back to the underlying swapped-face crop (not black),
             # so this only affects the edge transition, never identity.
+            recast_lock = getattr(self, "_recast_cache_lock", None)
+            if recast_lock is None:
+                recast_lock = threading.Lock()
+                self._recast_cache_lock = recast_lock
+            dev_key = str(out.device)
+
             if feather_amount > 0.0:
                 fade = max(1, int(round(feather_amount * 256)))
+                feather_key = (fade, dev_key)
 
-                # 1. Fetch or Create Cached Mask
-                if fade not in self._recast_feather_masks:
+                # 1. Fetch or Create Cached Mask (device-keyed & bounded)
+                with recast_lock:
+                    paste_mask = self._recast_feather_masks.get(feather_key)
+                    if paste_mask is not None and isinstance(
+                        self._recast_feather_masks, OrderedDict
+                    ):
+                        self._recast_feather_masks.move_to_end(feather_key)
+                if paste_mask is None:
                     # The SPADE generator output is always strictly 512x512
-                    self._recast_feather_masks[fade] = faceutil.create_faded_inner_mask(
+                    new_mask = faceutil.create_faded_inner_mask(
                         (512, 512),
                         border_thickness=0,
                         fade_thickness=fade,
                         blur_radius=3,
                         device=out.device,
                     ).unsqueeze(0)
+                    max_entries = getattr(self, "_recast_feather_masks_max_size", 16)
+                    with recast_lock:
+                        self._recast_feather_masks[feather_key] = new_mask
+                        if isinstance(self._recast_feather_masks, OrderedDict):
+                            self._recast_feather_masks.move_to_end(feather_key)
+                            while len(self._recast_feather_masks) > max_entries:
+                                self._recast_feather_masks.popitem(last=False)
+                        paste_mask = new_mask
 
-                paste_mask = self._recast_feather_masks[fade]
                 tgt01 = (target_face_512.to(out.dtype) / 255.0).clamp_(0, 1)
 
                 # 2. Fused Hardware Lerp (Eliminates intermediate temporary tensors)
@@ -1188,18 +1351,23 @@ class FrameEdits:
             # --- PASTE BACK ---
             dsize = (target.shape[1], target.shape[2])
 
-            # 1. OPTIMIZED: Cache the base 512x512 tracking mask.
+            # 1. OPTIMIZED: Cache the base 512x512 tracking mask per device.
             # Avoids running torch.zeros() and slicing every single frame.
-            if getattr(self, "_recast_base_warp_mask", None) is None:
+            base_masks = getattr(self, "_recast_base_warp_masks", None)
+            if base_masks is None:
+                base_masks = {}
+                self._recast_base_warp_masks = base_masks
+            with recast_lock:
+                base_mask = base_masks.get(dev_key)
+            if base_mask is None:
                 base_mask = torch.zeros(
                     (1, 512, 512), dtype=torch.float32, device=out.device
                 )
                 base_mask[:, 2:-2, 2:-2] = 1.0
-                self._recast_base_warp_mask = base_mask
+                with recast_lock:
+                    base_masks[dev_key] = base_mask
 
-            warp_mask = self._apply_kornia_warp(
-                self._recast_base_warp_mask, M_c2o, dsize
-            )
+            warp_mask = self._apply_kornia_warp(base_mask, M_c2o, dsize)
 
             # 2. Warp the edited face back to the target's coordinate space
             out = self._apply_kornia_warp(out, M_c2o, dsize)
@@ -1236,18 +1404,18 @@ class FrameEdits:
             torch.Tensor: The manipulated face image.
         """
         use_mean_eyes = control.get("LandmarkMeanEyesToggle", False)
-        interp_mode = (
-            self.interpolation_expression_faceeditor_back
-            if self.interpolation_expression_faceeditor_back is not None
-            else v2.InterpolationMode.BILINEAR
-        )
+        t256_face, interp_mode = self._get_transforms()
 
         if parameters["FaceEditorEnableToggle"]:
             # SETUP THE ASYNCHRONOUS CONTEXT
             import contextlib
 
+            mp = getattr(self, "models_processor", None)
             local_stream = (
-                torch.cuda.current_stream() if torch.cuda.is_available() else None
+                torch.cuda.current_stream(getattr(mp, "gpu_id", 0))
+                if getattr(mp, "device_type", "cuda") == "cuda"
+                and torch.cuda.is_available()
+                else None
             )
             stream_context = (
                 torch.cuda.stream(local_stream)
@@ -1298,7 +1466,7 @@ class FrameEdits:
                     interpolation=interp_mode,
                 )
 
-                original_face_256 = self.t256_face(original_face_512)
+                original_face_256 = t256_face(original_face_512)
 
                 # Extract features
                 x_s_info = self.function_worker.lp_motion_extractor(
@@ -1486,13 +1654,33 @@ class FrameEdits:
                 # --- POST-PROCESSING (Paste Back) ---
                 dsize = (img.shape[1], img.shape[2])
 
-                # 1. Create a tracking mask, shaving 2 pixels off the outer edge to
-                # prevent Kornia's bilinear boundary interpolation from creating a seam.
-                warp_mask = torch.zeros(
-                    (1, out.shape[1], out.shape[2]), dtype=out.dtype, device=out.device
+                # 1. Create a tracking mask in crop space, inset by (2 + blur_amount)
+                # and blurred BEFORE warping so Gaussian blur never bleeds outside
+                # the valid warped crop into Kornia's zero-padded border (black halo).
+                blur_amount = max(
+                    0, int(parameters.get("FaceEditorBlurAmountSlider", 0) or 0)
                 )
-                warp_mask[:, 2:-2, 2:-2] = 1.0
-                warp_mask = self._apply_kornia_warp(warp_mask, M_c2o, dsize)
+                h_c, w_c = int(out.shape[1]), int(out.shape[2])
+                inset = min(2 + blur_amount, max(2, (min(h_c, w_c) // 2) - 2))
+                warp_mask = torch.zeros(
+                    (1, h_c, w_c), dtype=out.dtype, device=out.device
+                )
+                warp_mask[:, inset : h_c - inset, inset : w_c - inset] = 1.0
+                if blur_amount > 0:
+                    blur_k = blur_amount * 2 + 1
+                    blur_sigma = float((blur_amount + 1) * 0.2)
+                    warp_mask = v2.functional.gaussian_blur(
+                        warp_mask,
+                        kernel_size=[blur_k, blur_k],
+                        sigma=[blur_sigma, blur_sigma],
+                    ).clamp_(0.0, 1.0)
+                    warp_mask[:, :2, :] = 0.0
+                    warp_mask[:, -2:, :] = 0.0
+                    warp_mask[:, :, :2] = 0.0
+                    warp_mask[:, :, -2:] = 0.0
+                warp_mask = self._apply_kornia_warp(warp_mask, M_c2o, dsize).clamp_(
+                    0.0, 1.0
+                )
 
                 # 2. Warp the manipulated face back to the original frame dimensions
                 out = self._apply_kornia_warp(out, M_c2o, dsize)
@@ -1542,11 +1730,7 @@ class FrameEdits:
                 return img
 
             # Use the interpolation mode passed from FrameWorker, or default to BILINEAR
-            interp_mode = (
-                self.interpolation_expression_faceeditor_back
-                if self.interpolation_expression_faceeditor_back is not None
-                else v2.InterpolationMode.BILINEAR
-            )
+            _, interp_mode = self._get_transforms()
 
             # Prepare Image
             original_face_512, M_o2c, M_c2o = faceutil.warp_face_by_face_landmark_x(
@@ -1580,9 +1764,21 @@ class FrameEdits:
             out = torch.clamp(torch.div(out, 255.0), 0, 1).type(torch.float32)
             gauss = v2.GaussianBlur(kernel_size=5 * 2 + 1, sigma=(5 + 1) * 0.2)
             mask_crop = gauss(mask_out)
+            # Zero outer 2px border so warped crop edges never leave rectangular seams
+            mask_crop[..., :2, :] = 0.0
+            mask_crop[..., -2:, :] = 0.0
+            mask_crop[..., :, :2] = 0.0
+            mask_crop[..., :, -2:] = 0.0
 
             # 5. Final pasting: Only the makeup pixels are pasted, keeping the original skin intact
-            img = faceutil.paste_back_adv(out, M_c2o, img, mask_crop)
+            img = faceutil.paste_back_adv(
+                out,
+                M_c2o,
+                img,
+                mask_crop,
+                crop_range="0_1",
+                img_range="0_255",
+            )
 
         return img
 
@@ -1608,15 +1804,22 @@ class FrameEdits:
         """
         if not parameters.get("FaceShapingEnableToggle", False):
             return img
+        if kps is None or len(kps) < 5 or not np.all(np.isfinite(kps[:5])):
+            return img
+        eye_dist = float(np.linalg.norm(kps[0] - kps[1]))
+        if not np.isfinite(eye_dist) or eye_dist <= 1e-6:
+            return img
 
         device = img.device
         C, H, W = img.shape
 
-        # 1. Thread-safe, device-keyed Coordinate Grid Caching (Massive FPS Optimization)
+        # 1. Thread-safe, device-keyed Coordinate Grid Caching (bounded LRU-8)
         cache_key = (H, W, str(device))
         with self._shaping_cache_lock:
             cache_entry = self._shaping_cache.get(cache_key)
-            if cache_entry is None:
+            if cache_entry is not None:
+                self._shaping_cache.move_to_end(cache_key)
+            else:
                 y, x = torch.meshgrid(
                     torch.arange(H, device=device, dtype=torch.float32),
                     torch.arange(W, device=device, dtype=torch.float32),
@@ -1651,6 +1854,10 @@ class FrameEdits:
                     "y_diff": y_diff,
                     "edge_mask": edge_mask,
                 }
+                if len(self._shaping_cache) >= getattr(
+                    self, "_shaping_cache_max_size", 8
+                ):
+                    self._shaping_cache.popitem(last=False)
                 self._shaping_cache[cache_key] = cache_entry
 
         # Initialize mutable maps and static references
@@ -1668,7 +1875,6 @@ class FrameEdits:
         nose_y = float(kps[2, 1])
         mouth_y = float((kps[3, 1] + kps[4, 1]) / 2.0)
 
-        eye_dist = float(np.linalg.norm(kps[0] - kps[1]))
         face_width = eye_dist * 2.5
         face_height = face_width * 1.3
 
@@ -1787,7 +1993,7 @@ class FrameEdits:
 
         orig_dtype = img.dtype
         is_byte = orig_dtype == torch.uint8
-        work_img = img.float() if is_byte else img
+        work_img = img.float() if orig_dtype != torch.float32 else img
 
         img_warped = F.grid_sample(
             work_img.unsqueeze(0),
@@ -1799,5 +2005,7 @@ class FrameEdits:
 
         if is_byte:
             img_warped = img_warped.clamp(0.0, 255.0).round().to(torch.uint8)
+        elif orig_dtype != torch.float32:
+            img_warped = img_warped.to(orig_dtype)
 
         return img_warped

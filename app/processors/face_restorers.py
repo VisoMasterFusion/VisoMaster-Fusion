@@ -47,7 +47,7 @@ class FaceRestorers:
             "VQFR-v2": "VQFRv2",
             "OSDFace": "OSDFace",
         }
-        self._osdface_alphas_cumprod: Optional[list[float]] = None
+        self._osdface_alphas_cumprod: Optional[Tuple[float, ...]] = None
         self._osdface_timestep: Optional[int] = None
         self._osdface_alpha: Optional[float] = None
 
@@ -165,7 +165,7 @@ class FaceRestorers:
             if is_lazy_build:
                 self.models_processor.hide_build_dialog.emit()
 
-    def _ensure_osdface_scheduler_loaded(self) -> Optional[List[float]]:
+    def _ensure_osdface_scheduler_loaded(self) -> Optional[Tuple[float, ...]]:
         """Loads and caches the static alphas_cumprod schedule to prevent disk I/O during playback."""
         if self._osdface_alphas_cumprod is not None:
             return self._osdface_alphas_cumprod
@@ -514,155 +514,195 @@ class FaceRestorers:
         bind_device_type = self.models_processor.device_type
         bind_device_id = self.models_processor.binding_device_id
 
-        # 1. Prompt Encoder (Maps image [-1, 1] to [0, 1])
-        prompt_input = image.mul(0.5).add(0.5).clamp_(0.0, 1.0).contiguous()
-        prompt_embeds = torch.empty(
-            (1, 77, 1024), dtype=torch.float32, device=bind_device
-        ).contiguous()
-
-        prompt_session = self._get_model_session("OSDFacePromptEncoder")
-        if prompt_session is None:
-            return False
-        io_binding_prompt = prompt_session.io_binding()
-        io_binding_prompt.bind_input(
-            name="lq_0_1",
-            device_type=bind_device_type,
-            device_id=bind_device_id,
-            element_type=np.float32,
-            shape=tuple(prompt_input.shape),
-            buffer_ptr=prompt_input.data_ptr(),
-        )
-        io_binding_prompt.bind_output(
-            name="prompt_embeds",
-            device_type=bind_device_type,
-            device_id=bind_device_id,
-            element_type=np.float32,
-            shape=tuple(prompt_embeds.shape),
-            buffer_ptr=prompt_embeds.data_ptr(),
-        )
-        self._run_model_with_lazy_build_check(
-            "OSDFacePromptEncoder", prompt_session, io_binding_prompt
-        )
-
-        # 2. VAE Encoder (Maps image [-1, 1] to latent space)
-        latent = torch.empty(
-            (1, 4, 64, 64), dtype=torch.float32, device=bind_device
-        ).contiguous()
-        vae_encoder_session = self._get_model_session("OSDFaceVAEEncoder")
-        if vae_encoder_session is None:
-            return False
-        io_binding_enc = vae_encoder_session.io_binding()
-        io_binding_enc.bind_input(
-            name="lq_neg1_1",
-            device_type=bind_device_type,
-            device_id=bind_device_id,
-            element_type=np.float32,
-            shape=tuple(image.shape),
-            buffer_ptr=image.data_ptr(),
-        )
-        io_binding_enc.bind_output(
-            name="latent",
-            device_type=bind_device_type,
-            device_id=bind_device_id,
-            element_type=np.float32,
-            shape=tuple(latent.shape),
-            buffer_ptr=latent.data_ptr(),
-        )
-        self._run_model_with_lazy_build_check(
-            "OSDFaceVAEEncoder", vae_encoder_session, io_binding_enc
-        )
-
-        # 3. UNet (Predicts epsilon noise conditioned on prompt and timestep)
-        noise_pred = torch.empty_like(latent).contiguous()
-        timestep_tensor = torch.tensor(
-            [timestep_idx], dtype=torch.int64, device=bind_device
-        ).contiguous()
-        unet_session = self._get_model_session("OSDFaceUNet")
-        if unet_session is None:
-            return False
-        io_binding_unet = unet_session.io_binding()
-        io_binding_unet.bind_input(
-            name="latent",
-            device_type=bind_device_type,
-            device_id=bind_device_id,
-            element_type=np.float32,
-            shape=tuple(latent.shape),
-            buffer_ptr=latent.data_ptr(),
-        )
-        io_binding_unet.bind_input(
-            name="timestep",
-            device_type=bind_device_type,
-            device_id=bind_device_id,
-            element_type=np.int64,
-            shape=tuple(timestep_tensor.shape),
-            buffer_ptr=timestep_tensor.data_ptr(),
-        )
-        io_binding_unet.bind_input(
-            name="prompt_embeds",
-            device_type=bind_device_type,
-            device_id=bind_device_id,
-            element_type=np.float32,
-            shape=tuple(prompt_embeds.shape),
-            buffer_ptr=prompt_embeds.data_ptr(),
-        )
-        io_binding_unet.bind_output(
-            name="noise_pred",
-            device_type=bind_device_type,
-            device_id=bind_device_id,
-            element_type=np.float32,
-            shape=tuple(noise_pred.shape),
-            buffer_ptr=noise_pred.data_ptr(),
-        )
-        self._run_model_with_lazy_build_check(
-            "OSDFaceUNet", unet_session, io_binding_unet
-        )
-
-        # 4. Fused Tweedie Reconstruction: x0 = (latent - sqrt(1 - alpha) * noise_pred) / sqrt(alpha)
-        sqrt_beta: float = math.sqrt(max(0.0, 1.0 - alpha_value))
-        sqrt_alpha: float = math.sqrt(max(1e-8, alpha_value))
-        x0_latent = torch.add(latent, noise_pred, alpha=-sqrt_beta).div_(sqrt_alpha)
-
-        if latent_strength_clamped < 1.0:
-            x0_latent = torch.lerp(
-                latent, x0_latent, latent_strength_clamped
+        # Ensure input lives on bind_device as contiguous float32 before binding data_ptr() (M-17).
+        if (
+            image.device != torch.device(bind_device)
+            or image.dtype != torch.float32
+            or not image.is_contiguous()
+        ):
+            image = image.to(
+                device=bind_device, dtype=torch.float32, non_blocking=True
             ).contiguous()
 
-        # 5. VAE Decoder (Decodes x0_latent back to image [0, 1])
-        decoded = torch.empty(
-            (1, 3, 512, 512), dtype=torch.float32, device=bind_device
-        ).contiguous()
-        vae_decoder_session = self._get_model_session("OSDFaceVAEDecoder")
-        if vae_decoder_session is None:
-            return False
-        io_binding_dec = vae_decoder_session.io_binding()
-        io_binding_dec.bind_input(
-            name="x0_latent",
-            device_type=bind_device_type,
-            device_id=bind_device_id,
-            element_type=np.float32,
-            shape=tuple(x0_latent.shape),
-            buffer_ptr=x0_latent.data_ptr(),
-        )
-        io_binding_dec.bind_output(
-            name="image_0_1",
-            device_type=bind_device_type,
-            device_id=bind_device_id,
-            element_type=np.float32,
-            shape=tuple(decoded.shape),
-            buffer_ptr=decoded.data_ptr(),
-        )
-        self._run_model_with_lazy_build_check(
-            "OSDFaceVAEDecoder", vae_decoder_session, io_binding_dec
-        )
+        # MEM-01: Track newly loaded stages so a failure in a later stage rolls
+        # back earlier sub-models instead of stranding them in VRAM.
+        newly_loaded: list[str] = []
+
+        def _acquire_osd_stage(stage_name: str):
+            already_loaded = self.models_processor.models.get(stage_name) is not None
+            session = self._get_model_session(stage_name)
+            if session is not None and not already_loaded:
+                newly_loaded.append(stage_name)
+            return session
+
+        def _rollback_osd_stages() -> None:
+            for stage_name in reversed(newly_loaded):
+                self.models_processor.unload_model(stage_name, force_immediate=True)
+
+        try:
+            # 1. Prompt Encoder (Maps image [-1, 1] to [0, 1])
+            prompt_input = image.mul(0.5).add(0.5).clamp_(0.0, 1.0).contiguous()
+            prompt_embeds = torch.empty(
+                (1, 77, 1024), dtype=torch.float32, device=bind_device
+            ).contiguous()
+
+            prompt_session = _acquire_osd_stage("OSDFacePromptEncoder")
+            if prompt_session is None:
+                _rollback_osd_stages()
+                return False
+            io_binding_prompt = prompt_session.io_binding()
+            io_binding_prompt.bind_input(
+                name="lq_0_1",
+                device_type=bind_device_type,
+                device_id=bind_device_id,
+                element_type=np.float32,
+                shape=tuple(prompt_input.shape),
+                buffer_ptr=prompt_input.data_ptr(),
+            )
+            io_binding_prompt.bind_output(
+                name="prompt_embeds",
+                device_type=bind_device_type,
+                device_id=bind_device_id,
+                element_type=np.float32,
+                shape=tuple(prompt_embeds.shape),
+                buffer_ptr=prompt_embeds.data_ptr(),
+            )
+            self._run_model_with_lazy_build_check(
+                "OSDFacePromptEncoder", prompt_session, io_binding_prompt
+            )
+            del io_binding_prompt, prompt_input
+
+            # 2. VAE Encoder (Maps image [-1, 1] to latent space)
+            latent = torch.empty(
+                (1, 4, 64, 64), dtype=torch.float32, device=bind_device
+            ).contiguous()
+            vae_encoder_session = _acquire_osd_stage("OSDFaceVAEEncoder")
+            if vae_encoder_session is None:
+                _rollback_osd_stages()
+                return False
+            io_binding_enc = vae_encoder_session.io_binding()
+            io_binding_enc.bind_input(
+                name="lq_neg1_1",
+                device_type=bind_device_type,
+                device_id=bind_device_id,
+                element_type=np.float32,
+                shape=tuple(image.shape),
+                buffer_ptr=image.data_ptr(),
+            )
+            io_binding_enc.bind_output(
+                name="latent",
+                device_type=bind_device_type,
+                device_id=bind_device_id,
+                element_type=np.float32,
+                shape=tuple(latent.shape),
+                buffer_ptr=latent.data_ptr(),
+            )
+            self._run_model_with_lazy_build_check(
+                "OSDFaceVAEEncoder", vae_encoder_session, io_binding_enc
+            )
+            del io_binding_enc
+
+            # 3. UNet (Predicts epsilon noise conditioned on prompt and timestep)
+            noise_pred = torch.empty_like(latent).contiguous()
+            timestep_tensor = torch.tensor(
+                [timestep_idx], dtype=torch.int64, device=bind_device
+            ).contiguous()
+            unet_session = _acquire_osd_stage("OSDFaceUNet")
+            if unet_session is None:
+                _rollback_osd_stages()
+                return False
+            io_binding_unet = unet_session.io_binding()
+            io_binding_unet.bind_input(
+                name="latent",
+                device_type=bind_device_type,
+                device_id=bind_device_id,
+                element_type=np.float32,
+                shape=tuple(latent.shape),
+                buffer_ptr=latent.data_ptr(),
+            )
+            io_binding_unet.bind_input(
+                name="timestep",
+                device_type=bind_device_type,
+                device_id=bind_device_id,
+                element_type=np.int64,
+                shape=tuple(timestep_tensor.shape),
+                buffer_ptr=timestep_tensor.data_ptr(),
+            )
+            io_binding_unet.bind_input(
+                name="prompt_embeds",
+                device_type=bind_device_type,
+                device_id=bind_device_id,
+                element_type=np.float32,
+                shape=tuple(prompt_embeds.shape),
+                buffer_ptr=prompt_embeds.data_ptr(),
+            )
+            io_binding_unet.bind_output(
+                name="noise_pred",
+                device_type=bind_device_type,
+                device_id=bind_device_id,
+                element_type=np.float32,
+                shape=tuple(noise_pred.shape),
+                buffer_ptr=noise_pred.data_ptr(),
+            )
+            self._run_model_with_lazy_build_check(
+                "OSDFaceUNet", unet_session, io_binding_unet
+            )
+            del io_binding_unet, prompt_embeds, timestep_tensor
+
+            # 4. Fused Tweedie Reconstruction: x0 = (latent - sqrt(1 - alpha) * noise_pred) / sqrt(alpha)
+            sqrt_beta: float = math.sqrt(max(0.0, 1.0 - alpha_value))
+            sqrt_alpha: float = math.sqrt(max(1e-8, alpha_value))
+            x0_latent = torch.add(latent, noise_pred, alpha=-sqrt_beta).div_(sqrt_alpha)
+            del noise_pred
+
+            if latent_strength_clamped < 1.0:
+                x0_latent = torch.lerp(
+                    latent, x0_latent, latent_strength_clamped
+                ).contiguous()
+            del latent
+
+            # 5. VAE Decoder (Decodes x0_latent back to image [0, 1])
+            decoded = torch.empty(
+                (1, 3, 512, 512), dtype=torch.float32, device=bind_device
+            ).contiguous()
+            vae_decoder_session = _acquire_osd_stage("OSDFaceVAEDecoder")
+            if vae_decoder_session is None:
+                _rollback_osd_stages()
+                return False
+            io_binding_dec = vae_decoder_session.io_binding()
+            io_binding_dec.bind_input(
+                name="x0_latent",
+                device_type=bind_device_type,
+                device_id=bind_device_id,
+                element_type=np.float32,
+                shape=tuple(x0_latent.shape),
+                buffer_ptr=x0_latent.data_ptr(),
+            )
+            io_binding_dec.bind_output(
+                name="image_0_1",
+                device_type=bind_device_type,
+                device_id=bind_device_id,
+                element_type=np.float32,
+                shape=tuple(decoded.shape),
+                buffer_ptr=decoded.data_ptr(),
+            )
+            self._run_model_with_lazy_build_check(
+                "OSDFaceVAEDecoder", vae_decoder_session, io_binding_dec
+            )
+            del io_binding_dec, x0_latent
+        except Exception:
+            _rollback_osd_stages()
+            raise
 
         # 6. In-place conversion from [0, 1] into [-1, 1] directly on pre-allocated output buffer
         output.copy_(decoded).mul_(2.0).sub_(1.0)
+        del decoded
         return True
 
     @torch.no_grad()
     def run_vae_encoder(
         self, image_input_tensor: torch.Tensor, output_latent_tensor: torch.Tensor
-    ) -> None:
+    ) -> bool:
         """
         Runs the VAE encoder model.
         image_input_tensor: Batch x 3 x Height x Width, float32, normalized to [-1, 1]
@@ -678,7 +718,7 @@ class FaceRestorers:
         if ort_session is None:
             error_msg = f"[ERROR] VAE Encoder model '{model_name}' not loaded when run_vae_encoder was called."
             print(error_msg)
-            raise RuntimeError(error_msg)
+            return False
 
         input_name = (
             ort_session.get_inputs()[0].name
@@ -711,11 +751,12 @@ class FaceRestorers:
 
         # Run the model with lazy build handling
         self._run_model_with_lazy_build_check(model_name, ort_session, io_binding)
+        return True
 
     @torch.no_grad()
     def run_vae_decoder(
         self, latent_input_tensor: torch.Tensor, output_image_tensor: torch.Tensor
-    ) -> None:
+    ) -> bool:
         """
         Runs the VAE decoder model.
         latent_input_tensor: Batch x 8 x LatentH x LatentW, float32
@@ -731,7 +772,7 @@ class FaceRestorers:
         if ort_session is None:
             error_msg = f"[ERROR] VAE Decoder model '{model_name}' not loaded when run_vae_decoder was called."
             print(error_msg)
-            raise RuntimeError(error_msg)
+            return False
 
         input_name = (
             ort_session.get_inputs()[0].name
@@ -764,6 +805,7 @@ class FaceRestorers:
 
         # Run the model with lazy build handling
         self._run_model_with_lazy_build_check(model_name, ort_session, io_binding)
+        return True
 
     @torch.no_grad()
     def run_ref_ldm_unet(
@@ -1134,21 +1176,6 @@ class FaceRestorers:
             buffer_ptr=fidelity_ratio.data_ptr(),
         )
         io_binding.bind_output(
-            "enc_feat",
-            self.models_processor.device_type,
-            self.models_processor.binding_device_id,
-        )
-        io_binding.bind_output(
-            "quant_logit",
-            self.models_processor.device_type,
-            self.models_processor.binding_device_id,
-        )
-        io_binding.bind_output(
-            "texture_dec",
-            self.models_processor.device_type,
-            self.models_processor.binding_device_id,
-        )
-        io_binding.bind_output(
             name="main_dec",
             device_type=self.models_processor.device_type,
             device_id=self.models_processor.binding_device_id,
@@ -1184,76 +1211,6 @@ class FaceRestorers:
             element_type=np.float32,
             shape=tuple(output.shape),
             buffer_ptr=output.data_ptr(),
-        )
-        io_binding.bind_output(
-            "1228",
-            self.models_processor.device_type,
-            self.models_processor.binding_device_id,
-        )
-        io_binding.bind_output(
-            "1238",
-            self.models_processor.device_type,
-            self.models_processor.binding_device_id,
-        )
-        io_binding.bind_output(
-            "onnx::MatMul_1198",
-            self.models_processor.device_type,
-            self.models_processor.binding_device_id,
-        )
-        io_binding.bind_output(
-            "onnx::Shape_1184",
-            self.models_processor.device_type,
-            self.models_processor.binding_device_id,
-        )
-        io_binding.bind_output(
-            "onnx::ArgMin_1182",
-            self.models_processor.device_type,
-            self.models_processor.binding_device_id,
-        )
-        io_binding.bind_output(
-            "input.1",
-            self.models_processor.device_type,
-            self.models_processor.binding_device_id,
-        )
-        io_binding.bind_output(
-            "x",
-            self.models_processor.device_type,
-            self.models_processor.binding_device_id,
-        )
-        io_binding.bind_output(
-            "x.3",
-            self.models_processor.device_type,
-            self.models_processor.binding_device_id,
-        )
-        io_binding.bind_output(
-            "x.7",
-            self.models_processor.device_type,
-            self.models_processor.binding_device_id,
-        )
-        io_binding.bind_output(
-            "x.11",
-            self.models_processor.device_type,
-            self.models_processor.binding_device_id,
-        )
-        io_binding.bind_output(
-            "x.15",
-            self.models_processor.device_type,
-            self.models_processor.binding_device_id,
-        )
-        io_binding.bind_output(
-            "input.252",
-            self.models_processor.device_type,
-            self.models_processor.binding_device_id,
-        )
-        io_binding.bind_output(
-            "input.280",
-            self.models_processor.device_type,
-            self.models_processor.binding_device_id,
-        )
-        io_binding.bind_output(
-            "input.288",
-            self.models_processor.device_type,
-            self.models_processor.binding_device_id,
         )
         # Run the model with lazy build handling
         self._run_model_with_lazy_build_check(model_name, ort_session, io_binding)

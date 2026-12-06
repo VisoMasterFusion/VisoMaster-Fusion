@@ -64,7 +64,9 @@ def _run_app() -> None:
     args, remaining = parser.parse_known_args()
 
     app = QtWidgets.QApplication([sys.argv[0], *remaining])
-    app.setStyle(ProxyStyle())
+    proxy_style = ProxyStyle()
+    app._proxy_style = proxy_style
+    app.setStyle(proxy_style)
     qss_path = Path(__file__).resolve().parent / "app/ui/styles/true_dark_styles.qss"
     with open(qss_path, "r", encoding="utf-8") as f:
         _style = f.read()
@@ -81,7 +83,8 @@ def _run_app() -> None:
 
     frame_step_actions.add_frame_step_controls(window)
     screenshot_actions.add_screenshot_controls(window)
-    window.show()
+    if not window.isVisible():
+        window.show()
     app.exec()
 
 
@@ -91,7 +94,11 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         pass
     except Exception as e:
-        log_path = _write_crash_log(e)
+        log_path: Path | str
+        try:
+            log_path = _write_crash_log(e)
+        except Exception as log_err:
+            log_path = f"<failed to write crash log: {log_err}>"
         print("\n" + "=" * 70)
         print("[FATAL] VisoMaster crashed.")
         print("  Crash log written to:")

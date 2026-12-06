@@ -125,6 +125,97 @@ class SchemaTests(unittest.TestCase):
             self.assertTrue(SCHEMA.validate(lips, float(SCHEMA.get(lips).default))[0])
             self.assertFalse(SCHEMA.validate(lips, 0.005)[0])
 
+    def test_separators_skipped_and_below_row_buttons_parsed(self):
+        for key, entry in SCHEMA.entries.items():
+            self.assertFalse(
+                key.startswith("---"), f"Separator leaked into schema: {key}"
+            )
+            self.assertFalse(
+                key.startswith("__sep_"), f"Separator leaked into schema: {key}"
+            )
+            self.assertNotEqual(getattr(entry, "kind", None), "separator")
+        self.assertNotIn("__sep_general__", SCHEMA.entries)
+        self.assertNotIn("__sep_makeup_face__", SCHEMA.entries)
+
+        profile_entry = SCHEMA.get("FaceEditorProfileSelection")
+        self.assertIsNotNone(profile_entry)
+        self.assertIsNotNone(profile_entry.buttons)
+        labels = [b["label"] for b in profile_entry.buttons]
+        self.assertIn("Save", labels)
+
+    def test_merge_preserves_callable_default_keys(self):
+        sc = schema_mod.from_layouts(
+            [
+                (
+                    "SWAPPER_LAYOUT_DATA",
+                    {
+                        "DFM": {
+                            "DFMModelSelection": {
+                                "options": lambda: ["a.dfm"],
+                                "default": lambda: "a.dfm",
+                            },
+                            "RegularToggle": {"default": False},
+                        }
+                    },
+                    "parameter",
+                )
+            ]
+        )
+        ws = {
+            "control": {},
+            "selected_target_face_id": "f1",
+            "target_faces_data": {
+                "f1": {
+                    "parameters": {
+                        "DFMModelSelection": "my_model.dfm",
+                        "RegularToggle": True,
+                    }
+                }
+            },
+            "current_widget_parameters": {
+                "DFMModelSelection": "my_model.dfm",
+                "RegularToggle": True,
+            },
+        }
+        imported = merge.ImportedConfig(fmt="preset", parameters={})
+        rules = merge.PersonalRules()
+        new_ws, _report = merge.merge_into_workspace(
+            ws,
+            imported,
+            sc,
+            rules,
+            faces="all",
+            do_control=False,
+            missing_policy="default",
+        )
+        self.assertEqual(
+            new_ws["target_faces_data"]["f1"]["parameters"]["DFMModelSelection"],
+            "my_model.dfm",
+        )
+        self.assertIs(
+            new_ws["target_faces_data"]["f1"]["parameters"]["RegularToggle"], False
+        )
+
+        ws_missing = {
+            "control": {},
+            "selected_target_face_id": "f1",
+            "target_faces_data": {"f1": {"parameters": {"RegularToggle": False}}},
+            "current_widget_parameters": {"RegularToggle": False},
+        }
+        imported_dfm = merge.ImportedConfig(
+            fmt="preset", parameters={"DFMModelSelection": "a.dfm"}
+        )
+        new_ws2, report2 = merge.merge_into_workspace(
+            ws_missing, imported_dfm, sc, rules, faces="all", do_control=False
+        )
+        self.assertNotIn(
+            "DFMModelSelection", report2["parameters"]["f1"].get("unknown", [])
+        )
+        self.assertEqual(
+            new_ws2["target_faces_data"]["f1"]["parameters"]["DFMModelSelection"],
+            "a.dfm",
+        )
+
 
 class PersonalRulesTests(unittest.TestCase):
     def r(self, key, value=None, current=None):

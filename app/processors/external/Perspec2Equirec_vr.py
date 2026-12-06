@@ -23,18 +23,27 @@ from app.helpers.vr_geometry import VRGeometry, frame_pixel_rays
 # GPU→CPU copies (64 MB per entry) which would block all 8 pool workers sequentially.
 _P2E_GRID_MASK_CACHE: OrderedDict = OrderedDict()
 _P2E_GRID_MASK_CACHE_MAX = 4
+_P2E_GRID_MASK_CACHE_MAX_BYTES = 512 * 1024 * 1024  # 512 MiB soft VRAM budget (MEM-03)
 _P2E_GRID_MASK_CACHE_LOCK = threading.Lock()
+
+_FRAME_XYZ_GRID_CACHE: OrderedDict = OrderedDict()
+_FRAME_XYZ_GRID_CACHE_MAX = 8
+_FRAME_XYZ_GRID_CACHE_MAX_BYTES = 1024 * 1024 * 1024  # 1 GiB soft CPU RAM budget (MEM-03)
+_FRAME_XYZ_GRID_CACHE_LOCK = threading.Lock()
+
+
+def _tensor_tuple_nbytes(items) -> int:
+    total = 0
+    for item in items:
+        if isinstance(item, torch.Tensor):
+            total += item.element_size() * item.nelement()
+    return total
 
 
 # calculates the 3D coordinate grid for the output frame.
-# It is decorated with @lru_cache to ensure it only runs once for a given
-# geometry, caching the result for all subsequent calls.
 # Always stored on CPU — callers move to device as needed, keeping GPU memory free.
-# maxsize=8: caps the cache at 8 unique geometries (~88 MB each at 4K) to prevent
-# unbounded CPU RAM growth when multiple video resolutions are processed in a session.
-# Raised from 4 because a Both-Eyes fisheye needs one entry per eye (each eye has
-# its own optical axis), where equirectangular needs only one for the whole frame.
-@lru_cache(maxsize=8)
+# Bounded by both entry count (8) and soft byte budget (1 GiB, always keeping >= 1
+# entry) so 8K/multi-resolution sessions cannot bloat CPU RAM (MEM-03).
 def _get_frame_xyz_grid_cached(
     geometry: VRGeometry, is_left_eye: "bool | None"
 ) -> tuple[torch.Tensor, "torch.Tensor | None"]:
@@ -43,21 +52,54 @@ def _get_frame_xyz_grid_cached(
     pixels in the source frame, plus a validity mask (None when every pixel
     carries a usable direction). Cached on CPU to avoid GPU fragmentation.
     """
+    cache_key = (geometry, is_left_eye)
+    with _FRAME_XYZ_GRID_CACHE_LOCK:
+        cached = _FRAME_XYZ_GRID_CACHE.get(cache_key)
+        if cached is not None:
+            _FRAME_XYZ_GRID_CACHE.move_to_end(cache_key)
+            return cached
+
     print(
         f"[VR Grid Cache] Generating new {geometry.projection} XYZ grid for "
         f"{geometry.frame_width}x{geometry.frame_height} "
         f"at {geometry.coverage_deg:g}° coverage on cpu..."
     )
-    return frame_pixel_rays(geometry, is_left_eye, torch.device("cpu"))
+    result = frame_pixel_rays(geometry, is_left_eye, torch.device("cpu"))
+    new_bytes = _tensor_tuple_nbytes(result)
+    with _FRAME_XYZ_GRID_CACHE_LOCK:
+        existing = _FRAME_XYZ_GRID_CACHE.get(cache_key)
+        if existing is not None:
+            _FRAME_XYZ_GRID_CACHE.move_to_end(cache_key)
+            return existing
+        total_bytes = sum(
+            _tensor_tuple_nbytes(v) for v in _FRAME_XYZ_GRID_CACHE.values()
+        )
+        while len(_FRAME_XYZ_GRID_CACHE) >= _FRAME_XYZ_GRID_CACHE_MAX or (
+            len(_FRAME_XYZ_GRID_CACHE) > 0
+            and total_bytes + new_bytes > _FRAME_XYZ_GRID_CACHE_MAX_BYTES
+        ):
+            _, evicted = _FRAME_XYZ_GRID_CACHE.popitem(last=False)
+            total_bytes -= _tensor_tuple_nbytes(evicted)
+        _FRAME_XYZ_GRID_CACHE[cache_key] = result
+    return result
+
+
+def _clear_frame_xyz_grid_cache() -> None:
+    with _FRAME_XYZ_GRID_CACHE_LOCK:
+        _FRAME_XYZ_GRID_CACHE.clear()
+
+
+_get_frame_xyz_grid_cached.cache_clear = _clear_frame_xyz_grid_cache  # type: ignore[attr-defined]
 
 
 def clear_p2e_caches() -> None:
-    """Release the cached pixel→ray grids and (grid, mask) pairs.
+    """Release the cached pixel→ray grids, rotation matrices, and (grid, mask) pairs.
 
     Called between jobs so entries built for one video's resolution and VR
     geometry do not sit on CPU and GPU memory while the next one runs.
     """
     _get_frame_xyz_grid_cached.cache_clear()
+    _get_rotation_matrices_cached.cache_clear()
     with _P2E_GRID_MASK_CACHE_LOCK:
         _P2E_GRID_MASK_CACHE.clear()
 
@@ -319,13 +361,22 @@ class Perspective:
 
             with _P2E_GRID_MASK_CACHE_LOCK:
                 if _cache_key not in _P2E_GRID_MASK_CACHE:
-                    if len(_P2E_GRID_MASK_CACHE) >= _P2E_GRID_MASK_CACHE_MAX:
-                        _P2E_GRID_MASK_CACHE.popitem(last=False)
-                    _P2E_GRID_MASK_CACHE[_cache_key] = (
+                    new_entry = (
                         grid,
                         mask_out,
                         _p2e_ready_event,
                     )
+                    new_bytes = _tensor_tuple_nbytes(new_entry)
+                    total_bytes = sum(
+                        _tensor_tuple_nbytes(v) for v in _P2E_GRID_MASK_CACHE.values()
+                    )
+                    while len(_P2E_GRID_MASK_CACHE) >= _P2E_GRID_MASK_CACHE_MAX or (
+                        len(_P2E_GRID_MASK_CACHE) > 0
+                        and total_bytes + new_bytes > _P2E_GRID_MASK_CACHE_MAX_BYTES
+                    ):
+                        _, evicted = _P2E_GRID_MASK_CACHE.popitem(last=False)
+                        total_bytes -= _tensor_tuple_nbytes(evicted)
+                    _P2E_GRID_MASK_CACHE[_cache_key] = new_entry
 
             del xyz_equ_norm, xyz_flat, rotated_xyz_flat, rotated_xyz_persp_view
             del depth_val, is_in_front, safe_depth_divisor, u_norm, v_norm
@@ -470,7 +521,20 @@ class Perspective:
             rgb_float_roi = sampled[:3].clamp(0.0, 1.0).mul_(255.0)
             mask_float = mask.unsqueeze(0).float()
             if has_alpha:
-                alpha_float_roi = sampled[3:4].clamp(0.0, 1.0) * mask_float
+                # N-M18: Softly feather the outermost ~3px rim of the perspective crop
+                # so capped-FOV crops never leave a hard binary border seam.
+                edge_dist = torch.minimum(
+                    (1.0 - grid_x.abs()).clamp(min=0.0),
+                    (1.0 - grid_y.abs()).clamp(min=0.0),
+                )
+                feather_norm = max(
+                    6.0 / float(max(int(src_4d.shape[-2]), int(src_4d.shape[-1]), 1)),
+                    0.01,
+                )
+                border_feather = (edge_dist / feather_norm).clamp(0.0, 1.0).unsqueeze(0)
+                alpha_float_roi = (
+                    sampled[3:4].clamp(0.0, 1.0) * mask_float * border_feather
+                )
             else:
                 alpha_float_roi = mask_float
 

@@ -11,6 +11,7 @@ Answer   : {"ok": bool, "result": ..., "error": "..."}
 
 from __future__ import annotations
 
+from collections import deque
 import concurrent.futures
 import hmac
 import json
@@ -35,16 +36,26 @@ class _Dispatcher(QtCore.QObject):
 
     def __init__(self):
         super().__init__()
+        self._busy = False
+        self._pending: deque = deque()
         self._job.connect(self._run, QtCore.Qt.ConnectionType.QueuedConnection)
 
     def _run(self, job):
-        fn, future = job
-        if not future.set_running_or_notify_cancel():
-            return  # caller already gave up
+        self._pending.append(job)
+        if self._busy:
+            return
+        self._busy = True
         try:
-            future.set_result(fn())
-        except BaseException as e:  # noqa: BLE001 - forwarded to the caller
-            future.set_exception(e)
+            while self._pending:
+                fn, future = self._pending.popleft()
+                if not future.set_running_or_notify_cancel():
+                    continue  # caller already gave up
+                try:
+                    future.set_result(fn())
+                except BaseException as e:  # noqa: BLE001 - forwarded to the caller
+                    future.set_exception(e)
+        finally:
+            self._busy = False
 
     def call(self, fn, timeout):
         future = concurrent.futures.Future()

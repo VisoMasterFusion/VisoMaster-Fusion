@@ -321,6 +321,8 @@ def plan_section(
             continue
         plan.missing.append(key)
         if missing_policy == "default" and defaults is not None and key in defaults:
+            if defaults[key] is None and current[key] is not None:
+                continue
             if rules.reason(key, schema, defaults[key], current[key]):
                 continue
             if not values_equal(current[key], defaults[key]):
@@ -377,11 +379,14 @@ def merge_into_workspace(
     """Return (new_workspace, report). `ws` is not modified."""
     new = copy.deepcopy(ws)
     report: dict = {"format": imported.fmt, "notes": list(imported.notes)}
-    param_defaults = {
+    param_all_keys = {
         k: e.default for k, e in schema.entries.items() if e.scope == "parameter"
     }
+    param_defaults = {k: v for k, v in param_all_keys.items() if v is not None}
     control_defaults = {
-        k: e.default for k, e in schema.entries.items() if e.scope == "control"
+        k: e.default
+        for k, e in schema.entries.items()
+        if e.scope == "control" and e.default is not None
     }
 
     if do_control and imported.control is not None:
@@ -406,8 +411,9 @@ def merge_into_workspace(
         for fid in targets:
             fd = new["target_faces_data"][fid]
             cur = fd.setdefault("parameters", {})
-            # A face saved by an older version may lack keys: use schema keys as reference too.
-            ref = dict(param_defaults)
+            # A face saved by an older version may lack keys: use all schema keys
+            # (including dynamic/None-default ones like DFMModelSelection) as reference too.
+            ref = dict(param_all_keys)
             ref.update(cur)
             plan = plan_section(
                 imported.parameters,
@@ -423,7 +429,7 @@ def merge_into_workspace(
         # Template for new faces / panel shown when no face is selected.
         cwp = new.get("current_widget_parameters")
         if isinstance(cwp, dict) and (faces in ("all", "selected") or not targets):
-            ref = dict(param_defaults)
+            ref = dict(param_all_keys)
             ref.update(cwp)
             plan = plan_section(
                 imported.parameters,

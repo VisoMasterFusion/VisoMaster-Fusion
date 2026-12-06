@@ -95,6 +95,39 @@ def _update_registry(
                 print(f"[ERROR] Failed to write KV registry to {registry_path}: {e}")
 
 
+def unregister_parent_from_kv_registry(
+    main_window: "MainWindow",
+    parent_file_path: str,
+    sub_folder: str = "reference_kv_data",
+) -> bool:
+    """Remove a deleted workspace or job JSON path from kv_registry.json."""
+    if not parent_file_path:
+        return False
+    registry_path = (
+        main_window.project_root_path / "model_assets" / sub_folder / "kv_registry.json"
+    )
+    normalized_target = str(Path(parent_file_path).resolve())
+    with _KV_REGISTRY_LOCK:
+        registry = _load_registry(registry_path)
+        modified = False
+        for kv_filename in list(registry.keys()):
+            paths = registry[kv_filename]
+            filtered = [p for p in paths if str(Path(p).resolve()) != normalized_target]
+            if len(filtered) != len(paths):
+                modified = True
+                if filtered:
+                    registry[kv_filename] = filtered
+                else:
+                    del registry[kv_filename]
+        if modified:
+            try:
+                with open(registry_path, "w", encoding="utf-8") as f:
+                    json.dump(registry, f, indent=4)
+            except IOError as e:
+                print(f"[ERROR] Failed to update KV registry at {registry_path}: {e}")
+        return modified
+
+
 def _save_hashed_kv_payload(
     main_window: "MainWindow",
     payload: dict,
@@ -293,11 +326,18 @@ def _apply_workspace_window_state(
     is_maximized = window_state.get("isMaximized", False)
     is_fullscreen = window_state.get("isFullScreen", False)
 
+    is_max_fn = getattr(main_window, "isMaximized", None)
+    is_fs_fn = getattr(main_window, "isFullScreen", None)
+    currently_maximized = bool(is_max_fn()) if callable(is_max_fn) else False
+    currently_fullscreen = bool(is_fs_fn()) if callable(is_fs_fn) else False
+
     main_window._fullscreen_restore_was_maximized = False
     main_window._fullscreen_restore_geometry = None
 
     if is_maximized:
-        main_window.resize(main_window.sizeHint())
+        already_maximized = currently_maximized and not currently_fullscreen
+        if not already_maximized:
+            main_window.resize(main_window.sizeHint())
         main_window.showMaximized()
         main_window.menuBar().show()
         main_window.is_full_screen = False
@@ -314,10 +354,16 @@ def _apply_workspace_window_state(
     if is_fullscreen:
         main_window._fullscreen_restore_was_maximized = False
         main_window._fullscreen_restore_geometry = restored_rect
-        main_window.resize(main_window.sizeHint())
+        if not currently_fullscreen:
+            main_window.resize(main_window.sizeHint())
         main_window.showFullScreen()
         main_window.is_full_screen = True
         return False
+
+    if currently_maximized or currently_fullscreen:
+        show_normal_fn = getattr(main_window, "showNormal", None)
+        if callable(show_normal_fn):
+            show_normal_fn()
 
     main_window.setGeometry(restored_rect)
     main_window.menuBar().show()
@@ -369,7 +415,7 @@ def open_embeddings_from_file(main_window: "MainWindow"):
                         if kv_map_path and os.path.exists(kv_map_path):
                             try:
                                 payload = torch.load(
-                                    kv_map_path, map_location="cpu", weights_only=False
+                                    kv_map_path, map_location="cpu", weights_only=True
                                 )
                                 if isinstance(payload, dict):
                                     # Check for new list format first, fallback to legacy dict format
@@ -449,7 +495,7 @@ def load_embeddings_into_current_tab(
                     if kv_map_path and os.path.exists(kv_map_path):
                         try:
                             payload = torch.load(
-                                kv_map_path, map_location="cpu", weights_only=False
+                                kv_map_path, map_location="cpu", weights_only=True
                             )
                             if isinstance(payload, dict):
                                 if "kv_map_list" in payload:
@@ -465,7 +511,6 @@ def load_embeddings_into_current_tab(
                             )
 
         main_window.loaded_embedding_filename = embedding_filename
-
         tabs = getattr(main_window, "embeddingTabs", None)
         states = getattr(main_window, "embedding_tab_states", None)
         if tabs is not None and states:
@@ -573,6 +618,13 @@ def save_embeddings_to_file(main_window: "MainWindow", save_as=False):
             )
 
         main_window.loaded_embedding_filename = embedding_filename
+        tabs = getattr(main_window, "embeddingTabs", None)
+        states = getattr(main_window, "embedding_tab_states", None)
+        if tabs is not None and states:
+            idx = tabs.currentIndex()
+            if 0 <= idx < len(states):
+                states[idx]["filename"] = embedding_filename
+                list_view_actions.update_active_embedding_tab_title(main_window)
 
 
 # This method is used to convert the data type of Parameters Dict
@@ -652,34 +704,89 @@ def load_parameters_and_settings(
         main_window, filter="JSON (*.json)"
     )
     if data_filename:
-        with open(data_filename, "r") as data_file:  # pylint: disable=unspecified-encoding
-            data = json.load(data_file)
-
-            # --- Sanitize Parameters ---
-            default_params = cast(
-                misc_helpers.ParametersDict, main_window.default_parameters
-            ).data
-            sanitized_params = sanitize_state_dictionary(
-                data.get("parameters", {}), default_params
+        try:
+            with open(data_filename, "r", encoding="utf-8") as data_file:
+                data = json.load(data_file)
+        except (OSError, json.JSONDecodeError) as exc:
+            common_widget_actions.create_and_show_messagebox(
+                main_window,
+                "Load Error",
+                f"Failed to read parameters file:\n{exc}",
+                main_window,
             )
+            return
+        if not isinstance(data, dict):
+            common_widget_actions.create_and_show_messagebox(
+                main_window,
+                "Load Error",
+                "Invalid parameters file format (expected JSON object).",
+                main_window,
+            )
+            return
 
+        # --- Sanitize Parameters ---
+        default_params = cast(
+            misc_helpers.ParametersDict, main_window.default_parameters
+        ).data
+        raw_params = data.get("parameters", {})
+        if not isinstance(raw_params, dict):
+            raw_params = {}
+        sanitized_params = sanitize_state_dictionary(raw_params, default_params)
+
+        if face_id is not None:
             main_window.parameters[face_id] = convert_parameters_to_supported_type(
                 main_window, sanitized_params, misc_helpers.ParametersDict
             )
 
             if main_window.selected_target_face_id == face_id:
+                main_window.current_widget_parameters = main_window.parameters[
+                    face_id
+                ].copy()
                 common_widget_actions.set_widgets_values_using_face_id_parameters(
                     main_window, face_id
                 )
-            if load_settings:
-                # --- Sanitize Controls ---
-                sanitized_control = sanitize_state_dictionary(
-                    data.get("control", {}), main_window.control
-                )
+        if load_settings:
+            # --- Sanitize Controls ---
+            raw_control = data.get("control", {})
+            if not isinstance(raw_control, dict):
+                raw_control = {}
+            sanitized_control = sanitize_state_dictionary(
+                raw_control, main_window.control
+            )
+            sanitized_control.pop("OutputMediaFolder", None)
 
-                main_window.control.update(sanitized_control)
-                common_widget_actions.set_control_widgets_values(main_window)
-            common_widget_actions.refresh_frame(main_window)
+            main_window.control.update(sanitized_control)
+            common_widget_actions.set_control_widgets_values(main_window)
+            try:
+                list_view_actions.set_target_folder_auto_watch(
+                    main_window,
+                    bool(main_window.control.get("AutoLoadTargetFolderToggle", False)),
+                )
+            except Exception:
+                pass
+
+        # N-H26: Sync dirty flag and live feeder state under state_lock.
+        vp = getattr(main_window, "video_processor", None)
+        if vp is not None:
+            vp.ui_state_is_dirty = True
+            state_lock = getattr(vp, "state_lock", None)
+            if state_lock is not None:
+                with state_lock:
+                    if (
+                        load_settings
+                        and getattr(vp, "feeder_control", None) is not None
+                    ):
+                        vp.feeder_control.update(main_window.control)
+                    if (
+                        face_id is not None
+                        and getattr(vp, "feeder_parameters", None) is not None
+                        and face_id in main_window.parameters
+                    ):
+                        vp.feeder_parameters[face_id] = copy.deepcopy(
+                            main_window.parameters[face_id]
+                        )
+
+        common_widget_actions.refresh_frame(main_window)
 
 
 def get_auto_load_workspace_toggle(
@@ -738,6 +845,9 @@ def load_saved_workspace(
                 f"[ERROR] Invalid workspace file '{data_filename}': 'control' must be an object."
             )
             return
+        _workspace_batch_started = False
+        _workspace_load_succeeded = False
+        _previous_batch_flag = getattr(main_window, "_batch_update_in_progress", False)
         try:
             window_state = data.get("window_state_data", {})
             list_view_actions._dispose_target_media_buttons(main_window)
@@ -947,7 +1057,7 @@ def load_saved_workspace(
                     if kv_map_path and os.path.exists(kv_map_path):
                         try:
                             payload = torch.load(
-                                kv_map_path, map_location="cpu", weights_only=False
+                                kv_map_path, map_location="cpu", weights_only=True
                             )
                             if isinstance(payload, dict):
                                 input_face_button.kv_map = payload.get("kv_map")
@@ -999,7 +1109,7 @@ def load_saved_workspace(
                         try:
                             # R-03: Safe standard weight loading, mapped to CPU initially to prevent VRAM fragmentation
                             payload = torch.load(
-                                kv_map_path, map_location="cpu", weights_only=False
+                                kv_map_path, map_location="cpu", weights_only=True
                             )
 
                             if isinstance(payload, dict):
@@ -1184,6 +1294,14 @@ def load_saved_workspace(
                     "loaded_embedding_filename", ""
                 )
 
+            _previous_batch_flag = getattr(
+                main_window, "_batch_update_in_progress", False
+            )
+            main_window._batch_update_in_progress = True
+            main_window._batch_denoiser_state_synced = False
+            main_window._batch_kv_recalc_needed = False
+            _workspace_batch_started = True
+
             common_widget_actions.set_control_widgets_values(main_window)
             # Set output folder using .get() with a default empty string
             output_folder = control.get("OutputMediaFolder", "")
@@ -1197,6 +1315,7 @@ def load_saved_workspace(
             # Recalculate assigned embeddings and K/V maps for all target faces
             for target_face_button in main_window.target_faces.values():
                 target_face_button.calculate_assigned_input_embedding()
+            main_window._batch_kv_recalc_needed = False
 
             # Restore tab order if present in the saved data
             if "tab_state" in data:
@@ -1600,26 +1719,53 @@ def load_saved_workspace(
             filter_actions.filter_target_videos(main_window)
             list_view_actions.load_target_webcams(main_window)
 
-            # restore dock layout if it was saved
-            dock_state_str = window_state.get("dock_state", data.get("dock_state", ""))
-            if dock_state_str:
-                try:
-                    ba = QtCore.QByteArray.fromBase64(dock_state_str.encode("utf-8"))
-                    main_window.restoreState(ba)
-                    main_window._refresh_panel_visibility_state_from_widgets()
-                except Exception as e:
-                    print(f"[WARN] Failed to restore dock layout: {e}")
-
             if needs_post_restore_frame_clamp:
                 QtCore.QTimer.singleShot(
                     0,
                     partial(_clamp_window_frame_to_available_geometry, main_window),
                 )
+
+            # restore dock layout if it was saved
+            dock_state_str = window_state.get("dock_state", data.get("dock_state", ""))
+            if dock_state_str:
+                try:
+                    ba = QtCore.QByteArray.fromBase64(dock_state_str.encode("utf-8"))
+                    if hasattr(main_window, "schedule_dock_state_restore"):
+                        expect_maximized = bool(window_state.get("isMaximized", False))
+                        expect_fullscreen = (
+                            bool(window_state.get("isFullScreen", False))
+                            and not expect_maximized
+                        )
+                        main_window.schedule_dock_state_restore(
+                            ba,
+                            expect_maximized=expect_maximized,
+                            expect_fullscreen=expect_fullscreen,
+                            expected_width=window_state.get("width"),
+                        )
+                    else:
+                        main_window.restoreState(ba)
+                        main_window._refresh_panel_visibility_state_from_widgets()
+                except Exception as e:
+                    print(f"[WARN] Failed to restore dock layout: {e}")
+            elif hasattr(main_window, "cancel_pending_dock_state_restore"):
+                main_window.cancel_pending_dock_state_restore()
+            _workspace_load_succeeded = True
         except (json.JSONDecodeError, KeyError, TypeError) as e:
             QtWidgets.QMessageBox.critical(
                 main_window, "Error", f"Failed to load workspace: {e}"
             )
             return
+        finally:
+            if _workspace_batch_started:
+                main_window._batch_update_in_progress = _previous_batch_flag
+                main_window._batch_denoiser_state_synced = False
+                main_window._batch_kv_recalc_needed = False
+                if (
+                    _workspace_load_succeeded
+                    and not _previous_batch_flag
+                    and getattr(main_window, "video_processor", None) is not None
+                ):
+                    common_widget_actions.refresh_frame(main_window)
 
 
 def save_current_workspace(
@@ -1669,7 +1815,22 @@ def save_current_workspace(
     try:
         # saveState returns QByteArray; convert to base64 string for json compatibility
         if dock_state_source is None:
-            dock_state_source = main_window.saveState()
+            pending_dock_state = (
+                getattr(main_window, "_pending_dock_state", None)
+                if not is_theatre_mode
+                else None
+            )
+            if (
+                pending_dock_state is not None
+                and hasattr(pending_dock_state, "toBase64")
+                and (
+                    not hasattr(pending_dock_state, "isEmpty")
+                    or not pending_dock_state.isEmpty()
+                )
+            ):
+                dock_state_source = pending_dock_state
+            else:
+                dock_state_source = main_window.saveState()
         dock_state_data = dock_state_source.toBase64().data().decode("utf-8")
     except Exception:
         dock_state_data = ""
@@ -2062,6 +2223,43 @@ def purge_unused_kv_maps(main_window: "MainWindow"):
         if reply == QtWidgets.QMessageBox.Yes:
             paths_to_remove.add(missing_path)
 
+    # 3b. N-H23: Collect all KV map filenames referenced by queued AND completed
+    # jobs BEFORE Step 4 so registry deletions and legacy scans never unlink a
+    # .pt file still needed by a saved job.
+    job_referenced_kv_names: set[str] = set()
+    jobs_dir = main_window.project_root_path / "jobs"
+    for _jdir in (jobs_dir, jobs_dir / "completed"):
+        if not _jdir.is_dir():
+            continue
+        for job_json in _jdir.glob("*.json"):
+            try:
+                with open(job_json, "r", encoding="utf-8") as jf:
+                    jdata = json.load(jf)
+                if not isinstance(jdata, dict):
+                    continue
+                for _sec in (
+                    "embeddings_data",
+                    "input_faces_data",
+                    "target_faces_data",
+                ):
+                    _entries = jdata.get(_sec)
+                    if isinstance(_entries, dict):
+                        for _entry in _entries.values():
+                            if not isinstance(_entry, dict):
+                                continue
+                            for _k in ("kv_map", "kv_map_list"):
+                                _kv_ref = _entry.get(_k)
+                                if isinstance(_kv_ref, str) and _kv_ref.strip():
+                                    job_referenced_kv_names.add(Path(_kv_ref).name)
+                                elif isinstance(_kv_ref, list):
+                                    for _item in _kv_ref:
+                                        if isinstance(_item, str) and _item.strip():
+                                            job_referenced_kv_names.add(
+                                                Path(_item).name
+                                            )
+            except Exception:
+                continue
+
     # 4. Process Registry Removals and Registered File Deletions
     files_deleted_count = 0
     registry_modified = False
@@ -2076,7 +2274,7 @@ def purge_unused_kv_maps(main_window: "MainWindow"):
             registry_modified = True
 
         # If the K/V map is no longer referenced by ANY valid workspace/job
-        if not registry[kv_filename]:
+        if not registry[kv_filename] and kv_filename not in job_referenced_kv_names:
             keys_to_delete.append(kv_filename)
 
     # Physically delete unreferenced hashed files
@@ -2095,11 +2293,13 @@ def purge_unused_kv_maps(main_window: "MainWindow"):
         registry_modified = True
 
     # 5. Check for Legacy/Unregistered Files
-    # This cleans up the hundreds of old files you generated before we added hashing
     unregistered_pt_files = []
     if kv_data_dir.exists():
         for pt_file in kv_data_dir.glob("*.pt"):
-            if pt_file.name not in registry:
+            if (
+                pt_file.name not in registry
+                and pt_file.name not in job_referenced_kv_names
+            ):
                 unregistered_pt_files.append(pt_file)
 
     legacy_files_deleted = 0

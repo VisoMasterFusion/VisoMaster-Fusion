@@ -116,6 +116,13 @@ class FlowLayout(QtWidgets.QLayout):
     def addItem(self, item: QtWidgets.QLayoutItem) -> None:
         self._item_list.append(item)
 
+    def addWidget(self, widget: QtWidgets.QWidget) -> None:
+        # Create a Python-owned QWidgetItemWrapper so Shiboken tracks its
+        # lifetime directly instead of wrapping a raw C++ QWidgetItemV2 that
+        # can collide with stale BindingManager entries.
+        self.addChildWidget(widget)
+        self.addItem(QtWidgets.QWidgetItem(widget))
+
     def horizontalSpacing(self) -> int:
         return self._h_space
 
@@ -127,12 +134,18 @@ class FlowLayout(QtWidgets.QLayout):
 
     def itemAt(self, index: int) -> QtWidgets.QLayoutItem | None:
         if 0 <= index < len(self._item_list):
-            return self._item_list[index]
+            item = self._item_list[index]
+            if not isValid(item):
+                return None
+            return item
         return None
 
     def takeAt(self, index: int) -> QtWidgets.QLayoutItem | None:
         if 0 <= index < len(self._item_list):
-            return self._item_list.pop(index)
+            item = self._item_list.pop(index)
+            if not isValid(item):
+                return None
+            return item
         return None
 
     def expandingDirections(self) -> QtCore.Qt.Orientation:
@@ -154,7 +167,7 @@ class FlowLayout(QtWidgets.QLayout):
     def minimumSize(self) -> QtCore.QSize:
         size = QtCore.QSize(0, 0)
         for item in self._item_list:
-            if item.isEmpty():
+            if not isValid(item) or item.isEmpty():
                 continue
             size = size.expandedTo(item.minimumSize())
         margins = self.contentsMargins()
@@ -182,7 +195,7 @@ class FlowLayout(QtWidgets.QLayout):
         x = effective_rect.x()
 
         for item in self._item_list:
-            if item.isEmpty():
+            if not isValid(item) or item.isEmpty():
                 continue
             hint = item.sizeHint()
             placed_w = (
@@ -211,6 +224,8 @@ class FlowLayout(QtWidgets.QLayout):
             line_height = max(sz.height() for _, _, sz in line)
             if not test_only:
                 for item, item_x, sz in line:
+                    if not isValid(item):
+                        continue
                     item_y = y + (line_height - sz.height()) // 2
                     item.setGeometry(QtCore.QRect(QtCore.QPoint(item_x, item_y), sz))
             y += line_height
@@ -218,6 +233,21 @@ class FlowLayout(QtWidgets.QLayout):
                 y += space_y
 
         return y - rect.y() + bottom
+
+    # Defense-in-depth against shiboken6 6.11.1 Sbk_GetPyOverride bug that
+    # decrefs a borrowed method reference when a prior override error is pending.
+    _SHIBOKEN_OVERRIDE_REFS = (
+        addItem,
+        count,
+        itemAt,
+        takeAt,
+        expandingDirections,
+        hasHeightForWidth,
+        heightForWidth,
+        setGeometry,
+        sizeHint,
+        minimumSize,
+    )
 
 
 class CardButton(QPushButton):
@@ -492,7 +522,7 @@ class TargetMediaCardButton(CardButton):
             main_window.selected_video_button = None
 
         # Stop the current video processing
-        main_window.video_processor.stop_processing()
+        main_window.video_processor.stop_processing(refresh_current_frame=False)
         media_pipeline = getattr(main_window.video_processor, "media_pipeline", None)
         if media_pipeline is not None and hasattr(
             media_pipeline, "release_live_sound_source"
@@ -575,13 +605,19 @@ class TargetMediaCardButton(CardButton):
             main_window.selected_video_button = None
 
         # Stop the current video processing and unload any previous QMediaPlayer source
-        main_window.video_processor.stop_processing()
+        main_window.video_processor.stop_processing(refresh_current_frame=False)
         media_pipeline = getattr(main_window.video_processor, "media_pipeline", None)
         if media_pipeline is not None and hasattr(
             media_pipeline, "release_live_sound_source"
         ):
             media_pipeline.release_live_sound_source()
         main_window.video_processor._clear_single_frame_preview_caches()
+        # Clear module-level VR/grid GPU caches on media switch even when idle
+        from app.processors.utils import platform_support as _platform_support
+
+        _platform_support.clear_all_vram_caches(
+            getattr(getattr(main_window, "models_processor", None), "device_type", "")
+        )
 
         if main_window.selected_target_face_id:
             main_window.current_widget_parameters = main_window.parameters[
@@ -597,7 +633,8 @@ class TargetMediaCardButton(CardButton):
 
         # Release the previous media_capture if it exists
         if main_window.video_processor.media_capture:
-            main_window.video_processor.media_capture.release()
+            misc_helpers.release_capture(main_window.video_processor.media_capture)
+            main_window.video_processor.media_capture = None
 
         frame = None
         max_frames_number = 0  # Initialize max_frames_number for either video or image
@@ -620,6 +657,9 @@ class TargetMediaCardButton(CardButton):
                 prefer_gpu=bool(
                     main_window.control.get("PyNvVideoCodecDecodeToggle", True)
                 ),
+                gpu_id=getattr(
+                    getattr(main_window, "models_processor", None), "gpu_id", None
+                ),
             )
             print(
                 f"[INFO] Media Load [2/3]: {'PyNvVideoCodec NVDEC' if getattr(media_capture, 'is_gpu_backed', False) else 'OpenCV VideoCapture'} initialization completed in "
@@ -630,9 +670,11 @@ class TargetMediaCardButton(CardButton):
                 media_capture.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
             if not media_capture.isOpened():
                 print(f"[ERROR] Error opening video {self.media_path}")
+                misc_helpers.release_capture(media_capture)
                 main_window.video_processor.media_path = None
                 main_window.video_processor.media_capture = None
                 main_window.selected_video_button = None
+                main_window.scene.clear()
                 card_actions.clear_target_faces(main_window, refresh_frame=False)
                 prev_blocked = self.blockSignals(True)
                 try:
@@ -644,7 +686,23 @@ class TargetMediaCardButton(CardButton):
             media_capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
             max_frames_number = int(media_capture.get(cv2.CAP_PROP_FRAME_COUNT)) - 1
             read_start = time.perf_counter()
-            _, frame = misc_helpers.read_frame(media_capture, rotation_angle)
+            ret, frame = misc_helpers.read_frame(media_capture, rotation_angle)
+            if not ret or frame is None:
+                print(
+                    f"[ERROR] Failed to read first frame from video {self.media_path}"
+                )
+                misc_helpers.release_capture(media_capture)
+                main_window.video_processor.media_path = None
+                main_window.video_processor.media_capture = None
+                main_window.selected_video_button = None
+                main_window.scene.clear()
+                card_actions.clear_target_faces(main_window, refresh_frame=False)
+                prev_blocked = self.blockSignals(True)
+                try:
+                    self.setChecked(False)
+                finally:
+                    self.blockSignals(prev_blocked)
+                return
             print(
                 f"[INFO] Media Load [3/3]: First frame decoded and read into memory in "
                 f"{time.perf_counter() - read_start:.3f}s for '{self.media_path}'."
@@ -658,6 +716,19 @@ class TargetMediaCardButton(CardButton):
 
         elif self.file_type == "image":
             frame = misc_helpers.read_image_file(self.media_path)
+            if frame is None:
+                print(f"[ERROR] Error opening image {self.media_path}")
+                main_window.video_processor.media_path = None
+                main_window.video_processor.media_capture = None
+                main_window.selected_video_button = None
+                main_window.scene.clear()
+                card_actions.clear_target_faces(main_window, refresh_frame=False)
+                prev_blocked = self.blockSignals(True)
+                try:
+                    self.setChecked(False)
+                finally:
+                    self.blockSignals(prev_blocked)
+                return
             max_frames_number = 0  # For an image, there is only one "frame"
             main_window.video_processor.max_frame_number = max_frames_number
 
@@ -669,6 +740,20 @@ class TargetMediaCardButton(CardButton):
             ].split("x")
 
             media_capture = cv2.VideoCapture(self.webcam_index, self.webcam_backend)
+            if not media_capture.isOpened():
+                print(f"[ERROR] Error opening webcam {self.webcam_index}")
+                misc_helpers.release_capture(media_capture)
+                main_window.video_processor.media_path = None
+                main_window.video_processor.media_capture = None
+                main_window.selected_video_button = None
+                main_window.scene.clear()
+                card_actions.clear_target_faces(main_window, refresh_frame=False)
+                prev_blocked = self.blockSignals(True)
+                try:
+                    self.setChecked(False)
+                finally:
+                    self.blockSignals(prev_blocked)
+                return
 
             try:
                 fourcc = cv2.VideoWriter_fourcc(*"MJPG")
@@ -680,6 +765,22 @@ class TargetMediaCardButton(CardButton):
             media_capture.set(cv2.CAP_PROP_FRAME_HEIGHT, int(res_height))
             max_frames_number = 999999
             _, frame = misc_helpers.read_frame(media_capture, 0)  # 0 for webcam
+            if frame is None:
+                print(
+                    f"[ERROR] Error reading initial frame from webcam {self.webcam_index}"
+                )
+                misc_helpers.release_capture(media_capture)
+                main_window.video_processor.media_path = None
+                main_window.video_processor.media_capture = None
+                main_window.selected_video_button = None
+                main_window.scene.clear()
+                card_actions.clear_target_faces(main_window, refresh_frame=False)
+                prev_blocked = self.blockSignals(True)
+                try:
+                    self.setChecked(False)
+                finally:
+                    self.blockSignals(prev_blocked)
+                return
             main_window.video_processor.media_capture = media_capture
             self.media_capture = media_capture
             main_window.video_processor.fps = media_capture.get(cv2.CAP_PROP_FPS)
@@ -784,7 +885,9 @@ class TargetMediaCardButton(CardButton):
 
             if main_window.video_processor.media_capture:
                 try:
-                    main_window.video_processor.media_capture.release()
+                    misc_helpers.release_capture(
+                        main_window.video_processor.media_capture
+                    )
                 except Exception:
                     pass
             main_window.video_processor.media_capture = None
@@ -793,6 +896,14 @@ class TargetMediaCardButton(CardButton):
             main_window.video_processor.max_frame_number = 0
             main_window.video_processor.file_type = None
             main_window.video_processor._clear_single_frame_preview_caches()
+            # Clear module-level VR/grid GPU caches on media switch even when idle
+            from app.processors.utils import platform_support as _platform_support
+
+            _platform_support.clear_all_vram_caches(
+                getattr(
+                    getattr(main_window, "models_processor", None), "device_type", ""
+                )
+            )
 
             self.main_window.scene.clear()
             self.reset_related_widgets_and_values()
@@ -811,18 +922,19 @@ class TargetMediaCardButton(CardButton):
             main_window.selected_video_button = None
             main_window.graphicsViewFrame.update()
 
-            if self.media_capture:
-                try:
-                    self.media_capture.release()
-                except Exception:
-                    pass
-                self.media_capture = None
-
             # Free media-related GPU memory only (keep models loaded)
             if not getattr(main_window, "is_batch_processing", False):
                 gc.collect()
-                if torch.cuda.is_available():
+                if torch.cuda.is_available() and torch.cuda.is_initialized():
                     torch.cuda.empty_cache()
+
+        # Always release this card's own capture handle even when unselected
+        if self.media_capture:
+            try:
+                misc_helpers.release_capture(self.media_capture)
+            except Exception:
+                pass
+            self.media_capture = None
 
         target_list = getattr(main_window, "targetVideosList", None)
         if (
@@ -908,15 +1020,69 @@ class TargetMediaCardButton(CardButton):
             main_window, "delete target media"
         ):
             return
-        self.deselect_currently_selected_video(main_window)
 
-        # Send the file to the trash
+        # Release background thumbnail workers and open capture handles before
+        # attempting to move the file to the recycle bin (prevents Windows
+        # sharing violations while keeping the UI card intact on failure).
+        tl = getattr(main_window, "timelineContainer", None)
+        thumb_track = getattr(tl, "thumbnail_track", None) if tl is not None else None
+        if thumb_track is not None and hasattr(thumb_track, "stop_workers"):
+            try:
+                thumb_track.stop_workers()
+            except Exception:
+                pass
+
+        if main_window.selected_video_button == self:
+            try:
+                main_window.video_processor.stop_processing(refresh_current_frame=False)
+            except Exception:
+                pass
+            media_pipeline = getattr(
+                main_window.video_processor, "media_pipeline", None
+            )
+            if media_pipeline is not None and hasattr(
+                media_pipeline, "release_live_sound_source"
+            ):
+                try:
+                    media_pipeline.release_live_sound_source()
+                except Exception:
+                    pass
+            if main_window.video_processor.media_capture:
+                try:
+                    misc_helpers.release_capture(
+                        main_window.video_processor.media_capture
+                    )
+                except Exception:
+                    pass
+                main_window.video_processor.media_capture = None
+        if self.media_capture:
+            try:
+                misc_helpers.release_capture(self.media_capture)
+            except Exception:
+                pass
+            self.media_capture = None
+
+        # Send the file to the trash BEFORE removing the UI card
         if os.path.exists(self.media_path):
-            send2trash(self.media_path)
-            print(f"[INFO] {self.media_path} has been sent to the trash.")
+            try:
+                send2trash(self.media_path)
+                print(f"[INFO] {self.media_path} has been sent to the trash.")
+            except Exception as exc:
+                print(f"[ERROR] Failed to send {self.media_path} to trash: {exc}")
+                try:
+                    common_widget_actions.create_and_show_toast_message(
+                        main_window,
+                        "Delete Failed",
+                        f"Could not move file to recycle bin: {exc}",
+                        style_type="warning",
+                    )
+                except Exception:
+                    pass
+                return
         else:
             print(f"[ERROR] {self.media_path} does not exist.")
 
+        self.deselect_currently_selected_video(main_window)
         self.deleteLater()
 
     def open_target_path_by_explorer(self):
@@ -1035,6 +1201,7 @@ class TargetFaceCardButton(CardButton):
             str, np.ndarray
         ] = {}  # Key: embedding_swap_model, Value: np.ndarray
         self.assigned_kv_map: Dict | None = None
+        self._assigned_kv_average_mode: bool | None = None
 
         # Face re-aging: aged versions of embedding/KV map (populated by Apply button)
         self.aged_input_embedding: Dict[str, np.ndarray] = {}
@@ -1247,12 +1414,18 @@ class TargetFaceCardButton(CardButton):
             self.face_id
         ].copy()
 
-    def calculate_assigned_input_embedding(self) -> None:
+    def calculate_assigned_input_embedding(
+        self, control_override: dict[str, Any] | None = None
+    ) -> None:
         """
         Gathers and processes selected embeddings and K/V Maps dynamically based on UI state.
         Defers tensor concatenation/averaging to execution time to respect real-time UI toggles.
         """
-        control = self.main_window.control.copy()
+        control = (
+            control_override.copy()
+            if isinstance(control_override, dict)
+            else self.main_window.control.copy()
+        )
 
         all_input_embeddings: list[dict[str, np.ndarray]] = []
         all_embedding_swap_models: set[str] = set()
@@ -1272,33 +1445,31 @@ class TargetFaceCardButton(CardButton):
         # Calcolo degli embedding se presenti
         if len(all_input_embeddings) > 0:
             self.assigned_input_embedding = {}
+            merge_method = control.get("EmbMergeMethodSelection", "Mean")
             for model in all_embedding_swap_models:
                 # Gather all embeddings for the current swap model
                 embeddings_to_merge = [
                     store[model] for store in all_input_embeddings if model in store
                 ]
+                if not embeddings_to_merge:
+                    continue
 
-                # 1. Apply Mean or Median
-                if control.get("EmbMergeMethodSelection", "Mean") == "Mean":
-                    merged_emb = np.mean(embeddings_to_merge, axis=0)
-                elif control.get("EmbMergeMethodSelection", "Mean") == "Median":
-                    merged_emb = np.median(embeddings_to_merge, axis=0)
-                else:
-                    merged_emb = np.mean(embeddings_to_merge, axis=0)  # Fallback
+                # Isolate spatial keypoints to prevent L2 normalization (which destroys pixel coordinates)
+                if model == "kps_5":
+                    self.assigned_input_embedding[model] = np.mean(
+                        embeddings_to_merge, axis=0
+                    )
+                    continue
 
-                # 2. Apply L2 Normalization
-                norm = np.linalg.norm(merged_emb)
-                if norm > 0:
-                    merged_emb = merged_emb / norm
-
-                self.assigned_input_embedding[model] = merged_emb
+                self.assigned_input_embedding[model] = misc_helpers.merge_embeddings(
+                    embeddings_to_merge, merge_type=merge_method
+                )
 
         else:
             self.assigned_input_embedding = {}
 
         # --- New KV Map Logic ---
         main_window = self.main_window
-        control = main_window.control
         denoiser_on = (
             control.get("DenoiserUNetEnableBeforeRestorersToggle", False)
             or control.get("DenoiserAfterFirstRestorerToggle", False)
@@ -1309,6 +1480,7 @@ class TargetFaceCardButton(CardButton):
         average_kv_maps = control.get("AverageKVToggle", True)
 
         self.assigned_kv_map = None
+        self._assigned_kv_average_mode = None
         self.kv_data_color_transferred = False
 
         if denoiser_on and (
@@ -1439,6 +1611,7 @@ class TargetFaceCardButton(CardButton):
                                 merged_kv_map[layer_key][kv_key] = merged_tensor
 
                     self.assigned_kv_map = merged_kv_map
+                self._assigned_kv_average_mode = bool(average_kv_maps)
             else:
                 self.assigned_kv_map = None
 
@@ -1447,9 +1620,10 @@ class TargetFaceCardButton(CardButton):
         ):
             main_window.current_kv_tensors_map = self.assigned_kv_map
 
-        # Dirty Flag
+        # Dirty Flag (only for UI-initiated updates, not lazy worker promotion)
         if (
-            hasattr(self.main_window, "video_processor")
+            control_override is None
+            and hasattr(self.main_window, "video_processor")
             and self.main_window.video_processor
         ):
             self.main_window.video_processor.ui_state_is_dirty = True
@@ -1583,12 +1757,13 @@ class TargetFaceCardButton(CardButton):
                 main_window.video_processor.stop_processing()
 
         i = self.get_item_position()
-        main_window.targetFacesList.takeItem(i)
+        if i is not None:
+            main_window.targetFacesList.takeItem(i)
 
         # Remember this face so AutoSwap / seek will not re-add it
         # until the user presses Find Faces again.
         recognition_model = str(
-            main_window.control.get("RecognitionModelSelection", "arcface_128")
+            main_window.control.get("RecognitionModelSelection", "Inswapper128ArcFace")
         )
         try:
             emb = self.get_embedding(recognition_model)
@@ -1647,7 +1822,7 @@ class TargetFaceCardButton(CardButton):
 
         self.deleteLater()
         gc.collect()
-        if torch.cuda.is_available():
+        if torch.cuda.is_available() and torch.cuda.is_initialized():
             torch.cuda.empty_cache()
 
     def get_display_label(self) -> str:
@@ -1727,11 +1902,16 @@ class InputFaceCardButton(CardButton):
             self._restore_pre_click_checked_state()
             return
 
-        if main_window.cur_selected_target_face_button:
-            cur_selected_target_face_button = (
-                main_window.cur_selected_target_face_button
-            )
+        cur_selected_target_face_button = main_window.cur_selected_target_face_button
+        if (
+            cur_selected_target_face_button is not None
+            and isinstance(cur_selected_target_face_button, QtCore.QObject)
+            and not isValid(cur_selected_target_face_button)
+        ):
+            main_window.cur_selected_target_face_button = None
+            cur_selected_target_face_button = None
 
+        if cur_selected_target_face_button:
             if QtWidgets.QApplication.keyboardModifiers() == QtCore.Qt.ShiftModifier:
                 # Step 1: Find the index of the last selected item before selecting the 'current_item_position' item. If this is None, then shift select shouldn't work
                 # Step 2: Find and store the details of all sequentially selected items behind 'second_last_item_position'
@@ -1807,7 +1987,7 @@ class InputFaceCardButton(CardButton):
             cur_selected_target_face_button.calculate_assigned_input_embedding()
             if not self.isChecked():
                 gc.collect()
-                if torch.cuda.is_available():
+                if torch.cuda.is_available() and torch.cuda.is_initialized():
                     torch.cuda.empty_cache()
         else:
             modifiers = QtWidgets.QApplication.keyboardModifiers()
@@ -1917,6 +2097,12 @@ class InputFaceCardButton(CardButton):
                 main_window.target_faces[target_face_id].remove_assigned_input_face(
                     self.face_id
                 )
+            self.kv_map = None
+            self.cropped_face = None
+            if hasattr(self, "embedding_store") and isinstance(
+                self.embedding_store, dict
+            ):
+                self.embedding_store.clear()
             self.deleteLater()
             return True
         return False
@@ -1967,15 +2153,29 @@ class InputFaceCardButton(CardButton):
             main_window, "delete input faces"
         ):
             return
-        self.remove_kv_data_file()
-        self._remove_face_from_lists()
 
-        # Send the file to the trash
+        # Send the file to the trash BEFORE removing KV data and the UI card
         if os.path.exists(self.media_path):
-            send2trash(self.media_path)
-            print(f"[INFO] {self.media_path} has been sent to the trash.")
+            try:
+                send2trash(self.media_path)
+                print(f"[INFO] {self.media_path} has been sent to the trash.")
+            except Exception as exc:
+                print(f"[ERROR] Failed to send {self.media_path} to trash: {exc}")
+                try:
+                    common_widget_actions.create_and_show_toast_message(
+                        main_window,
+                        "Delete Failed",
+                        f"Could not move file to recycle bin: {exc}",
+                        style_type="warning",
+                    )
+                except Exception:
+                    pass
+                return
         else:
             print(f"[ERROR] {self.media_path} does not exist.")
+
+        self.remove_kv_data_file()
+        self._remove_face_from_lists()
 
         common_widget_actions.refresh_frame(main_window)
         if not main_window.input_faces:
@@ -2242,10 +2442,16 @@ class EmbeddingCardButton(CardButton):
                         except RuntimeError:
                             pass
 
-        if main_window.cur_selected_target_face_button:
-            cur_selected_target_face_button = (
-                main_window.cur_selected_target_face_button
-            )
+        cur_selected_target_face_button = main_window.cur_selected_target_face_button
+        if (
+            cur_selected_target_face_button is not None
+            and isinstance(cur_selected_target_face_button, QtCore.QObject)
+            and not isValid(cur_selected_target_face_button)
+        ):
+            main_window.cur_selected_target_face_button = None
+            cur_selected_target_face_button = None
+
+        if cur_selected_target_face_button:
             if (
                 not QtWidgets.QApplication.keyboardModifiers()
                 == QtCore.Qt.ControlModifier
@@ -2274,7 +2480,7 @@ class EmbeddingCardButton(CardButton):
             cur_selected_target_face_button.calculate_assigned_input_embedding()
             if not self.isChecked():
                 gc.collect()
-                if torch.cuda.is_available():
+                if torch.cuda.is_available() and torch.cuda.is_initialized():
                     torch.cuda.empty_cache()
         else:
             if (
@@ -2334,6 +2540,10 @@ class EmbeddingCardButton(CardButton):
                         target_face_id
                     ].remove_assigned_merged_embedding(self.embedding_id)
         common_widget_actions.refresh_frame(self.main_window)
+        self._kv_map = None
+        self._kv_map_list = None
+        if hasattr(self, "embedding_store") and isinstance(self.embedding_store, dict):
+            self.embedding_store.clear()
         self.deleteLater()
 
 
@@ -2418,19 +2628,9 @@ class CreateEmbeddingDialog(QtWidgets.QDialog):
         # Calculate the merged embedding for each arcface model
         final_embedding_store = {}
         for swap_model, embeddings in merged_embedding_store.items():
-            if self.merge_type == "Mean":
-                merged_emb = np.mean(embeddings, axis=0)
-            elif self.merge_type == "Median":
-                merged_emb = np.median(embeddings, axis=0)
-            else:
-                merged_emb = np.mean(embeddings, axis=0)  # Fallback
-
-            # Apply L2 Normalization ONLY to standard latent embeddings
-            norm = np.linalg.norm(merged_emb)
-            if norm > 0:
-                merged_emb = merged_emb / norm
-
-            final_embedding_store[swap_model] = merged_emb
+            final_embedding_store[swap_model] = misc_helpers.merge_embeddings(
+                embeddings, merge_type=self.merge_type
+            )
 
         # Process kps_5 spatial averaging (Always use Mean, never L2 Normalize)
         if kps_5_list:
@@ -2488,15 +2688,26 @@ class CreateEmbeddingDialog(QtWidgets.QDialog):
                 if extracted_new_kv:
                     self.main_window.function_worker.unload_denoiser_kv_extractor()
 
-                # Enforce VRAM localization for created embeddings without merging them
+                # Two-tier KV residency (MEM-02): keep unmerged embedding source K/V
+                # maps on CPU with independent per-layer dicts (no GPU VRAM pin, no aliasing).
                 if all_kv_maps:
-                    target_device = self.main_window.models_processor.device
-                    for m in all_kv_maps:
-                        for layer_key, layer_dict in m.items():
-                            for k, v in layer_dict.items():
-                                layer_dict[k] = v.to(target_device)
+                    import torch
 
-                    final_kv_map_list = all_kv_maps
+                    final_kv_map_list = [
+                        {
+                            layer_key: {
+                                k: (
+                                    v.detach().cpu().contiguous()
+                                    if isinstance(v, torch.Tensor)
+                                    else v
+                                )
+                                for k, v in layer_dict.items()
+                            }
+                            for layer_key, layer_dict in m.items()
+                            if isinstance(layer_dict, dict)
+                        }
+                        for m in all_kv_maps
+                    ]
 
             finally:
                 QtWidgets.QApplication.restoreOverrideCursor()
@@ -2721,7 +2932,7 @@ class LoadLastWorkspaceDialog(QtWidgets.QDialog):
         QBtn = QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
         self.buttonBox = QtWidgets.QDialogButtonBox(QBtn)
         self.buttonBox.setCenterButtons(True)  # <-- ADD THIS LINE
-        self.buttonBox.accepted.connect(self.load_workspace)
+        self.buttonBox.accepted.connect(self.accept)
         self.buttonBox.rejected.connect(self.reject)
 
         # Create layout and add widgets
@@ -2849,8 +3060,8 @@ class ParametersWidget:
         self.label_widget: QtWidgets.QLabel = kwargs.get("label_widget", False)
         self.group_widget: QtWidgets.QGroupBox = kwargs.get("group_widget", False)
         self.main_window: "MainWindow" = kwargs.get("main_window", False)
-        self.line_edit: ParameterLineEdit | ParameterLineDecimalEdit = (
-            False  # Only sliders have textbox currently
+        self.line_edit: ParameterLineEdit | ParameterLineDecimalEdit | None = (
+            None  # Only sliders have textbox currently
         )
         self.reset_default_button: QPushButton = False
         self.enable_refresh_frame = True  # This flag can be used to temporarily disable refreshing the frame when the widget value is changed
@@ -2932,6 +3143,15 @@ class SelectionBox(QtWidgets.QComboBox, ParametersWidget):
         super().wheelEvent(event)
 
 
+_KV_RECALC_DENOISER_TOGGLES = frozenset(
+    {
+        "DenoiserUNetEnableBeforeRestorersToggle",
+        "DenoiserAfterFirstRestorerToggle",
+        "DenoiserAfterRestorersToggle",
+    }
+)
+
+
 class ToggleButton(QtWidgets.QPushButton, ParametersWidget):
     _circle_position = None
 
@@ -2973,24 +3193,46 @@ class ToggleButton(QtWidgets.QPushButton, ParametersWidget):
             )
         )
 
-        # Check Denoiser Button
-        if self.widget_name and "Denoiser" in self.widget_name:
+        # Check Denoiser pass enable toggles that actually affect K/V map loading
+        if self.widget_name in _KV_RECALC_DENOISER_TOGGLES:
             self.toggled.connect(self._trigger_kv_recalc)
 
     def _trigger_kv_recalc(self, checked):
         """
-        Forces the update of K/V Maps and refreshes the image.
-        Uses a QTimer to delay execution and ensure that
-        main_window.control has properly registered the 'True' state of the button.
+        Forces the update of K/V Maps and refreshes the image if any target face
+        still lacks a promoted K/V map after toggling a denoiser pass ON.
+        Uses a QTimer fallback in case main_window.control was updated after toggled.
         """
+        if (
+            not checked
+            or not getattr(self, "enable_refresh_frame", True)
+            or getattr(self.main_window, "_batch_update_in_progress", False)
+        ):
+            return
 
         def delayed_recalc():
-            # 1. Recalculate the K/V map for all target faces
-            if hasattr(self.main_window, "target_faces"):
-                for face in self.main_window.target_faces.values():
+            if (
+                not isValid(self)
+                or not self.main_window
+                or getattr(self.main_window, "_batch_update_in_progress", False)
+            ):
+                return
+            if getattr(self.main_window, "_denoiser_kv_promoted_at_toggle", False):
+                self.main_window._denoiser_kv_promoted_at_toggle = False
+                return
+            target_faces = getattr(self.main_window, "target_faces", None) or {}
+            kv_lock = getattr(
+                getattr(self.main_window, "function_worker", None),
+                "denoiser_kv_extraction_lock",
+                None,
+            )
+            for face in target_faces.values():
+                if kv_lock is not None:
+                    with kv_lock:
+                        face.calculate_assigned_input_embedding()
+                else:
                     face.calculate_assigned_input_embedding()
 
-            # 2. Force image refresh with the new data
             import app.ui.widgets.actions.common_actions as common_widget_actions
 
             common_widget_actions.refresh_frame(self.main_window)
@@ -3052,6 +3294,8 @@ class ToggleButton(QtWidgets.QPushButton, ParametersWidget):
 
 
 class ParameterSlider(QtWidgets.QSlider, ParametersWidget):
+    valueCommitted = QtCore.Signal()
+
     def __init__(
         self,
         min_value=0,
@@ -3102,13 +3346,33 @@ class ParameterSlider(QtWidgets.QSlider, ParametersWidget):
         # """Handle the slider movement (dragging) and set the correct value."""
         new_value = round(position / self.step_size) * self.step_size
 
-        # Set the scaled value
-        self.setValue(new_value)
+        # Set the scaled value without firing line_edit signals mid-drag
+        if self.line_edit:
+            prev_blocked = self.line_edit.blockSignals(True)
+            try:
+                self.setValue(new_value)
+            finally:
+                self.line_edit.blockSignals(prev_blocked)
+        else:
+            self.setValue(new_value)
 
         # print(f"Slider moved to: {new_value}")  # Debugging: log the final value
 
+    def _commit_user_value(self, value):
+        """Set slider value from a direct user action (click/wheel/arrow/reset) and emit valueCommitted once."""
+        self.debounce_timer.stop()
+        if self.line_edit:
+            prev_blocked = self.line_edit.blockSignals(True)
+            try:
+                self.setValue(value)
+            finally:
+                self.line_edit.blockSignals(prev_blocked)
+        else:
+            self.setValue(value)
+        self.valueCommitted.emit()
+
     def reset_to_default_value(self):
-        self.setValue(int(self.default_value))
+        self._commit_user_value(int(self.default_value))
 
     # def value(self):
     #     # """Return the slider value as a float, scaled by the decimals."""
@@ -3146,8 +3410,8 @@ class ParameterSlider(QtWidgets.QSlider, ParametersWidget):
         # Ensure the new value is within the valid range
         new_value = min(max(new_value, self.min_value), self.max_value)
 
-        # Update the slider's internal value (ensuring precision)
-        self.setValue(new_value)
+        # Update the slider's internal value (ensuring precision) and commit once
+        self._commit_user_value(new_value)
 
         # Accept the event
         event.accept()
@@ -3172,8 +3436,8 @@ class ParameterSlider(QtWidgets.QSlider, ParametersWidget):
         # Ensure the new value is within the valid range
         new_value = min(max(new_value, self.min_value), self.max_value)
 
-        # Set the new value to the slider
-        self.setValue(new_value)
+        # Set the new value to the slider and commit once
+        self._commit_user_value(new_value)
 
         # Accept the event
         event.accept()
@@ -3181,7 +3445,7 @@ class ParameterSlider(QtWidgets.QSlider, ParametersWidget):
     def mousePressEvent(self, event):
         """Handle the mouse press event to update the slider value immediately."""
         if event.button() == QtCore.Qt.MouseButton.LeftButton:
-            self.setValue(self.pos_to_value(event.pos().x()))
+            self._commit_user_value(self.pos_to_value(event.pos().x()))
 
         # Chiama il metodo della classe base per gestire il resto dell'evento
         super().mousePressEvent(event)
@@ -3204,6 +3468,8 @@ class ParameterSlider(QtWidgets.QSlider, ParametersWidget):
 
 
 class ParameterDecimalSlider(QtWidgets.QSlider, ParametersWidget):
+    valueCommitted = QtCore.Signal()
+
     def __init__(
         self,
         min_value=0.0,
@@ -3266,14 +3532,34 @@ class ParameterDecimalSlider(QtWidgets.QSlider, ParametersWidget):
         new_value = position / self.scale_factor
         new_value = round(new_value / self.step_size) * self.step_size
 
-        # Imposta il nuovo valore
-        self.setValue(new_value)
+        # Imposta il nuovo valore without firing line_edit signals mid-drag
+        if self.line_edit:
+            prev_blocked = self.line_edit.blockSignals(True)
+            try:
+                self.setValue(new_value)
+            finally:
+                self.line_edit.blockSignals(prev_blocked)
+        else:
+            self.setValue(new_value)
 
         # print(f"Slider moved to: {new_value}")  # Debugging: log the final value
 
+    def _commit_user_value(self, value):
+        """Set decimal slider value from a direct user action (click/wheel/arrow/reset) and emit valueCommitted once."""
+        self.debounce_timer.stop()
+        if self.line_edit:
+            prev_blocked = self.line_edit.blockSignals(True)
+            try:
+                self.setValue(value)
+            finally:
+                self.line_edit.blockSignals(prev_blocked)
+        else:
+            self.setValue(value)
+        self.valueCommitted.emit()
+
     def reset_to_default_value(self):
         """Reset the slider to its default value."""
-        self.setValue(float(self.default_value) / self.scale_factor)
+        self._commit_user_value(float(self.default_value) / self.scale_factor)
 
     def value(self):
         """Return the slider value as a float, scaled by the decimals."""
@@ -3318,8 +3604,8 @@ class ParameterDecimalSlider(QtWidgets.QSlider, ParametersWidget):
             self.max_value / self.scale_factor,
         )
 
-        # Update the slider's internal value (ensuring precision)
-        self.setValue(new_value)
+        # Update the slider's internal value (ensuring precision) and commit once
+        self._commit_user_value(new_value)
 
         # Accept the event
         event.accept()
@@ -3347,8 +3633,8 @@ class ParameterDecimalSlider(QtWidgets.QSlider, ParametersWidget):
             self.max_value / self.scale_factor,
         )
 
-        # Set the new value to the slider
-        self.setValue(new_value)
+        # Set the new value to the slider and commit once
+        self._commit_user_value(new_value)
 
         # Accept the event
         event.accept()
@@ -3356,7 +3642,7 @@ class ParameterDecimalSlider(QtWidgets.QSlider, ParametersWidget):
     def mousePressEvent(self, event):
         """Handle the mouse press event to update the slider value immediately."""
         if event.button() == QtCore.Qt.MouseButton.LeftButton:
-            self.setValue(self.pos_to_value(event.pos().x()))
+            self._commit_user_value(self.pos_to_value(event.pos().x()))
 
         # Chiama il metodo della classe base per gestire il resto dell'evento
         super().mousePressEvent(event)
@@ -3397,8 +3683,14 @@ class ParameterLineEdit(QtWidgets.QLineEdit):
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
-        self.setFixedWidth(fixed_width)  # Make the line edit narrower
-        self.setMaxLength(max_length)
+        effective_max_len = max(
+            int(max_length), len(str(int(min_value))), len(str(int(max_value)))
+        )
+        effective_width = (
+            max(int(fixed_width), 44) if effective_max_len >= 4 else int(fixed_width)
+        )
+        self.setFixedWidth(effective_width)  # Make the line edit narrower
+        self.setMaxLength(effective_max_len)
         self.setValidator(
             QtGui.QIntValidator(min_value, max_value)
         )  # Restrict input to numbers

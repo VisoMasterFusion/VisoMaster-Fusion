@@ -658,7 +658,9 @@ SETTINGS_LAYOUT_DATA: Any = {
             "label": "Embedding Merge Method",
             "options": ["Mean", "Median"],
             "default": "Mean",
-            "help": 'Select the method to merge facial embeddings. "Mean" averages the embeddings, while "Median" selects the middle value, providing more robustness to outliers.',
+            "exec_function": control_actions.handle_emb_merge_method_change,
+            "exec_function_args": ["EmbMergeMethodSelection"],
+            "help": 'Select the method to merge facial embeddings. "Mean" averages L2-normalized embeddings, while "Median" takes the per-dimension median for stronger robustness to outliers.',
         },
     },
     "Detectors": {
@@ -802,6 +804,8 @@ SETTINGS_LAYOUT_DATA: Any = {
                 "also turns this off, and the safeguard falls back to the landmark-based "
                 "estimate."
             ),
+            "exec_function": control_actions.handle_yawnet_toggle_change,
+            "exec_function_args": ["YawNetEnableToggle"],
         },
         "YawNetMinKappaDecimalSlider": {
             "level": 3,
@@ -1050,7 +1054,7 @@ SETTINGS_LAYOUT_DATA: Any = {
             "parentToggle": "SendVirtCamFramesEnableToggle",
             "requiredToggleValue": True,
             "exec_function": control_actions.enable_virtualcam,
-            "exec_funtion_args": [],
+            "exec_function_args": [],
         },
     },
     "Misc": {

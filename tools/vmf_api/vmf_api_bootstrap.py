@@ -100,7 +100,7 @@ def _main():
         print(f"{_TAG} vmf_api folder not found ({vmf_dir}): API disabled.", flush=True)
         return
     if vmf_dir not in sys.path:
-        sys.path.append(vmf_dir)
+        sys.path.insert(0, vmf_dir)
     import vmf_hooks  # noqa: E402  (from vmf_dir)
 
     vmf_hooks.install(kind, vmf_dir)

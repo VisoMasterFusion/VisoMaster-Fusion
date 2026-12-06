@@ -32,12 +32,20 @@ def _load_model_bytes_with_shape_inference(model_path: str) -> bytes:
 
 
 class DFMModel:
-    def __init__(self, model_path: str, providers, device="cuda", gpu_id=0):
+    def __init__(
+        self,
+        model_path: str,
+        providers,
+        device="cuda",
+        gpu_id=0,
+        function_worker=None,
+    ):
         self._model_path = model_path
         self.providers = providers
         self.device = device
         self.device_type = device.split(":")[0]
         self.gpu_id = gpu_id
+        self._function_worker = function_worker
         self.syncvec = torch.empty((1, 1), dtype=torch.float32, device=device)
 
         # Run ONNX shape inference before session creation so TensorRT can
@@ -46,11 +54,28 @@ class DFMModel:
         #   "TensorRT input: … has no shape specified. Please run shape inference first."
         model_bytes = _load_model_bytes_with_shape_inference(model_path)
 
+        def _make_session_options(provider_list):
+            sess_opts = onnxruntime.SessionOptions()
+            has_cuda = any(
+                (p[0] if isinstance(p, (list, tuple)) else p) == "CUDAExecutionProvider"
+                for p in (provider_list or ())
+            )
+            if has_cuda:
+                try:
+                    sess_opts.add_session_config_entry(
+                        "session.use_device_allocator_for_initializers", "1"
+                    )
+                except Exception:
+                    pass
+            return sess_opts
+
         # D-05: wrap session creation with descriptive error context.
         # If TensorRT still fails (e.g. unsupported ops), retry without it.
         try:
             sess = self._sess = onnxruntime.InferenceSession(
-                model_bytes, providers=self.providers
+                model_bytes,
+                sess_options=_make_session_options(self.providers),
+                providers=self.providers,
             )
         except Exception as e:
             trt_error = "TensorRT" in str(e) or "tensorrt" in str(e).lower()
@@ -67,7 +92,9 @@ class DFMModel:
                 )
                 try:
                     sess = self._sess = onnxruntime.InferenceSession(
-                        model_bytes, providers=fallback_providers
+                        model_bytes,
+                        sess_options=_make_session_options(fallback_providers),
+                        providers=fallback_providers,
                     )
                 except Exception as e2:
                     raise RuntimeError(f"Failed to load DFM model: {e2}") from e2
@@ -92,6 +119,7 @@ class DFMModel:
         # Mapping function from ONNX Runtime data types to PyTorch dtypes (you may need to adjust based on your actual usage)
         self.onnx_to_torch_dtype = {
             "tensor(float)": torch.float32,
+            "tensor(float16)": torch.float16,
             "tensor(double)": torch.float64,
             "tensor(int32)": torch.int32,
             "tensor(int64)": torch.int64,
@@ -101,6 +129,7 @@ class DFMModel:
         # Mapping function from ONNX Runtime data types to NumPy dtypes for binding
         self.onnx_to_numpy_dtype = {
             "tensor(float)": np.float32,
+            "tensor(float16)": np.float16,
             "tensor(double)": np.float64,
             "tensor(int32)": np.int32,
             "tensor(int64)": np.int64,
@@ -152,8 +181,11 @@ class DFMModel:
         # Convert from RGB to BGR Format (assuming input is RGB)
         img = img[:, [2, 1, 0], :, :]  # Reverse the channel dimension (C)
 
-        # Transform from NCHW to NHWC and ensure all bytes are contiguous
-        img = img.permute(0, 2, 3, 1).contiguous()
+        # Transform from NCHW to NHWC and ensure tensor lives on self.device before data_ptr()
+        img = img.permute(0, 2, 3, 1)
+        if img.device != torch.device(self.device):
+            img = img.to(self.device, non_blocking=True)
+        img = img.contiguous()
 
         _, H, W, _ = img.shape
 
@@ -233,16 +265,20 @@ class DFMModel:
                     buffer_ptr=tensor_output.data_ptr(),
                 )
 
-        if self.device_type == "cuda":
-            platform_support.blocking_stream_sync()
-        elif self.device_type != "cpu":
-            self.syncvec.cpu()
-        self._sess.run_with_iobinding(io_binding)
+        fw = getattr(self, "_function_worker", None)
+        if fw is not None:
+            fw.run_ort_with_iobinding(self._sess, io_binding)
+        else:
+            if self.device_type == "cuda":
+                platform_support.blocking_stream_sync(device=self.gpu_id)
+            elif self.device_type != "cpu":
+                self.syncvec.cpu()
+            self._sess.run_with_iobinding(io_binding)
 
-        # POST-INFERENCE SYNC: binding_outputs are pre-allocated PyTorch VRAM tensors
-        # and ORT writes them asynchronously on its own stream. They are read directly
-        # below, so without this we can consume half-written data.
-        io_binding.synchronize_outputs()
+            # POST-INFERENCE SYNC: binding_outputs are pre-allocated PyTorch VRAM tensors
+            # and ORT writes them asynchronously on its own stream. They are read directly
+            # below, so without this we can consume half-written data.
+            io_binding.synchronize_outputs()
 
         if has_dynamic_outputs:
             ort_outputs_cpu = io_binding.copy_outputs_to_cpu()

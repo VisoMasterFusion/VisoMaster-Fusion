@@ -39,6 +39,7 @@ from vmf_common import (  # noqa: E402
     read_config,
     read_runtime,
     write_config,
+    write_json_atomic,
 )
 
 
@@ -122,12 +123,13 @@ def poll(command: str, args: dict | None = None, tries: int = 3):
 def _abs(p: str | None) -> str | None:
     if not p:
         return None
+    expanded = os.path.expandvars(os.path.expanduser(str(p).strip()))
     # Never resolved: merely checking a \\host\share path makes Windows send the user's credentials to the host.
-    if str(p).replace("/", "\\").startswith("\\\\"):
+    if expanded.replace("/", "\\").startswith("\\\\"):
         raise ApiError(
             f"refused: network or device path ({p}): use a local file or folder"
         )
-    return str(Path(p).expanduser().resolve())
+    return str(Path(expanded).resolve())
 
 
 def _snapshot_path(path: str | None, cwd: Path) -> str | None:
@@ -518,6 +520,11 @@ def launch(
             "window (without hidden), choose the provider, quit, then launch it hidden"
         )
     LAUNCH_LOG.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if LAUNCH_LOG.is_file() and LAUNCH_LOG.stat().st_size > 5 * 1024 * 1024:
+            os.replace(LAUNCH_LOG, LAUNCH_LOG.with_suffix(".log.old"))
+    except OSError:
+        pass
     t0 = time.time()
     with open(LAUNCH_LOG, "w", encoding="utf-8", errors="replace") as logf:
         proc = subprocess.Popen(
@@ -650,10 +657,52 @@ def apply_offline(
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
     backup = BACKUP_DIR / (ws_path.name + ".bak-" + time.strftime("%Y%m%d-%H%M%S"))
     backup.write_bytes(ws_path.read_bytes())
-    tmp = ws_path.with_name(ws_path.name + ".vmf-tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(new, f, indent=4)
-    os.replace(tmp, ws_path)
+    try:
+        bak_files = sorted(
+            BACKUP_DIR.glob(f"{ws_path.name}.bak-*"),
+            key=lambda f: f.stat().st_mtime,
+            reverse=True,
+        )
+        deleted_baks: list[Path] = []
+        for old_bak in bak_files[10:]:
+            if old_bak.is_file():
+                old_bak.unlink()
+                deleted_baks.append(old_bak)
+        if deleted_baks:
+            reg_path = (
+                APP_DIR / "model_assets" / "reference_kv_data" / "kv_registry.json"
+            )
+            if reg_path.is_file():
+                try:
+                    with open(reg_path, "r", encoding="utf-8") as rf:
+                        registry = json.load(rf)
+                    if isinstance(registry, dict):
+                        deleted_norm = {
+                            os.path.normcase(str(p.resolve())) for p in deleted_baks
+                        }
+                        modified = False
+                        for kv_key, ref_paths in list(registry.items()):
+                            if not isinstance(ref_paths, list):
+                                continue
+                            kept = []
+                            for rp in ref_paths:
+                                try:
+                                    norm_rp = os.path.normcase(str(Path(rp).resolve()))
+                                except OSError:
+                                    kept.append(rp)
+                                    continue
+                                if norm_rp not in deleted_norm:
+                                    kept.append(rp)
+                            if len(kept) != len(ref_paths):
+                                registry[kv_key] = kept
+                                modified = True
+                        if modified:
+                            write_json_atomic(reg_path, registry)
+                except (OSError, ValueError):
+                    pass
+    except OSError:
+        pass
+    write_json_atomic(ws_path, new)
     report["backup"] = str(backup)
     return report
 
@@ -956,10 +1005,10 @@ def run_cli(a):
         return call("restore_backup", {"name": a.name})
     if c == "set":
         value = _parse_value(a.value)
-        if a.key.endswith("Folder") and value and not Path(value).is_absolute():
+        if a.key.endswith("Folder") and isinstance(value, str) and value:
             value = _abs(
                 value
-            )  # relative to the folder the command is typed in, not VisoMaster's
+            )  # reject UNC/device paths and resolve relative paths from caller cwd
         return call("set", {"key": a.key, "value": value, "face_id": a.face_id})
     if c == "schema":
         return call("schema", {"key": a.key, "group": a.group})

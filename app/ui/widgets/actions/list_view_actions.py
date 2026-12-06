@@ -2,6 +2,7 @@ from collections import deque
 from functools import partial
 from typing import TYPE_CHECKING, Dict, Type, cast
 from pathlib import Path
+import gc
 import sys
 import os
 import subprocess
@@ -10,6 +11,7 @@ import time
 from PySide6 import QtWidgets, QtGui, QtCore
 
 from app.helpers.app_metadata import AppDisplayMetadata, get_app_display_metadata
+from app.processors.utils import platform_support
 from app.ui.widgets.actions import common_actions as common_widget_actions
 from app.ui.widgets.actions import card_actions
 from app.ui.widgets.actions import filter_actions
@@ -1224,18 +1226,25 @@ def wait_for_retiring_loader_workers(
             pass
 
 
+def _release_button_capture(btn) -> None:
+    """Safely releases any media_capture attached to a target media card button."""
+    if btn is None:
+        return
+    cap = getattr(btn, "media_capture", None)
+    if cap is not None and cap is not False:
+        try:
+            misc_helpers.release_capture(cap)
+        except Exception:
+            pass
+        try:
+            btn.media_capture = None
+        except Exception:
+            pass
+
+
 def _dispose_target_media_buttons(main_window: "MainWindow") -> None:
     for btn in list((getattr(main_window, "target_videos", None) or {}).values()):
-        cap = getattr(btn, "media_capture", None)
-        if cap is not None:
-            try:
-                cap.release()
-            except Exception:
-                pass
-            try:
-                btn.media_capture = None
-            except Exception:
-                pass
+        _release_button_capture(btn)
         try:
             btn.deleteLater()
         except Exception:
@@ -1782,7 +1791,6 @@ def _confirm_panel_clear(main_window: "MainWindow", title: str, message: str) ->
 def clear_all_target_media(main_window: "MainWindow") -> bool:
     from app.ui.widgets.actions import video_control_actions
     import gc
-    import torch
 
     if video_control_actions.block_if_issue_scan_active(main_window, "clear all media"):
         return False
@@ -1808,13 +1816,13 @@ def clear_all_target_media(main_window: "MainWindow") -> bool:
 
     # Stop processor first so nothing tries to read a cleared path
     vp = main_window.video_processor
-    vp.stop_processing()
+    vp.stop_processing(refresh_current_frame=False)
     vp.media_path = None
     vp.file_type = None
     vp.current_frame = None
     if vp.media_capture:
         try:
-            vp.media_capture.release()
+            misc_helpers.release_capture(vp.media_capture)
         except Exception:
             pass
         vp.media_capture = None
@@ -1877,9 +1885,12 @@ def clear_all_target_media(main_window: "MainWindow") -> bool:
 
     # Free media-related GPU memory only (keep models loaded)
     if not getattr(main_window, "is_batch_processing", False):
+        from app.processors.utils import platform_support
+
         gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        platform_support.clear_all_vram_caches(
+            getattr(getattr(main_window, "models_processor", None), "device_type", "")
+        )
 
     return True
 
@@ -1919,14 +1930,32 @@ def clear_all_input_faces(main_window: "MainWindow") -> bool:
                 for target_face in target_faces.values():
                     if hasattr(target_face, "remove_assigned_input_face"):
                         target_face.remove_assigned_input_face(face_id)
+            if hasattr(input_face_button, "kv_map"):
+                input_face_button.kv_map = None
+            if hasattr(input_face_button, "cropped_face"):
+                input_face_button.cropped_face = None
+            if hasattr(input_face_button, "embedding_store") and isinstance(
+                input_face_button.embedding_store, dict
+            ):
+                input_face_button.embedding_store.clear()
             input_face_button.deleteLater()
     else:
         for input_face_button in list(main_window.input_faces.values()):
             input_face_button.remove_kv_data_file()
             input_face_button._remove_face_from_lists()
+            if hasattr(input_face_button, "kv_map"):
+                input_face_button.kv_map = None
+            if hasattr(input_face_button, "cropped_face"):
+                input_face_button.cropped_face = None
+            if hasattr(input_face_button, "embedding_store") and isinstance(
+                input_face_button.embedding_store, dict
+            ):
+                input_face_button.embedding_store.clear()
             input_face_button.deleteLater()
 
     main_window.input_faces.clear()
+    gc.collect()
+    platform_support.empty_cache()
     main_window._loaded_input_face_folder_paths = []
     main_window._dropped_input_face_paths = []
     if f_list is not None and hasattr(f_list, "clear"):
@@ -1973,42 +2002,88 @@ def delete_all_input_faces_to_trash(main_window: "MainWindow") -> bool:
 
     f_list = getattr(main_window, "inputFacesList", None)
     use_fast_clear = isinstance(f_list, sortable_widgets.SortableListWidget)
-    if use_fast_clear and f_list is not None:
-        f_list.clear()
     target_faces = getattr(main_window, "target_faces", None) or {}
-    for button in list(main_window.input_faces.values()):
+    items_to_remove: list[sortable_widgets.SortableListWidgetItem] = []
+    failed_trash_count = 0
+    removed_any = False
+
+    for face_key, button in list(main_window.input_faces.items()):
         path = getattr(button, "media_path", None)
-        button.remove_kv_data_file()
-        if use_fast_clear:
-            face_id = getattr(button, "face_id", None)
-            if face_id is not None:
-                for target_face in target_faces.values():
-                    if hasattr(target_face, "remove_assigned_input_face"):
-                        target_face.remove_assigned_input_face(face_id)
-        else:
-            button._remove_face_from_lists()
         if path and os.path.exists(path):
             try:
                 send2trash(path)
                 print(f"[INFO] {path} has been sent to the trash.")
             except Exception as exc:
                 print(f"[ERROR] Failed to trash {path}: {exc}")
-        button.deleteLater()
+                failed_trash_count += 1
+                continue
 
-    main_window.input_faces.clear()
-    main_window._loaded_input_face_folder_paths = []
-    main_window._dropped_input_face_paths = []
-    if f_list is not None and hasattr(f_list, "clear"):
-        if not hasattr(f_list, "count") or f_list.count() > 0:
+        button.remove_kv_data_file()
+        face_id = getattr(button, "face_id", face_key)
+        if use_fast_clear:
+            list_item = getattr(button, "list_item", None)
+            if (
+                isinstance(list_item, sortable_widgets.SortableListWidgetItem)
+                and f_list is not None
+                and f_list.row(list_item) >= 0
+            ):
+                items_to_remove.append(list_item)
+            if face_id is not None:
+                for target_face in target_faces.values():
+                    if hasattr(target_face, "remove_assigned_input_face"):
+                        target_face.remove_assigned_input_face(face_id)
+        else:
+            button._remove_face_from_lists()
+
+        main_window.input_faces.pop(face_key, None)
+        if hasattr(button, "kv_map"):
+            button.kv_map = None
+        if hasattr(button, "cropped_face"):
+            button.cropped_face = None
+        if hasattr(button, "embedding_store") and isinstance(
+            button.embedding_store, dict
+        ):
+            button.embedding_store.clear()
+        if not use_fast_clear:
+            button.deleteLater()
+        removed_any = True
+
+    if use_fast_clear and f_list is not None:
+        if not main_window.input_faces:
             f_list.clear()
+        elif items_to_remove:
+            f_list.remove_media_items(items_to_remove)
 
-    common_widget_actions.refresh_frame(main_window)
-    _set_path_line_edit_value(main_window.inputFacesPathLineEdit, "")
-    main_window.last_input_media_folder_path = ""
+    gc.collect()
+    platform_support.empty_cache()
+
+    if not main_window.input_faces:
+        main_window._loaded_input_face_folder_paths = []
+        main_window._dropped_input_face_paths = []
+        if f_list is not None and hasattr(f_list, "clear"):
+            if not hasattr(f_list, "count") or f_list.count() > 0:
+                f_list.clear()
+        _set_path_line_edit_value(main_window.inputFacesPathLineEdit, "")
+        main_window.last_input_media_folder_path = ""
+
+    if failed_trash_count > 0:
+        try:
+            common_widget_actions.create_and_show_toast_message(
+                main_window,
+                "Delete Incomplete",
+                f"Could not move {failed_trash_count} file(s) to recycle bin; remaining cards were kept.",
+                style_type="warning",
+            )
+        except Exception:
+            pass
+
+    if removed_any:
+        common_widget_actions.refresh_frame(main_window)
     input_faces_list_actions.update_input_faces_folder_button_tooltip(main_window)
     input_faces_list_actions.refresh_input_faces_dimension_slider_bounds(main_window)
-    main_window.placeholder_update_signal.emit(main_window.inputFacesList, False)
-    return True
+    if not main_window.input_faces:
+        main_window.placeholder_update_signal.emit(main_window.inputFacesList, False)
+    return removed_any
 
 
 def clear_all_embeddings(main_window: "MainWindow") -> bool:
@@ -2040,7 +2115,6 @@ def delete_all_target_media_to_trash(main_window: "MainWindow") -> bool:
     from app.ui.widgets.actions import video_control_actions
     from send2trash import send2trash
     import gc
-    import torch
 
     if video_control_actions.block_if_issue_scan_active(
         main_window, "delete all target media"
@@ -2070,8 +2144,16 @@ def delete_all_target_media_to_trash(main_window: "MainWindow") -> bool:
 
     clear_stop_loading_target_media(main_window, clear_list=False)
 
+    tl = getattr(main_window, "timelineContainer", None)
+    thumb_track = getattr(tl, "thumbnail_track", None) if tl is not None else None
+    if thumb_track is not None and hasattr(thumb_track, "stop_workers"):
+        try:
+            thumb_track.stop_workers()
+        except Exception:
+            pass
+
     vp = main_window.video_processor
-    vp.stop_processing()
+    vp.stop_processing(refresh_current_frame=False)
     media_pipeline = getattr(vp, "media_pipeline", None)
     if media_pipeline is not None and hasattr(
         media_pipeline, "release_live_sound_source"
@@ -2085,18 +2167,14 @@ def delete_all_target_media_to_trash(main_window: "MainWindow") -> bool:
     vp.current_frame = None
     if vp.media_capture:
         try:
-            vp.media_capture.release()
+            misc_helpers.release_capture(vp.media_capture)
         except Exception:
             pass
         vp.media_capture = None
     vp._clear_single_frame_preview_caches()
 
     t_list = getattr(main_window, "targetVideosList", None)
-    if isinstance(t_list, sortable_widgets.SortableListWidget):
-        t_list.clear()
-
-    from app.helpers import miscellaneous as misc_helpers
-
+    failed_trash_count = 0
     for button in list(main_window.target_videos.values()):
         cap = getattr(button, "media_capture", None)
         if cap is not None:
@@ -2113,18 +2191,31 @@ def delete_all_target_media_to_trash(main_window: "MainWindow") -> bool:
                 print(f"[INFO] {path} has been sent to the trash.")
             except Exception as e:
                 print(f"[ERROR] Failed to trash {path}: {e}")
+                failed_trash_count += 1
+                continue
         button.remove_target_media_from_list()
 
     if main_window.target_faces:
         card_actions.clear_target_faces(main_window, refresh_frame=False)
 
-    main_window.target_videos.clear()
     main_window.selected_video_button = None
-    main_window._loaded_target_folder_paths = []
-    main_window._dropped_target_file_paths = []
-    if t_list is not None and hasattr(t_list, "clear"):
-        if not hasattr(t_list, "count") or t_list.count() > 0:
-            t_list.clear()
+    if failed_trash_count == 0:
+        main_window.target_videos.clear()
+        main_window._loaded_target_folder_paths = []
+        main_window._dropped_target_file_paths = []
+        if t_list is not None and hasattr(t_list, "clear"):
+            if not hasattr(t_list, "count") or t_list.count() > 0:
+                t_list.clear()
+    else:
+        try:
+            common_widget_actions.create_and_show_toast_message(
+                main_window,
+                "Delete Incomplete",
+                f"Could not move {failed_trash_count} file(s) to recycle bin; remaining cards were kept.",
+                style_type="warning",
+            )
+        except Exception:
+            pass
     from app.ui.widgets.actions import target_videos_list_actions
 
     target_videos_list_actions.update_target_folder_button_tooltip(main_window)
@@ -2141,9 +2232,12 @@ def delete_all_target_media_to_trash(main_window: "MainWindow") -> bool:
     main_window.placeholder_update_signal.emit(main_window.targetVideosList, False)
 
     if not getattr(main_window, "is_batch_processing", False):
+        from app.processors.utils import platform_support
+
         gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        platform_support.clear_all_vram_caches(
+            getattr(getattr(main_window, "models_processor", None), "device_type", "")
+        )
         set_target_folder_auto_watch(
             main_window,
             bool(main_window.control.get("AutoLoadTargetFolderToggle", False)),
@@ -2705,16 +2799,6 @@ def _existing_target_media_paths(main_window: "MainWindow") -> set[str]:
     return paths
 
 
-def _collect_watch_dirs(folder: str, recursive: bool) -> list[str]:
-    folder = os.path.abspath(folder)
-    dirs = [folder]
-    if recursive:
-        for dirpath, dirnames, _ in os.walk(folder):
-            for d in dirnames:
-                dirs.append(os.path.abspath(os.path.join(dirpath, d)))
-    return dirs
-
-
 def _is_target_media_file_stable(main_window: "MainWindow", path: str) -> bool:
     """True once ``path`` has been observed at the same non-zero size across
     two consecutive scans.
@@ -2787,13 +2871,13 @@ def _reset_selected_target_video_if_removed(main_window: "MainWindow") -> None:
     video_processor = getattr(main_window, "video_processor", None)
     if video_processor is not None:
         try:
-            video_processor.stop_processing()
+            video_processor.stop_processing(refresh_current_frame=False)
         except Exception:
             pass
         media_capture = getattr(video_processor, "media_capture", None)
         if media_capture is not None:
             try:
-                media_capture.release()
+                misc_helpers.release_capture(media_capture)
             except Exception:
                 pass
             try:
@@ -2879,6 +2963,7 @@ def _prune_missing_auto_loaded_target_media(
             target_videos = getattr(main_window, "target_videos", None)
             if media_id is not None and isinstance(target_videos, dict):
                 target_videos.pop(media_id, None)
+            _release_button_capture(button)
             try:
                 button.deleteLater()
             except Exception:
@@ -3088,6 +3173,7 @@ def _remove_subfolder_target_media(main_window: "MainWindow", folder: str) -> No
             target_videos = getattr(main_window, "target_videos", None)
             if media_id is not None and isinstance(target_videos, dict):
                 target_videos.pop(media_id, None)
+            _release_button_capture(button)
             try:
                 button.deleteLater()
             except Exception:
@@ -3172,6 +3258,7 @@ def _clear_auto_loaded_target_media(main_window: "MainWindow") -> None:
             if media_id is not None and isinstance(target_videos, dict):
                 target_videos.pop(media_id, None)
             if button is not None:
+                _release_button_capture(button)
                 try:
                     button.deleteLater()
                 except Exception:
@@ -3240,6 +3327,7 @@ def set_target_folder_auto_watch(main_window: "MainWindow", enabled: bool):
 
     if not enabled:
         main_window._target_folder_watch_active = False
+        main_window._target_folder_watch_signature = None
         timer.stop()
         poll.stop()
         main_window._target_folder_seen_paths = set()
@@ -3249,15 +3337,26 @@ def set_target_folder_auto_watch(main_window: "MainWindow", enabled: bool):
             _clear_auto_loaded_target_media(main_window)
         return
 
-    main_window._target_folder_watch_active = True
-
     folder = _get_target_folder_path(main_window)
-    if not folder:
-        return
-
     recursive = bool(
         main_window.control.get("AutoLoadTargetFolderRecursiveToggle", False)
     )
+    watch_sig = (True, os.path.abspath(folder) if folder else "", recursive)
+    if (
+        was_watching
+        and getattr(main_window, "_target_folder_watch_signature", None) == watch_sig
+        and folder
+    ):
+        # Already watching this exact folder/recursion state; re-attach the
+        # single watched root without resetting seen paths or rescanning twice.
+        watcher.addPath(os.path.abspath(folder))
+        return
+
+    main_window._target_folder_watch_active = True
+    main_window._target_folder_watch_signature = watch_sig
+
+    if not folder:
+        return
 
     # Watch ONLY the root folder. Recursive discovery uses os.walk + poll.
     # Watching every subdir on Windows locks those folders (Access is denied).
@@ -3557,6 +3656,18 @@ def _on_embedding_tab_close(main_window: "MainWindow", index: int) -> None:
 
     state = states[index]
     removed_ids = set(state["embeddings"])
+    for btn in list(state["embeddings"].values()):
+        if hasattr(btn, "_kv_map"):
+            btn._kv_map = None
+        elif hasattr(btn, "kv_map"):
+            btn.kv_map = None
+        if hasattr(btn, "_kv_map_list"):
+            btn._kv_map_list = None
+        elif hasattr(btn, "kv_map_list"):
+            btn.kv_map_list = None
+        if hasattr(btn, "embedding_store") and isinstance(btn.embedding_store, dict):
+            btn.embedding_store.clear()
+    state["embeddings"].clear()
     for face in main_window.target_faces.values():
         if removed_ids.intersection(face.assigned_merged_embeddings):
             for eid in removed_ids:
@@ -3635,6 +3746,21 @@ def reset_embedding_tabs(main_window):
         return
     tabs.blockSignals(True)
     for state in main_window.embedding_tab_states[1:]:
+        for btn in list((state.get("embeddings") or {}).values()):
+            if hasattr(btn, "_kv_map"):
+                btn._kv_map = None
+            elif hasattr(btn, "kv_map"):
+                btn.kv_map = None
+            if hasattr(btn, "_kv_map_list"):
+                btn._kv_map_list = None
+            elif hasattr(btn, "kv_map_list"):
+                btn.kv_map_list = None
+            if hasattr(btn, "embedding_store") and isinstance(
+                btn.embedding_store, dict
+            ):
+                btn.embedding_store.clear()
+        if isinstance(state.get("embeddings"), dict):
+            state["embeddings"].clear()
         state["list_widget"].deleteLater()
     while tabs.count() > 1:
         tabs.removeTab(tabs.count() - 1)

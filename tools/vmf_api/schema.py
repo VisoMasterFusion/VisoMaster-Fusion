@@ -28,6 +28,7 @@ LAYOUT_SOURCES = (
 )
 
 _SPEC_FIELDS = (
+    "type",
     "default",
     "min_value",
     "max_value",
@@ -276,13 +277,22 @@ def _buttons(spec: dict) -> list | None:
         b = spec.get(f)
         if isinstance(b, dict) and isinstance(b.get("label"), str):
             out.append({"label": b["label"], "help": _text(b.get("help"))})
+    below_list = spec.get("below_row_buttons")
+    if isinstance(below_list, (list, tuple)):
+        for b in below_list:
+            if isinstance(b, dict) and isinstance(b.get("label"), str):
+                out.append({"label": b["label"], "help": _text(b.get("help"))})
     return [{k: v for k, v in b.items() if v} for b in out] or None
 
 
 def _entry(key: str, spec: dict, scope: str, layout: str, group: str) -> Entry:
     kind = widget_kind(key)
     opts = spec.get("options")
-    dynamic = callable(opts) or callable(spec.get("default"))
+    dynamic = (
+        callable(opts)
+        or callable(spec.get("default"))
+        or bool(spec.get("_dynamic", False))
+    )
     options = list(opts) if isinstance(opts, (list, tuple)) else None
     if options is not None and not all(isinstance(o, str) for o in options):
         options = None
@@ -330,6 +340,8 @@ def from_layouts(
                 continue
             for key, spec in widgets.items():
                 if isinstance(key, str) and isinstance(spec, dict):
+                    if spec.get("type") == "separator":
+                        continue
                     schema.entries[key] = _entry(
                         key, spec, scope, layout_name, str(group)
                     )
@@ -382,17 +394,36 @@ def from_source(app_dir: str | os.PathLike) -> Schema:
                 key = _literal(wk) if wk is not None else None
                 if not isinstance(key, str) or not isinstance(wv, ast.Dict):
                     continue
-                spec = {}
+                spec: dict[str, Any] = {}
                 for pk, pv in zip(wv.keys, wv.values):
                     pname = _literal(pk) if pk is not None else None
                     if pname in _SPEC_FIELDS:
-                        spec[pname] = _literal(pv)
+                        val = _literal(pv)
+                        if (
+                            pname in ("options", "default")
+                            and val is None
+                            and not (isinstance(pv, ast.Constant) and pv.value is None)
+                        ):
+                            spec["_dynamic"] = True
+                        spec[pname] = val
                     elif pname in BUTTON_FIELDS and isinstance(pv, ast.Dict):
                         spec[pname] = {
                             _literal(bk): _literal(bv)
                             for bk, bv in zip(pv.keys, pv.values)
                             if bk is not None
                         }
+                    elif pname == "below_row_buttons" and isinstance(
+                        pv, (ast.List, ast.Tuple)
+                    ):
+                        spec[pname] = [
+                            {
+                                _literal(bk): _literal(bv)
+                                for bk, bv in zip(el.keys, el.values)
+                                if bk is not None
+                            }
+                            for el in pv.elts
+                            if isinstance(el, ast.Dict)
+                        ]
                 widgets[key] = spec
             data[group] = widgets
         layouts.append((var, data, scope))

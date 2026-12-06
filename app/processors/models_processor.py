@@ -9,6 +9,7 @@ import tempfile
 import time
 import traceback
 from collections.abc import Mapping
+from contextlib import contextmanager
 from typing import Dict, TYPE_CHECKING, Any, Optional
 from packaging import version
 import numpy as np
@@ -37,6 +38,7 @@ import onnx
 from torchvision.transforms import v2
 
 from app.processors.utils import faceutil
+from app.processors.utils import gpu_memory
 from app.processors.utils import platform_support
 
 from PySide6 import QtCore
@@ -56,7 +58,9 @@ from app.helpers.build_progress import BuildTimeStore, StageTracker
 from app.processors.models_data import (
     models_dir,
     models_list,
+    arcface_mapping_model_dict,
     compound_models_mapping,
+    landmark_model_mapping,
     restorer_model_mapping,
     fp16_safe_models_list,
     trt_context_memory_sharing_models,
@@ -126,6 +130,7 @@ class ModelsProcessor(QtCore.QObject):
         super().__init__()
         self.main_window = main_window
         self.gpu_id = getattr(main_window, "gpu_id", 0)
+        self._nvidia_smi_missing = False
         device = device or platform_support.default_torch_device()
         self.provider_name = platform_support.default_execution_provider()
 
@@ -225,17 +230,32 @@ class ModelsProcessor(QtCore.QObject):
         self._build_cancel_event = threading.Event()
         # In-flight model loads (guards against GUI-thread re-entrancy while
         # processEvents() pumps during modal TensorRT engine builds).
-        self._models_loading: set = set()
+        self._models_loading: set[str] = set()
+        self._model_load_events: Dict[str, threading.Event] = {}
+        self._trt_build_gate = threading.Lock()
+        self._gui_loading_models: set[str] = set()
+        self._gui_trt_build_active: bool = False
+        self._model_clear_epoch: int = 0
+        self._model_unload_epochs: Dict[str, int] = {}
+        self._force_unload_depth: int = 0
         # How many engine builds were triggered this session (dialog counter).
         self._trt_build_session_count = 0
         # Remembers past per-model build durations for the dialog's estimate.
         self._build_time_store = BuildTimeStore(
             os.path.join(str(models_dir), "trt_build_times.json")
         )
-        self.build_dialog_show.connect(self._on_build_dialog_show)
-        self.build_dialog_log.connect(self._on_build_dialog_log)
-        self.build_dialog_stage.connect(self._on_build_dialog_stage)
-        self.build_dialog_hide.connect(self._on_build_dialog_hide)
+        self.build_dialog_show.connect(
+            self._on_build_dialog_show, QtCore.Qt.ConnectionType.QueuedConnection
+        )
+        self.build_dialog_log.connect(
+            self._on_build_dialog_log, QtCore.Qt.ConnectionType.QueuedConnection
+        )
+        self.build_dialog_stage.connect(
+            self._on_build_dialog_stage, QtCore.Qt.ConnectionType.QueuedConnection
+        )
+        self.build_dialog_hide.connect(
+            self._on_build_dialog_hide, QtCore.Qt.ConnectionType.QueuedConnection
+        )
         self.providers: list = self._default_providers()
         self.syncvec = torch.empty((1, 1), dtype=torch.float32, device=self.device)
         self.nThreads = 1
@@ -253,6 +273,17 @@ class ModelsProcessor(QtCore.QObject):
                 "local_path": model_data["local_path"],
                 "hash": model_data["hash"],
                 "url": model_data.get("url"),
+            }
+
+        # Register bundled local MouthActionDetector so it shares provider/GPU/VRAM lifecycle.
+        _mouth_action_path = str(models_dir / "mouth_action_detector" / "model.onnx")
+        if "MouthActionDetector" not in self.models_path:
+            self.models["MouthActionDetector"] = None
+            self.models_path["MouthActionDetector"] = _mouth_action_path
+            self.models_data["MouthActionDetector"] = {
+                "local_path": _mouth_action_path,
+                "hash": "",
+                "url": None,
             }
 
         self.dfm_models: Dict[str, DFMModel] = {}
@@ -574,6 +605,33 @@ class ModelsProcessor(QtCore.QObject):
             dict.fromkeys(m.decode("utf-8").strip() for m in raw_matches if m.strip())
         )
 
+    @classmethod
+    def _extract_engine_names_from_ctx(cls, ctx_file_path: str) -> list[str]:
+        """Extract .engine filenames via onnx.load EPContext attributes (H-17), with regex fallback."""
+        engine_names: list[str] = []
+        try:
+            import onnx
+
+            model = onnx.load(ctx_file_path, load_external_data=False)
+            for node in model.graph.node:
+                if node.op_type != "EPContext":
+                    continue
+                for attr in node.attribute:
+                    if attr.name == "ep_cache_context" and attr.s:
+                        val = attr.s.decode("utf-8", errors="ignore").strip()
+                        if val.lower().endswith(".engine"):
+                            base = os.path.basename(val)
+                            if base:
+                                engine_names.append(base)
+            if engine_names:
+                return list(dict.fromkeys(engine_names))
+        except Exception:
+            pass
+
+        with open(ctx_file_path, "rb") as f:
+            content = f.read()
+        return cls._extract_engine_names(content)
+
     @staticmethod
     def _engine_belongs_to_model(
         engine_name: str,
@@ -595,10 +653,14 @@ class ModelsProcessor(QtCore.QObject):
     def _engine_matches_precision(engine_name: str, expected_fp16: bool) -> bool:
         """Check whether an ONNX Runtime TensorRT .engine filename matches FP16/FP32."""
         lower = engine_name.lower()
+        # Match ORT TRT precision suffix right before _sm<CC>[_<flags>].engine so base
+        # model names containing '_fp16_' (e.g. codeformer_fp16) never false-match.
+        if re.search(r"_fp16_sm\d+(?:_[a-z0-9]+)*\.engine$", lower):
+            return expected_fp16
+        if re.search(r"_sm\d+(?:_[a-z0-9]+)*\.engine$", lower):
+            return not expected_fp16
         if "_fp16_" in lower:
             return expected_fp16
-        if re.search(r"_sm\d+\.engine$", lower):
-            return not expected_fp16
         return True
 
     def _resolve_valid_tensorrt_cache(
@@ -642,10 +704,7 @@ class ModelsProcessor(QtCore.QObject):
                 ):
                     continue
 
-                with open(ctx_file_path, "rb") as f:
-                    content = f.read()
-
-                engine_names = self._extract_engine_names(content)
+                engine_names = self._extract_engine_names_from_ctx(ctx_file_path)
                 if not engine_names:
                     continue
 
@@ -783,9 +842,7 @@ class ModelsProcessor(QtCore.QObject):
 
             engine_names: list[str] = []
             try:
-                with open(ctx_file_path, "rb") as f:
-                    content = f.read()
-                engine_names = self._extract_engine_names(content)
+                engine_names = self._extract_engine_names_from_ctx(ctx_file_path)
             except Exception as e:
                 print(
                     f"[WARN] Could not read context file {ctx_file_path} to find engine name: {e}"
@@ -845,6 +902,24 @@ class ModelsProcessor(QtCore.QObject):
             aux_prefixes.append(base_onnx_name)
         aux_prefixes = list(dict.fromkeys(aux_prefixes))
 
+        # H-21: Exclude filenames that belong to another registered model whose
+        # base_onnx_name extends our base_onnx_name via '_' (e.g. "stitching" vs
+        # "stitching_eye", "ddcolor" vs "ddcolor_artistic").
+        other_base_prefixes: list[str] = []
+        if base_is_unique and base_onnx_name:
+            models_path_map = getattr(self, "models_path", None) or {}
+            for other_path in models_path_map.values():
+                if not isinstance(other_path, str):
+                    continue
+                other_base = os.path.splitext(os.path.basename(other_path))[0]
+                if (
+                    other_base
+                    and other_base != base_onnx_name
+                    and other_base.startswith(base_onnx_name + "_")
+                ):
+                    other_base_prefixes.append(other_base)
+            other_base_prefixes = list(dict.fromkeys(other_base_prefixes))
+
         dirs_to_scan = [
             cache_dir,
             os.path.join(cache_dir, engine_subdirectory_name),
@@ -854,12 +929,30 @@ class ModelsProcessor(QtCore.QObject):
                 continue
             try:
                 for file_name in os.listdir(scan_dir):
-                    is_model_specific = any(
-                        file_name.startswith(p) for p in aux_prefixes
-                    ) and (
-                        file_name.endswith(".profile")
-                        or file_name.endswith(".cache")
-                        or file_name.endswith(".timing")
+                    matches_other_model = any(
+                        file_name.startswith(op)
+                        and (
+                            len(file_name) == len(op)
+                            or file_name[len(op)] in ("_", ".", "-")
+                        )
+                        for op in other_base_prefixes
+                    )
+                    is_model_specific = (
+                        not matches_other_model
+                        and any(
+                            file_name.startswith(p)
+                            and (
+                                len(file_name) == len(p)
+                                or file_name[len(p)] in ("_", ".", "-")
+                            )
+                            for p in aux_prefixes
+                        )
+                        and (
+                            file_name.endswith(".profile")
+                            or file_name.endswith(".cache")
+                            or file_name.endswith(".timing")
+                            or file_name.endswith(".engine")
+                        )
                     )
 
                     is_generic_timing = file_name == "timing.cache"
@@ -884,6 +977,32 @@ class ModelsProcessor(QtCore.QObject):
                                 )
             except Exception as e:
                 print(f"[WARN] Failed to clean auxiliary files in {scan_dir}: {e}")
+
+    @contextmanager
+    def _force_unload_scope(self):
+        """Reference-counted force-unload scope safe under concurrent rollbacks/clears."""
+        with self.model_lock:
+            depth = getattr(self, "_force_unload_depth", 0)
+            prev_manual = (
+                bool(getattr(self, "force_unload_in_progress", False))
+                if depth == 0
+                else False
+            )
+            if depth == 0:
+                self._force_unload_prev_manual = prev_manual
+            self._force_unload_depth = depth + 1
+            self.force_unload_in_progress = True
+        try:
+            yield
+        finally:
+            with self.model_lock:
+                self._force_unload_depth = max(
+                    0, getattr(self, "_force_unload_depth", 1) - 1
+                )
+                if self._force_unload_depth == 0:
+                    self.force_unload_in_progress = bool(
+                        getattr(self, "_force_unload_prev_manual", False)
+                    )
 
     def load_model(
         self,
@@ -914,7 +1033,8 @@ class ModelsProcessor(QtCore.QObject):
             newly_loaded: list[str] = []
             all_successful = True
             for sub_model_name in compound_models_mapping[canonical_name]:
-                was_loaded = self.models.get(sub_model_name) is not None
+                with self.model_lock:
+                    was_loaded = self.models.get(sub_model_name) is not None
                 sub_session = self.load_model(
                     sub_model_name, session_options=session_options
                 )
@@ -930,13 +1050,9 @@ class ModelsProcessor(QtCore.QObject):
 
             if not all_successful:
                 if newly_loaded:
-                    prev_force = self.force_unload_in_progress
-                    self.force_unload_in_progress = True
-                    try:
+                    with self._force_unload_scope():
                         for sub_model_name in newly_loaded:
                             self.unload_model(sub_model_name, force_immediate=True)
-                    finally:
-                        self.force_unload_in_progress = prev_force
                 return None
 
             # Purge non-active restorers once the entire compound pipeline is safely resident
@@ -944,33 +1060,140 @@ class ModelsProcessor(QtCore.QObject):
 
             return compound_sessions
 
-        with self.model_lock:
-            if self.models.get(canonical_name):
-                return self.models[canonical_name]
+        # Lazy-init concurrency helpers so __new__-constructed test instances work safely.
+        def _ensure_load_sync_attrs():
+            if not hasattr(self, "_models_loading") or self._models_loading is None:
+                self._models_loading = set()
+            if (
+                not hasattr(self, "_model_load_events")
+                or self._model_load_events is None
+            ):
+                self._model_load_events = {}
+            if not hasattr(self, "_trt_build_gate") or self._trt_build_gate is None:
+                self._trt_build_gate = threading.Lock()
+            if (
+                not hasattr(self, "_gui_loading_models")
+                or self._gui_loading_models is None
+            ):
+                self._gui_loading_models = set()
+            if not hasattr(self, "_gui_trt_build_active"):
+                self._gui_trt_build_active = False
+            if not hasattr(self, "_model_clear_epoch"):
+                self._model_clear_epoch = 0
+            if (
+                not hasattr(self, "_model_unload_epochs")
+                or self._model_unload_epochs is None
+            ):
+                self._model_unload_epochs = {}
+            if not hasattr(self, "_force_unload_depth"):
+                self._force_unload_depth = 0
 
-            models_loading = getattr(self, "_models_loading", None)
-            if models_loading is None:
-                models_loading = set()
-                self._models_loading = models_loading
-            if canonical_name in models_loading:
-                print(
-                    f"[INFO] Load already in progress for '{canonical_name}'; skipping re-entrant load request."
-                )
-                return self.models.get(canonical_name)
-            models_loading.add(canonical_name)
+        app = QtCore.QCoreApplication.instance()
+        on_gui_thread = (
+            app is not None and QtCore.QThread.currentThread() == app.thread()
+        )
 
-            model_instance = None
-            onnx_path = self.models_path.get(canonical_name)
-            if not onnx_path:
-                models_loading.discard(canonical_name)
-                print(
-                    f"[ERROR] Model path for '{canonical_name}' not found in models_data."
-                )
+        # --- PHASE A: Fast check & claim under model_lock ---
+        my_event: Optional[threading.Event] = None
+        onnx_path: Optional[str] = None
+        for _claim_attempt in range(2):
+            wait_event: Optional[threading.Event] = None
+            wait_clear_epoch = 0
+            wait_unload_epoch = 0
+            with self.model_lock:
+                _ensure_load_sync_attrs()
+                if self.models.get(canonical_name):
+                    return self.models[canonical_name]
+
+                existing_event = self._model_load_events.get(canonical_name)
+                if existing_event is not None:
+                    if on_gui_thread and canonical_name in self._gui_loading_models:
+                        print(
+                            f"[INFO] Load already in progress on GUI thread for '{canonical_name}'; skipping re-entrant load request."
+                        )
+                        return self.models.get(canonical_name)
+                    if on_gui_thread and getattr(self, "_gui_trt_build_active", False):
+                        print(
+                            f"[WARN] Skipping GUI wait on '{canonical_name}' while another GUI TRT build holds the build gate to avoid AB-BA deadlock."
+                        )
+                        return None
+                    wait_event = existing_event
+                    wait_clear_epoch = self._model_clear_epoch
+                    wait_unload_epoch = self._model_unload_epochs.get(canonical_name, 0)
+                elif canonical_name in self._models_loading:
+                    print(
+                        f"[INFO] Load already in progress for '{canonical_name}'; skipping re-entrant load request."
+                    )
+                    return self.models.get(canonical_name)
+                else:
+                    onnx_path = self.models_path.get(canonical_name)
+                    if not onnx_path:
+                        print(
+                            f"[ERROR] Model path for '{canonical_name}' not found in models_data."
+                        )
+                        return None
+                    my_event = threading.Event()
+                    self._model_load_events[canonical_name] = my_event
+                    self._models_loading.add(canonical_name)
+                    if on_gui_thread:
+                        self._gui_loading_models.add(canonical_name)
+                    providers_snapshot = list(self.providers)
+                    trt_ep_options_snapshot = dict(self.trt_ep_options)
+                    provider_name_snapshot = getattr(self, "provider_name", None)
+                    device_type_snapshot = getattr(self, "device_type", None)
+                    gpu_id_snapshot = getattr(self, "gpu_id", 0)
+                    trt_sharing_enabled = self.is_trt_context_memory_sharing_enabled()
+                    clear_epoch_snapshot = self._model_clear_epoch
+                    model_unload_epoch_snapshot = self._model_unload_epochs.get(
+                        canonical_name, 0
+                    )
+                    original_onnx_path = onnx_path
+
+            # If another thread is already loading this model, wait OUTSIDE model_lock.
+            if wait_event is not None:
+                if on_gui_thread:
+                    while not wait_event.is_set():
+                        dlg = getattr(self, "_trt_build_dialog", None)
+                        if dlg is not None and dlg.isVisible():
+                            QtCore.QCoreApplication.processEvents()
+                        else:
+                            QtCore.QCoreApplication.processEvents(
+                                QtCore.QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents
+                            )
+                        wait_event.wait(0.02)
+                else:
+                    wait_event.wait()
+                with self.model_lock:
+                    loaded_model = self.models.get(canonical_name)
+                    if loaded_model is not None:
+                        return loaded_model
+                    # If provider/unload epoch advanced while waiting (old-provider load
+                    # was discarded as stale), retry claiming once under the new provider.
+                    epoch_changed = (
+                        self._model_clear_epoch != wait_clear_epoch
+                        or self._model_unload_epochs.get(canonical_name, 0)
+                        != wait_unload_epoch
+                    )
+                    if not epoch_changed or _claim_attempt > 0:
+                        return None
+                continue
+            break
+
+        # --- PHASE B: Heavy I/O, TRT probe & session creation OUTSIDE model_lock ---
+        model_instance = None
+        build_was_triggered = (
+            False  # Tracks whether a TRT probe build ran for this load
+        )
+        build_dialog_shown = (
+            False  # MP-05: tracks whether build_dialog_hide still needs emitting
+        )
+        build_gate_acquired = False
+        try:
+            if onnx_path is None:
                 return None
-
             is_tensorrt_load = any(
                 (p[0] if isinstance(p, tuple) else p) == "TensorrtExecutionProvider"
-                for p in self.providers
+                for p in providers_snapshot
             )
 
             # Some models need a shape-inferred graph before the TensorRT EP can
@@ -979,12 +1202,8 @@ class ModelsProcessor(QtCore.QObject):
             if is_tensorrt_load:
                 onnx_path = self._ensure_trt_ready_onnx(canonical_name, onnx_path)
 
-            build_was_triggered = (
-                False  # MP-05: flag to track if build dialog was shown
-            )
-
             # --- DYNAMIC PRECISION CONFIGURATION (WHITELIST FP16) ---
-            model_trt_options = dict(self.trt_ep_options)
+            model_trt_options = dict(trt_ep_options_snapshot)
             cache_dir = model_trt_options.get(
                 "trt_engine_cache_path", "tensorrt-engines"
             )
@@ -994,52 +1213,58 @@ class ModelsProcessor(QtCore.QObject):
             )
             nested_cache_dir = os.path.join(norm_cache_dir, engine_subdirectory_name)
 
-            # --- DETECT TRT CACHE STATE ---
-            cache_state = (
-                self._check_tensorrt_cache_state(canonical_name, onnx_path)
-                if is_tensorrt_load
-                else None
-            )
-            matched_engine_dir = (
-                self._resolve_valid_tensorrt_cache(canonical_name, onnx_path)[2]
-                if cache_state is not None
-                else None
-            )
+            def _detect_trt_cache() -> tuple[str | None, str | None]:
+                if "_check_tensorrt_cache_state" in self.__dict__:
+                    state = self._check_tensorrt_cache_state(canonical_name, onnx_path)
+                    return state, None
+                state, _, eng_dir = self._resolve_valid_tensorrt_cache(
+                    canonical_name, onnx_path
+                )
+                return state, eng_dir
+
+            # --- DETECT TRT CACHE STATE (single disk pass — N-M14) ---
+            if is_tensorrt_load:
+                cache_state, matched_engine_dir = _detect_trt_cache()
+            else:
+                cache_state, matched_engine_dir = None, None
             safe_prefix = re.sub(r'[<>:"/\\|?*]', "_", canonical_name)
             model_trt_options["trt_timing_cache_path"] = norm_cache_dir
 
-            if cache_state is None:
-                # Brand new build (or rebuild): dump _ctx.onnx into root cache_dir and
-                # pass a relative trt_engine_cache_path so ORT writes .engine/.profile
-                # into the nested subfolder (e.g. tensorrt-engines/tensorrt-engines).
-                model_trt_options["trt_dump_ep_context_model"] = True
-                model_trt_options["trt_engine_cache_prefix"] = canonical_name
-                model_trt_options["trt_ep_context_file_path"] = os.path.join(
-                    norm_cache_dir, f"{safe_prefix}_ctx.onnx"
-                )
-                model_trt_options["trt_engine_cache_path"] = (
-                    engine_subdirectory_name
-                    if os.path.isabs(norm_cache_dir)
-                    else norm_cache_dir
-                )
-            else:
-                # Valid cache hit: disable ctx dumping and point trt_engine_cache_path
-                # directly at the directory holding the cached .engine/.profile files
-                # (ORT ignores trt_ep_context_file_path when dumping is disabled).
-                model_trt_options["trt_dump_ep_context_model"] = False
-                model_trt_options.pop("trt_ep_context_file_path", None)
-                model_trt_options["trt_engine_cache_path"] = (
-                    matched_engine_dir or nested_cache_dir
-                )
-                if cache_state == "LEGACY":
-                    print(
-                        f"[INFO] Legacy TRT cache detected for {canonical_name}. Bypassing explicit prefix."
-                    )
-                    # Remove prefix so ONNX Runtime loads generic TensorrtExecutionProvider_ files
-                    model_trt_options.pop("trt_engine_cache_prefix", None)
-                else:
-                    # For EXPLICIT caches, strictly set custom prefix
+            def _configure_trt_cache_options(state, eng_dir):
+                if state is None:
+                    # Brand new build (or rebuild): dump _ctx.onnx into root cache_dir and
+                    # pass a relative trt_engine_cache_path so ORT writes .engine/.profile
+                    # into the nested subfolder (e.g. tensorrt-engines/tensorrt-engines).
+                    model_trt_options["trt_dump_ep_context_model"] = True
                     model_trt_options["trt_engine_cache_prefix"] = canonical_name
+                    model_trt_options["trt_ep_context_file_path"] = os.path.join(
+                        norm_cache_dir, f"{safe_prefix}_ctx.onnx"
+                    )
+                    model_trt_options["trt_engine_cache_path"] = (
+                        engine_subdirectory_name
+                        if os.path.isabs(norm_cache_dir)
+                        else norm_cache_dir
+                    )
+                else:
+                    # Valid cache hit: disable ctx dumping and point trt_engine_cache_path
+                    # directly at the directory holding the cached .engine/.profile files
+                    # (ORT ignores trt_ep_context_file_path when dumping is disabled).
+                    model_trt_options["trt_dump_ep_context_model"] = False
+                    model_trt_options.pop("trt_ep_context_file_path", None)
+                    model_trt_options["trt_engine_cache_path"] = (
+                        eng_dir or nested_cache_dir
+                    )
+                    if state == "LEGACY":
+                        print(
+                            f"[INFO] Legacy TRT cache detected for {canonical_name}. Bypassing explicit prefix."
+                        )
+                        # Remove prefix so ONNX Runtime loads generic TensorrtExecutionProvider_ files
+                        model_trt_options.pop("trt_engine_cache_prefix", None)
+                    else:
+                        # For EXPLICIT caches, strictly set custom prefix
+                        model_trt_options["trt_engine_cache_prefix"] = canonical_name
+
+            _configure_trt_cache_options(cache_state, matched_engine_dir)
 
             # Check if the model is explicitly marked as safe for FP16 in models_data.py
             if canonical_name in fp16_safe_models_list:
@@ -1052,7 +1277,7 @@ class ModelsProcessor(QtCore.QObject):
             # activation buffer while lightweight models keep private contexts.
             # When disabled, all TRT models use private contexts for full multithreaded concurrency.
             if (
-                self.is_trt_context_memory_sharing_enabled()
+                trt_sharing_enabled
                 and canonical_name in trt_context_memory_sharing_models
             ):
                 model_trt_options["trt_context_memory_sharing_enable"] = True
@@ -1061,7 +1286,7 @@ class ModelsProcessor(QtCore.QObject):
 
             # Reconstruct the providers with model-specific options
             model_providers = []
-            for p in self.providers:
+            for p in providers_snapshot:
                 if isinstance(p, tuple) and p[0] == "TensorrtExecutionProvider":
                     model_providers.append(
                         ("TensorrtExecutionProvider", model_trt_options)
@@ -1080,9 +1305,50 @@ class ModelsProcessor(QtCore.QObject):
 
                     # If no engine config file or cache file exists run the probe
                     if not cache_is_valid:
+                        # Serialize TensorRT builds non-reentrantly so two concurrent
+                        # builds never clobber _trt_build_dialog / _build_cancel_event.
+                        if on_gui_thread:
+                            if self._gui_trt_build_active:
+                                print(
+                                    f"[WARN] Another TensorRT engine build is already active on the GUI thread; skipping re-entrant build for '{canonical_name}'."
+                                )
+                                return None
+                            while not self._trt_build_gate.acquire(blocking=False):
+                                # Keep user input enabled so Cancel/Details on TrtBuildDialog stay clickable.
+                                QtCore.QCoreApplication.processEvents()
+                                time.sleep(0.05)
+                            build_gate_acquired = True
+                            self._gui_trt_build_active = True
+                        else:
+                            self._trt_build_gate.acquire()
+                            build_gate_acquired = True
+
+                        # Re-check cache after acquiring the build gate (single disk pass)
+                        cache_state, matched_engine_dir = _detect_trt_cache()
+                        if cache_state is not None:
+                            _configure_trt_cache_options(
+                                cache_state, matched_engine_dir
+                            )
+                            cache_is_valid = True
+
+                    if not cache_is_valid:
                         print(
                             f"[INFO] TensorRT load detected for {canonical_name}. Running isolated probe..."
                         )
+                        # Clean any stale/opposite-precision _ctx.onnx before rebuilding (N-M14)
+                        stale_ctx = model_trt_options.get("trt_ep_context_file_path")
+                        legacy_base_name = os.path.splitext(
+                            os.path.basename(onnx_path)
+                        )[0]
+                        legacy_stale_ctx = (
+                            os.path.join(norm_cache_dir, f"{legacy_base_name}_ctx.onnx")
+                            if self._is_base_onnx_name_unique(legacy_base_name)
+                            else None
+                        )
+                        if (stale_ctx and os.path.exists(stale_ctx)) or (
+                            legacy_stale_ctx and os.path.exists(legacy_stale_ctx)
+                        ):
+                            self._clean_tensorrt_cache(onnx_path, model_trt_options)
 
                         try:
                             if norm_cache_dir:
@@ -1109,7 +1375,15 @@ class ModelsProcessor(QtCore.QObject):
                                 float(expected_seconds),
                                 self._trt_build_session_count,
                             )
+                            _qapp_show = QtCore.QCoreApplication.instance()
+                            if (
+                                _qapp_show is not None
+                                and QtCore.QThread.currentThread()
+                                == _qapp_show.thread()
+                            ):
+                                _qapp_show.processEvents()
                             build_was_triggered = True
+                            build_dialog_shown = True
 
                             probe_successful = False
                             last_exit_code = None
@@ -1166,7 +1440,30 @@ class ModelsProcessor(QtCore.QObject):
 
                                     if attempt < max_retries - 1:
                                         print("[INFO] Retrying in 2 seconds...")
-                                        time.sleep(2.0)
+                                        if on_gui_thread:
+                                            backoff_deadline = time.monotonic() + 2.0
+                                            cancelled_wait = False
+                                            while time.monotonic() < backoff_deadline:
+                                                if self._build_cancel_event.is_set():
+                                                    cancelled_wait = True
+                                                    break
+                                                QtCore.QCoreApplication.processEvents()
+                                                if self._build_cancel_event.wait(
+                                                    timeout=0.05
+                                                ):
+                                                    cancelled_wait = True
+                                                    break
+                                        else:
+                                            cancelled_wait = (
+                                                self._build_cancel_event.wait(
+                                                    timeout=2.0
+                                                )
+                                            )
+                                        if cancelled_wait:
+                                            print(
+                                                f"[INFO] TensorRT build retry cancelled for {canonical_name}."
+                                            )
+                                            break
 
                             if not probe_successful:
                                 raise RuntimeError(
@@ -1174,10 +1471,6 @@ class ModelsProcessor(QtCore.QObject):
                                 )
 
                         except Exception:
-                            # MP-05: only emit hide_build_dialog when build was triggered
-                            if build_was_triggered:
-                                self.build_dialog_hide.emit()
-
                             print(
                                 f"[ERROR] Isolated probe failed for {canonical_name}."
                             )
@@ -1185,21 +1478,22 @@ class ModelsProcessor(QtCore.QObject):
                                 "[ERROR] The model will not be loaded. This is likely a fatal TensorRT/CUDA error."
                             )
                             traceback.print_exc()
-                            self.models[canonical_name] = (
-                                None  # Ensure it's marked as not loaded
-                            )
-                            models_loading.discard(canonical_name)
+                            with self.model_lock:
+                                if self.models.get(canonical_name) is None:
+                                    self.models[canonical_name] = (
+                                        None  # Ensure it's marked as not loaded
+                                    )
                             return None  # Abort the load
 
-            # Now, proceed with the *actual* load in the calling thread.
+            # Now, proceed with the *actual* load outside model_lock.
             try:
-                # MP-01: Double-checked load after re-acquiring the lock.
-                # Another thread may have loaded this model while we were in the probe.
-                if self.models.get(canonical_name):
-                    print(
-                        f"[INFO] Skipped loading: {canonical_name} is already loaded in memory (post-probe check)."
-                    )
-                    return self.models.get(canonical_name)
+                # MP-01: Double-checked load in case another thread populated it.
+                with self.model_lock:
+                    if self.models.get(canonical_name):
+                        print(
+                            f"[INFO] Skipped loading: {canonical_name} is already loaded in memory (post-probe check)."
+                        )
+                        return self.models.get(canonical_name)
 
                 if session_options is None:
                     session_options = onnxruntime.SessionOptions()
@@ -1242,10 +1536,6 @@ class ModelsProcessor(QtCore.QObject):
                 # for large models. When loading on the GUI thread, run the session
                 # creation in a worker thread and pump the event loop so Windows
                 # never marks the window "Not Responding".
-                app = QtCore.QCoreApplication.instance()
-                on_gui_thread = (
-                    app is not None and QtCore.QThread.currentThread() == app.thread()
-                )
                 if (build_was_triggered or is_tensorrt_load) and on_gui_thread:
                     load_outcome: Dict[str, Any] = {}
 
@@ -1282,29 +1572,59 @@ class ModelsProcessor(QtCore.QObject):
                         providers=model_providers,
                     )
 
-                # Issue #228: Detect silent GPU->CPU provider fallback so users get a
-                # clear diagnostic instead of a cryptic CUDA io_binding crash.
+                # Hide build dialog BEFORE releasing _trt_build_gate so another thread
+                # cannot open a new TrtBuildDialog before this thread hides its own.
+                if build_dialog_shown:
+                    self.build_dialog_hide.emit()
+                    build_dialog_shown = False
+                if build_gate_acquired:
+                    if on_gui_thread:
+                        self._gui_trt_build_active = False
+                    self._trt_build_gate.release()
+                    build_gate_acquired = False
+
+                # Issue #228 / N-H21: Detect silent GPU->CPU provider fallback while
+                # device_type == "cuda". Never cache a CPU session under "cuda" (it
+                # crashes every downstream CUDA io_binding call); fail fast and notify.
                 if (
                     model_instance is not None
                     and (is_tensorrt_load or is_cuda_requested)
+                    and getattr(self, "device_type", None) == "cuda"
                     and hasattr(model_instance, "get_providers")
                 ):
                     active_providers = model_instance.get_providers()
                     if active_providers == ["CPUExecutionProvider"]:
-                        print(
-                            f"[ERROR] Model '{canonical_name}' fell back to CPUExecutionProvider "
-                            f"even though GPU execution ({self.provider_name}) was requested. "
+                        err_msg = (
+                            f"Model '{canonical_name}' fell back to CPUExecutionProvider "
+                            f"even though GPU execution ({provider_name_snapshot}) was requested. "
                             "Check that NVIDIA CUDA/TensorRT runtime DLLs and GPU drivers are installed."
                         )
+                        print(f"[ERROR] {err_msg}")
+                        del model_instance
+                        with self.model_lock:
+                            if self.models.get(canonical_name) is None:
+                                self.models[canonical_name] = None
+                        try:
+                            sig = getattr(
+                                self.main_window, "display_messagebox_signal", None
+                            )
+                            if sig is not None:
+                                sig.emit(
+                                    "GPU Provider Fallback Error",
+                                    err_msg,
+                                    self.main_window,
+                                )
+                        except Exception:
+                            pass
+                        return None
 
                 # This ensures the CUDA context is synchronized after a new TRT
                 # engine build, before we try to load it.
+                needs_lazy_build_mark = False
                 if build_was_triggered:
-                    if torch.cuda.is_available():
+                    if torch.cuda.is_available() and torch.cuda.is_initialized():
                         # Only synchronise current stream on the configured GPU
-                        torch.cuda.current_stream(
-                            getattr(self, "gpu_id", 0)
-                        ).synchronize()
+                        torch.cuda.current_stream(gpu_id_snapshot).synchronize()
 
                     # Check cache AGAIN.
                     # If the probe succeeded BUT the cache STILL doesn't exist,
@@ -1316,22 +1636,14 @@ class ModelsProcessor(QtCore.QObject):
                         print(
                             f"[INFO] Model {canonical_name} requires a lazy build (engine not found after probe)."
                         )
-                        self.models_pending_build.add(canonical_name)
+                        needs_lazy_build_mark = True
 
-                if is_tensorrt_load and model_trt_options.get(
-                    "trt_context_memory_sharing_enable", False
-                ):
-                    self.trt_shared_context_sessions.add(id(model_instance))
-                    try:
-                        setattr(model_instance, "_vm_trt_shared_context", True)
-                    except (AttributeError, TypeError):
-                        pass
-                self.models[canonical_name] = model_instance
-                print(
-                    f"[INFO] Loading model: {canonical_name} with provider: {self.provider_name}"
-                )
-                if canonical_name == "Inswapper128":
-                    graph = onnx.load(self.models_path[canonical_name]).graph
+                # Extract Inswapper128 emap outside model_lock before Phase C commit
+                # so no concurrent caller ever observes self.models["Inswapper128"]
+                # populated before self.emap is initialized.
+                extracted_emap = None
+                if canonical_name == "Inswapper128" and model_instance is not None:
+                    graph = onnx.load(original_onnx_path).graph
                     emap_initializer = None
                     for initializer in graph.initializer:
                         if initializer.name == "emap":
@@ -1339,12 +1651,67 @@ class ModelsProcessor(QtCore.QObject):
                             break
 
                     if emap_initializer:
-                        self.emap = onnx.numpy_helper.to_array(emap_initializer)
+                        extracted_emap = onnx.numpy_helper.to_array(emap_initializer)
                     else:
-                        self.emap = onnx.numpy_helper.to_array(graph.initializer[-1])
+                        extracted_emap = onnx.numpy_helper.to_array(
+                            graph.initializer[-1]
+                        )
                     # MP-17: release large ONNX graph object after emap extraction
                     del graph
                     gc.collect()
+
+                # --- PHASE C: Commit under model_lock if provider/settings/epochs did not change ---
+                with self.model_lock:
+                    stale_load = (
+                        getattr(self, "provider_name", None) != provider_name_snapshot
+                        or getattr(self, "device_type", None) != device_type_snapshot
+                        or getattr(self, "gpu_id", 0) != gpu_id_snapshot
+                        or self.is_trt_context_memory_sharing_enabled()
+                        != trt_sharing_enabled
+                        or getattr(self, "_model_clear_epoch", 0)
+                        != clear_epoch_snapshot
+                        or getattr(self, "_model_unload_epochs", {}).get(
+                            canonical_name, 0
+                        )
+                        != model_unload_epoch_snapshot
+                    )
+                    if stale_load:
+                        print(
+                            f"[INFO] Discarding loaded session for '{canonical_name}' because provider/settings changed or memory was cleared mid-load."
+                        )
+                        if model_instance is not None:
+                            del model_instance
+                            model_instance = None
+                            gc.collect()
+                        return None
+
+                    existing_loaded = self.models.get(canonical_name)
+                    if existing_loaded is not None:
+                        if (
+                            model_instance is not None
+                            and model_instance is not existing_loaded
+                        ):
+                            del model_instance
+                            model_instance = None
+                        return existing_loaded
+
+                    if needs_lazy_build_mark:
+                        self.models_pending_build.add(canonical_name)
+
+                    if is_tensorrt_load and model_trt_options.get(
+                        "trt_context_memory_sharing_enable", False
+                    ):
+                        self.trt_shared_context_sessions.add(id(model_instance))
+                        try:
+                            setattr(model_instance, "_vm_trt_shared_context", True)
+                        except (AttributeError, TypeError):
+                            pass
+                    if extracted_emap is not None:
+                        self.emap = extracted_emap
+                    self.models[canonical_name] = model_instance
+                    print(
+                        f"[INFO] Loading model: {canonical_name} with provider: {getattr(self, 'provider_name', None)}"
+                    )
 
                 # If an atomic restorer was loaded, purge any previously loaded restorers that are no longer active
                 if canonical_name in restorer_model_mapping.values():
@@ -1360,14 +1727,27 @@ class ModelsProcessor(QtCore.QObject):
                 if model_instance is not None:
                     del model_instance
                     gc.collect()
-                self.models[canonical_name] = None
+                with self.model_lock:
+                    if self.models.get(canonical_name) is None:
+                        self.models[canonical_name] = None
                 return None
 
-            finally:
-                models_loading.discard(canonical_name)
-                # MP-05: Only emit hide_build_dialog when a build was triggered.
-                if build_was_triggered:
-                    self.build_dialog_hide.emit()
+        finally:
+            # MP-05: Only emit hide_build_dialog when the dialog is still open.
+            if build_dialog_shown:
+                self.build_dialog_hide.emit()
+            if build_gate_acquired:
+                if on_gui_thread:
+                    self._gui_trt_build_active = False
+                self._trt_build_gate.release()
+            with self.model_lock:
+                self._models_loading.discard(canonical_name)
+                if on_gui_thread:
+                    self._gui_loading_models.discard(canonical_name)
+                if my_event is not None:
+                    if self._model_load_events.get(canonical_name) is my_event:
+                        self._model_load_events.pop(canonical_name, None)
+                    my_event.set()
 
     def check_and_clear_pending_build(self, model_name: str) -> bool:
         """
@@ -1393,19 +1773,36 @@ class ModelsProcessor(QtCore.QObject):
             self.main_window.model_loading_signal.emit()
             try:
                 max_models_to_keep = self.main_window.control["MaxDFMModelsSlider"]
-                total_loaded_models = len(self.dfm_models)
                 # Ensure max_models_to_keep > 0 to avoid evicting when set to 0 (unlimited)
-                if total_loaded_models >= max_models_to_keep and max_models_to_keep > 0:
+                evicted_any = False
+                fw = getattr(self.main_window, "function_worker", None)
+                while (
+                    max_models_to_keep > 0
+                    and len(self.dfm_models) >= max_models_to_keep
+                ):
                     print("[INFO] Clearing DFM Model (max capacity reached)")
-                    model_name, _ = list(self.dfm_models.items())[0]
+                    model_name, _ = next(iter(self.dfm_models.items()))
                     with self.dfm_inference_lock:
                         model_instance = self.dfm_models.pop(model_name, None)
+                        if model_instance is not None:
+                            sess = getattr(model_instance, "_sess", None)
+                            if (
+                                sess is not None
+                                and fw is not None
+                                and hasattr(fw, "synchronize_and_release_session")
+                            ):
+                                try:
+                                    fw.synchronize_and_release_session(id(sess))
+                                except Exception:
+                                    pass
                         if torch.cuda.is_available() and torch.cuda.is_initialized():
                             torch.cuda.synchronize(getattr(self, "gpu_id", 0))
                         if model_instance is not None:
                             del model_instance
+                    evicted_any = True
+                if evicted_any:
                     gc.collect()
-                    if torch.cuda.is_available():
+                    if torch.cuda.is_available() and torch.cuda.is_initialized():
                         torch.cuda.empty_cache()
 
                 # --- Isolate TensorRT cache and bypass DFM internal garbage names ---
@@ -1453,6 +1850,7 @@ class ModelsProcessor(QtCore.QObject):
                     dfm_providers,
                     self.device,
                     self.gpu_id,
+                    function_worker=getattr(self.main_window, "function_worker", None),
                 )
             except Exception:
                 print(f"[ERROR] Failed to load DFM model {dfm_model}.")
@@ -1465,7 +1863,11 @@ class ModelsProcessor(QtCore.QObject):
 
     def delete_models(self):
         """Unloads all ONNX models."""
-        model_names_to_unload = list(self.models.keys())
+        with self.model_lock:
+            self._model_clear_epoch = getattr(self, "_model_clear_epoch", 0) + 1
+            if hasattr(self, "models_pending_build"):
+                self.models_pending_build.clear()
+            model_names_to_unload = list(self.models.keys())
         for model_name in model_names_to_unload:
             self.unload_model(model_name)
         if not self.force_unload_in_progress:
@@ -1474,12 +1876,12 @@ class ModelsProcessor(QtCore.QObject):
                 "KeepModelsAliveToggle", False
             ):
                 return
-        with self.model_lock:
-            self.clip_session = []
+        self.unload_clip_session(force_immediate=True)
 
     def delete_models_dfm(self):
         """Unloads all DFM models."""
-        model_names_to_unload = list(self.dfm_models.keys())
+        with self.model_lock:
+            model_names_to_unload = list(self.dfm_models.keys())
         for model_name in model_names_to_unload:
             self.unload_dfm_model(model_name)
 
@@ -1520,12 +1922,24 @@ class ModelsProcessor(QtCore.QObject):
                 print(f"[INFO] Unloading DFM model: {model_name_to_unload}")
                 with self.dfm_inference_lock:
                     model_instance = self.dfm_models.pop(model_name_to_unload, None)
+                    fw = getattr(self.main_window, "function_worker", None)
+                    if model_instance is not None:
+                        sess = getattr(model_instance, "_sess", None)
+                        if (
+                            sess is not None
+                            and fw is not None
+                            and hasattr(fw, "synchronize_and_release_session")
+                        ):
+                            try:
+                                fw.synchronize_and_release_session(id(sess))
+                            except Exception:
+                                pass
                     if torch.cuda.is_available() and torch.cuda.is_initialized():
                         torch.cuda.synchronize(getattr(self, "gpu_id", 0))
                     if model_instance:
                         del model_instance
                 gc.collect()
-                if torch.cuda.is_available():
+                if torch.cuda.is_available() and torch.cuda.is_initialized():
                     torch.cuda.empty_cache()
 
     def unload_model(
@@ -1588,6 +2002,14 @@ class ModelsProcessor(QtCore.QObject):
 
         with self.model_lock:
             unloaded: bool = False
+            unload_epochs = getattr(self, "_model_unload_epochs", None)
+            if unload_epochs is None:
+                unload_epochs = {}
+                self._model_unload_epochs = unload_epochs
+            if canonical_name:
+                unload_epochs[canonical_name] = unload_epochs.get(canonical_name, 0) + 1
+                if hasattr(self, "models_pending_build"):
+                    self.models_pending_build.discard(canonical_name)
 
             if canonical_name and canonical_name in self.models:
                 model_instance = self.models[canonical_name]
@@ -1626,6 +2048,55 @@ class ModelsProcessor(QtCore.QObject):
                 gc.collect()
                 if torch.cuda.is_available() and torch.cuda.is_initialized():
                     torch.cuda.empty_cache()
+
+    def unload_clip_session(self, force_immediate: bool = False) -> None:
+        """Unloads the PyTorch CLIPSeg session (RD64ClipText) safely, supporting Smart Unload."""
+        if not self.force_unload_in_progress:
+            control = getattr(self.main_window, "control", None)
+            if isinstance(control, Mapping) and control.get(
+                "KeepModelsAliveToggle", False
+            ):
+                return
+
+        if not force_immediate and not self.force_unload_in_progress:
+            vp = getattr(self.main_window, "video_processor", None)
+            if vp and getattr(vp, "processing", False):
+                target_frame = getattr(vp, "current_frame_number", 0) + 1
+                with self.model_lock:
+                    self.deferred_unloads["RD64ClipText"] = {
+                        "type": "clip",
+                        "target_frame": target_frame,
+                    }
+                print(
+                    f"[INFO] Smart Unload: Deferring CLIP session unload after frame {target_frame}"
+                )
+                return
+
+        fw = getattr(self.main_window, "function_worker", None)
+        face_masks = getattr(fw, "face_masks", None) if fw is not None else None
+        clip_lock = getattr(face_masks, "_clip_load_lock", None)
+
+        unloaded = False
+        # Acquire clip_lock WITHOUT holding model_lock so CLIP load/inference
+        # never stalls unrelated ONNX model_lock callers.
+        if clip_lock is not None:
+            clip_lock.acquire()
+        try:
+            if getattr(self, "clip_session", None):
+                print("[INFO] Unloading PyTorch CLIP session (RD64ClipText)")
+                if torch.cuda.is_available() and torch.cuda.is_initialized():
+                    torch.cuda.synchronize(getattr(self, "gpu_id", 0))
+                del self.clip_session
+                self.clip_session = []
+                unloaded = True
+        finally:
+            if clip_lock is not None:
+                clip_lock.release()
+
+        if unloaded:
+            gc.collect()
+            if torch.cuda.is_available() and torch.cuda.is_initialized():
+                torch.cuda.empty_cache()
 
     def is_trt_context_memory_sharing_enabled(self) -> bool:
         """Returns whether hybrid TensorRT context memory sharing is enabled in settings."""
@@ -1677,13 +2148,9 @@ class ModelsProcessor(QtCore.QObject):
             f"Unloading {len(mismatched)} heavy TensorRT model(s) to apply setting: {', '.join(mismatched)}"
         )
 
-        prev_force = self.force_unload_in_progress
-        self.force_unload_in_progress = True
-        try:
+        with self._force_unload_scope():
             for name in mismatched:
                 self.unload_model(name, force_immediate=True)
-        finally:
-            self.force_unload_in_progress = prev_force
 
         return mismatched
 
@@ -1751,38 +2218,63 @@ class ModelsProcessor(QtCore.QObject):
         )
         markers = getattr(self.main_window, "markers", None)
 
-        live_global: Dict[str, Any] = {
-            **default_params,
-            **(ctrl if isinstance(ctrl, dict) else {}),
-            **(params if isinstance(params, dict) else {}),
-        }
+        control_mappings: list[Any] = []
+        if hasattr(ctrl, "get"):
+            control_mappings.append(ctrl)
 
-        def _iter_extra_mappings():
-            if hasattr(current_widget_params, "get"):
-                yield current_widget_params
-            if hasattr(params, "values"):
-                for face_params in params.values():
-                    if hasattr(face_params, "get"):
-                        yield face_params
-            if isinstance(markers, Mapping):
-                for marker_data in markers.values():
-                    if not isinstance(marker_data, Mapping):
-                        continue
-                    marker_ctrl = marker_data.get("control")
-                    if hasattr(marker_ctrl, "get"):
-                        yield marker_ctrl
-                    marker_params = marker_data.get("parameters")
-                    if hasattr(marker_params, "get"):
-                        yield marker_params
-                    if hasattr(marker_params, "values"):
-                        for face_params in marker_params.values():
-                            if hasattr(face_params, "get"):
-                                yield face_params
+        face_param_mappings: list[Any] = []
+        if hasattr(params, "values"):
+            has_nested_face_dicts = False
+            for face_params in params.values():
+                if hasattr(face_params, "get"):
+                    face_param_mappings.append(face_params)
+                    has_nested_face_dicts = True
+            if not has_nested_face_dicts and hasattr(params, "get") and params:
+                # Flat parameter dict used by minimal unit-test stubs
+                face_param_mappings.append(params)
+
+        if hasattr(current_widget_params, "get") and current_widget_params:
+            face_param_mappings.append(current_widget_params)
+
+        if isinstance(markers, Mapping):
+            for marker_data in markers.values():
+                if not isinstance(marker_data, Mapping):
+                    continue
+                marker_ctrl = marker_data.get("control")
+                if hasattr(marker_ctrl, "get"):
+                    control_mappings.append(marker_ctrl)
+                marker_params = marker_data.get("parameters")
+                if marker_params is not None and hasattr(marker_params, "values"):
+                    has_nested_marker_faces = False
+                    for face_params in marker_params.values():
+                        if hasattr(face_params, "get"):
+                            face_param_mappings.append(face_params)
+                            has_nested_marker_faces = True
+                    if (
+                        not has_nested_marker_faces
+                        and hasattr(marker_params, "get")
+                        and marker_params
+                    ):
+                        face_param_mappings.append(marker_params)
+                elif hasattr(marker_params, "get") and marker_params:
+                    face_param_mappings.append(marker_params)
+
+        # Only fall back to default_params when no per-face/widget/marker parameters
+        # exist; in the real app default_parameters always holds SwapModelSelection=Inswapper128
+        # and each face's ParametersDict already resolves unset keys from default_parameters.
+        if not face_param_mappings and default_params:
+            face_param_mappings.append(default_params)
 
         def _is_truthy(val: Any) -> bool:
             if isinstance(val, str):
                 return val.lower() in ("true", "1", "yes", "on")
             return bool(val)
+
+        # 0. KVExtractor is a one-shot offline/on-demand extractor, never active per-frame.
+        if model_name == "KVExtractor":
+            return False
+
+        all_mappings: list[Any] = control_mappings + face_param_mappings
 
         # 1. SPECIAL CASE: FACE RESTORERS (Canonical & Compound Resolution)
         expected_combo: Optional[str] = None
@@ -1830,19 +2322,216 @@ class ModelsProcessor(QtCore.QObject):
 
                 return False
 
-            if is_restorer_requested(live_global):
-                return True
-            if is_restorer_requested(default_params):
-                return True
-            if is_restorer_requested(ctrl):
-                return True
-
-            # Exhaustive verification across current_widget_parameters, faces, and markers
-            for mapping_obj in _iter_extra_mappings():
+            for mapping_obj in all_mappings:
                 if is_restorer_requested(mapping_obj):
                     return True
 
             return False  # No face requested this restorer, we can safely unload it
+
+        # 1b. SELECTION-SWITCHED MODEL FAMILIES (Smart Unload JIT accuracy)
+        enhancer_ui_to_canonical = {
+            "RealEsrgan-x2-Plus": "RealEsrganx2Plus",
+            "RealEsrgan-x4-Plus": "RealEsrganx4Plus",
+            "BSRGan-x2": "BSRGANx2",
+            "BSRGan-x4": "BSRGANx4",
+            "UltraSharp-x4": "UltraSharpx4",
+            "UltraMix-x4": "UltraMixx4",
+            "RealEsr-General-x4v3": "RealEsrx4v3",
+            "DeOldify-Artistic": "DeoldifyArt",
+            "DeOldify-Stable": "DeoldifyStable",
+            "DeOldify-Video": "DeoldifyVideo",
+            "DDColor-Artistic": "DDColorArt",
+            "DDColor": "DDcolor",
+        }
+        if model_name in enhancer_ui_to_canonical.values():
+            for m in all_mappings:
+                if not hasattr(m, "get"):
+                    continue
+                if (
+                    _is_truthy(m.get("FrameEnhancerEnableToggle", False))
+                    and enhancer_ui_to_canonical.get(
+                        m.get("FrameEnhancerTypeSelection")
+                    )
+                    == model_name
+                ):
+                    return True
+            return False
+
+        recast_models = {
+            "PerformRecastAppearanceFeatureExtractor",
+            "PerformRecastMotionExtractor",
+            "PerformRecastWarpingModule",
+            "PerformRecastSpadeGenerator",
+        }
+        if model_name in recast_models:
+            for m in all_mappings:
+                if not hasattr(m, "get"):
+                    continue
+                if (
+                    _is_truthy(m.get("FaceExpressionEnableBothToggle", False))
+                    and m.get("FaceExpressionModeSelection", "Simple") == "Recast"
+                ):
+                    return True
+            return False
+
+        liveportrait_models = {
+            "LivePortraitMotionExtractor",
+            "LivePortraitAppearanceFeatureExtractor",
+            "LivePortraitStitching",
+            "LivePortraitStitchingEye",
+            "LivePortraitStitchingLip",
+            "LivePortraitWarpingSpade",
+        }
+        if model_name in liveportrait_models:
+            lp_direct_toggles = (
+                "AutoMouthExpressionEnableToggle",
+                "FaceEditorEnableToggle",
+            )
+            for m in all_mappings:
+                if not hasattr(m, "get"):
+                    continue
+                if any(_is_truthy(m.get(t, False)) for t in lp_direct_toggles):
+                    return True
+                if (
+                    _is_truthy(m.get("FaceExpressionEnableBothToggle", False))
+                    and m.get("FaceExpressionModeSelection", "Simple") != "Recast"
+                ):
+                    return True
+            return False
+
+        swapper_ui_to_canonical = {
+            "Inswapper128": "Inswapper128",
+            "AlphaFace": "AlphaFace",
+            "InStyleSwapper256 Version A": "InStyleSwapper256 Version A",
+            "InStyleSwapper256 Version B": "InStyleSwapper256 Version B",
+            "InStyleSwapper256 Version C": "InStyleSwapper256 Version C",
+            "SimSwap512": "SimSwap512",
+            "GhostFace-v1": "GhostFacev1",
+            "GhostFace-v2": "GhostFacev2",
+            "GhostFace-v3": "GhostFacev3",
+            "CSCS": "CSCS",
+        }
+        if model_name in swapper_ui_to_canonical.values():
+            for m in all_mappings:
+                if not hasattr(m, "get"):
+                    continue
+                if (
+                    swapper_ui_to_canonical.get(m.get("SwapModelSelection"))
+                    == model_name
+                ):
+                    return True
+                if (
+                    _is_truthy(m.get("SecondarySwapperEnableToggle", False))
+                    and swapper_ui_to_canonical.get(
+                        m.get("SecondarySwapModelSelection")
+                    )
+                    == model_name
+                ):
+                    return True
+            return False
+
+        if model_name in getattr(self, "dfm_models", {}) or model_name.lower().endswith(
+            ".dfm"
+        ):
+            for m in all_mappings:
+                if not hasattr(m, "get"):
+                    continue
+                if (
+                    m.get("SwapModelSelection") == "DeepFaceLive (DFM)"
+                    and m.get("DFMModelSelection") == model_name
+                ):
+                    return True
+            return False
+
+        arcface_models = {
+            "Inswapper128ArcFace",
+            "SimSwapArcFace",
+            "GhostArcFace",
+            "CSCSArcFace",
+            "CSCSIDArcFace",
+        }
+        if model_name in arcface_models:
+            for m in all_mappings:
+                if not hasattr(m, "get"):
+                    continue
+                rec_sel = m.get("RecognitionModelSelection")
+                if rec_sel == model_name:
+                    return True
+                if model_name == "CSCSIDArcFace" and rec_sel == "CSCSArcFace":
+                    return True
+                primary_swap = m.get("SwapModelSelection")
+                if arcface_mapping_model_dict.get(primary_swap) == model_name:
+                    return True
+                if model_name == "CSCSIDArcFace" and primary_swap == "CSCS":
+                    return True
+                if _is_truthy(m.get("SecondarySwapperEnableToggle", False)):
+                    sec_swap = m.get("SecondarySwapModelSelection")
+                    if arcface_mapping_model_dict.get(sec_swap) == model_name:
+                        return True
+                    if model_name == "CSCSIDArcFace" and sec_swap == "CSCS":
+                        return True
+            return False
+
+        detector_ui_to_canonical = {
+            "RetinaFace": "RetinaFace",
+            "SCRFD": "SCRFD2.5g",
+            "Yolov8": "YoloFace8n",
+            "Yunet": "YunetN",
+            "Yolov11 VR180": "YoloFace11nVR180",
+            "Yolov12 VR180": "YoloFace12nVR180",
+        }
+        if model_name in detector_ui_to_canonical.values():
+            for m in all_mappings:
+                if not hasattr(m, "get"):
+                    continue
+                if (
+                    detector_ui_to_canonical.get(m.get("DetectorModelSelection"))
+                    == model_name
+                ):
+                    return True
+            return False
+
+        landmark_and_companion_models = set(landmark_model_mapping.values()) | {
+            "FaceBlendShapes",
+            "DEIMv2Wholebody49Head",
+            "YawNet",
+        }
+        if model_name in landmark_and_companion_models:
+            lp_203_toggles = (
+                "FaceExpressionEnableBothToggle",
+                "AutoMouthExpressionEnableToggle",
+                "FaceEditorEnableToggle",
+            )
+            for m in all_mappings:
+                if not hasattr(m, "get"):
+                    continue
+                lm_enabled = _is_truthy(
+                    m.get("LandmarkDetectToggle", False)
+                ) or _is_truthy(m.get("VR180ModeEnableToggle", False))
+                lm_sel = m.get("LandmarkDetectModelSelection")
+                if model_name == "FaceBlendShapes":
+                    if lm_enabled and lm_sel == "478":
+                        return True
+                elif model_name == "DEIMv2Wholebody49Head":
+                    if (lm_enabled and lm_sel == "hrffa") or (
+                        _is_truthy(m.get("LandmarkDetectToggle", False))
+                        and _is_truthy(m.get("YawNetEnableToggle", False))
+                    ):
+                        return True
+                elif model_name == "YawNet":
+                    if _is_truthy(m.get("LandmarkDetectToggle", False)) and _is_truthy(
+                        m.get("YawNetEnableToggle", False)
+                    ):
+                        return True
+                elif model_name == "FaceLandmark203":
+                    if (lm_enabled and lm_sel == "203") or any(
+                        _is_truthy(m.get(t, False)) for t in lp_203_toggles
+                    ):
+                        return True
+                else:
+                    if lm_enabled and landmark_model_mapping.get(lm_sel) == model_name:
+                        return True
+            return False
 
         # 2. GENERAL CASE: MODELS TOGGLE MAP
         toggles = MODELS_TOGGLE_MAP.get(model_name)
@@ -1851,18 +2540,10 @@ class ModelsProcessor(QtCore.QObject):
 
         for toggle in toggles:
             target_key = toggle.key
-
-            if hasattr(ctrl, "get") and _is_truthy(ctrl.get(target_key, False)):
-                return True
-            if hasattr(params, "get") and _is_truthy(params.get(target_key, False)):
-                return True
-            if hasattr(default_params, "get") and _is_truthy(
-                default_params.get(target_key, False)
-            ):
-                return True
-
-            for mapping_obj in _iter_extra_mappings():
-                if _is_truthy(mapping_obj.get(target_key, False)):
+            for mapping_obj in all_mappings:
+                if hasattr(mapping_obj, "get") and _is_truthy(
+                    mapping_obj.get(target_key, False)
+                ):
                     return True
 
         return False
@@ -1877,14 +2558,18 @@ class ModelsProcessor(QtCore.QObject):
 
         with self.model_lock:
             to_unload = []
-            for model_name, data in self.deferred_unloads.items():
+            for model_name, data in list(self.deferred_unloads.items()):
                 if current_displayed_frame >= data["target_frame"]:
                     to_unload.append((model_name, data["type"]))
+            for model_name, _ in to_unload:
+                self.deferred_unloads.pop(model_name, None)
 
-            for model_name, m_type in to_unload:
-                # Remove from pending list regardless
-                del self.deferred_unloads[model_name]
-
+        # Execute JIT verification and actual unloads OUTSIDE model_lock so
+        # unload_clip_session (which acquires _clip_load_lock) never nests inside model_lock.
+        for model_name, m_type in to_unload:
+            # KVExtractor is a one-shot offline/on-demand extractor and is never
+            # needed per-frame during playback even while Denoiser is ON.
+            if m_type != "kv":
                 # --- JIT LIVE CHECK ---
                 if self.is_model_active_in_ui(model_name):
                     print(
@@ -1892,21 +2577,23 @@ class ModelsProcessor(QtCore.QObject):
                     )
                     continue  # Safe! We skip the unload.
 
-                print(
-                    f"[INFO] Smart Unload: Trigger reached. Actually releasing '{model_name}'."
+            print(
+                f"[INFO] Smart Unload: Trigger reached. Actually releasing '{model_name}'."
+            )
+            if m_type == "onnx":
+                self.unload_model(model_name, force_immediate=True)
+            elif m_type == "dfm":
+                self.unload_dfm_model(model_name, force_immediate=True)
+            elif m_type == "clip":
+                self.unload_clip_session(force_immediate=True)
+            elif m_type == "kv":
+                face_denoiser = self.face_denoiser or getattr(
+                    getattr(self.main_window, "function_worker", None),
+                    "face_denoiser",
+                    None,
                 )
-                if m_type == "onnx":
-                    self.unload_model(model_name, force_immediate=True)
-                elif m_type == "dfm":
-                    self.unload_dfm_model(model_name, force_immediate=True)
-                elif m_type == "kv":
-                    face_denoiser = self.face_denoiser or getattr(
-                        getattr(self.main_window, "function_worker", None),
-                        "face_denoiser",
-                        None,
-                    )
-                    if face_denoiser is not None:
-                        face_denoiser.unload_kv_extractor(force_immediate=True)
+                if face_denoiser is not None:
+                    face_denoiser.unload_kv_extractor(force_immediate=True)
 
     def execute_all_deferred_unloads(self):
         """
@@ -1917,11 +2604,16 @@ class ModelsProcessor(QtCore.QObject):
         with self.model_lock:
             if not self.deferred_unloads:
                 return
+            pending_items = [
+                (model_name, data["type"])
+                for model_name, data in list(self.deferred_unloads.items())
+            ]
+            self.deferred_unloads.clear()
 
-            print("[INFO] Smart Stop: Executing pending UI unloads...")
-            for model_name, data in list(self.deferred_unloads.items()):
-                del self.deferred_unloads[model_name]
-
+        print("[INFO] Smart Stop: Executing pending UI unloads...")
+        for model_name, m_type in pending_items:
+            # KVExtractor is never needed per-frame; always unload when deferred.
+            if m_type != "kv":
                 # --- LIVE UI VERIFICATION (JIT) ---
                 if self.is_model_active_in_ui(model_name):
                     print(
@@ -1929,19 +2621,21 @@ class ModelsProcessor(QtCore.QObject):
                     )
                     continue  # We skip the unload, leaving the model ready for the next run!
 
-                print(f"[INFO] Smart Stop: Releasing '{model_name}'.")
-                if data["type"] == "onnx":
-                    self.unload_model(model_name, force_immediate=True)
-                elif data["type"] == "dfm":
-                    self.unload_dfm_model(model_name, force_immediate=True)
-                elif data["type"] == "kv":
-                    face_denoiser = self.face_denoiser or getattr(
-                        getattr(self.main_window, "function_worker", None),
-                        "face_denoiser",
-                        None,
-                    )
-                    if face_denoiser is not None:
-                        face_denoiser.unload_kv_extractor(force_immediate=True)
+            print(f"[INFO] Smart Stop: Releasing '{model_name}'.")
+            if m_type == "onnx":
+                self.unload_model(model_name, force_immediate=True)
+            elif m_type == "dfm":
+                self.unload_dfm_model(model_name, force_immediate=True)
+            elif m_type == "clip":
+                self.unload_clip_session(force_immediate=True)
+            elif m_type == "kv":
+                face_denoiser = self.face_denoiser or getattr(
+                    getattr(self.main_window, "function_worker", None),
+                    "face_denoiser",
+                    None,
+                )
+                if face_denoiser is not None:
+                    face_denoiser.unload_kv_extractor(force_immediate=True)
 
     def showModelLoadingProgressBar(self):
         """Shows the model-loading progress dialog in the UI."""
@@ -1958,33 +2652,76 @@ class ModelsProcessor(QtCore.QObject):
 
     def get_gpu_memory(self):
         """
-        Returns GPU memory usage as ``(used_MB, total_MB)``.
+        Returns system-wide GPU memory usage as ``(used_MB, total_MB)``.
 
-        Queries nvidia-smi for accuracy; falls back to ``torch.cuda`` device properties
-        if nvidia-smi is unavailable.  Returns ``(0, 0)`` when no GPU is detected.
+        Query order:
+        1. In-process NVML (``nvml.dll`` / ``libnvidia-ml.so.1``) — microsecond
+           latency, zero subprocess overhead, and reports true system-wide
+           physical VRAM usage across all processes (avoiding Windows WDDM
+           per-process virtualization inaccuracies in ``torch.cuda.mem_get_info``).
+        2. Bounded ``nvidia-smi`` query (``timeout=2``, ``CREATE_NO_WINDOW``)
+           using ``memory.total,memory.used`` if NVML is not directly loadable.
+        3. ``torch.cuda.mem_get_info(self.gpu_id)`` when CUDA is already
+           initialized (e.g. non-NVIDIA / ROCm PyTorch builds), falling back
+           to ``torch.cuda.memory_reserved``.
+
+        Returns ``(0, 0)`` when no GPU is detected.
         """
-        # MP-13: use a single nvidia-smi call for both total and free memory
-        try:
-            command = f"nvidia-smi --id={self.gpu_id} --query-gpu=memory.total,memory.free --format=csv,noheader,nounits"
-            output = sp.check_output(command.split()).decode("ascii").strip()
-            # Output format: "total, free" (one line per GPU)
-            first_line = output.split("\n")[0]
-            parts = first_line.split(",")
-            memory_total_val = int(parts[0].strip())
-            memory_free_val = int(parts[1].strip())
-            memory_used = memory_total_val - memory_free_val
-            return memory_used, memory_total_val
-        except Exception:
-            # Fallback to torch.cuda if nvidia-smi is unavailable
-            if torch.cuda.is_available():
+        pci_bus_id = gpu_memory.get_cuda_pci_bus_id(self.gpu_id)
+
+        # 1. In-process NVML (accurate system-wide VRAM, zero subprocess overhead)
+        nvml_result = gpu_memory.query_nvml_gpu_memory(
+            self.gpu_id, pci_bus_id=pci_bus_id
+        )
+        if nvml_result is not None:
+            return nvml_result
+
+        # 2. Fallback: bounded nvidia-smi query without flashing a console window on Windows
+        if not getattr(self, "_nvidia_smi_missing", False):
+            try:
+                smi_gpu_id = (
+                    pci_bus_id
+                    or gpu_memory.resolve_cuda_visible_device_token(self.gpu_id)
+                    or str(self.gpu_id)
+                )
+                command = [
+                    "nvidia-smi",
+                    f"--id={smi_gpu_id}",
+                    "--query-gpu=memory.total,memory.used",
+                    "--format=csv,noheader,nounits",
+                ]
+                run_kwargs: Dict[str, Any] = {"timeout": 2}
+                if os.name == "nt":
+                    run_kwargs["creationflags"] = getattr(sp, "CREATE_NO_WINDOW", 0)
+                output = sp.check_output(command, **run_kwargs).decode("ascii").strip()
+                first_line = output.split("\n")[0]
+                parts = first_line.split(",")
+                memory_total_val = int(parts[0].strip())
+                memory_used = int(parts[1].strip())
+                return memory_used, memory_total_val
+            except FileNotFoundError:
+                self._nvidia_smi_missing = True
+            except Exception:
+                pass
+
+        # 3. Fallback: torch.cuda.mem_get_info (only if CUDA is already initialized)
+        if torch.cuda.is_available() and torch.cuda.is_initialized():
+            try:
+                free_bytes, total_bytes = torch.cuda.mem_get_info(self.gpu_id)
+                memory_total_val = int(total_bytes) // (1024 * 1024)
+                memory_used = int(total_bytes - free_bytes) // (1024 * 1024)
+                return memory_used, memory_total_val
+            except Exception:
+                pass
+            try:
                 props = torch.cuda.get_device_properties(self.gpu_id)
                 memory_total_val = props.total_memory // (1024 * 1024)
-                memory_free_val = (
-                    props.total_memory - torch.cuda.memory_reserved(self.gpu_id)
-                ) // (1024 * 1024)
-                memory_used = memory_total_val - memory_free_val
+                memory_used = torch.cuda.memory_reserved(self.gpu_id) // (1024 * 1024)
                 return memory_used, memory_total_val
-            return 0, 0
+            except Exception:
+                pass
+
+        return 0, 0
 
     def _default_providers(self) -> list:
         """ONNX Runtime provider list matching this machine's best provider."""
@@ -2022,8 +2759,8 @@ class ModelsProcessor(QtCore.QObject):
                     ("CUDAExecutionProvider", dict(self.cuda_ep_options)),
                     ("CPUExecutionProvider"),
                 ]
-                self.device = f"cuda:{self.gpu_id}"
-                self.device_type = "cuda"
+                new_device = f"cuda:{self.gpu_id}"
+                new_device_type = "cuda"
                 if (
                     version.parse(trt.__version__) < version.parse("10.2.0")
                     and provider_name == "TensorRT-Engine"
@@ -2035,8 +2772,8 @@ class ModelsProcessor(QtCore.QObject):
 
             case "CPU":
                 providers = ["CPUExecutionProvider"]
-                self.device = "cpu"
-                self.device_type = "cpu"
+                new_device = "cpu"
+                new_device_type = "cpu"
 
             case "CoreML":
                 if not platform_support.has_coreml():
@@ -2048,7 +2785,7 @@ class ModelsProcessor(QtCore.QObject):
                     ("CoreMLExecutionProvider", self.coreml_ep_options),
                     ("CPUExecutionProvider"),
                 ]
-                self.device, self.device_type = (
+                new_device, new_device_type = (
                     platform_support.torch_device_for_provider("CoreML", self.gpu_id)
                 )
 
@@ -2066,12 +2803,18 @@ class ModelsProcessor(QtCore.QObject):
                     ("CUDAExecutionProvider", dict(self.cuda_ep_options)),
                     ("CPUExecutionProvider"),
                 ]
-                self.device = f"cuda:{self.gpu_id}"
-                self.device_type = "cuda"
+                new_device = f"cuda:{self.gpu_id}"
+                new_device_type = "cuda"
 
             case _:
                 raise ValueError(f"Unknown provider: {provider_name}")
 
-        self.providers = providers
-        self.provider_name = provider_name
+        with self.model_lock:
+            self._model_clear_epoch = getattr(self, "_model_clear_epoch", 0) + 1
+            if hasattr(self, "models_pending_build"):
+                self.models_pending_build.clear()
+            self.device = new_device
+            self.device_type = new_device_type
+            self.providers = providers
+            self.provider_name = provider_name
         return self.provider_name

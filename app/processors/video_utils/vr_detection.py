@@ -182,11 +182,34 @@ def _project_crop_bbox_to_frame(
     x_pxs = x_px_t.numpy()
     y_pxs = y_px_t.numpy()
 
-    eq_w, eq_h = geometry.frame_width, geometry.frame_height
-    x1_eq = float(np.clip(x_pxs.min(), 0.0, eq_w - 1))
-    y1_eq = float(np.clip(y_pxs.min(), 0.0, eq_h - 1))
-    x2_eq = float(np.clip(x_pxs.max(), 0.0, eq_w - 1))
-    y2_eq = float(np.clip(y_pxs.max(), 0.0, eq_h - 1))
+    x_lo, x_hi = geometry.eye_x_bounds(is_left_eye)
+    if hasattr(geometry, "eye_y_bounds"):
+        y_lo, y_hi = geometry.eye_y_bounds(is_left_eye)
+    else:
+        y_lo, y_hi = 0.0, float(geometry.frame_height - 1)
+
+    eye_w = max(1.0, float(x_hi - x_lo + 1.0))
+    if (
+        getattr(geometry, "wraps_longitude", False)
+        and float(x_pxs.max() - x_pxs.min()) > eye_w * 0.5
+    ):
+        x_center = float(x_pxs[4])
+        x_unwrapped = np.where(
+            x_pxs - x_center > eye_w * 0.5,
+            x_pxs - eye_w,
+            x_pxs,
+        )
+        x_unwrapped = np.where(
+            x_unwrapped - x_center < -eye_w * 0.5,
+            x_unwrapped + eye_w,
+            x_unwrapped,
+        )
+        x_pxs = x_unwrapped
+
+    x1_eq = float(np.clip(x_pxs.min(), x_lo, x_hi))
+    y1_eq = float(np.clip(y_pxs.min(), y_lo, y_hi))
+    x2_eq = float(np.clip(x_pxs.max(), x_lo, x_hi))
+    y2_eq = float(np.clip(y_pxs.max(), y_lo, y_hi))
 
     if x2_eq - x1_eq < 2.0 or y2_eq - y1_eq < 2.0:
         return None
@@ -207,7 +230,7 @@ def _cosine_similarity(vec_a: np.ndarray, vec_b: np.ndarray) -> float:
 
 def _is_top_bottom_mode(control: Mapping[str, Any], geometry: VRGeometry) -> bool:
     return bool(
-        getattr(geometry, "is_top_bottom", False)
+        getattr(geometry, "is_tb", False)
         or str(control.get("VR180EyeModeSelection", "")) == VR_EYE_MODE_TB
     )
 
@@ -257,27 +280,39 @@ def _deduplicate_stereo_detections(
             ):
                 continue
 
-            # 1. Epipolar geometric match (same elevation phi, partner longitude theta)
+            # N-H12: Compute epipolar geometric match first (with 360 deg wrap),
+            # then use shared embeddings to avoid merging distinct nearby people
+            # while still deduplicating close-up stereo parallax (cos 0.40..0.84).
             expected_theta = geometry.partner_theta(
                 existing.theta, existing.is_left_eye
             )
-            if (
-                abs(cand.phi - existing.phi) <= VR_STEREO_EPIPOLAR_PHI_TOL_DEG
-                and abs(cand.theta - expected_theta) <= VR_STEREO_EPIPOLAR_THETA_TOL_DEG
-            ):
-                is_dup = True
-                break
+            if getattr(geometry, "wraps_longitude", False):
+                theta_diff = abs((cand.theta - expected_theta + 180.0) % 360.0 - 180.0)
+            else:
+                theta_diff = abs(cand.theta - expected_theta)
+            phi_diff = abs(cand.phi - existing.phi)
+            epipolar_match = (
+                phi_diff <= VR_STEREO_EPIPOLAR_PHI_TOL_DEG
+                and theta_diff <= VR_STEREO_EPIPOLAR_THETA_TOL_DEG
+            )
 
-            # 2. High cosine similarity across any shared recognition model
+            shared_sims: list[float] = []
             for model_name, cand_emb in cand.embeddings.items():
                 existing_emb = existing.embeddings.get(model_name)
-                if existing_emb is not None and (
-                    _cosine_similarity(cand_emb, existing_emb)
-                    >= VR_STEREO_COSINE_SIM_THRESHOLD
-                ):
+                if existing_emb is not None:
+                    shared_sims.append(_cosine_similarity(cand_emb, existing_emb))
+
+            if epipolar_match:
+                if not shared_sims or max(shared_sims) >= 0.4:
                     is_dup = True
                     break
-            if is_dup:
+            elif (
+                phi_diff <= 30.0
+                and theta_diff <= 45.0
+                and shared_sims
+                and max(shared_sims) >= VR_STEREO_COSINE_SIM_THRESHOLD
+            ):
+                is_dup = True
                 break
 
         if not is_dup:
@@ -387,92 +422,149 @@ def detect_and_embed_vr_faces(
         geometry=geometry,
     )
 
-    # 2. Optional tiled perspective detection
-    if control_dict.get("VR180TileDetectionToggle", False):
-        tile_crop_size = _resolve_crop_resolution(control_dict, geometry)
-        tile_found: list[np.ndarray] = []
-        for tile_theta, tile_phi in geometry.tile_grid(tile_fov_deg=VR_TILE_FOV_DEG):
-            tile_is_left = geometry.eye_of_theta(tile_theta)
-            tile_crop = converter.get_perspective_crop(
-                VR_TILE_FOV_DEG,
-                tile_theta,
-                tile_phi,
-                tile_crop_size,
-                tile_crop_size,
-                is_left_eye=tile_is_left,
-            )
-            if tile_crop is None or tile_crop.numel() == 0:
-                continue
-            bboxes_tile = _run_det(tile_crop)
-            for bbox_tile in bboxes_tile:
-                eq_bbox = _project_crop_bbox_to_frame(
-                    bbox_tile[:4],
+    extracted_crops: list[dict[str, Any]] = []
+    try:
+        # 2. Optional tiled perspective detection (N-M18: cap tile crops to 512px)
+        if control_dict.get("VR180TileDetectionToggle", False):
+            tile_crop_size = min(512, _resolve_crop_resolution(control_dict, geometry))
+            tile_found: list[np.ndarray] = []
+            for tile_theta, tile_phi in geometry.tile_grid(
+                tile_fov_deg=VR_TILE_FOV_DEG
+            ):
+                tile_is_left = geometry.eye_of_theta(tile_theta)
+                tile_crop = converter.get_perspective_crop(
+                    VR_TILE_FOV_DEG,
                     tile_theta,
                     tile_phi,
-                    VR_TILE_FOV_DEG,
                     tile_crop_size,
-                    geometry,
-                    tile_is_left,
+                    tile_crop_size,
+                    is_left_eye=tile_is_left,
                 )
-                if eq_bbox is None:
+                if tile_crop is None or tile_crop.numel() == 0:
                     continue
-                if bboxes_tile.shape[1] >= 5:
-                    tile_found.append(
-                        np.append(eq_bbox, float(bbox_tile[4])).astype(np.float32)
+                bboxes_tile = _run_det(tile_crop)
+                for bbox_tile in bboxes_tile:
+                    eq_bbox = _project_crop_bbox_to_frame(
+                        bbox_tile[:4],
+                        tile_theta,
+                        tile_phi,
+                        VR_TILE_FOV_DEG,
+                        tile_crop_size,
+                        geometry,
+                        tile_is_left,
                     )
-                else:
-                    tile_found.append(eq_bbox)
+                    if eq_bbox is None:
+                        continue
+                    if bboxes_tile.shape[1] >= 5:
+                        tile_found.append(
+                            np.append(eq_bbox, float(bbox_tile[4])).astype(np.float32)
+                        )
+                    else:
+                        tile_found.append(eq_bbox)
 
-        if tile_found:
-            tile_arr = _norm_bboxes(np.array(tile_found, dtype=np.float32))
-            tile_arr = _run_nms(tile_arr, device=device, iou_threshold=0.3)
-            if bboxes_eq_np.shape[0] > 0 and tile_arr.shape[0] > 0:
-                tile_boxes_t = torch.from_numpy(tile_arr[:, :4].astype(np.float32)).to(
-                    device
+            if tile_found:
+                tile_arr = _norm_bboxes(np.array(tile_found, dtype=np.float32))
+                tile_arr = _run_nms(tile_arr, device=device, iou_threshold=0.3)
+                if bboxes_eq_np.shape[0] > 0 and tile_arr.shape[0] > 0:
+                    tile_boxes_t = torch.from_numpy(
+                        tile_arr[:, :4].astype(np.float32)
+                    ).to(device)
+                    eq_boxes_t = torch.from_numpy(
+                        bboxes_eq_np[:, :4].astype(np.float32)
+                    ).to(device)
+                    iou_mat = torchvision.ops.box_iou(tile_boxes_t, eq_boxes_t)
+                    novel_mask = (iou_mat.max(dim=1).values < 0.3).cpu().numpy()
+                    novel_tile = tile_arr[novel_mask]
+                    if novel_tile.shape[0] > 0:
+                        n_cols = max(bboxes_eq_np.shape[1], novel_tile.shape[1])
+                        if bboxes_eq_np.shape[1] < n_cols:
+                            bboxes_eq_np = np.hstack(
+                                [
+                                    bboxes_eq_np,
+                                    np.full(
+                                        (
+                                            bboxes_eq_np.shape[0],
+                                            n_cols - bboxes_eq_np.shape[1],
+                                        ),
+                                        0.9,
+                                        dtype=np.float32,
+                                    ),
+                                ]
+                            )
+                        if novel_tile.shape[1] < n_cols:
+                            novel_tile = np.hstack(
+                                [
+                                    novel_tile,
+                                    np.full(
+                                        (
+                                            novel_tile.shape[0],
+                                            n_cols - novel_tile.shape[1],
+                                        ),
+                                        0.9,
+                                        dtype=np.float32,
+                                    ),
+                                ]
+                            )
+                        bboxes_eq_np = np.vstack([bboxes_eq_np, novel_tile])
+                elif tile_arr.shape[0] > 0:
+                    bboxes_eq_np = tile_arr
+
+        # 3. Post-merge NMS
+        bboxes_eq_np = _run_nms(bboxes_eq_np, device=device, iou_threshold=0.5)
+        if bboxes_eq_np.shape[0] == 0:
+            return []
+
+        # 4a. Pass 1: extract all undistorted perspective crops, then immediately
+        # release converter._img_float (~354 MB at 8K) before landmark/ArcFace passes.
+        for row in bboxes_eq_np:
+            bbox_4 = row[:4].astype(np.float32, copy=True)
+            score = float(row[4]) if row.shape[0] >= 5 else 1.0
+
+            theta, phi = converter.calculate_theta_phi_from_bbox(bbox_4)
+            cx = (float(bbox_4[0]) + float(bbox_4[2])) / 2.0
+            cy = (float(bbox_4[1]) + float(bbox_4[3])) / 2.0
+            is_left_eye: bool | None = geometry.eye_of_pixel(cx, cy)
+
+            ang_w_deg, ang_h_deg = geometry.bbox_angular_size_deg(bbox_4, phi)
+            dynamic_fov = float(
+                np.clip(
+                    max(ang_w_deg, ang_h_deg) * VR_FOV_SCALE_FACTOR,
+                    15.0,
+                    vr_max_fov,
                 )
-                eq_boxes_t = torch.from_numpy(
-                    bboxes_eq_np[:, :4].astype(np.float32)
-                ).to(device)
-                iou_mat = torchvision.ops.box_iou(tile_boxes_t, eq_boxes_t)
-                novel_mask = (iou_mat.max(dim=1).values < 0.3).cpu().numpy()
-                novel_tile = tile_arr[novel_mask]
-                if novel_tile.shape[0] > 0:
-                    n_cols = max(bboxes_eq_np.shape[1], novel_tile.shape[1])
-                    if bboxes_eq_np.shape[1] < n_cols:
-                        bboxes_eq_np = np.hstack(
-                            [
-                                bboxes_eq_np,
-                                np.full(
-                                    (
-                                        bboxes_eq_np.shape[0],
-                                        n_cols - bboxes_eq_np.shape[1],
-                                    ),
-                                    0.9,
-                                    dtype=np.float32,
-                                ),
-                            ]
-                        )
-                    if novel_tile.shape[1] < n_cols:
-                        novel_tile = np.hstack(
-                            [
-                                novel_tile,
-                                np.full(
-                                    (
-                                        novel_tile.shape[0],
-                                        n_cols - novel_tile.shape[1],
-                                    ),
-                                    0.9,
-                                    dtype=np.float32,
-                                ),
-                            ]
-                        )
-                    bboxes_eq_np = np.vstack([bboxes_eq_np, novel_tile])
-            elif tile_arr.shape[0] > 0:
-                bboxes_eq_np = tile_arr
+            )
+            crop_size = _resolve_crop_resolution(
+                control_dict, geometry, dynamic_fov_deg=dynamic_fov
+            )
 
-    # 3. Post-merge NMS
-    bboxes_eq_np = _run_nms(bboxes_eq_np, device=device, iou_threshold=0.5)
-    if bboxes_eq_np.shape[0] == 0:
+            face_crop = converter.get_perspective_crop(
+                dynamic_fov,
+                theta,
+                phi,
+                crop_size,
+                crop_size,
+                is_left_eye=is_left_eye,
+            )
+            if face_crop is None or face_crop.numel() == 0:
+                continue
+            extracted_crops.append(
+                {
+                    "bbox_4": bbox_4,
+                    "score": score,
+                    "theta": float(theta),
+                    "phi": float(phi),
+                    "is_left_eye": is_left_eye,
+                    "dynamic_fov": float(dynamic_fov),
+                    "crop_size": int(crop_size),
+                    "face_crop": face_crop,
+                }
+            )
+    finally:
+        if hasattr(converter, "e2p_instance") and converter.e2p_instance is not None:
+            converter.e2p_instance._img_float = None
+        del converter
+
+    if not extracted_crops:
         return []
 
     if recognition_models is None:
@@ -483,44 +575,19 @@ def detect_and_embed_vr_faces(
     else:
         rec_models = [str(m) for m in recognition_models if m]
 
-    # 4. Extract undistorted perspective crop, detect landmarks, and compute embeddings
+    # 4b. Pass 2: detect landmarks and compute embeddings on extracted crops
     results: list[VRFaceDetection] = []
     lm_score_retry = max(0.05, lm_score * 0.5)
 
-    for row in bboxes_eq_np:
-        bbox_4 = row[:4].astype(np.float32, copy=True)
-        score = float(row[4]) if row.shape[0] >= 5 else 1.0
-
-        theta, phi = converter.calculate_theta_phi_from_bbox(bbox_4)
-        cx = (float(bbox_4[0]) + float(bbox_4[2])) / 2.0
-        cy = (float(bbox_4[1]) + float(bbox_4[3])) / 2.0
-        if geometry.both_eyes and is_tb:
-            is_left_eye: bool | None = cy < (frame_h / 2.0)
-        else:
-            is_left_eye = geometry.eye_of_pixel(cx)
-
-        ang_w_deg, ang_h_deg = geometry.bbox_angular_size_deg(bbox_4, phi)
-        dynamic_fov = float(
-            np.clip(
-                max(ang_w_deg, ang_h_deg) * VR_FOV_SCALE_FACTOR,
-                15.0,
-                vr_max_fov,
-            )
-        )
-        crop_size = _resolve_crop_resolution(
-            control_dict, geometry, dynamic_fov_deg=dynamic_fov
-        )
-
-        face_crop = converter.get_perspective_crop(
-            dynamic_fov,
-            theta,
-            phi,
-            crop_size,
-            crop_size,
-            is_left_eye=is_left_eye,
-        )
-        if face_crop is None or face_crop.numel() == 0:
-            continue
+    for item in extracted_crops:
+        bbox_4 = item["bbox_4"]
+        score = item["score"]
+        theta = item["theta"]
+        phi = item["phi"]
+        is_left_eye = item["is_left_eye"]
+        dynamic_fov = item["dynamic_fov"]
+        crop_size = item["crop_size"]
+        face_crop = item["face_crop"]
 
         pad = int(crop_size * 0.025)
         dummy_bbox = np.array(

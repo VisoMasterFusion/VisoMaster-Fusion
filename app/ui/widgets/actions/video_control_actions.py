@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING, cast
+from typing import Any, TYPE_CHECKING, cast
 
 import copy
 from functools import partial
@@ -8,12 +8,18 @@ import traceback
 
 from PySide6.QtCore import QPoint
 from PySide6.QtWidgets import QMenu
+from shiboken6 import isValid
 import cv2
 import numpy
 from PIL import Image
 from PySide6 import QtGui, QtWidgets, QtCore
 
-from app.helpers.typing_helper import ControlTypes, FacesParametersTypes, MarkerData
+from app.helpers.typing_helper import (
+    ControlTypes,
+    FacesParametersTypes,
+    MarkerData,
+    ParametersTypes,
+)
 from app.helpers.miscellaneous import get_video_rotation
 
 if TYPE_CHECKING:
@@ -27,8 +33,20 @@ from app.ui.widgets import widget_components
 from app.ui.widgets import ui_workers
 
 
+def _is_valid_qobject(obj: Any) -> bool:
+    if obj is None:
+        return False
+    qobj_cls = getattr(QtCore, "QObject", None)
+    if isinstance(qobj_cls, type) and isinstance(obj, qobj_cls):
+        return bool(isValid(obj))
+    return True
+
+
 def _get_selected_embedding_name(main_window: "MainWindow") -> str:
     target_face_button = getattr(main_window, "cur_selected_target_face_button", None)
+    if target_face_button is not None and not _is_valid_qobject(target_face_button):
+        main_window.cur_selected_target_face_button = None
+        return ""
     assigned_embeddings = (
         getattr(target_face_button, "assigned_merged_embeddings", None)
         if target_face_button
@@ -37,11 +55,13 @@ def _get_selected_embedding_name(main_window: "MainWindow") -> str:
     embedding_id = (
         next(iter(assigned_embeddings), None) if assigned_embeddings else None
     )
-    embedding_button = (
-        main_window.merged_embeddings.get(embedding_id)
-        if embedding_id is not None
-        else None
-    )
+    if embedding_id is not None:
+        from app.ui.widgets.actions import list_view_actions
+
+        all_embeddings = list_view_actions.get_all_merged_embeddings(main_window)
+        embedding_button = all_embeddings.get(embedding_id)
+    else:
+        embedding_button = None
     return (
         str(getattr(embedding_button, "embedding_name", "")).strip()
         if embedding_button is not None
@@ -270,7 +290,8 @@ def set_up_timeline_zoom(main_window: "MainWindow"):
             viewport_width = 800
 
         # 3. Apply new physical width using the EXPONENTIAL zoom value
-        new_width = int(viewport_width * (actual_zoom / 100.0))
+        # Clamp to QWIDGETSIZE_MAX (16777215) to avoid Qt geometry overflow.
+        new_width = max(0, min(int(viewport_width * (actual_zoom / 100.0)), 16_777_215))
         main_window.timelineContainer.setMinimumWidth(new_width)
 
         # 4. Adjust the horizontal scrollbar to stay centered on the playhead
@@ -1086,6 +1107,7 @@ def _get_issue_scan_mutation_lock_targets(main_window: "MainWindow") -> list:
         "actionLoad_Source_Image_Files",
         "actionLoad_Source_Images_Folder",
         "actionLoad_Embeddings",
+        "embeddingTabs",
     ):
         widget = getattr(main_window, attr_name, None)
         if widget is not None:
@@ -1093,6 +1115,16 @@ def _get_issue_scan_mutation_lock_targets(main_window: "MainWindow") -> list:
 
     for collection_name in ("target_videos", "input_faces", "merged_embeddings"):
         targets.extend(getattr(main_window, collection_name, {}).values())
+
+    for tab_state in getattr(main_window, "embedding_tab_states", None) or ():
+        if not isinstance(tab_state, dict):
+            continue
+        lw = tab_state.get("list_widget")
+        if lw is not None:
+            targets.append(lw)
+        embs = tab_state.get("embeddings")
+        if isinstance(embs, dict):
+            targets.extend(embs.values())
 
     unique_targets = []
     seen_ids = set()
@@ -1274,7 +1306,41 @@ def _handle_issue_scan_issue_found(
 def _cleanup_issue_scan_worker(main_window: "MainWindow"):
     worker = getattr(main_window, "scan_issue_worker", None)
     if worker is not None:
-        worker.deleteLater()
+        is_running = hasattr(worker, "isRunning") and worker.isRunning()
+        if is_running:
+            if hasattr(worker, "cancel"):
+                try:
+                    worker.cancel()
+                except Exception:
+                    pass
+            if hasattr(worker, "wait"):
+                worker.wait(5000)
+            is_running = hasattr(worker, "isRunning") and worker.isRunning()
+        if is_running:
+            retiring = getattr(main_window, "_retiring_scan_workers", None)
+            if not isinstance(retiring, list):
+                retiring = []
+                main_window._retiring_scan_workers = retiring
+            if worker not in retiring:
+                retiring.append(worker)
+
+            def _finalize_retired_worker(w=worker, bucket=retiring):
+                try:
+                    if w in bucket:
+                        bucket.remove(w)
+                except Exception:
+                    pass
+                try:
+                    w.deleteLater()
+                except Exception:
+                    pass
+
+            try:
+                worker.finished.connect(_finalize_retired_worker)
+            except Exception:
+                pass
+        else:
+            worker.deleteLater()
         main_window.scan_issue_worker = None
     update_scan_review_button_states(main_window)
 
@@ -1401,7 +1467,7 @@ def run_issue_scan(main_window: "MainWindow"):
     if getattr(main_window, "scan_issue_worker", None) is not None:
         return
 
-    was_processing = video_processor.stop_processing()
+    was_processing = video_processor.stop_processing(refresh_current_frame=False)
     if was_processing:
         print("[INFO] Stopped active processing before running issue scan.")
 
@@ -1475,6 +1541,12 @@ def remove_all_markers(main_window: "MainWindow"):
     if main_window.job_marker_pairs:
         print("[INFO] Clearing job marker pairs.")
         main_window.job_marker_pairs.clear()
+    slider = getattr(main_window, "videoSeekSlider", None)
+    if slider is not None:
+        if hasattr(slider, "_cached_baseline_params"):
+            slider._cached_baseline_params = {}
+        if hasattr(slider, "_cached_baseline_ctrl"):
+            slider._cached_baseline_ctrl = {}
 
 
 def advance_video_slider_by_n_frames(main_window: "MainWindow", n=None):
@@ -1574,6 +1646,10 @@ def delete_all_markers(main_window: "MainWindow"):
     main_window.videoSeekSlider.issue_markers_sorted = []
     main_window.videoSeekSlider.dropped_markers = set()
     main_window.videoSeekSlider.dropped_markers_sorted = []
+    if hasattr(main_window.videoSeekSlider, "_cached_baseline_params"):
+        main_window.videoSeekSlider._cached_baseline_params = {}
+    if hasattr(main_window.videoSeekSlider, "_cached_baseline_ctrl"):
+        main_window.videoSeekSlider._cached_baseline_ctrl = {}
     main_window.videoSeekSlider.update()
     main_window.markers.clear()
     main_window.issue_frames_by_face.clear()
@@ -1651,11 +1727,7 @@ def zoom_current_image_100(main_window: "MainWindow"):
     view = main_window.graphicsViewFrame
     if not view.scene():
         return
-    items = view.scene().items()
-    pixmap_item = next(
-        (item for item in items if isinstance(item, QtWidgets.QGraphicsPixmapItem)),
-        None,
-    )
+    pixmap_item = graphics_view_actions.get_display_pixmap_item(main_window)
     if pixmap_item is None:
         return
 
@@ -1770,7 +1842,9 @@ def enable_zoom_and_pan(
         )
 
         # Embeddings are assigned to the currently selected target face.
-        if target_face_button is None:
+        if not _is_valid_qobject(target_face_button):
+            if target_face_button is not None:
+                main_window.cur_selected_target_face_button = None
             return False
 
         embedding_buttons = [
@@ -1780,7 +1854,7 @@ def enable_zoom_and_pan(
                 "merged_embeddings",
                 {},
             ).values()
-            if button is not None and button.isEnabled()
+            if _is_valid_qobject(button) and button.isEnabled()
         ]
 
         if not embedding_buttons:
@@ -1825,13 +1899,20 @@ def enable_zoom_and_pan(
 
         if embeddings_list is not None and embedding_list_item is not None:
             # Run after the button click has finished updating the UI to prevent Race Conditions.
-            QtCore.QTimer.singleShot(
-                0,
-                lambda: embeddings_list.scrollToItem(
-                    embedding_list_item,
-                    QtWidgets.QAbstractItemView.ScrollHint.EnsureVisible,
-                ),
-            )
+            def _safe_scroll_to_embedding(
+                _list=embeddings_list, _item=embedding_list_item
+            ) -> None:
+                if not _is_valid_qobject(_list) or not _is_valid_qobject(_item):
+                    return
+                try:
+                    _list.scrollToItem(
+                        _item,
+                        QtWidgets.QAbstractItemView.ScrollHint.EnsureVisible,
+                    )
+                except RuntimeError:
+                    pass
+
+            QtCore.QTimer.singleShot(0, _safe_scroll_to_embedding)
 
         return True
 
@@ -2362,7 +2443,7 @@ def on_change_video_seek_slider(main_window: "MainWindow", new_position=0):
     )
 
     if is_actively_processing or capture_needs_recovery:
-        was_processing = video_processor.stop_processing()
+        was_processing = video_processor.stop_processing(refresh_current_frame=False)
         if was_processing:
             print("[WARN] Processing in progress. Stopping current processing.")
     else:
@@ -2470,6 +2551,80 @@ def _get_marker_data_for_position(
     return main_window.markers.get(last_marker_key)
 
 
+PROTECTED_MARKER_CONTROL_KEYS = (
+    "TrackMarkersToggle",
+    "OutputMediaFolder",
+    "OutputToTargetLocationToggle",
+    "PreserveOutputDirectoryStructureToggle",
+    "ClusterOutputBySourceToggle",
+)
+
+
+def merge_marker_state(
+    base_params: FacesParametersTypes,
+    base_control: ControlTypes,
+    marker_data: MarkerData | None,
+    parameter_widgets: dict[str, Any] | None,
+    default_params: Any,
+    active_face_ids: list[str] | tuple[str, ...],
+    protected_keys: tuple[str, ...] = PROTECTED_MARKER_CONTROL_KEYS,
+) -> tuple[FacesParametersTypes, ControlTypes]:
+    """Pure state merge for applying a marker onto current parameters & control.
+
+    Shared between GUI single-frame seeking (update_parameters_and_control_from_marker)
+    and background playback/recording (_detector_loop) so both honor protected keys,
+    preserve non-widget controls, and fill defaults for newly added target faces.
+    """
+    if not marker_data:
+        return base_params, base_control
+
+    saved_protected = {
+        key: base_control[key] for key in protected_keys if key in base_control
+    }
+
+    # 1. Parameters: clone marker parameters and ensure all active faces have entries
+    merged_params: FacesParametersTypes = copy.deepcopy(
+        marker_data.get("parameters", {})
+    )
+    default_dict = (
+        dict(default_params.data)
+        if hasattr(default_params, "data")
+        else (dict(default_params) if isinstance(default_params, dict) else {})
+    )
+    for face_id_key in active_face_ids:
+        fid = str(face_id_key)
+        if fid not in merged_params:
+            merged_params[fid] = ParametersTypes(
+                misc_helpers.ParametersDict(copy.deepcopy(default_dict), default_dict)
+            )
+
+    # 2. Control: preserve non-widget keys; only reset widget-backed controls when
+    # marker_data actually supplies a "control" dict.
+    merged_control: ControlTypes = cast(ControlTypes, dict(base_control))
+    marker_control = marker_data.get("control")
+    if isinstance(marker_control, dict):
+        widgets = parameter_widgets or {}
+        for widget_name, widget in widgets.items():
+            if widget_name in merged_control and hasattr(widget, "default_value"):
+                raw_default = widget.default_value
+                if callable(raw_default):
+                    raw_default = raw_default()
+                elif (
+                    hasattr(widget, "scale_factor")
+                    and isinstance(raw_default, (int, float))
+                    and not isinstance(raw_default, bool)
+                ):
+                    scale = getattr(widget, "scale_factor", 1) or 1
+                    raw_default = float(raw_default) / float(scale)
+                merged_control[widget_name] = raw_default
+        merged_control.update(cast(ControlTypes, copy.deepcopy(marker_control)))
+
+    for key, value in saved_protected.items():
+        merged_control[key] = value
+
+    return merged_params, merged_control
+
+
 def update_parameters_and_control_from_marker(
     main_window: "MainWindow", new_position: int
 ):
@@ -2477,64 +2632,29 @@ def update_parameters_and_control_from_marker(
     Loads the parameters and control state stored in the nearest marker at or before
     *new_position* into the live main_window state.
 
-    If no marker is found, the current state is left unchanged.  The global
-    TrackMarkersToggle value is always preserved after the load.
+    If no marker is found, the current state is left unchanged. Protected global
+    control keys are always preserved after the load.
     """
-    # Find marker only at the *exact* new position
     marker_data = _get_marker_data_for_position(main_window, new_position)
+    if not marker_data:
+        return
 
-    # Protect global environment variables from being overwritten by older markers.
-    # This acts as a shield against previously saved project files that might still
-    # contain these keys, preventing silent directory swaps mid-render.
-    protected_keys = [
-        "TrackMarkersToggle",
-        "OutputMediaFolder",
-        "OutputToTargetLocationToggle",
-        "PreserveOutputDirectoryStructureToggle",
-        "ClusterOutputBySourceToggle",
-    ]
-    saved_protected_state = {
-        key: main_window.control[key]
-        for key in protected_keys
-        if key in main_window.control
-    }
-
-    if marker_data:
-        # --- A marker was found, load its parameters AND controls ---
-
-        # Load Parameters (Full Replacement)
-        loaded_marker_params: FacesParametersTypes = copy.deepcopy(
-            marker_data["parameters"]
-        )
-        main_window.parameters = loaded_marker_params
-
-        # Ensure parameter dicts exist for all *current* faces
-        active_target_face_ids = list(main_window.target_faces.keys())
-        for face_id_key in active_target_face_ids:
-            if str(face_id_key) not in main_window.parameters:
-                common_widget_actions.create_parameter_dict_for_face_id(
-                    main_window, str(face_id_key)
-                )
-
-        # Load Controls (Full Replacement)
-        if "control" in marker_data:
-            control_data = marker_data["control"]
-            if isinstance(control_data, dict):
-                # We must do a full replacement, not just an update.
-                # First, reset all controls to their default values.
-                for widget_name, widget in main_window.parameter_widgets.items():
-                    if widget_name in main_window.control:  # It's a control widget
-                        main_window.control[widget_name] = widget.default_value
-
-                # Now, apply the marker's specific controls
-                main_window.control.update(cast(ControlTypes, control_data).copy())
-
-    # If no marker_data is found, DO NOTHING.
-    # This preserves the user's current settings (manual or from a previous marker).
-
-    # Re-apply the protected global keys so they remain untouched during playback/recording
-    for key, value in saved_protected_state.items():
-        main_window.control[key] = value
+    active_face_ids = [str(fid) for fid in main_window.target_faces.keys()]
+    merged_params, merged_control = merge_marker_state(
+        main_window.parameters,
+        main_window.control,
+        marker_data,
+        getattr(main_window, "parameter_widgets", None),
+        getattr(main_window, "default_parameters", {}),
+        active_face_ids,
+    )
+    main_window.parameters = merged_params
+    # Update live control dict in place without .clear() so concurrent reader threads
+    # never observe an empty control dictionary mid-transition.
+    main_window.control.update(merged_control)
+    for _k in list(main_window.control.keys()):
+        if _k not in merged_control:
+            main_window.control.pop(_k, None)
 
 
 def update_widget_values_from_markers(main_window: "MainWindow", new_position: int):
@@ -2542,22 +2662,27 @@ def update_widget_values_from_markers(main_window: "MainWindow", new_position: i
     Refreshes all UI widgets to reflect the parameter and control state that was
     loaded by update_parameters_and_control_from_marker for *new_position*.
     """
-    # 1. Update Parameter-based widgets (Face Swap, Editor, Restorers)
-    if main_window.selected_target_face_id is not None:
-        common_widget_actions.set_widgets_values_using_face_id_parameters(
-            main_window, main_window.selected_target_face_id
-        )
-    else:
-        # If no face is selected, update widgets to the "current" state
-        # (which might be default or from the last marker).
-        common_widget_actions.set_widgets_values_using_face_id_parameters(
-            main_window, False
-        )
+    prev_sync = getattr(main_window, "_syncing_marker_widgets", False)
+    main_window._syncing_marker_widgets = True
+    try:
+        # 1. Update Parameter-based widgets (Face Swap, Editor, Restorers)
+        if main_window.selected_target_face_id is not None:
+            common_widget_actions.set_widgets_values_using_face_id_parameters(
+                main_window, main_window.selected_target_face_id
+            )
+        else:
+            # If no face is selected, update widgets to the "current" state
+            # (which might be default or from the last marker).
+            common_widget_actions.set_widgets_values_using_face_id_parameters(
+                main_window, False
+            )
 
-    # 2. Update Control-based widgets (Settings, Denoiser)
-    common_widget_actions.set_control_widgets_values(
-        main_window, enable_exec_func=False
-    )
+        # 2. Update Control-based widgets (Settings, Denoiser)
+        common_widget_actions.set_control_widgets_values(
+            main_window, enable_exec_func=False
+        )
+    finally:
+        main_window._syncing_marker_widgets = prev_sync
 
 
 def on_slider_moved(main_window: "MainWindow"):
@@ -2675,7 +2800,8 @@ def save_current_frame_to_file(main_window: "MainWindow"):
     output_folder = resolve_output_folder(
         main_window, str(main_window.video_processor.media_path)
     )
-    frame = main_window.video_processor.current_frame.copy()
+    raw_frame = main_window.video_processor.current_frame
+    frame = raw_frame.copy() if isinstance(raw_frame, numpy.ndarray) else None
     image_format = "image"
     if main_window.control["ImageFormatToggle"]:
         image_format = "jpegimage"
@@ -2725,6 +2851,9 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
     - Images: Applies current UI settings (target faces, inputs) to the image.
     - Videos: Applies current UI settings (markers, inputs, etc.) by running a full 'record' operation.
     """
+    if block_if_issue_scan_active(main_window, "batch process media"):
+        return
+
     # 1. Check if output folder is set
     if not main_window.outputFolderLineEdit.text():
         common_widget_actions.create_and_show_messagebox(
@@ -2842,10 +2971,55 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
     original_fps = getattr(main_window.video_processor, "fps", 0)
     original_media_rotation = getattr(main_window.video_processor, "media_rotation", 0)
 
-    # Store target faces only if NOT in 'all faces' mode, otherwise they get cleared
+    # Store target faces to restore in finally:
+    # For process_all_faces=True, clear_target_faces deletes the Qt card widgets and
+    # clears their embedding_store dicts, so snapshot pure-Python data to rebuild them.
     original_target_faces = {}
+    original_selected_target_face_id = getattr(
+        main_window, "selected_target_face_id", None
+    )
+    original_target_face_snapshots = []
     if not process_all_faces:
         original_target_faces = main_window.target_faces.copy()
+    else:
+        for fid, tf in (getattr(main_window, "target_faces", None) or {}).items():
+            cropped = getattr(tf, "cropped_face", None)
+            cropped_copy = (
+                cropped.copy()
+                if cropped is not None and hasattr(cropped, "copy")
+                else cropped
+            )
+            emb_store_copy = {
+                k: v.copy() if hasattr(v, "copy") else v
+                for k, v in (getattr(tf, "embedding_store", None) or {}).items()
+            }
+            assigned_inputs = dict(getattr(tf, "assigned_input_faces", None) or {})
+            assigned_embeds = dict(
+                getattr(tf, "assigned_merged_embeddings", None) or {}
+            )
+            params_copy = (
+                main_window.parameters[fid].copy()
+                if fid in (getattr(main_window, "parameters", None) or {})
+                else None
+            )
+            aged_emb_raw = getattr(tf, "aged_input_embedding", None) or {}
+            aged_emb_copy = {
+                k: v.copy() if hasattr(v, "copy") else v
+                for k, v in aged_emb_raw.items()
+            }
+            aged_kv_copy = getattr(tf, "aged_kv_map", None)
+            original_target_face_snapshots.append(
+                (
+                    fid,
+                    cropped_copy,
+                    emb_store_copy,
+                    assigned_inputs,
+                    assigned_embeds,
+                    params_copy,
+                    aged_emb_copy,
+                    aged_kv_copy,
+                )
+            )
 
     # 6. Setup Progress Dialog
     progress_dialog = widget_components.ProgressDialog(
@@ -2897,7 +3071,11 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
                     main_window.video_processor.max_frame_number = 0
                     main_window.video_processor.fps = 0
                     # Update the slider for images
-                    main_window.videoSeekSlider.setMaximum(0)
+                    prev_blocked = main_window.videoSeekSlider.blockSignals(True)
+                    try:
+                        main_window.videoSeekSlider.setMaximum(0)
+                    finally:
+                        main_window.videoSeekSlider.blockSignals(prev_blocked)
 
                 elif file_type == "video":
                     # Get rotation for batch processing
@@ -2907,6 +3085,11 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
                         media_path,
                         prefer_gpu=bool(
                             main_window.control.get("PyNvVideoCodecDecodeToggle", True)
+                        ),
+                        gpu_id=getattr(
+                            getattr(main_window, "models_processor", None),
+                            "gpu_id",
+                            None,
                         ),
                     )
                     # Explicitly enable OpenCV's auto-rotation ---
@@ -3102,9 +3285,73 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
 
         # 10. Restore original state
 
-        # Clear faces from the last processed image IF we were in 'all faces' mode
+        # Clear faces from the last processed image IF we were in 'all faces' mode,
+        # then rebuild any pre-existing target faces from the pre-batch snapshot (M-24).
         if process_all_faces:
             card_actions.clear_target_faces(main_window, refresh_frame=False)
+            for (
+                fid,
+                cropped_copy,
+                emb_store_copy,
+                assigned_inputs,
+                assigned_embeds,
+                params_copy,
+                aged_emb_copy,
+                aged_kv_copy,
+            ) in original_target_face_snapshots:
+                try:
+                    pixmap = (
+                        common_widget_actions.get_pixmap_from_frame(
+                            main_window, cropped_copy
+                        )
+                        if cropped_copy is not None
+                        else QtGui.QPixmap()
+                    )
+                    list_view_actions.add_media_thumbnail_to_target_faces_list(
+                        main_window, cropped_copy, emb_store_copy, pixmap, fid
+                    )
+                    restored_tf = main_window.target_faces.get(fid)
+                    if params_copy is not None:
+                        main_window.parameters[fid] = params_copy
+                    if restored_tf is not None:
+                        restored_tf.assigned_input_faces = dict(assigned_inputs)
+                        restored_tf.assigned_merged_embeddings = dict(assigned_embeds)
+                        restored_tf.calculate_assigned_input_embedding()
+                        if aged_emb_copy:
+                            restored_tf.aged_input_embedding = dict(aged_emb_copy)
+                        if aged_kv_copy is not None:
+                            restored_tf.aged_kv_map = aged_kv_copy
+                except Exception as restore_exc:
+                    print(
+                        f"[WARN] Failed to restore target face '{fid}' after batch: {restore_exc}"
+                    )
+            if (
+                original_selected_target_face_id is not None
+                and original_selected_target_face_id in main_window.target_faces
+            ):
+                main_window.selected_target_face_id = original_selected_target_face_id
+                restored_btn = main_window.target_faces[
+                    original_selected_target_face_id
+                ]
+                main_window.cur_selected_target_face_button = restored_btn
+                if hasattr(restored_btn, "setChecked"):
+                    prev_blk = restored_btn.blockSignals(True)
+                    try:
+                        restored_btn.setChecked(True)
+                    finally:
+                        restored_btn.blockSignals(prev_blk)
+                if original_selected_target_face_id in main_window.parameters:
+                    main_window.current_widget_parameters = main_window.parameters[
+                        original_selected_target_face_id
+                    ].copy()
+                common_widget_actions.set_widgets_values_using_face_id_parameters(
+                    main_window, original_selected_target_face_id
+                )
+            elif saved_current_parameters is not None:
+                main_window.current_widget_parameters = saved_current_parameters.copy()
+                common_widget_actions.set_widgets_values_using_face_id_parameters(
+                    main_window, None
+                )
         else:
             # Otherwise, restore the original target faces
             main_window.target_faces = original_target_faces
@@ -3132,6 +3379,11 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
                     original_media_path,
                     prefer_gpu=bool(
                         main_window.control.get("PyNvVideoCodecDecodeToggle", True)
+                    ),
+                    gpu_id=getattr(
+                        getattr(main_window, "models_processor", None),
+                        "gpu_id",
+                        None,
                     ),
                 )
                 # Explicitly enable OpenCV's auto-rotation ---
@@ -3268,6 +3520,9 @@ def toggle_theatre_mode(main_window: "MainWindow"):
                 "TheatreModeUsesFullscreenToggle", False
             )
         )
+
+        if hasattr(main_window, "cancel_pending_dock_state_restore"):
+            main_window.cancel_pending_dock_state_restore()
 
         # 0. Save the exact state of all docks and toolbars (sizes, proportions, splitters)
         main_window._saved_window_state = main_window.saveState()

@@ -177,11 +177,27 @@ def clear_faded_mask_cache() -> None:
         _faded_mask_cache.clear()
 
 
-_gaussian_kernel_cache: dict[tuple, torch.Tensor] = {}
+_GAUSSIAN_KERNEL_CACHE_MAX = 64
+_gaussian_kernel_cache: OrderedDict[tuple, torch.Tensor] = OrderedDict()
 _gaussian_kernel_lock = threading.Lock()
 
 _laplace_kernel_cache: dict[str, torch.Tensor] = {}
 _laplace_kernel_lock = threading.Lock()
+
+_arcface_src_cache: dict[str, torch.Tensor] = {}
+_arcface_src_lock = threading.Lock()
+
+
+def clear_faceutil_caches() -> None:
+    """Explicitly releases all cached geometric masks, kernels, and templates from VRAM."""
+    with _faded_mask_lock:
+        _faded_mask_cache.clear()
+    with _gaussian_kernel_lock:
+        _gaussian_kernel_cache.clear()
+    with _laplace_kernel_lock:
+        _laplace_kernel_cache.clear()
+    with _arcface_src_lock:
+        _arcface_src_cache.clear()
 
 
 def gamma_decode_srgb_to_linear_rgb(srgb: torch.Tensor) -> torch.Tensor:
@@ -323,12 +339,19 @@ def P2sRt(P):
     t = P[:, 3]
     R1 = P[0:1, :3]
     R2 = P[1:2, :3]
-    # F-13: guard against zero-norm division
-    if np.linalg.norm(R1) < 1e-9:
+    # F-13: guard against zero-norm division on both R1 and R2
+    norm_r1 = np.linalg.norm(R1)
+    norm_r2 = np.linalg.norm(R2)
+    if (
+        norm_r1 < 1e-9
+        or norm_r2 < 1e-9
+        or not np.isfinite(norm_r1)
+        or not np.isfinite(norm_r2)
+    ):
         return 1.0, np.eye(3), np.zeros(3)
-    s = (np.linalg.norm(R1) + np.linalg.norm(R2)) / 2.0
-    r1 = R1 / np.linalg.norm(R1)
-    r2 = R2 / np.linalg.norm(R2)
+    s = (norm_r1 + norm_r2) / 2.0
+    r1 = R1 / norm_r1
+    r2 = R2 / norm_r2
     r3 = np.cross(r1, r2)
 
     R = np.concatenate((r1, r2, r3), 0)
@@ -393,11 +416,12 @@ def warp_affine_torchvision(
     M_tensor = torch.from_numpy(matrix).float().unsqueeze(0).to(device)
 
     # Mapping des paramètres vers Kornia
-    mode_kgm = (
-        "nearest"
-        if interpolation_value == v2.functional.InterpolationMode.NEAREST
-        else "bilinear"
-    )
+    if interpolation_value == v2.functional.InterpolationMode.NEAREST:
+        mode_kgm = "nearest"
+    elif interpolation_value == v2.functional.InterpolationMode.BICUBIC:
+        mode_kgm = "bicubic"
+    else:
+        mode_kgm = "bilinear"
     padding_mode_kgm = "border" if border_mode == "replicate" else "zeros"
 
     # Warping direct sur VRAM
@@ -410,8 +434,10 @@ def warp_affine_torchvision(
         align_corners=True,
     ).squeeze(0)
 
-    # Restauration du type d'origine
+    # Restauration du type d'origine (clamp uint8 to prevent bicubic ringing wraparound — N-H20)
     if isinstance(img, torch.Tensor):
+        if img.dtype == torch.uint8:
+            warped_img_tensor = warped_img_tensor.clamp(0.0, 255.0)
         warped_img_tensor = warped_img_tensor.to(img.dtype)
 
     return warped_img_tensor
@@ -457,22 +483,38 @@ def umeyama(src, dst, estimate_scale):
 
 
 def get_matrix(lmk, templates):
+    if not np.all(np.isfinite(lmk)):
+        return np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
     if templates.shape[0] == 1:
-        return umeyama(lmk, templates[0], True)[0:2, :]
+        try:
+            mat = umeyama(lmk, templates[0], True)[0:2, :]
+        except np.linalg.LinAlgError:
+            return np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+        if not np.all(np.isfinite(mat)):
+            return np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+        return mat
     test_lmk = np.insert(lmk, 2, values=np.ones(5), axis=1)
-    min_error, best_matrix = float("inf"), []
+    min_error = float("inf")
+    best_matrix = None
     for i in np.arange(templates.shape[0]):
-        matrix = umeyama(lmk, templates[i], True)[0:2, :]
+        try:
+            matrix = umeyama(lmk, templates[i], True)[0:2, :]
+        except np.linalg.LinAlgError:
+            continue
+        if not np.all(np.isfinite(matrix)):
+            continue
         error = np.sum(
             np.sqrt(np.sum((np.dot(matrix, test_lmk.T).T - templates[i]) ** 2, axis=1))
         )
-        if error < min_error:
+        if np.isfinite(error) and error < min_error:
             min_error, best_matrix = error, matrix
+    if best_matrix is None:
+        return np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
     return best_matrix
 
 
 def align_crop(
-    img, lmk, image_size, mode="arcfacemap", interpolation=v2.InterpolationMode.NEAREST
+    img, lmk, image_size, mode="arcfacemap", interpolation=v2.InterpolationMode.BILINEAR
 ):
     if mode != "arcfacemap":
         if mode == "arcface112":
@@ -486,15 +528,6 @@ def align_crop(
         templates = float(image_size) / 112.0 * src_map[112]
 
     matrix = get_matrix(lmk, templates)
-    #'''
-    # warped = cv2.warpAffine(
-    #    img,
-    #    matrix,
-    #    (image_size, image_size),
-    #    borderValue=0.0,
-    #    borderMode=cv2.BORDER_REPLICATE,
-    # )
-    #'''
     warped = warp_affine_torchvision(
         img,
         matrix,
@@ -502,7 +535,7 @@ def align_crop(
         rotation_ratio=57.2958,
         border_value=0.0,
         border_mode="replicate",
-        interpolation_value=v2.functional.InterpolationMode.NEAREST,
+        interpolation_value=interpolation,
         device=img.device,
     )
 
@@ -525,39 +558,49 @@ def get_arcface_template(image_size=112, mode="arcface112"):
 # lmk is prediction; src is template
 def estimate_norm_arcface_template(lmk, src=arcface_src):
     assert lmk.shape == (5, 2)
+    if not np.all(np.isfinite(lmk)):
+        return np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32), 0
     lmk_tran = np.insert(lmk, 2, values=np.ones(5), axis=1)
-    min_M = []
-    min_index = []
+    min_M = None
+    min_index = 0
     min_error = float("inf")
 
     for i in np.arange(src.shape[0]):
-        # Use instance-based estimate for compatibility
-        if hasattr(trans.SimilarityTransform, "from_estimate"):
-            tform = trans.SimilarityTransform.from_estimate(lmk, src[i])
-        else:
-            tform = trans.SimilarityTransform()
-            tform.estimate(lmk, src[i])
-        M = tform.params[0:2, :]
+        try:
+            # Use instance-based estimate for compatibility
+            if hasattr(trans.SimilarityTransform, "from_estimate"):
+                tform = trans.SimilarityTransform.from_estimate(lmk, src[i])
+            else:
+                tform = trans.SimilarityTransform()
+                tform.estimate(lmk, src[i])
+            M = tform.params[0:2, :]
+        except np.linalg.LinAlgError:
+            continue
+        if not np.all(np.isfinite(M)):
+            continue
 
         # results is (2, 5), we need it to be (5, 2) to match src[i]
         results = np.dot(M, lmk_tran.T)
         results = results.T
 
         error = np.sum(np.sqrt(np.sum((results - src[i]) ** 2, axis=1)))
-        if error < min_error:
+        if np.isfinite(error) and error < min_error:
             min_error = error
             min_M = M
             min_index = i
-    # print(src[min_index])
+    if min_M is None:
+        min_M = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
     return min_M, min_index
 
 
 # lmk is prediction; src is template
 def estimate_norm(lmk, image_size=112, mode="arcface112"):
     assert lmk.shape == (5, 2)
+    if not np.all(np.isfinite(lmk)):
+        return np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32), 0
     lmk_tran = np.insert(lmk, 2, values=np.ones(5), axis=1)
-    min_M = []
-    min_index = []
+    min_M = None
+    min_index = 0
     min_error = float("inf")
 
     if mode != "arcfacemap":
@@ -572,24 +615,30 @@ def estimate_norm(lmk, image_size=112, mode="arcface112"):
         src = float(image_size) / 112.0 * src_map[112]
 
     for i in np.arange(src.shape[0]):
-        # Use instance-based estimate for compatibility
-        if hasattr(trans.SimilarityTransform, "from_estimate"):
-            tform = trans.SimilarityTransform.from_estimate(lmk, src[i])
-        else:
-            tform = trans.SimilarityTransform()
-            tform.estimate(lmk, src[i])
-        M = tform.params[0:2, :]
+        try:
+            # Use instance-based estimate for compatibility
+            if hasattr(trans.SimilarityTransform, "from_estimate"):
+                tform = trans.SimilarityTransform.from_estimate(lmk, src[i])
+            else:
+                tform = trans.SimilarityTransform()
+                tform.estimate(lmk, src[i])
+            M = tform.params[0:2, :]
+        except np.linalg.LinAlgError:
+            continue
+        if not np.all(np.isfinite(M)):
+            continue
 
         # results is (2, 5), we need it to be (5, 2) to match src[i]
         results = np.dot(M, lmk_tran.T)
         results = results.T
 
         error = np.sum(np.sqrt(np.sum((results - src[i]) ** 2, axis=1)))
-        if error < min_error:
+        if np.isfinite(error) and error < min_error:
             min_error = error
             min_M = M
             min_index = i
-    # print(src[min_index])
+    if min_M is None:
+        min_M = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
     return min_M, min_index
 
 
@@ -866,7 +915,10 @@ def warp_face_by_bounding_box_for_landmark_68(img, bbox, input_size):
     # pad image by image size
     img = pad_image_by_size(img, input_size[0])
 
-    scale = 195 / np.subtract(bbox[2:], bbox[:2]).max()
+    bbox_span = float(np.subtract(bbox[2:], bbox[:2]).max())
+    if not np.isfinite(bbox_span) or bbox_span <= 1e-6:
+        bbox_span = max(float(input_size[0]), 1.0)
+    scale = 195.0 / bbox_span
     translation = (256 - np.add(bbox[2:], bbox[:2]) * scale) * 0.5
     affine_matrix = np.array([[scale, 0, translation[0]], [0, scale, translation[1]]])
 
@@ -887,19 +939,25 @@ def warp_face_by_bounding_box_for_landmark_68(img, bbox, input_size):
 
     # Post-processing (CLAHE on CPU if too dark, kept as original as it's a rare fallback)
     if torch.mean(crop_image.to(dtype=torch.float32)[0, :, :]) < 30:
-        lab = cv2.cvtColor(
-            crop_image.permute(1, 2, 0).to("cpu").numpy(), cv2.COLOR_RGB2Lab
-        )
+        crop_np = crop_image.permute(1, 2, 0).to("cpu").numpy()
         clahe = cv2.createCLAHE(clipLimit=2)
-        if lab.dtype == np.uint8:
+        if crop_np.dtype == np.uint8:
+            lab = cv2.cvtColor(crop_np, cv2.COLOR_RGB2Lab)
             lab[:, :, 0] = clahe.apply(lab[:, :, 0])
+            rgb_eq = cv2.cvtColor(lab, cv2.COLOR_Lab2RGB)
         else:
+            # OpenCV COLOR_RGB2Lab expects float32 in [0.0, 1.0], whereas crop_image is [0, 255].
+            rgb_01 = np.clip(crop_np.astype(np.float32) / 255.0, 0.0, 1.0)
+            lab = cv2.cvtColor(rgb_01, cv2.COLOR_RGB2Lab)
             L_u8 = (lab[:, :, 0] * 2.55).clip(0, 255).astype(np.uint8)
             L_eq = clahe.apply(L_u8)
             lab[:, :, 0] = L_eq.astype(lab.dtype) / 2.55
+            rgb_eq = (
+                np.clip(cv2.cvtColor(lab, cv2.COLOR_Lab2RGB), 0.0, 1.0) * 255.0
+            ).astype(crop_np.dtype)
         crop_image = (
-            torch.from_numpy(cv2.cvtColor(lab, cv2.COLOR_Lab2RGB))
-            .to(img.device)
+            torch.from_numpy(rgb_eq)
+            .to(device=img.device, dtype=img.dtype)
             .permute(2, 0, 1)
         )
 
@@ -939,11 +997,27 @@ def warp_face_by_bounding_box_for_landmark_98(img, bbox_org, input_size):
     bbox[2] = center[0] + face_width // 2
     bbox[3] = center[1] + face_width // 2
 
-    # crop
+    # crop with strict bounds clamping + zero-padding for off-screen boxes
     bbox = bbox.astype(np.int32)
-    crop_image = bimg[:, bbox[1] : bbox[3], bbox[0] : bbox[2]]
+    _, bh, bw = bimg.shape
+    x1, y1, x2, y2 = int(bbox[0]), int(bbox[1]), int(bbox[2]), int(bbox[3])
+    cx1, cy1 = max(0, x1), max(0, y1)
+    cx2, cy2 = min(bw, x2), min(bh, y2)
+    if cx2 <= cx1 or cy2 <= cy1:
+        return None, None
+    crop_image = bimg[:, cy1:cy2, cx1:cx2]
+    pad_l = max(0, -x1)
+    pad_t = max(0, -y1)
+    pad_r = max(0, x2 - bw)
+    pad_b = max(0, y2 - bh)
+    if pad_l or pad_r or pad_t or pad_b:
+        crop_image = torch.nn.functional.pad(
+            crop_image, (pad_l, pad_r, pad_t, pad_b), "constant", 0
+        )
 
     h, w = (crop_image.size(dim=1), crop_image.size(dim=2))
+    if h <= 0 or w <= 0:
+        return None, None
 
     t_resize = v2.Resize((input_size[1], input_size[0]), antialias=False)
     crop_image = t_resize(crop_image)
@@ -972,17 +1046,30 @@ def convert_face_landmark_68_to_5(face_landmark_68, face_landmark_68_score):
         axis=0,
     )
 
-    if np.any(face_landmark_68_score):
-        face_landmark_5_score = np.stack(
-            [
-                np.mean(face_landmark_68_score[lm_idx[[1, 2]], :], 0),  # left eye
-                np.mean(face_landmark_68_score[lm_idx[[3, 4]], :], 0),  # right eye
-                face_landmark_68_score[lm_idx[0], :],  # nose
-                face_landmark_68_score[lm_idx[5], :],  # lip
-                face_landmark_68_score[lm_idx[6], :],  # lip
-            ],
-            axis=0,
-        )
+    if face_landmark_68_score is not None and np.any(face_landmark_68_score):
+        scores_arr = np.asarray(face_landmark_68_score)
+        if scores_arr.ndim == 1:
+            face_landmark_5_score = np.array(
+                [
+                    np.mean(scores_arr[lm_idx[[1, 2]]]),  # left eye
+                    np.mean(scores_arr[lm_idx[[3, 4]]]),  # right eye
+                    scores_arr[lm_idx[0]],  # nose
+                    scores_arr[lm_idx[5]],  # lip
+                    scores_arr[lm_idx[6]],  # lip
+                ],
+                dtype=scores_arr.dtype,
+            )
+        else:
+            face_landmark_5_score = np.stack(
+                [
+                    np.mean(scores_arr[lm_idx[[1, 2]], :], 0),  # left eye
+                    np.mean(scores_arr[lm_idx[[3, 4]], :], 0),  # right eye
+                    scores_arr[lm_idx[0], :],  # nose
+                    scores_arr[lm_idx[5], :],  # lip
+                    scores_arr[lm_idx[6], :],  # lip
+                ],
+                axis=0,
+            )
     else:
         face_landmark_5_score = np.array([])
 
@@ -1521,8 +1608,10 @@ def get_gaussian_kernel(sigma: float, kernel_size: int = 5) -> torch.Tensor:
     cache_key = (float(sigma), int(kernel_size))
 
     with _gaussian_kernel_lock:
-        if cache_key in _gaussian_kernel_cache:
-            return _gaussian_kernel_cache[cache_key]
+        cached = _gaussian_kernel_cache.get(cache_key)
+        if cached is not None:
+            _gaussian_kernel_cache.move_to_end(cache_key)
+            return cached
 
     coords = torch.arange(kernel_size, dtype=torch.float32)
     coords -= (kernel_size - 1) / 2.0
@@ -1537,7 +1626,12 @@ def get_gaussian_kernel(sigma: float, kernel_size: int = 5) -> torch.Tensor:
     )  # Apply to each channels
 
     with _gaussian_kernel_lock:
-        _gaussian_kernel_cache[cache_key] = final_kernel
+        if cache_key in _gaussian_kernel_cache:
+            _gaussian_kernel_cache.move_to_end(cache_key)
+        else:
+            if len(_gaussian_kernel_cache) >= _GAUSSIAN_KERNEL_CACHE_MAX:
+                _gaussian_kernel_cache.popitem(last=False)
+            _gaussian_kernel_cache[cache_key] = final_kernel
 
     return final_kernel
 
@@ -1949,6 +2043,12 @@ def _estimate_similar_transform_from_pts(
     Returns:
         tuple[np.ndarray, np.ndarray]: (M_INV, M) affine transformation matrices of shape (2, 3).
     """
+    pts_arr = np.asarray(pts)
+    if pts_arr.size == 0 or not np.all(np.isfinite(pts_arr)):
+        raise ValueError(
+            "Non-finite or empty landmarks in _estimate_similar_transform_from_pts"
+        )
+
     center, size, angle = parse_rect_from_landmark(
         pts,
         scale=scale,
@@ -1957,6 +2057,11 @@ def _estimate_similar_transform_from_pts(
         use_lip=kwargs.get("use_lip", True),
         use_mean_eyes=kwargs.get("use_mean_eyes", False),
     )
+
+    if not np.isfinite(size[0]) or float(size[0]) <= 1e-6:
+        raise ValueError(
+            "Degenerate landmark scale in _estimate_similar_transform_from_pts"
+        )
 
     s = dsize / size[0]  # scale
     tgt_center = np.array(
@@ -2031,11 +2136,23 @@ def warp_face_by_face_landmark_x(
     flag_do_rot: bool = bool(transform_kwargs.pop("flag_do_rot", True))
     padding_mode: str = str(transform_kwargs.pop("padding_mode", "zeros"))
 
-    # Unused rendering parameters safely purged from downstream kwargs
-    transform_kwargs.pop("interpolation", None)
+    # Forward interpolation mode to Kornia warp_affine
+    interp_arg = transform_kwargs.pop("interpolation", None)
+    if interp_arg == v2.InterpolationMode.NEAREST or (
+        isinstance(interp_arg, str) and interp_arg.lower() == "nearest"
+    ):
+        kgm_mode = "nearest"
+    elif interp_arg == v2.InterpolationMode.BICUBIC or (
+        isinstance(interp_arg, str) and interp_arg.lower() == "bicubic"
+    ):
+        kgm_mode = "bicubic"
+    else:
+        kgm_mode = "bilinear"
 
-    # Pad image if necessary to prevent out-of-bounds indexing
-    img = pad_image_by_size(img, dsize)
+    # Pad image if necessary to prevent out-of-bounds indexing (skip for border mode
+    # so Kornia replicates real edge pixels instead of adding artificial black borders)
+    if padding_mode != "border":
+        img = pad_image_by_size(img, dsize)
 
     # Estimate similarity transform matrix
     M_o2c, M_c2o = _estimate_similar_transform_from_pts(
@@ -2058,13 +2175,16 @@ def warp_face_by_face_landmark_x(
             img[:, ry1:ry2, rx1:rx2].float(),
             M_roi,
             dsize=dsize,
+            mode=kgm_mode,
             padding_mode=padding_mode,
         )
     else:
         warped_img = transform_img_kgm(
-            img.float(), M_o2c, dsize=dsize, padding_mode=padding_mode
+            img.float(), M_o2c, dsize=dsize, mode=kgm_mode, padding_mode=padding_mode
         )
 
+    if img.dtype == torch.uint8:
+        warped_img = warped_img.clamp(0.0, 255.0)
     return warped_img.to(img.dtype), M_o2c, M_c2o
 
 
@@ -2215,6 +2335,9 @@ def paste_back_adv(
     img: torch.Tensor,
     mask_crop: torch.Tensor,
     interpolation=None,
+    input_range: str = "auto",
+    crop_range: str | None = None,
+    img_range: str | None = None,
 ) -> torch.Tensor:
     """
     Paste back the transformed cropped image onto the original image with a mask.
@@ -2223,6 +2346,9 @@ def paste_back_adv(
     Saves massive VRAM and compute time on high-resolution (HD/4K) footage.
     """
     device = img.device
+
+    if M_c2o is None or not np.all(np.isfinite(M_c2o)):
+        return img
 
     # 1. Calculate the bounding box of the transformed crop in the original image space
     crop_h, crop_w = img_crop.shape[1], img_crop.shape[2]
@@ -2255,8 +2381,14 @@ def paste_back_adv(
     M_tensor = torch.from_numpy(M_local).float().to(device)
 
     # 3. Ensure input crops are float32 [0, 1] for precise Kornia warping
+    _crop_range = input_range if crop_range is None else crop_range
+    _img_range = input_range if img_range is None else img_range
     if img_crop.dtype == torch.uint8:
         img_crop_f = img_crop.float() / 255.0
+    elif _crop_range == "0_255":
+        img_crop_f = img_crop.float() / 255.0
+    elif _crop_range == "0_1":
+        img_crop_f = img_crop.float()
     else:
         img_crop_f = img_crop.float()
         if img_crop_f.numel() > 0 and img_crop_f.max() > 1.0:
@@ -2269,15 +2401,30 @@ def paste_back_adv(
         if mask_crop_f.numel() > 0 and mask_crop_f.max() > 1.0:
             mask_crop_f = mask_crop_f / 255.0
 
+    if interpolation == v2.InterpolationMode.NEAREST or (
+        isinstance(interpolation, str) and interpolation.lower() == "nearest"
+    ):
+        _warp_mode = "nearest"
+    elif interpolation == v2.InterpolationMode.BICUBIC or (
+        isinstance(interpolation, str) and interpolation.lower() == "bicubic"
+    ):
+        _warp_mode = "bicubic"
+    else:
+        _warp_mode = "bilinear"
+
     # 4. Warp img_crop and mask_crop LOCALLY using Kornia (100% GPU, zero padding overhead)
-    img_warped = kgm.warp_affine(
-        img_crop_f.unsqueeze(0),
-        M_tensor.unsqueeze(0),
-        dsize=(bh, bw),
-        mode="bilinear",
-        padding_mode="zeros",
-        align_corners=True,
-    ).squeeze(0)
+    img_warped = (
+        kgm.warp_affine(
+            img_crop_f.unsqueeze(0),
+            M_tensor.unsqueeze(0),
+            dsize=(bh, bw),
+            mode=_warp_mode,
+            padding_mode="zeros",
+            align_corners=True,
+        )
+        .squeeze(0)
+        .clamp_(0.0, 1.0)
+    )
 
     mask_warped = kgm.warp_affine(
         mask_crop_f.unsqueeze(0),
@@ -2299,6 +2446,12 @@ def paste_back_adv(
     if img_is_uint8:
         target_roi = raw_roi.float() / 255.0
         img_is_255_float = False
+    elif _img_range == "0_255":
+        img_is_255_float = True
+        target_roi = raw_roi.float() / 255.0
+    elif _img_range == "0_1":
+        img_is_255_float = False
+        target_roi = raw_roi.float()
     else:
         raw_roi_f = raw_roi.float()
         roi_max = raw_roi_f.max() if raw_roi_f.numel() > 0 else 0.0
@@ -3003,7 +3156,7 @@ def histogram_matching(
     and uses 1024 bins to preserve shadow details during linear quantization.
     """
     device = source_image.device
-    dtype = source_image.dtype
+    dtype = target_image.dtype
     NUM_BINS = 1024
 
     # 1. Normalize [0, 1] and decode to Linear RGB for physically accurate matching
@@ -3094,11 +3247,14 @@ def histogram_matching_withmask(
     to maintain shadow precision. Validates against pure black padding.
     """
     device = source_image.device
-    dtype = source_image.dtype
+    dtype = target_image.dtype
     NUM_BINS = 1024
 
     # 1. Format user mask safely for boolean indexing
-    base_mask = mask.to(device=device, dtype=torch.bool)
+    if mask.is_floating_point():
+        base_mask = mask.to(device=device) > 0.05
+    else:
+        base_mask = mask.to(device=device, dtype=torch.bool)
     if base_mask.dim() == 3 and base_mask.size(0) == 1:
         base_mask = base_mask.squeeze(0)
 
@@ -3189,7 +3345,6 @@ def apply_reinhard_color_transfer(
     OPTIMIZED: Safely ignores padding independently for source and target to prevent temporal flickering.
     """
     device = source_image.device
-    dtype = source_image.dtype
 
     # 1. Prepare Data & Normalize
     s_img = source_image.to(device, dtype=torch.float32) / 255.0
@@ -3212,13 +3367,13 @@ def apply_reinhard_color_transfer(
 
     # Fallback: if target mask is empty, return original target
     if t_mask.sum() < 100:
-        return target_image.to(dtype=dtype)
+        return target_image.to(device=device)
 
     # Failsafe: Prevent division by zero / NaN std if source has fewer than 2 valid pixels
     if s_mask.sum() < 2:
         s_mask = torch.ones_like(s_mask)
         if s_mask.sum() < 2:
-            return target_image.to(dtype=dtype)
+            return target_image.to(device=device)
 
     # 4. Convert to LAB Space
     s_lab = rgb_to_lab(s_img, normalize=False)
@@ -3248,11 +3403,12 @@ def apply_reinhard_color_transfer(
     result = lab_to_rgb(t_lab_trans, normalize=False)
     result = torch.clamp(result, 0.0, 1.0)
 
-    # 9. Blend based on diffslider
+    # 9. Blend based on diffslider (preserve target_image.dtype so float32 pipelines
+    # like FaceDenoiser avoid premature uint8 quantization — N-H03)
     alpha = diffslider / 100.0
     final = (1.0 - alpha) * t_img + alpha * result
 
-    return torch.clamp(final * 255.0, 0.0, 255.0).to(dtype=dtype)
+    return torch.clamp(final * 255.0, 0.0, 255.0).to(dtype=target_image.dtype)
 
 
 @torch.no_grad()
@@ -3301,6 +3457,9 @@ def apply_adain_color_transfer(
 
     s_calc_mask = calc_mask_ready * s_non_black
     t_calc_mask = calc_mask_ready * t_non_black
+
+    if s_calc_mask.sum() < 1 or t_calc_mask.sum() < 1:
+        return source.to(device=source.device, dtype=source.dtype)
 
     s_calc_mask_sum = torch.sum(s_calc_mask, dim=(1, 2), keepdim=True) + eps
     t_calc_mask_sum = torch.sum(t_calc_mask, dim=(1, 2), keepdim=True) + eps
@@ -3414,15 +3573,18 @@ def invertAffineTransform_t(M):
 
 
 def get_face_orientation_t(face_size: float, lmk: torch.Tensor) -> torch.Tensor:
-    global arcface_src_cuda
     assert lmk.shape == (5, 2), "lmk deve essere un tensore di forma (5, 2)"
     device = lmk.device
+    device_key = str(device)
 
-    # Ensure reference template is on the correct device
-    if device != arcface_src_cuda.device:
-        arcface_src_cuda = arcface_src_cuda.to(device)
+    # Thread-safe per-device reference template lookup (avoids mutating shared global across threads/devices)
+    with _arcface_src_lock:
+        ref_src = _arcface_src_cache.get(device_key)
+        if ref_src is None:
+            ref_src = arcface_src_cuda.to(device)
+            _arcface_src_cache[device_key] = ref_src
 
-    src_scaled = (face_size / 112.0) * arcface_src_cuda  # Shape: (5, 2)
+    src_scaled = (face_size / 112.0) * ref_src  # Shape: (5, 2)
 
     # Compute centroids
     centroid_lmk = lmk.mean(dim=0, keepdim=True)  # Shape: (1, 2)

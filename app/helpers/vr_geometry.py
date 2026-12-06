@@ -437,8 +437,10 @@ class VRGeometry:
 
         if self.is_fisheye:
             # An equidistant fisheye has a uniform angular scale in every
-            # direction, so no latitude correction applies.
-            deg_per_px = self.deg_per_pixel
+            # direction, derived from fisheye_pixels_per_radian (which uses
+            # min(span_x, span_y) on non-square eyes).
+            ppr = self.fisheye_pixels_per_radian(True if self.both_eyes else None)
+            deg_per_px = 180.0 / (math.pi * max(ppr, 1e-9))
             return width_px * deg_per_px, height_px * deg_per_px
 
         width_deg = width_px * self.deg_per_pixel
@@ -518,8 +520,18 @@ class VRGeometry:
         y_vals = y_px.reshape(-1)
         x_vals = x_px.reshape(-1)
 
-        y0 = max(iy_min, int(math.floor(float(y_vals.min().item()))) - margin_px)
-        y1 = min(iy_max, int(math.ceil(float(y_vals.max().item()))) + 1 + margin_px)
+        # N-M18: On 8K large-FOV fisheye frames, curved perspective edges can bow
+        # outward (arc sagitta) by ~12-16px beyond the 11x11 sample points.
+        eff_margin = margin_px
+        if self.is_fisheye:
+            span_px = max(
+                float((y_vals.max() - y_vals.min()).item()),
+                float((x_vals.max() - x_vals.min()).item()),
+            )
+            eff_margin = max(margin_px, int(math.ceil(span_px * 0.02)) + 4)
+
+        y0 = max(iy_min, int(math.floor(float(y_vals.min().item()))) - eff_margin)
+        y1 = min(iy_max, int(math.ceil(float(y_vals.max().item()))) + 1 + eff_margin)
 
         # Check whether the north or south pole lies inside the perspective
         # frustum (equirectangular pole singularity spans all longitudes).
@@ -556,18 +568,18 @@ class VRGeometry:
                 else (0.0, 0)
             )
             if max_interior_val > float(wrap_gap.item()) and max_interior_val > (
-                2.0 * margin_px + 2.0
+                2.0 * eff_margin + 2.0
             ):
                 left_x1 = min(
                     ix_max,
                     int(math.ceil(float(x_sorted[max_interior_idx].item())))
                     + 1
-                    + margin_px,
+                    + eff_margin,
                 )
                 right_x0 = max(
                     ix_min,
                     int(math.floor(float(x_sorted[max_interior_idx + 1].item())))
-                    - margin_px,
+                    - eff_margin,
                 )
                 if left_x1 >= right_x0:
                     return [(y0, y1, ix_min, ix_max)]
@@ -578,13 +590,15 @@ class VRGeometry:
                     rois.append((y0, y1, right_x0, ix_max))
                 return rois
 
-            x0 = max(ix_min, int(math.floor(float(x_sorted[0].item()))) - margin_px)
-            x1 = min(ix_max, int(math.ceil(float(x_sorted[-1].item()))) + 1 + margin_px)
+            x0 = max(ix_min, int(math.floor(float(x_sorted[0].item()))) - eff_margin)
+            x1 = min(
+                ix_max, int(math.ceil(float(x_sorted[-1].item()))) + 1 + eff_margin
+            )
             return [(y0, y1, x0, x1)] if x1 > x0 else []
 
         x_clamped = torch.clamp(x_vals, x_min, x_max)
-        x0 = max(ix_min, int(math.floor(float(x_clamped.min().item()))) - margin_px)
-        x1 = min(ix_max, int(math.ceil(float(x_clamped.max().item()))) + 1 + margin_px)
+        x0 = max(ix_min, int(math.floor(float(x_clamped.min().item()))) - eff_margin)
+        x1 = min(ix_max, int(math.ceil(float(x_clamped.max().item()))) + 1 + eff_margin)
         return [(y0, y1, x0, x1)] if x1 > x0 else []
 
     # ------------------------------------------------------------------

@@ -6,6 +6,7 @@ import contextlib
 import time
 import gc
 from collections import OrderedDict
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -173,6 +174,7 @@ class FrameWorker(threading.Thread):
 
         # FW-ROBUST-05: initialize feeder state dict so worker-thread reads never see NameError
         self.local_control_state_from_feeder: dict[str, Any] = {}
+        self.precomputed_embeddings = None
         self._single_frame_ui_snapshot: dict[str, bool] = {}
         if not self.is_pool_worker:
             try:
@@ -204,12 +206,15 @@ class FrameWorker(threading.Thread):
         self.worker_stream = worker_stream
 
         if (
-            torch.cuda.is_available()
+            getattr(self.models_processor, "device_type", "cuda") == "cuda"
+            and torch.cuda.is_available()
             and self.is_pool_worker
             and self.worker_stream is None
         ):
             # Failsafe fallback just in case the orchestrator failed to pass one
-            self.worker_stream = torch.cuda.Stream()
+            self.worker_stream = torch.cuda.Stream(
+                device=getattr(self.models_processor, "gpu_id", 0)
+            )
 
     def set_scaling_transforms(self, control_params: dict[str, Any]) -> None:
         """Initializes the torchvision transforms based on user interpolation settings."""
@@ -264,6 +269,13 @@ class FrameWorker(threading.Thread):
         - In Pool Mode: Loops, gets tasks from self.frame_queue, calls process_and_emit_task().
         - In Single-Frame Mode: Calls process_and_emit_task() just once.
         """
+        mp = getattr(self, "models_processor", None)
+        gpu_id = getattr(mp, "gpu_id", 0)
+        if getattr(mp, "device_type", "cuda") == "cuda" and torch.cuda.is_available():
+            try:
+                torch.cuda.set_device(gpu_id)
+            except Exception:
+                pass
         if self.is_pool_worker:
             # --- Pool Worker Mode ---
 
@@ -298,16 +310,30 @@ class FrameWorker(threading.Thread):
                         break  # 'finally' will call task_done()
 
                     # Unpack the task which includes frame, specific parameters AND precomputed detections
-                    (
-                        self.frame_number,
-                        self.frame,
-                        local_params_from_feeder,
-                        local_control_from_feeder,
-                        self.precomputed_bboxes,
-                        self.precomputed_kpss_5,
-                        self.precomputed_kpss,
-                        self.precomputed_kpss_203,
-                    ) = task
+                    if len(task) >= 9:
+                        (
+                            self.frame_number,
+                            self.frame,
+                            local_params_from_feeder,
+                            local_control_from_feeder,
+                            self.precomputed_bboxes,
+                            self.precomputed_kpss_5,
+                            self.precomputed_kpss,
+                            self.precomputed_kpss_203,
+                            self.precomputed_embeddings,
+                        ) = task[:9]
+                    else:
+                        (
+                            self.frame_number,
+                            self.frame,
+                            local_params_from_feeder,
+                            local_control_from_feeder,
+                            self.precomputed_bboxes,
+                            self.precomputed_kpss_5,
+                            self.precomputed_kpss,
+                            self.precomputed_kpss_203,
+                        ) = task
+                        self.precomputed_embeddings = None
 
                     # Store them locally in the worker
                     self.parameters = local_params_from_feeder
@@ -322,10 +348,11 @@ class FrameWorker(threading.Thread):
 
                     if (
                         should_check_vram
+                        and getattr(mp, "device_type", "cuda") == "cuda"
                         and torch.cuda.is_available()
                         and torch.cuda.is_initialized()
                     ):
-                        device_id = torch.cuda.current_device()
+                        device_id = gpu_id
                         free_vram_os, total_vram = torch.cuda.mem_get_info(device_id)
 
                         # CACHING ALLOCATOR TRAP: OS reports VRAM as "used" even if PyTorch is just
@@ -343,7 +370,11 @@ class FrameWorker(threading.Thread):
 
                             # Active reclamation: force GC sweep and return PyTorch cache blocks to driver
                             gc.collect()
-                            torch.cuda.empty_cache()
+                            if (
+                                torch.cuda.is_available()
+                                and torch.cuda.is_initialized()
+                            ):
+                                torch.cuda.empty_cache()
                             # ...and the unused ORT arena memory, on the next run of each session
                             self.function_worker.request_ort_arena_shrink()
 
@@ -416,6 +447,7 @@ class FrameWorker(threading.Thread):
                     self.precomputed_kpss_5 = None
                     self.precomputed_kpss = None
                     self.precomputed_kpss_203 = None
+                    self.precomputed_embeddings = None
                     self.parameters = {}
                     self.local_control_state_from_feeder = {}
                     task = None
@@ -478,6 +510,7 @@ class FrameWorker(threading.Thread):
         if hasattr(self, "_resize_cache"):
             self._resize_cache.clear()
         self.frame = None
+        self.precomputed_embeddings = None
         self.parameters = {}
         self.local_control_state_from_feeder = {}
 
@@ -561,6 +594,10 @@ class FrameWorker(threading.Thread):
                     or local_control_state.get(
                         "VR180ModeEnableToggle", False
                     )  # Always processes in this mode
+                    or local_control_state.get("ShowAllDetectedFacesBBoxToggle", False)
+                    or local_control_state.get("ShowByteTrackBBoxToggle", False)
+                    or local_control_state.get("ShowLandmarksEnableToggle", False)
+                    or local_control_state.get("ShowYawNetRingToggle", False)
                     or is_view_face_compare
                     or is_view_face_mask
                 )
@@ -644,20 +681,41 @@ class FrameWorker(threading.Thread):
                 )
 
         except Exception as e:
-            # FW-CUDA-LOG: Distinguish CUDA / TensorRT errors so they are loud and
-            # actionable, since they typically mean the entire CUDA context is
-            # corrupted and continuing to process will produce more cryptic crashes
-            # downstream. The visible message points users at the launcher's
-            # Update / Maintenance page where they can switch the provider.
+            # N-H34: Distinguish recoverable OOM errors from fatal CUDA context corruption,
+            # and ensure worker_stream is synced before any fallback download on default stream.
             _err_msg = str(e)
-            _is_cuda_error = (
-                "CUDA" in _err_msg
-                or "cuda" in _err_msg.lower()
-                or "TensorRT" in _err_msg
-                or "tensorrt" in _err_msg.lower()
+            _err_lower = _err_msg.lower()
+            _oom_tokens = (
+                "out of memory",
+                "cudamalloc",
+                "failed to allocate memory",
+                "bfc_arena",
+                "available memory of",
+            )
+            _is_oom_error = isinstance(e, torch.cuda.OutOfMemoryError) or any(
+                tok in _err_lower for tok in _oom_tokens
+            )
+            _is_cuda_error = (not _is_oom_error) and (
+                "cuda" in _err_lower
+                or "tensorrt" in _err_lower
                 or e.__class__.__name__ == "AcceleratorError"
             )
-            if _is_cuda_error:
+            if _is_oom_error:
+                print(
+                    f"[WARN] Recoverable CUDA OOM in {self.name} (frame {self.frame_number}): {e}"
+                )
+                try:
+                    import gc
+
+                    fw = getattr(self, "function_worker", None)
+                    if fw is not None and hasattr(fw, "request_ort_arena_shrink"):
+                        fw.request_ort_arena_shrink()
+                    gc.collect()
+                    if torch.cuda.is_available() and torch.cuda.is_initialized():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
+            elif _is_cuda_error:
                 print(
                     f"[FATAL] CUDA error in {self.name} (frame {self.frame_number}): {e}"
                 )
@@ -675,6 +733,12 @@ class FrameWorker(threading.Thread):
             else:
                 print(f"[ERROR] Error in {self.name} (frame {self.frame_number}): {e}")
             traceback.print_exc()
+            # Sync worker_stream before touching fallback tensors on the default stream
+            if self.worker_stream and not _is_cuda_error:
+                try:
+                    platform_support.blocking_stream_sync(self.worker_stream)
+                except Exception:
+                    pass
             # Emit the original (unprocessed) frame as a fallback so the recording
             # metronome is never blocked waiting for a frame that will never arrive.
             # Only do this for pool/video mode AND webcam mode — single-frame has its
@@ -747,26 +811,36 @@ class FrameWorker(threading.Thread):
                 taken under self.lock.  If None, falls back to reading the live dict
                 (single-frame / legacy callers).
         """
+        vp = getattr(self, "video_processor", None)
+        vp_state_lock = getattr(vp, "state_lock", None) or self.lock
+
         # FW-RACE-01: use the snapshot when available; otherwise fall back to live dict.
         if target_faces_snapshot is not None:
             faces_to_iterate = dict(target_faces_snapshot)
         else:
-            with self.lock:
+            with vp_state_lock:
                 faces_to_iterate = dict(self.main_window.target_faces)
 
         # FW-RACE-05: snapshot default_parameters under lock once
-        with self.lock:
+        with vp_state_lock:
             default_params_dict = dict(self.main_window.default_parameters.data)
 
-        # FW-ARCH-FIX: Trust the Sequential Detector
-        # If the face was already rescued temporally, we bypass the UI threshold
-        current_params = copy.deepcopy(self.parameters)
+        # FW-ARCH-FIX / N-M28: Trust the Sequential Detector without full deepcopy
+        current_params: Mapping[str, Any]
         if is_sequentially_tracked:
-            for face_id, p in current_params.items():
-                if isinstance(p, dict):
-                    p["SimilarityThresholdSlider"] = 0.0
+            tracked_params: dict[str, Any] = {}
+            for face_id, p in self.parameters.items():
+                if isinstance(p, Mapping):
+                    p_copy = p.copy() if hasattr(p, "copy") else dict(p)
+                    p_copy["SimilarityThresholdSlider"] = 0.0
+                    tracked_params[face_id] = p_copy
+                else:
+                    tracked_params[face_id] = p
+            current_params = tracked_params
             if "SimilarityThresholdSlider" in default_params_dict:
                 default_params_dict["SimilarityThresholdSlider"] = 0.0
+        else:
+            current_params = self.parameters
 
         return find_best_target_match(
             detected_embedding_np,
@@ -1061,7 +1135,10 @@ class FrameWorker(threading.Thread):
             align_corners=True,
         ).squeeze(0)
 
-        # Convert back to original dtype (uint8) before passing to torchvision resizers
+        # Convert back to original dtype (uint8) before passing to torchvision resizers.
+        # Clamp first so bicubic overshoot/undershoot never wraps around modulo 256.
+        if img.dtype == torch.uint8:
+            original_face_512 = original_face_512.clamp_(0.0, 255.0)
         original_face_512 = original_face_512.to(img.dtype)
 
         assert self.t256 is not None, (

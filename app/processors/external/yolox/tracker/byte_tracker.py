@@ -110,9 +110,9 @@ class STrack(BaseTrack):
         """Convert bounding box to format `(center x, center y, aspect ratio,
         height)`, where the aspect ratio is `width / height`.
         """
-        ret = np.asarray(tlwh).copy()
+        ret = np.asarray(tlwh, dtype=np.float64).copy()
         ret[:2] += ret[2:] / 2
-        ret[2] /= ret[3]
+        ret[2] /= max(float(ret[3]), 1e-6)
         return ret
 
     def to_xyah(self):
@@ -296,15 +296,14 @@ class BYTETracker(object):
         self.tracked_stracks = joint_stracks(self.tracked_stracks, refind_stracks)
         self.lost_stracks = sub_stracks(self.lost_stracks, self.tracked_stracks)
         self.lost_stracks.extend(lost_stracks)
-        # MEM-FIX: Use the integer-id set instead of a list of STrack objects.
-        # The previous code retained every removed STrack forever; we only need
-        # to know which IDs are dead so they can be excluded from lost_stracks.
-        self.lost_stracks = [
-            t for t in self.lost_stracks
-            if t.track_id not in self._removed_track_ids
-        ]
-        for _t in removed_stracks:
-            self._removed_track_ids.add(_t.track_id)
+        # Filter expired tracks out of lost_stracks on the same frame without
+        # retaining an unbounded historical set of dead IDs.
+        removed_ids = {t.track_id for t in removed_stracks}
+        if removed_ids:
+            self.lost_stracks = [
+                t for t in self.lost_stracks
+                if t.track_id not in removed_ids
+            ]
         self.tracked_stracks, self.lost_stracks = remove_duplicate_stracks(self.tracked_stracks, self.lost_stracks)
         # get scores of lost tracks
         output_stracks = [track for track in self.tracked_stracks if track.is_activated]

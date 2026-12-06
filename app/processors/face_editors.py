@@ -115,26 +115,39 @@ class FaceEditors:
 
     def unload_models(self):
         with self.editor_lock:
-            if self.current_face_editor_type:
-                models_to_unload = self.editor_models.get(
-                    self.current_face_editor_type, []
-                )
-                for model_name in models_to_unload:
-                    self.models_processor.unload_model(model_name)
-                self.current_face_editor_type = None
+            models_to_unload = (
+                list(self.editor_models.get(self.current_face_editor_type, []))
+                if self.current_face_editor_type
+                else []
+            )
+            self.current_face_editor_type = None
+        for model_name in models_to_unload:
+            self.models_processor.unload_model(model_name)
 
     def _manage_editor_models(self, face_editor_type: str):
         """
         Manages loading and unloading of model groups for different face editor types.
         If the editor type changes, it unloads the models of the previous type.
         """
+        models_to_unload = []
         with self.editor_lock:
             if (
                 self.current_face_editor_type
                 and self.current_face_editor_type != face_editor_type
             ):
-                self.unload_models()
+                models_to_unload = list(
+                    self.editor_models.get(self.current_face_editor_type, [])
+                )
             self.current_face_editor_type = face_editor_type
+        for model_name in models_to_unload:
+            self.models_processor.unload_model(model_name)
+
+    def _ensure_lp_model_loaded(self, model_name: str):
+        """Thread-safe lazy load helper for LivePortrait ONNX sub-models (M-12)."""
+        session = self.models_processor.models.get(model_name)
+        if session is not None:
+            return session
+        return self.models_processor.load_model(model_name)
 
     def _run_onnx_io_binding(
         self,
@@ -225,10 +238,7 @@ class FaceEditors:
             model_name = "LivePortraitMotionExtractor"
 
             if face_editor_type == "Human-Face":
-                if not self.models_processor.models.get(model_name):
-                    self.models_processor.models[model_name] = (
-                        self.models_processor.load_model(model_name)
-                    )
+                self._ensure_lp_model_loaded(model_name)
 
             inputs = {"img": I_s}
             output_spec = {
@@ -297,10 +307,7 @@ class FaceEditors:
             model_name = "LivePortraitAppearanceFeatureExtractor"
 
             if face_editor_type == "Human-Face":
-                if not self.models_processor.models.get(model_name):
-                    self.models_processor.models[model_name] = (
-                        self.models_processor.load_model(model_name)
-                    )
+                self._ensure_lp_model_loaded(model_name)
 
             inputs = {"img": I_s}
             output_spec = {
@@ -340,10 +347,7 @@ class FaceEditors:
             model_name = "LivePortraitStitchingEye"
 
             if face_editor_type == "Human-Face":
-                if not self.models_processor.models.get(model_name):
-                    self.models_processor.models[model_name] = (
-                        self.models_processor.load_model(model_name)
-                    )
+                self._ensure_lp_model_loaded(model_name)
 
             inputs = {"input": feat_eye}
             output_spec = {
@@ -383,10 +387,7 @@ class FaceEditors:
             model_name = "LivePortraitStitchingLip"
 
             if face_editor_type == "Human-Face":
-                if not self.models_processor.models.get(model_name):
-                    self.models_processor.models[model_name] = (
-                        self.models_processor.load_model(model_name)
-                    )
+                self._ensure_lp_model_loaded(model_name)
 
             inputs = {"input": feat_lip}
             output_spec = {
@@ -426,10 +427,7 @@ class FaceEditors:
             model_name = "LivePortraitStitching"
 
             if face_editor_type == "Human-Face":
-                if not self.models_processor.models.get(model_name):
-                    self.models_processor.models[model_name] = (
-                        self.models_processor.load_model(model_name)
-                    )
+                self._ensure_lp_model_loaded(model_name)
 
             inputs = {"input": feat_stitching}
             output_spec = {
@@ -531,10 +529,7 @@ class FaceEditors:
             model_name = "LivePortraitWarpingSpade"
 
             if face_editor_type == "Human-Face":
-                if not self.models_processor.models.get(model_name):
-                    self.models_processor.models[model_name] = (
-                        self.models_processor.load_model(model_name)
-                    )
+                self._ensure_lp_model_loaded(model_name)
 
             inputs = {
                 "feature_3d": feature_3d,

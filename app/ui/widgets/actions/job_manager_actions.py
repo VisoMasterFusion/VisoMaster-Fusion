@@ -5,6 +5,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Optional, Dict, Any, cast, TypedDict
 import os
 import shutil
+import tempfile
 import time
 import hashlib
 from PySide6.QtCore import QThread, Signal, Slot, QMetaObject, Qt, QEventLoop
@@ -194,6 +195,9 @@ def delete_job(main_window: "MainWindow") -> bool:
         if job_file.exists():
             try:
                 send2trash(str(job_file))  # Use send2trash for safety
+                save_load_actions.unregister_parent_from_kv_registry(
+                    main_window, str(job_file)
+                )
                 print(f"[INFO] Job moved to trash: {job_file}")
                 deleted_any = True
             except Exception as e:
@@ -268,7 +272,7 @@ def _clear_main_window_state(main_window: "MainWindow"):
     main_window._dropped_input_face_paths = []
     card_actions.clear_input_faces(main_window)
     card_actions.clear_target_faces(main_window)  # Also clears parameters
-    card_actions.clear_merged_embeddings(main_window)
+    list_view_actions.reset_embedding_tabs(main_window)
     video_control_actions.remove_all_markers(
         main_window
     )  # Clear markers from slider and data
@@ -471,7 +475,7 @@ def _load_job_embeddings(main_window: "MainWindow", data: dict):
                     import torch
 
                     payload = torch.load(
-                        kv_map_path, map_location="cpu", weights_only=False
+                        kv_map_path, map_location="cpu", weights_only=True
                     )
                     if isinstance(payload, dict):
                         if "kv_map_list" in payload:
@@ -538,13 +542,14 @@ def _load_job_target_faces_and_params(main_window: "MainWindow", data: dict):
         # Load assigned faces/embeddings into the created target_face object
         if face_id in main_window.target_faces:
             target_face_obj = main_window.target_faces[face_id]
+            all_embeddings = list_view_actions.get_all_merged_embeddings(main_window)
 
             # Load assigned merged embeddings
             target_face_obj.assigned_merged_embeddings.clear()
             for assigned_id in target_face_data.get("assigned_merged_embeddings", []):
-                if assigned_id in main_window.merged_embeddings:
+                if assigned_id in all_embeddings:
                     target_face_obj.assigned_merged_embeddings[assigned_id] = (
-                        main_window.merged_embeddings[assigned_id].embedding_store
+                        all_embeddings[assigned_id].embedding_store
                     )
 
             # IMPORTANT: do not call load_target_face() during restore.
@@ -1042,8 +1047,11 @@ def load_job_workspace(main_window: "MainWindow", job_name: str):
                 assigned_embedding_ids = (
                     first_face_button.assigned_merged_embeddings.keys()
                 )
+                all_embeddings = list_view_actions.get_all_merged_embeddings(
+                    main_window
+                )
                 for embed_id in assigned_embedding_ids:
-                    embed_button = main_window.merged_embeddings.get(embed_id)
+                    embed_button = all_embeddings.get(embed_id)
                     if embed_button:
                         embed_button.setChecked(True)
                         print(
@@ -1207,8 +1215,11 @@ def _restore_workspace_from_snapshot(main_window: "MainWindow", data: dict):
                 assigned_embedding_ids = (
                     first_face_button.assigned_merged_embeddings.keys()
                 )
+                all_embeddings = list_view_actions.get_all_merged_embeddings(
+                    main_window
+                )
                 for embed_id in assigned_embedding_ids:
-                    embed_button = main_window.merged_embeddings.get(embed_id)
+                    embed_button = all_embeddings.get(embed_id)
                     if embed_button:
                         embed_button.setChecked(True)
                         print(
@@ -1441,6 +1452,20 @@ def save_job_workspace(
     # Write data to JSON file
     with open(data_filename, "w") as data_file:
         json.dump(workspace_data, data_file, indent=4)
+
+    # N-H23: Register all job KV map .pt files in kv_registry.json so purge never
+    # treats job-referenced KV tensors as orphaned legacy files.
+    for _section in ("embeddings_data", "input_faces_data", "target_faces_data"):
+        _sec_data = workspace_data.get(_section)
+        if isinstance(_sec_data, dict):
+            for _item in _sec_data.values():
+                if not isinstance(_item, dict):
+                    continue
+                _kv_path = _item.get("kv_map")
+                if isinstance(_kv_path, str) and _kv_path.strip():
+                    save_load_actions._update_registry(
+                        main_window, Path(_kv_path).name, data_filename
+                    )
 
     print(f"[INFO] Job successfully saved to: {data_filename}")
 
@@ -1915,11 +1940,19 @@ def handle_batch_completion(main_window: "MainWindow"):
     print(f"[INFO] Batch finished (Success: {batch_succeeded}).")
 
     # --- Restore Workspace from Snapshot ---
-    snapshot = getattr(main_window, "workspace_snapshot_before_batch", None)
-    if snapshot:
+    snapshot_ref = getattr(main_window, "workspace_snapshot_before_batch", None)
+    if snapshot_ref:
         print("[INFO] Found workspace snapshot. Restoring...")
+        snapshot_file_path: str | None = None
         try:
-            _restore_workspace_from_snapshot(main_window, snapshot)
+            if isinstance(snapshot_ref, (str, os.PathLike)):
+                snapshot_file_path = str(snapshot_ref)
+                with open(snapshot_file_path, "r", encoding="utf-8") as f:
+                    snapshot_data = json.load(f)
+            else:
+                # Dict fallback for callers/tests setting an in-memory snapshot directly
+                snapshot_data = snapshot_ref
+            _restore_workspace_from_snapshot(main_window, snapshot_data)
         except Exception as e:
             print(f"[ERROR] Critical error during workspace restore: {e}")
             traceback.print_exc()
@@ -1931,6 +1964,11 @@ def handle_batch_completion(main_window: "MainWindow"):
             )
         finally:
             main_window.workspace_snapshot_before_batch = None  # Clear snapshot
+            if snapshot_file_path:
+                try:
+                    os.unlink(snapshot_file_path)
+                except OSError:
+                    pass
             print("[INFO] Workspace snapshot cleared.")
     else:
         print("[WARN] No workspace snapshot found. UI will remain in its last state.")
@@ -1966,27 +2004,57 @@ def handle_batch_completion(main_window: "MainWindow"):
             "The job batch finished with errors. Please check the log for details. "
             "Any jobs that failed were not moved to 'completed'.",
         )
-    # Clean up the job processor to prevent "zombie listeners"
-    if main_window.job_processor:
-        try:
-            print("[INFO] Disconnecting JobProcessor signals...")
-            # Disconnect signals to stop listening to manual events
-            main_window.video_processor.processing_started_signal.disconnect(
-                main_window.job_processor.handle_processing_started
-            )
-            main_window.video_processor.processing_stopped_signal.disconnect(
-                main_window.job_processor.handle_processing_stopped
-            )
-            main_window.video_processor.processing_heartbeat_signal.disconnect(
-                main_window.job_processor.handle_processing_heartbeat
-            )
-        except RuntimeError as e:
-            # This is normal if signals were not connected or already disconnected
-            print(f"[WARN] Error disconnecting signals (expected if no job ran): {e}")
-        except Exception as e:
-            print(f"[ERROR] Unexpected error disconnecting signals: {e}")
+    # Clean up the job processor to prevent "zombie listeners" and QThread UAF (H-27)
+    job_proc = main_window.job_processor
+    if job_proc:
+        print("[INFO] Disconnecting JobProcessor signals...")
+        for sig_name, slot_name in (
+            ("processing_started_signal", "handle_processing_started"),
+            ("processing_stopped_signal", "handle_processing_stopped"),
+            ("processing_heartbeat_signal", "handle_processing_heartbeat"),
+        ):
+            sig = getattr(main_window.video_processor, sig_name, None)
+            slot = getattr(job_proc, slot_name, None)
+            if sig is not None and slot is not None:
+                try:
+                    sig.disconnect(slot)
+                except (RuntimeError, TypeError) as e:
+                    print(
+                        f"[WARN] Error disconnecting {sig_name} (expected if already disconnected): {e}"
+                    )
+                except Exception as e:
+                    print(f"[ERROR] Unexpected error disconnecting {sig_name}: {e}")
 
-        # Set the object to None to allow the garbage collector to remove it
+        still_running = False
+        if hasattr(job_proc, "isRunning") and job_proc.isRunning():
+            if hasattr(job_proc, "wait"):
+                job_proc.wait(5000)
+            still_running = hasattr(job_proc, "isRunning") and job_proc.isRunning()
+
+        if still_running:
+            print(
+                "[WARN] JobProcessor thread did not finish within 5s; deferring cleanup until finished."
+            )
+            retiring = getattr(main_window, "_retiring_job_processors", None)
+            if retiring is None:
+                retiring = []
+                main_window._retiring_job_processors = retiring
+            retiring.append(job_proc)
+            try:
+                job_proc.finished.connect(
+                    lambda _jp=job_proc: (
+                        retiring.remove(_jp) if _jp in retiring else None,
+                        _jp.deleteLater() if hasattr(_jp, "deleteLater") else None,
+                    )
+                )
+            except Exception:
+                pass
+        elif hasattr(job_proc, "deleteLater"):
+            try:
+                job_proc.deleteLater()
+            except Exception:
+                pass
+
         main_window.job_processor = None
         print("[INFO] JobProcessor cleaned up.")
 
@@ -2049,9 +2117,40 @@ def start_job_processor(main_window: "MainWindow", jobs_to_process: list[str] | 
                 print(f"[WARN] Failed to request queue cancellation: {e}")
         return
 
-    # Save the current workspace state before starting the batch
+    # Save the current workspace state before starting the batch (spilled to temp JSON to avoid
+    # pinning the serialized workspace + embeddings in RAM during long batch runs — MEM-09).
     print("[INFO] Saving workspace snapshot before starting job processor...")
-    main_window.workspace_snapshot_before_batch = _serialize_job_data(main_window)
+    snapshot_dict = _serialize_job_data(main_window)
+    prev_snapshot = getattr(main_window, "workspace_snapshot_before_batch", None)
+    if isinstance(prev_snapshot, (str, os.PathLike)):
+        try:
+            os.unlink(prev_snapshot)
+        except OSError:
+            pass
+    tmp_snap_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            prefix="vmf_batch_snapshot_",
+            suffix=".json",
+            delete=False,
+            encoding="utf-8",
+        ) as tmp_snap:
+            tmp_snap_path = tmp_snap.name
+            json.dump(snapshot_dict, tmp_snap)
+            main_window.workspace_snapshot_before_batch = tmp_snap_path
+    except Exception as e:
+        if tmp_snap_path:
+            try:
+                os.unlink(tmp_snap_path)
+            except OSError:
+                pass
+        print(
+            f"[WARN] Failed to spill workspace snapshot to temp file ({e}); keeping in-memory snapshot."
+        )
+        main_window.workspace_snapshot_before_batch = snapshot_dict
+    else:
+        del snapshot_dict
 
     main_window.job_processor = JobProcessor(
         main_window, jobs_to_process=jobs_to_process
@@ -2277,9 +2376,24 @@ class JobProcessor(QThread):
             "embedding_name", embedding_data.get("name", "")
         )
         embedding_store = embedding_data.get("embedding_store", {})
+        kv_map_ref = embedding_data.get("kv_map")
+        kv_fingerprint: Any = None
+        if isinstance(kv_map_ref, str) and kv_map_ref.strip():
+            kv_p = Path(kv_map_ref)
+            if kv_p.is_file():
+                try:
+                    st = kv_p.stat()
+                    kv_fingerprint = [kv_p.name, int(st.st_size), int(st.st_mtime_ns)]
+                except OSError:
+                    kv_fingerprint = kv_p.name
+            else:
+                kv_fingerprint = kv_map_ref
+        elif kv_map_ref is not None:
+            kv_fingerprint = str(kv_map_ref)
         payload = {
             "embedding_name": embedding_name,
             "embedding_store": embedding_store,
+            "kv_fingerprint": kv_fingerprint,
         }
         serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(serialized.encode("utf-8")).hexdigest()

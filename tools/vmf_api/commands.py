@@ -180,11 +180,28 @@ def _vram(mw) -> dict | None:
     }
 
 
-def _swap_state(mw) -> dict:
+_UI_STATE_LOCK = threading.Lock()
+_UI_STATE: dict[str, Any] = {
+    "swap_enabled": None,
+    "build_dialog_visible": False,
+}
+
+
+def _set_ui_state(key: str, value: Any) -> None:
+    with _UI_STATE_LOCK:
+        _UI_STATE[key] = value
+
+
+def _get_ui_state(key: str, default: Any = None) -> Any:
+    with _UI_STATE_LOCK:
+        return _UI_STATE.get(key, default)
+
+
+def _swap_state(mw, *, allow_qt_reads: bool = True) -> dict:
     """Is the swap active, and does each target face have a source (input faces or embedding)?"""
     btn = getattr(mw, "swapfacesButton", None)
     faces = {}
-    for fid, face in (getattr(mw, "target_faces", {}) or {}).items():
+    for fid, face in list((getattr(mw, "target_faces", {}) or {}).items()):
         inputs = len(getattr(face, "assigned_input_faces", {}) or {})
         embeds = len(getattr(face, "assigned_merged_embeddings", {}) or {})
         faces[fid] = {
@@ -192,7 +209,14 @@ def _swap_state(mw) -> dict:
             "embeddings": embeds,
             "has_source": bool(inputs or embeds),
         }
-    enabled = bool(btn.isChecked()) if btn is not None else None
+    if allow_qt_reads:
+        if btn is not None:
+            enabled = bool(btn.isChecked())
+            _set_ui_state("swap_enabled", enabled)
+        else:
+            enabled = None
+    else:
+        enabled = _get_ui_state("swap_enabled", None)
     state: dict[str, Any] = {"enabled": enabled, "faces": faces}
     if enabled is False:
         state["note"] = (
@@ -226,16 +250,37 @@ WAIT_REC = "wait_recording (CLI: recording-wait; HTTP: poll recording_status unt
 
 
 def install_hooks(mw):
-    """Hooks installed when the API starts (in memory only)."""
+    """Hooks installed when the API starts (in memory only, on the Qt main thread)."""
     _install_console_tap()
     _install_load_hooks(mw)
     _install_rec_hooks(mw)
+    _install_ui_state_hooks(mw)
     _install_workspace_hook()
+
+
+def _install_ui_state_hooks(mw):
+    """Mirror Qt button state into thread-safe cache for main_thread=False polling."""
+    btn = getattr(mw, "swapfacesButton", None)
+    if btn is None:
+        return
+    try:
+        _set_ui_state("swap_enabled", bool(btn.isChecked()))
+    except Exception:
+        pass
+    if not getattr(btn, "_vmf_ui_state_hooked", False):
+        try:
+            btn.toggled.connect(
+                lambda checked: _set_ui_state("swap_enabled", bool(checked))
+            )
+            btn._vmf_ui_state_hooked = True
+        except Exception:
+            pass
 
 
 # [WARN] / [ERROR] lines VisoMaster prints, with their time: reported with a recording's result.
 _CONSOLE: list = []
 _CONSOLE_MAX = 300
+_CONSOLE_LOCK = threading.Lock()
 
 
 class _ConsoleTap:
@@ -248,10 +293,11 @@ class _ConsoleTap:
         n = self._stream.write(s)
         try:
             if "[WARN" in s or "[ERROR" in s:
-                for line in s.splitlines():
-                    if "[WARN" in line or "[ERROR" in line:
-                        _CONSOLE.append((time.time(), line.strip()[:300]))
-                del _CONSOLE[:-_CONSOLE_MAX]
+                with _CONSOLE_LOCK:
+                    for line in s.splitlines():
+                        if "[WARN" in line or "[ERROR" in line:
+                            _CONSOLE.append((time.time(), line.strip()[:300]))
+                    del _CONSOLE[:-_CONSOLE_MAX]
         except Exception:
             pass
         return n
@@ -272,7 +318,9 @@ def _install_console_tap():
 
 def _console_since(t0: float, limit: int = 10) -> list:
     out: list = []
-    for t, line in list(_CONSOLE):
+    with _CONSOLE_LOCK:
+        snapshot = list(_CONSOLE)
+    for t, line in snapshot:
         if t >= t0 and line not in out:
             out.append(line)
     return out[-limit:]
@@ -314,11 +362,13 @@ def _build_started(title, text="", *a):
         _BUILDS["running"].append(
             {"step": str(title), "model": model, "t0": time.time()}
         )
+        _set_ui_state("build_dialog_visible", True)
 
 
 def _build_finished(*a):
     with _LOADS_LOCK:
         if not _BUILDS["running"]:
+            _set_ui_state("build_dialog_visible", False)
             return
         b = _BUILDS["running"].pop()
         _BUILDS["done"].append(
@@ -330,6 +380,7 @@ def _build_finished(*a):
             }
         )
         del _BUILDS["done"][:-30]
+        _set_ui_state("build_dialog_visible", bool(_BUILDS["running"]))
 
 
 def _builds_between(t0: float, t1: float) -> list:
@@ -388,17 +439,21 @@ def _lazy_pending(mw) -> list:
     """Models whose TensorRT engine VisoMaster will compile at their first real use (cannot be built
     in advance)."""
     try:
-        return sorted(
-            getattr(getattr(mw, "models_processor", None), "models_pending_build", None)
-            or ()
-        )
+        mp = getattr(mw, "models_processor", None)
+        if mp is None:
+            return []
+        lock = getattr(mp, "model_lock", None)
+        if lock is not None:
+            with lock:
+                return sorted(getattr(mp, "models_pending_build", None) or ())
+        return sorted(getattr(mp, "models_pending_build", None) or ())
     except Exception:
         return []
 
 
-def _engines_since(t0: float) -> list:
+def _engines_since(t0: float, mp=None) -> list:
     """TensorRT engine files written since t0 (VisoMaster compiles missing engines on first use)."""
-    root = APP_DIR / "tensorrt-engines"
+    root = _trt_cache_dir(mp) if mp is not None else APP_DIR / "tensorrt-engines"
     out = []
     try:
         for p in root.rglob("*"):
@@ -462,9 +517,9 @@ def _media_loading(mw) -> list:
     return out
 
 
-def _readiness(mw) -> dict:
+def _readiness(mw, *, allow_qt_reads: bool = True) -> dict:
     """Is VisoMaster idle: no model loading, no media loading, no preview frame or playback in progress,
-    nothing busy? Plain reads only (safe outside the UI thread)."""
+    nothing busy? Plain reads only when allow_qt_reads=False (safe outside the UI thread)."""
     now = time.time()
     with _LOADS_LOCK:
         loading = [
@@ -485,7 +540,7 @@ def _readiness(mw) -> dict:
             + ", ".join(f"{x['model']} ({x['for_s']} s)" for x in loading)
         )
     waiting += _media_loading(mw)
-    busy = busy_reason(mw)
+    busy = busy_reason(mw, allow_qt_reads=allow_qt_reads)
     if busy:
         waiting.append(busy)
     vp = getattr(mw, "video_processor", None)
@@ -517,6 +572,8 @@ def _readiness(mw) -> dict:
 _REC: dict = {}  # current or last recording, see _rec_update
 _SEG_START: dict = {}  # VisoMaster's frame counter when the last segment recording started
 _OUTPUTS: list = []  # (time, path) returned by VisoMaster's get_output_file_path
+_OUTPUTS_LOCK = threading.Lock()
+_TRT_JOB_LOCK = threading.RLock()
 
 
 def _install_output_hook():
@@ -533,8 +590,9 @@ def _install_output_hook():
     def get_output_file_path(*a, **k):
         path = fn(*a, **k)
         try:
-            _OUTPUTS.append((time.time(), str(path)))
-            del _OUTPUTS[:-20]
+            with _OUTPUTS_LOCK:
+                _OUTPUTS.append((time.time(), str(path)))
+                del _OUTPUTS[:-20]
         except Exception:
             pass
         return path
@@ -545,11 +603,30 @@ def _install_output_hook():
 
 
 def _frames_written(vp, rec) -> int:
-    """Frames this recording sent to the encoder: VisoMaster's counter minus its value at the start."""
+    """Frames this recording sent to the encoder (cumulative across multi-segment resets)."""
+    if rec.get("segments"):
+        if hasattr(vp, "total_frames_written"):
+            return max(0, int(vp.total_frames_written or 0))
+        raw = int(getattr(vp, "frames_written", 0) or 0)
+        if hasattr(vp, "segment_frames_written_total"):
+            seg_total = int(getattr(vp, "segment_frames_written_total", 0) or 0)
+            return max(0, seg_total + raw)
+        # Fallback for stubs without segment_frames_written_total: honor written_base
+        # while still accumulating if a stub resets frames_written mid-recording.
+        base = int(rec.get("written_base", 0) or 0)
+        last_raw = int(rec.get("_last_raw_written", base) or 0)
+        accum = int(rec.get("_seg_accum", 0) or 0)
+        if raw < last_raw:
+            accum += max(0, last_raw - base)
+            base = 0
+            rec["written_base"] = 0
+            rec["_seg_accum"] = accum
+        rec["_last_raw_written"] = raw
+        return max(0, accum + raw - base)
+    raw = int(getattr(vp, "frames_written", 0) or 0)
     return max(
         0,
-        int(getattr(vp, "frames_written", 0) or 0)
-        - int(rec.get("written_base", 0) or 0),
+        raw - int(rec.get("written_base", 0) or 0),
     )
 
 
@@ -587,7 +664,9 @@ def _rec_progress(vp, rec) -> dict:
 
 def _rec_output(since: float) -> str | None:
     """Output file of the recording that started at `since` (incomplete suffix included)."""
-    for t, p in reversed(_OUTPUTS):
+    with _OUTPUTS_LOCK:
+        outputs_snapshot = list(_OUTPUTS)
+    for t, p in reversed(outputs_snapshot):
         if t < since:
             break
         cand = Path(p)
@@ -632,7 +711,13 @@ def _install_rec_hooks(mw):
 def _wrap_segment_start(fn, vp):
     def start_multi_segment_recording(*a, **k):
         try:
-            _SEG_START["written"] = int(getattr(vp, "frames_written", 0) or 0)
+            # VideoProcessor resets frames_written = 0 per segment and accumulates
+            # segment_frames_written_total = 0 at segment-recording start; legacy/stub
+            # objects without segment_frames_written_total retain the prior counter.
+            if hasattr(vp, "segment_frames_written_total"):
+                _SEG_START["written"] = 0
+            else:
+                _SEG_START["written"] = int(getattr(vp, "frames_written", 0) or 0)
         except Exception:
             pass
         return fn(*a, **k)
@@ -645,10 +730,11 @@ def _wrap_segment_start(fn, vp):
 def _wrap_finalize(fn, mw=None):
     def finalize(*a, **k):
         try:
-            if _REC.get("active"):
-                _REC["finalize_started"] = (
-                    time.perf_counter()
-                )  # same clock as VisoMaster's start/end_time
+            with _REC_LOCK:
+                if _REC.get("active"):
+                    _REC["finalize_started"] = (
+                        time.perf_counter()
+                    )  # same clock as VisoMaster's start/end_time
         except Exception:
             pass
         _FINALIZING["on"] = True
@@ -670,8 +756,11 @@ def _wrap_finalize(fn, mw=None):
 
 def _rec_vram_sample(used):
     try:
-        if _REC.get("active"):
-            _REC["vram_peak_mb"] = max(int(used), int(_REC.get("vram_peak_mb") or 0))
+        with _REC_LOCK:
+            if _REC.get("active"):
+                _REC["vram_peak_mb"] = max(
+                    int(used), int(_REC.get("vram_peak_mb") or 0)
+                )
     except Exception:
         pass
 
@@ -691,7 +780,8 @@ def _rec_update(mw, install_hooks: bool = True) -> dict | None:
     the final result. Returns the current/last record, or None if there never was one.
     install_hooks=False: called outside the Qt thread (plain reads only)."""
     with _REC_LOCK:
-        return _rec_update_locked(mw, install_hooks)
+        res = _rec_update_locked(mw, install_hooks)
+        return copy.deepcopy(res) if res is not None else None
 
 
 def _rec_start_time(vp, written: int) -> float:
@@ -731,9 +821,17 @@ def _rec_update_locked(mw, install_hooks: bool) -> dict | None:
         base = 0
         segments = _segments(vp)
         if segments:
-            # Only the segments are recorded, and VisoMaster's counter goes on from the previous recording.
-            base = min(written, int(_SEG_START.pop("written", 0) or 0))
-            written -= base
+            # VideoProcessor resets frames_written = 0 for each segment and tracks
+            # completed segments in segment_frames_written_total; legacy/stub objects
+            # without segment_frames_written_total subtract the pre-recording counter.
+            if hasattr(vp, "segment_frames_written_total"):
+                _SEG_START.pop("written", None)
+                seg_total = int(getattr(vp, "segment_frames_written_total", 0) or 0)
+                written = seg_total + written
+                base = 0
+            else:
+                base = int(_SEG_START.pop("written", 0) or 0)
+                written = max(0, written - base)
             start = segments[0][0]
             total = sum(e - s + 1 for s, e in segments)
         else:
@@ -751,7 +849,7 @@ def _rec_update_locked(mw, install_hooks: bool) -> dict | None:
             written_base=base,
             fps=round(float(getattr(vp, "fps", 0) or 0), 3) or None,
             output_folder=str(mw.control.get("OutputMediaFolder", "") or "") or None,
-            swap_enabled=_swap_state(mw)["enabled"],
+            swap_enabled=_swap_state(mw, allow_qt_reads=install_hooks)["enabled"],
             lazy_at_start=_lazy_pending(mw),
             vp_start=vp_start,
         )
@@ -831,7 +929,9 @@ def _rec_finish(mw, vp, written: int | None = None) -> None:
             "(wait_ready before start_recording avoids it)"
         )
     compiled = sorted(set(_REC.get("lazy_at_start") or []) - set(_lazy_pending(mw)))
-    engines = _engines_since(_REC["started_at"])
+    engines = _engines_since(
+        _REC["started_at"], mp=getattr(mw, "models_processor", None)
+    )
     builds = _builds_between(_REC["started_at"], time.time())
     if compiled or engines or builds:
         # builds: each TensorRT step with its duration (e.g. the lazy build's compile time)
@@ -890,20 +990,33 @@ def _rec_view(rec: dict | None) -> dict | None:
         "progress",
         "result",
     )
-    return {k: rec[k] for k in keys if k in rec}
+    return {k: copy.deepcopy(rec[k]) for k in keys if k in rec}
 
 
-def _scan_active(mw) -> bool:
+def _scan_active(mw, *, allow_qt_reads: bool = True) -> bool:
+    if not allow_qt_reads:
+        if getattr(mw, "scan_issue_worker", None) is not None:
+            return True
+        ui_state = getattr(mw, "scan_issue_ui_state", None)
+        return bool(isinstance(ui_state, dict) and ui_state.get("active", False))
     try:
         return bool(_vca().is_issue_scan_active(mw))
     except Exception:
         return getattr(mw, "scan_issue_worker", None) is not None
 
 
-def _trt_building(mw) -> str | None:
-    job = _TRT_JOB
-    if job is not None and job.get("running"):
-        return f"TensorRT cache build in progress ({job.get('current')})"
+def _trt_building(mw, *, allow_qt_reads: bool = True) -> str | None:
+    with _TRT_JOB_LOCK:
+        job = _TRT_JOB
+        if job is not None and job.get("running"):
+            return f"TensorRT cache build in progress ({job.get('current')})"
+    with _LOADS_LOCK:
+        if _BUILDS["running"]:
+            return "VisoMaster is building a TensorRT engine"
+    if not allow_qt_reads:
+        if _get_ui_state("build_dialog_visible", False):
+            return "VisoMaster is building a TensorRT engine"
+        return None
     mp = getattr(mw, "models_processor", None)
     for dlg in (
         getattr(mw, "build_progress_dialog", None),
@@ -917,17 +1030,19 @@ def _trt_building(mw) -> str | None:
     return None
 
 
-def busy_reason(mw) -> str | None:
-    trt = _trt_building(mw)
+def busy_reason(mw, *, allow_qt_reads: bool = True) -> str | None:
+    trt = _trt_building(mw, allow_qt_reads=allow_qt_reads)
     if trt:
         return trt
     if _recording(mw):
         return "recording in progress"
-    if _scan_active(mw):
+    if _scan_active(mw, allow_qt_reads=allow_qt_reads):
         return "issue scan in progress"
     if _job_running(mw):
         return "job queue running"
-    if getattr(mw, "is_batch_processing", False) or _BATCH.get("active"):
+    with _BATCH_LOCK:
+        batch_active = bool(_BATCH.get("active"))
+    if getattr(mw, "is_batch_processing", False) or batch_active:
         return "batch processing in progress"
     return None
 
@@ -1028,7 +1143,8 @@ def _version() -> str | None:
 def _is_network_path(path: str) -> bool:
     """UNC, WebDAV or device path (\\\\host\\share, //host/share, \\\\?\\..., \\\\.\\...). Merely checking such a
     path makes Windows contact the host and send the user's credentials to it."""
-    return str(path).replace("/", "\\").startswith("\\\\")
+    expanded = os.path.expandvars(os.path.expanduser(str(path).strip()))
+    return expanded.replace("/", "\\").startswith("\\\\")
 
 
 def _abs(path: str | None) -> Path | None:
@@ -1095,13 +1211,17 @@ def _keep_previous(p: Path) -> str | None:
         keep = OVERWRITTEN_DIR / f"{_stamp()}.{n}-{p.name}"
     shutil.copy2(p, keep)
     os.utime(keep)  # age counted from the copy, not from the original's last change
-    _prune(OVERWRITTEN_DIR, "*", 20, min_age_days=30)
+    deleted = _prune(OVERWRITTEN_DIR, "*", 20, min_age_days=30)
+    _unregister_pruned_kv_registry_paths(deleted)
     return str(keep)
 
 
-def _prune(folder: Path, pattern: str, keep: int, min_age_days: float = 0) -> None:
+def _prune(
+    folder: Path, pattern: str, keep: int, min_age_days: float = 0
+) -> list[Path]:
     """Delete all but the `keep` most recent files of folder/pattern (backups the API itself wrote), and only
-    those older than `min_age_days`."""
+    those older than `min_age_days`. Returns the list of deleted file paths."""
+    deleted: list[Path] = []
     try:
         files = sorted(
             folder.glob(pattern), key=lambda f: f.stat().st_mtime, reverse=True
@@ -1110,8 +1230,76 @@ def _prune(folder: Path, pattern: str, keep: int, min_age_days: float = 0) -> No
         for f in files[keep:]:
             if f.is_file() and f.stat().st_mtime < limit:
                 f.unlink()
+                deleted.append(f)
     except OSError:
         pass
+    return deleted
+
+
+def _unregister_pruned_kv_registry_paths(
+    deleted_paths: list[Path], registry_path: Path | None = None
+) -> int:
+    """Removes deleted backup/workspace file paths from kv_registry.json so pruned backups
+    do not pin orphaned KV map files on disk (MEM-10)."""
+    import contextlib
+
+    if not deleted_paths:
+        return 0
+    reg_path = (
+        registry_path
+        if registry_path is not None
+        else APP_DIR / "model_assets" / "reference_kv_data" / "kv_registry.json"
+    )
+    try:
+        from app.ui.widgets.actions import save_load_actions as _sla
+
+        reg_lock = getattr(_sla, "_KV_REGISTRY_LOCK", None) or contextlib.nullcontext()
+    except Exception:
+        reg_lock = contextlib.nullcontext()
+
+    deleted_norm: set[str] = set()
+    for p in deleted_paths:
+        try:
+            deleted_norm.add(os.path.normcase(str(Path(p).resolve())))
+        except OSError:
+            deleted_norm.add(os.path.normcase(str(p)))
+
+    with reg_lock:
+        if not reg_path.is_file():
+            return 0
+        try:
+            with open(reg_path, "r", encoding="utf-8") as f:
+                registry = json.load(f)
+            if not isinstance(registry, dict):
+                return 0
+        except (OSError, ValueError):
+            return 0
+
+        removed_refs = 0
+        modified = False
+        for kv_key, ref_paths in list(registry.items()):
+            if not isinstance(ref_paths, list):
+                continue
+            kept_paths = []
+            for rp in ref_paths:
+                try:
+                    norm_rp = os.path.normcase(str(Path(rp).resolve()))
+                except OSError:
+                    norm_rp = os.path.normcase(str(rp))
+                if norm_rp in deleted_norm:
+                    removed_refs += 1
+                    modified = True
+                else:
+                    kept_paths.append(rp)
+            if len(kept_paths) != len(ref_paths):
+                registry[kv_key] = kept_paths
+
+        if modified:
+            try:
+                write_json_atomic(reg_path, registry)
+            except OSError:
+                pass
+        return removed_refs
 
 
 def _stamp() -> str:
@@ -1149,7 +1337,11 @@ def _mark_feeder_dirty(mw, face_ids=(), control_keys=()):
 
 def _widget_defs() -> dict:
     try:
-        return dict(_common()._ALL_CONTROL_WIDGET_OPTIONS)
+        common = _common()
+        getter = getattr(common, "_get_all_control_widget_options", None)
+        if callable(getter):
+            return dict(getter())
+        return dict(common._ALL_CONTROL_WIDGET_OPTIONS or {})
     except Exception:
         return {}
 
@@ -1166,6 +1358,9 @@ def _set_widget(mw, key, value):
             helper(widget, value)
         else:
             widget.set_value(value)
+        timer = getattr(widget, "debounce_timer", None)
+        if timer is not None and hasattr(timer, "stop"):
+            timer.stop()
     finally:
         widget.enable_refresh_frame = prev
 
@@ -1173,10 +1368,17 @@ def _set_widget(mw, key, value):
 def _apply_control_updates(mw, updates: dict) -> list:
     """Write control values like VisoMaster does (widget + exec_function), only for changed keys."""
     errors = []
+    succeeded_keys = []
     defs = _widget_defs()
     for k, v in updates.items():
+        if k.endswith("Folder") and isinstance(v, str) and v and _is_network_path(v):
+            errors.append(
+                f"{k}: refused: network or device path ({v}): use a local file or folder"
+            )
+            continue
+        had_key = k in mw.control
+        old_val = mw.control.get(k)
         mw.control[k] = v
-    for k, v in updates.items():
         try:
             _set_widget(mw, k, v)
             if (
@@ -1189,9 +1391,23 @@ def _apply_control_updates(mw, updates: dict) -> list:
             fn = d.get("exec_function")
             if fn:
                 fn(mw, v, *list(d.get("exec_function_args", [])))
+            succeeded_keys.append(k)
         except Exception as e:
+            if had_key:
+                mw.control[k] = old_val
+                try:
+                    _set_widget(mw, k, old_val)
+                    if k == "OutputMediaFolder":
+                        line = getattr(mw, "outputFolderLineEdit", None)
+                        if line is not None:
+                            line.setText(str(old_val or ""))
+                except Exception:
+                    pass
+            else:
+                mw.control.pop(k, None)
             errors.append(f"{k}: {type(e).__name__}: {e}")
-    _mark_feeder_dirty(mw, control_keys=list(updates))
+    if succeeded_keys:
+        _mark_feeder_dirty(mw, control_keys=succeeded_keys)
     return errors
 
 
@@ -1232,6 +1448,22 @@ def _shown_params(mw) -> dict:
     return _plain(getattr(mw, "current_widget_parameters", None))
 
 
+def _invalid_face_editor_profile(value) -> str | None:
+    """Return an error string if FaceEditorProfileSelection is not a known profile, else None."""
+    try:
+        from app.ui.widgets.actions import face_editor_profile_actions as _fepa
+
+        valid_profiles = set(_fepa.get_profile_names())
+        if valid_profiles and str(value) not in valid_profiles:
+            return (
+                f"unknown FaceEditorProfileSelection '{value}' "
+                f"(available: {sorted(valid_profiles)})"
+            )
+    except Exception:
+        pass
+    return None
+
+
 def _run_param_exec(mw, old: dict, new: dict) -> list:
     """Run the exec_function of each changed parameter, like VisoMaster's update_parameter does when
     a widget changes (loads/unloads models: masks, expression restorer, re-aging...)."""
@@ -1242,6 +1474,11 @@ def _run_param_exec(mw, old: dict, new: dict) -> list:
         fn = spec.get("exec_function")
         if not fn or schema_mod.values_equal(old.get(k), v):
             continue
+        if k == "FaceEditorProfileSelection":
+            err = _invalid_face_editor_profile(v)
+            if err:
+                errors.append(f"{k}: {err}")
+                continue
         try:
             fn(mw, v, *list(spec.get("exec_function_args", []) or []))
         except Exception as e:
@@ -1256,26 +1493,41 @@ def _apply_param_updates(
     keys of the shown panel). Returns the exec_function errors."""
     from app.helpers.miscellaneous import ParametersDict
 
+    validation_errors: list[str] = []
     shown_before = _shown_params(mw)
     defaults = _defaults(mw)
     for fid in face_ids:
-        upd = updates_by_face.get(fid) or {}
+        upd = dict(updates_by_face.get(fid) or {})
         if not upd:
             continue
+        if "FaceEditorProfileSelection" in upd:
+            err = _invalid_face_editor_profile(upd["FaceEditorProfileSelection"])
+            if err:
+                validation_errors.append(f"FaceEditorProfileSelection: {err}")
+                upd.pop("FaceEditorProfileSelection", None)
+                if not upd:
+                    continue
         new = _plain(mw.parameters.get(fid))
         new.update(upd)
         mw.parameters[fid] = ParametersDict(new, defaults)
     if cwp_updates:
-        new = _plain(getattr(mw, "current_widget_parameters", None))
-        new.update(cwp_updates)
-        mw.current_widget_parameters = ParametersDict(new, defaults)
+        upd_cwp = dict(cwp_updates)
+        if "FaceEditorProfileSelection" in upd_cwp:
+            err = _invalid_face_editor_profile(upd_cwp["FaceEditorProfileSelection"])
+            if err:
+                validation_errors.append(f"FaceEditorProfileSelection: {err}")
+                upd_cwp.pop("FaceEditorProfileSelection", None)
+        if upd_cwp:
+            new = _plain(getattr(mw, "current_widget_parameters", None))
+            new.update(upd_cwp)
+            mw.current_widget_parameters = ParametersDict(new, defaults)
     sel = _selected_face(mw)
     if sel and sel in face_ids:
         # VisoMaster keeps a copy of the selected face's params as the panel state.
         mw.current_widget_parameters = mw.parameters[sel].copy()
     _mark_feeder_dirty(mw, face_ids=face_ids)
     _common().set_widgets_values_using_face_id_parameters(mw, sel)
-    return _run_param_exec(mw, shown_before, _shown_params(mw))
+    return validation_errors + _run_param_exec(mw, shown_before, _shown_params(mw))
 
 
 def _snapshot_state(mw) -> dict:
@@ -1313,6 +1565,10 @@ def _backup_path(label: str) -> Path:
 def _write_backup(mw, label: str) -> str:
     p = _backup_path(label)
     write_json_atomic(p, _snapshot_state(mw))
+    # Auto-prune automatic pre-mutation backups only (never user-named backup(name=...)) (MEM-10)
+    if label.startswith("before-"):
+        deleted = _prune(BACKUP_DIR, "*-before-*.json", 50, min_age_days=30)
+        _unregister_pruned_kv_registry_paths(deleted)
     return p.name
 
 
@@ -1363,25 +1619,27 @@ def cmd_status(ctx):
 @command("ready_status", main_thread=False)
 def cmd_ready_status(ctx):
     """Is VisoMaster idle and ready (no model loading, no preview frame or playback in progress)?
-    Runs outside VisoMaster's UI thread."""
-    _install_load_hooks(ctx.mw)
-    return _readiness(ctx.mw)
+    Runs outside VisoMaster's UI thread — never connects Qt signals or touches Qt widgets."""
+    return _readiness(ctx.mw, allow_qt_reads=False)
 
 
 @command("recording_status", main_thread=False)
 def cmd_recording_status(ctx):
     """Current or last recording: progress (frames, %, fps, ETA) then final result (output file).
     Runs outside VisoMaster's UI thread so that polling never disturbs a recording."""
-    rec = _rec_view(_rec_update(ctx.mw, install_hooks=False))
-    batch = _batch_view()
+    raw_rec = _rec_update(ctx.mw, install_hooks=False)
+    rec = _rec_view(raw_rec)
+    with _BATCH_LOCK:
+        batch = _batch_view()
+        batch_finished_at = _BATCH.get("finished_at") or 0
     if batch is not None:
-        rec_t0 = _REC.get("started_at") or 0
+        rec_t0 = (raw_rec.get("started_at") or 0) if raw_rec else 0
         # A batch with videos records each one: those recordings belong to the batch, which is reported
         # until it ends (else wait_recording would return after its first video).
         if (
             batch["active"]
             or rec_t0 <= batch["started_at"]
-            or rec_t0 <= (_BATCH.get("finished_at") or 0)
+            or rec_t0 <= batch_finished_at
         ):
             if batch["active"] and rec is not None and rec.get("active"):
                 batch["current_video"] = rec.get("progress")
@@ -1435,6 +1693,8 @@ def cmd_export_config(
     out = _out_path(path, ".json") or (EXPORT_DIR / f"config-{_stamp()}.json")
     kept = _keep_previous(out)
     write_json_atomic(out, data)
+    if out.parent == EXPORT_DIR:
+        _prune(EXPORT_DIR, "config-*.json", 30, min_age_days=14)
     res = {
         "path": str(out),
         "parameters": len(params),
@@ -1791,14 +2051,33 @@ def cmd_press_parameter_button(
             break
     if button is None:
         raise CommandError(f"button '{want}' of {key} not found in the UI")
+    live_spec = _param_specs().get(key) or _widget_defs().get(key) or {}
+    btn_specs: list[dict[str, Any]] = []
+    if isinstance(live_spec.get("below_row_buttons"), (list, tuple)):
+        btn_specs.extend(
+            b for b in live_spec["below_row_buttons"] if isinstance(b, dict)
+        )
+    if isinstance(live_spec.get("below_row_button"), dict):
+        btn_specs.append(live_spec["below_row_button"])
+    if isinstance(live_spec.get("action_button"), dict):
+        btn_specs.append(live_spec["action_button"])
+    matched_btn_spec = next(
+        (b for b in btn_specs if str(b.get("label", "")) == want), None
+    )
+    if matched_btn_spec is not None:
+        btn_fn = matched_btn_spec.get("exec_function")
+        if btn_fn is not None and _has_dialog(btn_fn):
+            raise CommandError(
+                f"refused: button '{want}' of {key} opens a modal dialog and cannot be triggered via API"
+            )
     backup = None
-    if _RESET_WORDS.search(want):
+    if _RESET_WORDS.search(want) or want == "🗑":
         ask = _action_confirmation(
             f"{key}:{want}", want, confirm, "press_parameter_button"
         )
         if ask is not None:
             ask["warning"] = (
-                f"'{want}' resets settings. A config backup is written first: restore_backup "
+                f"'{want}' resets or deletes settings. A config backup is written first: restore_backup "
                 f"brings them back. To confirm: call press_parameter_button again with "
                 f'confirm="{ask["confirm"]}" (valid 5 min).'
             )
@@ -1849,11 +2128,33 @@ def cmd_set(ctx, key: str, value: Any, face_id: str | None = None):
     ok, coerced, msg = ctx.schema.validate(key, value, coerce_strings=True)
     if not ok:
         raise CommandError(msg)
+    if (
+        key.endswith("Folder")
+        and isinstance(coerced, str)
+        and coerced
+        and _is_network_path(coerced)
+    ):
+        raise CommandError(
+            f"refused: network or device path ({coerced}): use a local file or folder"
+        )
     if coerced is True and _CAMERA_ON_KEYS.search(key) and key.endswith("Toggle"):
         # e.g. SendVirtCamFramesEnableToggle: its function starts the virtual camera (run_action refuses it too)
         raise CommandError(
             f"{key} turns on a webcam / the virtual camera (privacy): reserved to the user"
         )
+    if key == "FaceEditorProfileSelection":
+        try:
+            from app.ui.widgets.actions import face_editor_profile_actions as _fepa
+
+            valid_profiles = set(_fepa.get_profile_names())
+            if str(coerced) not in valid_profiles:
+                raise CommandError(
+                    f"unknown FaceEditorProfileSelection '{coerced}' (available: {sorted(valid_profiles)})"
+                )
+        except CommandError:
+            raise
+        except Exception:
+            pass
     if key in mw.control and ctx.schema.scope_of(key) != "parameter":
         old = mw.control[key]
         if schema_mod.values_equal(old, coerced) or _same_folder(key, old, coerced):
@@ -2093,16 +2394,33 @@ def cmd_snapshot(
     image = None
     source = "view"
     if not view:
-        scene = gv.scene()
-        if scene is not None:
-            for item in scene.items():
-                if (
-                    isinstance(item, QtWidgets.QGraphicsPixmapItem)
-                    and not item.pixmap().isNull()
-                ):
-                    image = item.pixmap().toImage()
-                    source = "frame"
-                    break
+        display_item = None
+        try:
+            from app.ui.widgets.actions import graphics_view_actions as _gva
+
+            display_item = _gva.get_display_pixmap_item(mw)
+        except Exception:
+            display_item = None
+        if (
+            display_item is not None
+            and isinstance(display_item, QtWidgets.QGraphicsPixmapItem)
+            and display_item.isVisible()
+            and not display_item.pixmap().isNull()
+        ):
+            image = display_item.pixmap().toImage()
+            source = "frame"
+        else:
+            scene = gv.scene()
+            if scene is not None:
+                for item in scene.items():
+                    if (
+                        isinstance(item, QtWidgets.QGraphicsPixmapItem)
+                        and item.isVisible()
+                        and not item.pixmap().isNull()
+                    ):
+                        image = item.pixmap().toImage()
+                        source = "frame"
+                        break
     if image is None:
         image = gv.grab().toImage()
     if image.isNull():
@@ -2123,6 +2441,8 @@ def cmd_snapshot(
         out.parent.mkdir(parents=True, exist_ok=True)
         kept = _keep_previous(out)
         out.write_bytes(png)
+        if path is None and save:
+            _prune(SNAPSHOT_DIR, "vmf-snapshot-*.png", 50, min_age_days=7)
         res["path"] = str(out)
         if kept:
             res["previous_kept"] = kept
@@ -2458,6 +2778,7 @@ DESTRUCTIVE_ACTIONS = {
 NOT_DESTRUCTIVE = {
     "clearMemoryButton",  # "Clear VRAM": only unloads models
     "targetVideosSearchResetButton",  # clears the search box text
+    "inputFacesSearchResetButton",  # clears the input-faces search box text
 }
 # Whole words only: "Presets" must not match "reset", nor "dropdown" match "drop".
 _DESTRUCTIVE_WORD = re.compile(
@@ -2700,6 +3021,12 @@ def cmd_run_action(ctx, name: str, confirm: str | None = None):
         )
     if not obj.isEnabled():
         raise CommandError(f"{name} is disabled")
+    if name == "actionEdit_PasteParameters":
+        copied = getattr(mw, "copied_parameters", None)
+        if not copied:
+            raise CommandError(
+                "actionEdit_PasteParameters refused: no copied parameters in clipboard (run actionEdit_CopyParameters first)"
+            )
     if name in BATCH_ACTIONS:
         return _start_batch(mw, name, BATCH_ACTIONS[name])
     backup = None
@@ -2927,9 +3254,11 @@ def cmd_load_workspace(ctx, path: str):
             f"the current workspace could not be backed up: {e}. Nothing loaded, "
             "the session is unchanged"
         ) from None
-    _prune(
+    deleted_ws = _prune(
         BACKUP_DIR, "*" + WORKSPACE_BACKUPS[0], 10
     )  # whole workspaces (~MBs, face data): the 10 latest
+    if deleted_ws:
+        _unregister_pruned_kv_registry_paths(deleted_ws)
     save_load_actions.load_saved_workspace(mw, str(p))
     return {
         "loaded": str(p),
@@ -3029,7 +3358,9 @@ def _keep_last_workspace(last: Path) -> str | None:
         return None
     keep = _backup_path(WORKSPACE_BACKUPS[1][1:-5])
     shutil.copy2(last, keep)
-    _prune(BACKUP_DIR, "*" + WORKSPACE_BACKUPS[1], 10)
+    deleted_last = _prune(BACKUP_DIR, "*" + WORKSPACE_BACKUPS[1], 10)
+    if deleted_last:
+        _unregister_pruned_kv_registry_paths(deleted_last)
     return str(keep)
 
 
@@ -3342,10 +3673,27 @@ def cmd_select_embedding(
             "assigned": current,
             "changed": False,
         }
-    # Native path (EmbeddingCardButton.load_embedding): click toggles the
-    # check state, then assigns exclusively (selected) or removes (unselected).
-    btn.setChecked(not selected)
-    btn.click()
+    if selected:
+        # Native path (EmbeddingCardButton.load_embedding): click toggles the
+        # check state and assigns exclusively.
+        btn.setChecked(False)
+        btn.click()
+    else:
+        # Deselect ONLY this embedding without invoking load_embedding() without
+        # Ctrl (which would clear every other assigned merged embedding).
+        if hasattr(btn, "blockSignals"):
+            prev_blocked = btn.blockSignals(True)
+            try:
+                btn.setChecked(False)
+            finally:
+                btn.blockSignals(prev_blocked)
+        else:
+            btn.setChecked(False)
+        if faces[fid].assigned_merged_embeddings is not None:
+            faces[fid].assigned_merged_embeddings.pop(embedding, None)
+        if hasattr(faces[fid], "calculate_assigned_input_embedding"):
+            faces[fid].calculate_assigned_input_embedding()
+        _refresh(mw)
     after = list((faces[fid].assigned_merged_embeddings or {}).keys())
     return {
         "face_id": fid,
@@ -3397,6 +3745,14 @@ def _atomic_models(name: str) -> list:
     return list(compounds.get(canonical, (canonical,)))
 
 
+def _trt_cache_dir(mp) -> Path:
+    raw = (getattr(mp, "trt_ep_options", None) or {}).get("trt_engine_cache_path")
+    if raw:
+        p = Path(str(raw))
+        return p if p.is_absolute() else (APP_DIR / p)
+    return APP_DIR / "tensorrt-engines"
+
+
 def _cache_state(mp, name: str) -> str | None:
     path = (mp.models_path or {}).get(name)
     if not path:
@@ -3410,6 +3766,9 @@ def _cache_state(mp, name: str) -> str | None:
             else path
         )
         probe_path = sidecar if os.path.exists(sidecar) else path
+        if hasattr(mp, "_resolve_valid_tensorrt_cache"):
+            state, _, _ = mp._resolve_valid_tensorrt_cache(name, probe_path)
+            return state
         return mp._check_tensorrt_cache_state(name, probe_path)
     except Exception:
         return None
@@ -3423,15 +3782,62 @@ def _engine_label(mp, name: str, path: str, state: str | None) -> str:
         return "built"
     if state == "LEGACY":
         return "built (legacy format)"
-    # Probe done (context file written) but no engine: dynamic-shape model that
-    # TensorRT compiles at its first real inference.
-    base = os.path.splitext(os.path.basename(str(path)))[0]
-    cache = APP_DIR / "tensorrt-engines"
-    if name in (getattr(mp, "models_pending_build", set()) or set()) or any(
-        (cache / f"{p}_ctx.onnx").is_file() for p in (name, base)
-    ):
+    if name in (getattr(mp, "models_pending_build", set()) or set()):
         return LAZY_LABEL
-    return "absent"
+    # Only classify as LAZY_LABEL if a _ctx.onnx exists AND there are NO stale
+    # .engine files for this model (FP16/FP32 precision mismatch leaves both
+    # _ctx.onnx and stale .engine files while state is None -> must be "absent"
+    # so rebuild=False rebuilds the stale engine!).
+    cache = _trt_cache_dir(mp)
+    eff_path = _effective_onnx_path(mp, name) or str(path or "")
+    safe_prefix = re.sub(r'[<>:"/\\|?*]', "_", name)
+    base = os.path.splitext(os.path.basename(eff_path))[0] if eff_path else ""
+    base_for_uniq = base.split(".trtshape", 1)[0] if ".trtshape" in base else base
+    base_unique = (
+        mp._is_base_onnx_name_unique(base_for_uniq)
+        if base_for_uniq and hasattr(mp, "_is_base_onnx_name_unique")
+        else bool(base)
+    )
+    prefixes = [
+        p
+        for p in dict.fromkeys([safe_prefix, name] + ([base] if base_unique else []))
+        if p
+    ]
+    ctx_paths = [
+        cache / f"{p}_ctx.onnx" for p in prefixes if (cache / f"{p}_ctx.onnx").is_file()
+    ]
+    if not ctx_paths:
+        return "absent"
+    # Check whether any .engine file exists for this model (indicating precision mismatch, not lazy build).
+    # First inspect exact engine names referenced by the ctx file(s) when available.
+    search_dirs = [cache, cache / cache.name]
+    extractor = getattr(mp, "_extract_engine_names_from_ctx", None)
+    if callable(extractor):
+        for ctx_p in ctx_paths:
+            try:
+                referenced = extractor(str(ctx_p)) or ()
+            except Exception:
+                referenced = ()
+            for eng_name in referenced:
+                if any((d / eng_name).is_file() for d in search_dirs):
+                    return "absent"
+    belongs = getattr(mp, "_engine_belongs_to_model", None)
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        for f in d.iterdir():
+            if not f.is_file() or not f.name.endswith(".engine"):
+                continue
+            if callable(belongs) and belongs(f.name, name, allow_legacy=False):
+                return "absent"
+            if any(
+                f.name == f"{p}.engine"
+                or f.name.startswith(f"{p}_")
+                or f.name.startswith(f"{p}.")
+                for p in prefixes
+            ):
+                return "absent"
+    return LAZY_LABEL
 
 
 def _toggled_models() -> set:
@@ -3480,8 +3886,8 @@ def _model_row(mp, name: str, toggled: set | None = None) -> dict:
     }
 
 
-def _engines_dir_size() -> int:
-    d = APP_DIR / "tensorrt-engines"
+def _engines_dir_size(mp=None) -> int:
+    d = _trt_cache_dir(mp) if mp is not None else (APP_DIR / "tensorrt-engines")
     return (
         sum(f.stat().st_size for f in d.rglob("*") if f.is_file()) if d.is_dir() else 0
     )
@@ -3511,8 +3917,8 @@ def cmd_list_tensorrt_models(ctx, only: str | None = None):
     return {
         "provider": getattr(mp, "provider_name", None),
         "tensorrt_active": _trt_active(mp),
-        "engines_dir": str(APP_DIR / "tensorrt-engines"),
-        "engines_size_mb": round(_engines_dir_size() / 1048576, 1),
+        "engines_dir": str(_trt_cache_dir(mp)),
+        "engines_size_mb": round(_engines_dir_size(mp) / 1048576, 1),
         "models": rows,
     }
 
@@ -3532,7 +3938,7 @@ _REBUILD_WARNING = (
 
 
 def _effective_onnx_path(mp, name: str) -> str:
-    path = (mp.models_path or {}).get(name, "")
+    path = (getattr(mp, "models_path", None) or {}).get(name, "")
     if path.lower().endswith(".onnx"):
         sidecar = path[: -len(".onnx")] + ".trtshape.onnx"
         if os.path.exists(sidecar):
@@ -3553,7 +3959,7 @@ def _force_unload(mp, name: str):
 def _delete_engine(mp, name: str):
     """VisoMaster's own cache cleanup for one model (ctx + engine + timing files)."""
     opts = dict(getattr(mp, "trt_ep_options", {}) or {})
-    opts["trt_engine_cache_prefix"] = name
+    opts["trt_engine_cache_prefix"] = re.sub(r'[<>:"/\\|?*]', "_", name)
     mp._clean_tensorrt_cache(_effective_onnx_path(mp, name), opts)
 
 
@@ -3592,16 +3998,16 @@ class _ThreadTee:
 
 def _load_with_capture(mp, name, item):
     """mp.load_model(name) while recording attempts / timeouts / errors in the job item."""
-    item.update(attempt=None, timeouts=0, exit_codes=[], log_tail=[])
+    with _TRT_JOB_LOCK:
+        item.update(attempt=None, timeouts=0, exit_codes=[], log_tail=[])
     last_line = None
-    line_lock = threading.Lock()
 
     def on_line(line):
         nonlocal last_line
         line = str(line).rstrip()
         if not line:
             return
-        with line_lock:
+        with _TRT_JOB_LOCK:
             if line == last_line:
                 return
             last_line = line
@@ -3665,26 +4071,31 @@ def _failure_reason(item) -> str:
 def _trt_worker(mw, job):
     mp = mw.models_processor
     try:
-        for item in job["items"]:
-            name = item["model"]
-            if job["cancel"]:
-                item.update(status="skipped", reason="cancelled")
-                continue
-            job["current"] = name
-            item.update(
-                status="running",
-                started_ts=time.time(),
-                started=time.strftime("%Y-%m-%dT%H:%M:%S"),
-            )
+        with _TRT_JOB_LOCK:
+            job_items = list(job["items"])
+        for item in job_items:
+            with _TRT_JOB_LOCK:
+                name = item["model"]
+                if job["cancel"]:
+                    item.update(status="skipped", reason="cancelled")
+                    continue
+                job["current"] = name
+                started_ts = time.time()
+                item.update(
+                    status="running",
+                    started_ts=started_ts,
+                    started=time.strftime("%Y-%m-%dT%H:%M:%S"),
+                )
+                is_rebuild = bool(item["rebuild"])
             atoms = _atomic_models(name)
-            if not item["rebuild"] and all(
-                _cache_state(mp, a) is not None for a in atoms
-            ):
-                item.update(status="skipped", reason="engine already built")
+            if not is_rebuild and all(_cache_state(mp, a) is not None for a in atoms):
+                with _TRT_JOB_LOCK:
+                    item.update(status="skipped", reason="engine already built")
                 continue
             was_loaded = {a: (mp.models or {}).get(a) is not None for a in atoms}
+            load_err = None
             try:
-                if item["rebuild"]:
+                if is_rebuild:
                     for a in atoms:
                         _force_unload(mp, a)
                         _delete_engine(mp, a)
@@ -3693,15 +4104,19 @@ def _trt_worker(mw, job):
                 )  # = first activation with TensorRT
             except Exception as e:
                 session = None
-                item["error"] = f"{type(e).__name__}: {e}"
-            item["seconds"] = round(time.time() - item["started_ts"], 1)
+                load_err = f"{type(e).__name__}: {e}"
+            elapsed = round(time.time() - started_ts, 1)
             if session is None:
-                item.update(
-                    status="failed",
-                    error=item.get("error") or _failure_reason(item),
-                    after_failure="no engine: VisoMaster cleaned the cache, the model will be recompiled on its "
-                    'next use; retry with models="failed"',
-                )
+                with _TRT_JOB_LOCK:
+                    if load_err:
+                        item["error"] = load_err
+                    item["seconds"] = elapsed
+                    item.update(
+                        status="failed",
+                        error=item.get("error") or _failure_reason(item),
+                        after_failure="no engine: VisoMaster cleaned the cache, the model will be recompiled on its "
+                        'next use; retry with models="failed"',
+                    )
                 for a in atoms:  # nothing half-loaded left behind
                     if not was_loaded[a]:
                         try:
@@ -3711,16 +4126,21 @@ def _trt_worker(mw, job):
                 continue
             pending = getattr(mp, "models_pending_build", set()) or set()
             lazy = [a for a in atoms if a in pending]
-            if lazy:
-                # Dynamic input shape: the probe succeeded but TensorRT only compiles the
-                # engine at the first real inference (VisoMaster's "lazy build").
-                item.update(
-                    status="lazy",
-                    lazy=lazy,
-                    note="dynamic input shape: VisoMaster compiles the engine on first real use",
-                )
-            else:
-                item["status"] = "built"
+            with _TRT_JOB_LOCK:
+                item["seconds"] = elapsed
+                if lazy:
+                    # Dynamic input shape: the probe succeeded but TensorRT only compiles the
+                    # engine at the first real inference (VisoMaster's "lazy build").
+                    item.update(
+                        status="lazy",
+                        lazy=lazy,
+                        note="dynamic input shape: VisoMaster compiles the engine on first real use",
+                    )
+                else:
+                    item["status"] = "built"
+            # Drop our local strong reference BEFORE unloading so refcount hits 0
+            # and GPU VRAM is actually reclaimed before the next model build starts.
+            session = None
             # Leave memory as it was before the build.
             for a in atoms:
                 if not was_loaded[a]:
@@ -3729,9 +4149,10 @@ def _trt_worker(mw, job):
                     except Exception:
                         pass
     finally:
-        job["current"] = None
-        job["running"] = False
-        job["finished"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        with _TRT_JOB_LOCK:
+            job["current"] = None
+            job["running"] = False
+            job["finished"] = time.strftime("%Y-%m-%dT%H:%M:%S")
 
 
 @command("build_tensorrt_cache", write=True)
@@ -3767,11 +4188,12 @@ def cmd_build_tensorrt_cache(
     elif models in ("all", "missing"):
         selection = [r["model"] for r in listing if r["downloaded"]]
     elif models == "failed":
-        selection = [
-            i["model"]
-            for i in (_TRT_JOB or {}).get("items", [])
-            if i["status"] == "failed"
-        ]
+        with _TRT_JOB_LOCK:
+            selection = [
+                i["model"]
+                for i in (_TRT_JOB or {}).get("items", [])
+                if i["status"] == "failed"
+            ]
         if not selection:
             return {"started": False, "message": "no failure in the last build"}
     elif isinstance(models, list) and models:
@@ -3863,18 +4285,21 @@ def cmd_build_tensorrt_cache(
                 "confirm": code,
             }
         _TRT_CONFIRM.pop(confirm, None)
-    _TRT_JOB = {
-        "running": True,
-        "cancel": False,
-        "current": None,
-        "items": [
-            {"model": m, "status": "pending", "rebuild": bool(rebuild)} for m in queue
-        ],
-        "started": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        "finished": None,
-    }
+    with _TRT_JOB_LOCK:
+        _TRT_JOB = {
+            "running": True,
+            "cancel": False,
+            "current": None,
+            "items": [
+                {"model": m, "status": "pending", "rebuild": bool(rebuild)}
+                for m in queue
+            ],
+            "started": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "finished": None,
+        }
+        job_ref = _TRT_JOB
     threading.Thread(
-        target=_trt_worker, args=(mw, _TRT_JOB), name="vmf-trt-build", daemon=True
+        target=_trt_worker, args=(mw, job_ref), name="vmf-trt-build", daemon=True
     ).start()
     return {
         "started": True,
@@ -3897,39 +4322,47 @@ def cmd_build_tensorrt_cache(
 def cmd_tensorrt_build_status(ctx, detail: bool = False):
     """Progress of build_tensorrt_cache. Compact by default: counts, current model, running and failed
     items (with their log tail) and the final summary; detail=true lists every model."""
-    if _TRT_JOB is None:
-        return {
-            "running": False,
-            "message": "no build started since VisoMaster started",
-        }
     now = time.time()
-    items = []
-    for it in list(_TRT_JOB["items"]):  # mutated by the build thread: copy
-        it = dict(it)
-        ts = it.pop("started_ts", None)
-        it["log_tail"] = list(it.get("log_tail") or [])[-8:]
-        if it["status"] == "running" and ts:
-            it["elapsed_s"] = round(now - ts, 1)
-            # VisoMaster gives up after PROBE_ATTEMPTS x PROBE_TIMEOUT_S; beyond that something hangs.
-            if it["elapsed_s"] > PROBE_ATTEMPTS * PROBE_TIMEOUT_S + 300:
-                it["warning"] = (
-                    "abnormally long: beyond VisoMaster's own limit; check the console, "
-                    "restart VisoMaster if nothing moves"
-                )
-        items.append(it)
+    with _TRT_JOB_LOCK:
+        if _TRT_JOB is None:
+            return {
+                "running": False,
+                "message": "no build started since VisoMaster started",
+            }
+        items = []
+        for raw_it in _TRT_JOB["items"]:
+            it = dict(raw_it)
+            ts = it.pop("started_ts", None)
+            it["log_tail"] = list(it.get("log_tail") or [])[-8:]
+            if it.get("exit_codes") is not None:
+                it["exit_codes"] = list(it["exit_codes"])
+            if it["status"] == "running" and ts:
+                it["elapsed_s"] = round(now - ts, 1)
+                # VisoMaster gives up after PROBE_ATTEMPTS x PROBE_TIMEOUT_S; beyond that something hangs.
+                if it["elapsed_s"] > PROBE_ATTEMPTS * PROBE_TIMEOUT_S + 300:
+                    it["warning"] = (
+                        "abnormally long: beyond VisoMaster's own limit; check the console, "
+                        "restart VisoMaster if nothing moves"
+                    )
+            items.append(it)
+        running = bool(_TRT_JOB["running"])
+        current = _TRT_JOB["current"]
+        cancel_requested = bool(_TRT_JOB["cancel"])
+        started = _TRT_JOB["started"]
+        finished = _TRT_JOB["finished"]
     counts = {
         s: sum(1 for i in items if i["status"] == s)
         for s in ("pending", "running", "built", "lazy", "failed", "skipped")
     }
     done = counts["built"] + counts["lazy"] + counts["failed"] + counts["skipped"]
     res = {
-        "running": _TRT_JOB["running"],
-        "current": _TRT_JOB["current"],
+        "running": running,
+        "current": current,
         "progress": f"{done}/{len(items)}",
         "counts": counts,
-        "cancel_requested": _TRT_JOB["cancel"],
-        "started": _TRT_JOB["started"],
-        "finished": _TRT_JOB["finished"],
+        "cancel_requested": cancel_requested,
+        "started": started,
+        "finished": finished,
         "items": items
         if detail
         else [i for i in items if i["status"] in ("running", "failed")],
@@ -3938,7 +4371,7 @@ def cmd_tensorrt_build_status(ctx, detail: bool = False):
         res["items_note"] = (
             "running and failed models only: detail=true lists every model"
         )
-    if not _TRT_JOB["running"]:
+    if not running:
         res["summary"] = _trt_summary(items)
     return res
 
@@ -3970,10 +4403,11 @@ def _trt_summary(items: list) -> dict:
 @command("cancel_tensorrt_build")
 def cmd_cancel_tensorrt_build(ctx):
     """Stop after the current model (a compilation in progress is not interrupted)."""
-    if _TRT_JOB is None or not _TRT_JOB.get("running"):
-        raise CommandError("no build in progress")
-    _TRT_JOB["cancel"] = True
-    return {"cancel_requested": True, "current": _TRT_JOB.get("current")}
+    with _TRT_JOB_LOCK:
+        if _TRT_JOB is None or not _TRT_JOB.get("running"):
+            raise CommandError("no build in progress")
+        _TRT_JOB["cancel"] = True
+        return {"cancel_requested": True, "current": _TRT_JOB.get("current")}
 
 
 # ---------------------------------------------------------------------------
@@ -4051,18 +4485,21 @@ def cmd_start_recording(ctx, from_start: bool = False):
             + "start_recording "
             "(starting now would measure loading, not processing)"
         )
-    previous = _REC.get("id")
-    _REC_STARTER["by"] = "api"
+    with _REC_LOCK:
+        previous = _REC.get("id")
+        _REC_STARTER["by"] = "api"
     t_request = time.time()
     mw.buttonMediaRecord.setChecked(
         True
     )  # VisoMaster starts its clock inside this call
     rec = _rec_update(mw)
-    if rec and rec.get("id") != previous and rec.get("started_at", 0) > t_request:
-        rec["started_at"] = (
-            t_request  # elapsed_s then covers VisoMaster's own processing time
-        )
-    _REC_STARTER.pop("by", None)
+    with _REC_LOCK:
+        if rec and rec.get("id") != previous and rec.get("started_at", 0) > t_request:
+            _REC["started_at"] = t_request
+            rec["started_at"] = (
+                t_request  # elapsed_s then covers VisoMaster's own processing time
+            )
+        _REC_STARTER.pop("by", None)
     if not _recording(mw) and (rec or {}).get("id") == previous:
         raise CommandError(
             "VisoMaster did not start the recording (see its console for the reason)"
@@ -4085,13 +4522,15 @@ def cmd_start_recording(ctx, from_start: bool = False):
 def cmd_stop_recording(ctx):
     """Stop recording without the confirmation box (or cancel a batch, like its Cancel button)."""
     mw = ctx.mw
-    if _BATCH.get("active"):
-        _BATCH["cancel"] = True  # read by the batch loop before each item
-        return {"batch_cancel_requested": True, "batch": _batch_view()}
+    with _BATCH_LOCK:
+        if _BATCH.get("active"):
+            _BATCH["cancel"] = True  # read by the batch loop before each item
+            return {"batch_cancel_requested": True, "batch": _batch_view()}
     if not _recording(mw):
         raise CommandError("no recording in progress")
     if _rec_update(mw):
-        _REC["stop_requested"] = True
+        with _REC_LOCK:
+            _REC["stop_requested"] = True
     key = "ConfirmBeforeStoppingRecordingToggle"
     had = key in mw.control
     old = mw.control.get(key)
@@ -4119,22 +4558,27 @@ def cmd_stop_recording(ctx):
 # (nothing shown, also with hidden=true) and message boxes are recorded instead of shown.
 
 _BATCH: dict = {}  # current or last batch: see _start_batch / _batch_view
+_BATCH_LOCK = threading.RLock()
 
 
 class _SilentProgress:
     """Same calls as the batch's progress window; progress goes to _BATCH, Cancel = stop_recording."""
 
     def __init__(self, *a, **k):
-        _BATCH["loop_started_at"] = time.time()
+        with _BATCH_LOCK:
+            _BATCH["loop_started_at"] = time.time()
 
     def setValue(self, value):
-        _BATCH["done"] = int(value)
+        with _BATCH_LOCK:
+            _BATCH["done"] = int(value)
 
     def setLabelText(self, text):
-        _BATCH["current"] = str(text).split(": ", 1)[-1]
+        with _BATCH_LOCK:
+            _BATCH["current"] = str(text).split(": ", 1)[-1]
 
     def confirmedCanceled(self):
-        return bool(_BATCH.get("cancel"))
+        with _BATCH_LOCK:
+            return bool(_BATCH.get("cancel"))
 
     def __getattr__(
         self, name
@@ -4165,13 +4609,14 @@ def _batch_run(mw, all_faces: bool):
         from app.ui.widgets import widget_components
         from app.ui.widgets.actions import common_actions
     except Exception as e:  # nothing patched yet: just end the batch
-        _BATCH.update(
-            {
-                "error": f"{type(e).__name__}: {e}",
-                "finished_at": time.time(),
-                "active": False,
-            }
-        )
+        with _BATCH_LOCK:
+            _BATCH.update(
+                {
+                    "error": f"{type(e).__name__}: {e}",
+                    "finished_at": time.time(),
+                    "active": False,
+                }
+            )
         return
 
     box_class = QtWidgets.QMessageBox
@@ -4188,11 +4633,12 @@ def _batch_run(mw, all_faces: bool):
         return native_question(parent, title, *a, **k)
 
     def message_box(parent, title, text, *a, **k):
-        _BATCH.setdefault("messages", []).append(
-            {"title": str(title), "text": str(text)}
-        )
-        if str(title) == "Batch Complete":
-            _BATCH["loop_finished_at"] = time.time()
+        with _BATCH_LOCK:
+            _BATCH.setdefault("messages", []).append(
+                {"title": str(title), "text": str(text)}
+            )
+            if str(title) == "Batch Complete":
+                _BATCH["loop_finished_at"] = time.time()
 
     try:
         box_class.question = staticmethod(question)
@@ -4200,12 +4646,14 @@ def _batch_run(mw, all_faces: bool):
         setattr(widget_components, "ProgressDialog", _SilentProgress)
         _vca().process_batch_images(mw, all_faces)
     except Exception as e:  # reported by wait_recording, never raised into Qt
-        _BATCH["error"] = f"{type(e).__name__}: {e}"
+        with _BATCH_LOCK:
+            _BATCH["error"] = f"{type(e).__name__}: {e}"
     finally:
-        _BATCH["finished_at"] = time.time()
-        _BATCH["active"] = (
-            False  # first: never left stuck, whatever the restore below does
-        )
+        with _BATCH_LOCK:
+            _BATCH["finished_at"] = time.time()
+            _BATCH["active"] = (
+                False  # first: never left stuck, whatever the restore below does
+            )
         box_class.question = orig_question
         common_actions.create_and_show_messagebox = orig_box
         setattr(widget_components, "ProgressDialog", orig_progress)
@@ -4214,12 +4662,13 @@ def _batch_run(mw, all_faces: bool):
 def _start_batch(mw, name: str, all_faces: bool) -> dict:
     """Checks what process_batch_images would report in a message box, then runs it on the next
     turn of the Qt event loop (it blocks the UI thread until the batch ends, like in VisoMaster)."""
-    if _BATCH.get("active"):
-        raise CommandError(
-            "a batch is already running: "
-            + WAIT_REC
-            + ", or stop_recording to cancel it"
-        )
+    with _BATCH_LOCK:
+        if _BATCH.get("active"):
+            raise CommandError(
+                "a batch is already running: "
+                + WAIT_REC
+                + ", or stop_recording to cancel it"
+            )
     if not str(mw.control.get("OutputMediaFolder", "")).strip():
         raise CommandError("no output folder: set OutputMediaFolder <folder>")
     ready = _readiness(
@@ -4243,32 +4692,35 @@ def _start_batch(mw, name: str, all_faces: bool) -> dict:
     sources = [
         f for f in (getattr(mw, "input_faces", {}) or {}).values() if f.isChecked()
     ]
-    sources += [
-        e
-        for e in (getattr(mw, "merged_embeddings", {}) or {}).values()
-        if e.isChecked()
-    ]
+    try:
+        from app.ui.widgets.actions import list_view_actions as _lva
+
+        all_embeds = _lva.get_all_merged_embeddings(mw)
+    except Exception:
+        all_embeds = getattr(mw, "merged_embeddings", {}) or {}
+    sources += [e for e in all_embeds.values() if e.isChecked()]
     if not sources:
         raise CommandError(
             "no input face or embedding selected: select_embedding or select_input_face first"
         )
-    _BATCH.clear()
-    _BATCH.update(
-        {
-            "id": f"batch-{_stamp()}",
-            "action": name,
-            "active": True,
-            "mode": "all faces (images only)"
-            if all_faces
-            else "selected face (images and videos)",
-            "started_at": time.time(),
-            "total": images + videos,
-            "images": images,
-            "videos": videos,
-            "done": 0,
-            "output_folder": str(mw.control.get("OutputMediaFolder")),
-        }
-    )
+    with _BATCH_LOCK:
+        _BATCH.clear()
+        _BATCH.update(
+            {
+                "id": f"batch-{_stamp()}",
+                "action": name,
+                "active": True,
+                "mode": "all faces (images only)"
+                if all_faces
+                else "selected face (images and videos)",
+                "started_at": time.time(),
+                "total": images + videos,
+                "images": images,
+                "videos": videos,
+                "done": 0,
+                "output_folder": str(mw.control.get("OutputMediaFolder")),
+            }
+        )
     from PySide6 import QtCore
 
     QtCore.QTimer.singleShot(0, lambda: _batch_run(mw, all_faces))
@@ -4282,7 +4734,10 @@ def _start_batch(mw, name: str, all_faces: bool) -> dict:
 
 
 def _batch_view() -> dict | None:
-    b = dict(_BATCH)
+    with _BATCH_LOCK:
+        b = dict(_BATCH)
+        if "messages" in b:
+            b["messages"] = list(b["messages"])
     if not b:
         return None
     total, done = b.get("total") or 0, b.get("done") or 0
@@ -4389,15 +4844,20 @@ def _sweep_run(mw, fid: str, ids: list):
         os.makedirs(out_folder, exist_ok=True)
         stem = Path(str(vp.media_path)).stem
         jpeg = bool(mw.control.get("ImageFormatToggle"))
-        _BATCH["loop_started_at"] = time.time()
+        with _BATCH_LOCK:
+            _BATCH["loop_started_at"] = time.time()
         for i, iid in enumerate(ids):
-            _BATCH["done"] = i
+            with _BATCH_LOCK:
+                _BATCH["done"] = i
             QtWidgets.QApplication.processEvents()  # keeps the UI alive, as in VisoMaster's batch
-            if _BATCH.get("cancel"):
-                break
+            with _BATCH_LOCK:
+                if _BATCH.get("cancel"):
+                    break
             btn = mw.input_faces.get(iid)
             name = (_card_name(btn) if btn is not None else "") or str(iid)
-            _BATCH["current"] = name
+            with _BATCH_LOCK:
+                _BATCH["current"] = name
+            had_kv = bool(btn is not None and getattr(btn, "kv_map", None))
             try:
                 if btn is None or not getattr(btn, "embedding_store", None):
                     raise RuntimeError("input face removed or without embedding")
@@ -4420,35 +4880,45 @@ def _sweep_run(mw, fid: str, ids: list):
                 processed += 1
             except Exception as e:
                 failed += 1
-                _BATCH.setdefault("messages", []).append(
-                    {"title": "failed", "text": f"{name}: {type(e).__name__}: {e}"}
-                )
-        _BATCH["done"] = processed + failed
-        _BATCH["loop_finished_at"] = time.time()
+                with _BATCH_LOCK:
+                    _BATCH.setdefault("messages", []).append(
+                        {"title": "failed", "text": f"{name}: {type(e).__name__}: {e}"}
+                    )
+            finally:
+                # Evict temporary K/V maps generated during sweeps so sweeping 100+
+                # input faces does not accumulate GBs of cached tensors.
+                if btn is not None and not had_kv and hasattr(btn, "kv_map"):
+                    btn.kv_map = None
+        with _BATCH_LOCK:
+            _BATCH["done"] = processed + failed
+            _BATCH["loop_finished_at"] = time.time()
     except Exception as e:
-        _BATCH["error"] = f"{type(e).__name__}: {e}"
+        with _BATCH_LOCK:
+            _BATCH["error"] = f"{type(e).__name__}: {e}"
     finally:
         # Marked ended first: whatever fails below, write commands are not refused until a restart.
-        _BATCH.update(
-            {
-                "processed": processed,
-                "failed": failed,
-                "finished_at": time.time(),
-                "active": False,
-            }
-        )
+        with _BATCH_LOCK:
+            _BATCH.update(
+                {
+                    "processed": processed,
+                    "failed": failed,
+                    "finished_at": time.time(),
+                    "active": False,
+                }
+            )
         try:
             if face is not None:
                 face.assigned_input_faces = saved_inputs
                 face.calculate_assigned_input_embedding()
             _common().refresh_frame(mw)  # preview back to the face's own sources
         except Exception as e:
-            _BATCH.setdefault("messages", []).append(
-                {
-                    "title": "restore",
-                    "text": f"input faces of the target face not restored: {type(e).__name__}: {e}",
-                }
-            )
+            with _BATCH_LOCK:
+                _BATCH.setdefault("messages", []).append(
+                    {
+                        "title": "restore",
+                        "text": f"input faces of the target face not restored: {type(e).__name__}: {e}",
+                    }
+                )
 
 
 def _free_path(folder: str, base: str, ext: str) -> str:
@@ -4469,12 +4939,13 @@ def cmd_batch_input_faces(
     (.jpg with ImageFormatToggle; _2, _3... added when the file exists, never overwritten). Asynchronous: follow it with wait_recording (CLI: recording-wait)."""
     mw = ctx.mw
     vp = mw.video_processor
-    if _BATCH.get("active"):
-        raise CommandError(
-            "a batch is already running: "
-            + WAIT_REC
-            + ", or stop_recording to cancel it"
-        )
+    with _BATCH_LOCK:
+        if _BATCH.get("active"):
+            raise CommandError(
+                "a batch is already running: "
+                + WAIT_REC
+                + ", or stop_recording to cancel it"
+            )
     if getattr(vp, "file_type", None) not in ("video", "image") or not getattr(
         vp, "media_path", None
     ):
@@ -4517,22 +4988,23 @@ def cmd_batch_input_faces(
             raise CommandError(f"unknown input faces: {unknown[:10]}")
     else:
         ids = list(inputs)
-    _BATCH.clear()
-    _BATCH.update(
-        {
-            "id": f"batch-{_stamp()}",
-            "action": "batch_input_faces",
-            "active": True,
-            "mode": "current frame x each input face",
-            "started_at": time.time(),
-            "total": len(ids),
-            "done": 0,
-            "media": Path(str(vp.media_path)).name,
-            "target_face": fid,
-            "input_faces": len(ids),
-            "output_folder": str(mw.control.get("OutputMediaFolder")),
-        }
-    )
+    with _BATCH_LOCK:
+        _BATCH.clear()
+        _BATCH.update(
+            {
+                "id": f"batch-{_stamp()}",
+                "action": "batch_input_faces",
+                "active": True,
+                "mode": "current frame x each input face",
+                "started_at": time.time(),
+                "total": len(ids),
+                "done": 0,
+                "media": Path(str(vp.media_path)).name,
+                "target_face": fid,
+                "input_faces": len(ids),
+                "output_folder": str(mw.control.get("OutputMediaFolder")),
+            }
+        )
     from PySide6 import QtCore
 
     QtCore.QTimer.singleShot(0, lambda: _sweep_run(mw, fid, ids))

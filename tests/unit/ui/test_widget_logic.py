@@ -1,75 +1,14 @@
 """
-Tests for widget visibility logic and DFMModelManager.
-
-Targets:
-  - show_hide_related_widgets() — the toggle-case decision logic
-      (Case 2 in common_actions.py: "Toggle" in parent_widget_name)
-  - DFMModelManager              — filesystem scanning (app/helpers/miscellaneous.py)
-
-show_hide_related_widgets is tested by constructing minimal mock objects that
-match the interface the function reads from, and verifying that it updates
-row/widget visibility correctly via setVisible(...).
-No Qt display is needed — we mock at the object level.
+Tests for widget visibility, widget components, layout/control actions, and DFMModelManager.
 """
 
 from __future__ import annotations
 
-import sys
 import os
 from unittest.mock import MagicMock
 
-
-# ---------------------------------------------------------------------------
-# Stub PySide6 and all Qt-dependent imports so common_actions can be imported
-# ---------------------------------------------------------------------------
-
-
-def _stub(name: str) -> MagicMock:
-    m = MagicMock()
-    m.__name__ = name
-    m.__spec__ = None
-    return m
-
-
-_STUBS = [
-    "PySide6",
-    "PySide6.QtWidgets",
-    "PySide6.QtCore",
-    "PySide6.QtGui",
-    # Not installed in test venv — must be set before common_actions is imported
-    "pyqttoast",
-    "qdarkstyle",
-    "qdarktheme",
-    "app.ui.widgets.widget_components",
-    # control_actions must be stubbed BEFORE settings_layout_data is loaded
-    # (settings_layout_data.py does `from app.ui.widgets.actions import control_actions`
-    # at module level, and control_actions imports qdarkstyle / qdarktheme).
-    "app.ui.widgets.actions.control_actions",
-    "app.ui.widgets.actions.card_actions",
-    "app.ui.widgets.actions.list_view_actions",
-    "app.ui.widgets.actions.video_control_actions",
-    "app.ui.widgets.actions.layout_actions",
-    "app.ui.widgets.actions.filter_actions",
-    "app.ui.widgets.ui_workers",
-]
-for _s in _STUBS:
-    if _s not in sys.modules:
-        sys.modules[_s] = _stub(_s)
-
-# Force-clear any stale common_actions entry that a sibling test file may have
-# injected as a MagicMock stub, without evicting an already-loaded real module.
-for _mod_name in (
-    "app.ui.widgets.actions.common_actions",
-    "app.ui.widgets.settings_layout_data",
-):
-    _existing = sys.modules.get(_mod_name)
-    if _existing is not None and (
-        isinstance(_existing, MagicMock) or not getattr(_existing, "__file__", None)
-    ):
-        sys.modules.pop(_mod_name, None)
-
-from app.ui.widgets.actions.common_actions import show_hide_related_widgets  # noqa: E402
-from app.helpers.miscellaneous import DFMModelManager  # noqa: E402
+from app.helpers.miscellaneous import DFMModelManager
+from app.ui.widgets.actions.common_actions import show_hide_related_widgets
 
 
 # =============================================================================
@@ -414,3 +353,976 @@ class TestDFMModelManager:
         model_file.unlink()
         mgr.refresh_models()
         assert "temp.dfm" not in mgr.get_models_data()
+
+
+# =============================================================================
+# FlowLayout, Parameter widgets, TargetFaceCardButton, EventFilter & Delegate
+# =============================================================================
+
+
+def test_flow_layout_wraps_when_narrow_and_stays_single_row_when_wide(qapp):
+    from PySide6 import QtWidgets
+    from app.ui.widgets import widget_components
+
+    host = QtWidgets.QWidget()
+    layout = widget_components.FlowLayout(host, margin=0, h_spacing=6, v_spacing=4)
+
+    btn = QtWidgets.QPushButton("Select Folder", host)
+    btn.setFixedHeight(26)
+    cb1 = QtWidgets.QCheckBox("Subfolders", host)
+    cb2 = QtWidgets.QCheckBox("Keep Folders", host)
+    combo = QtWidgets.QComboBox(host)
+    combo.addItems(["Small", "Medium", "Large"])
+    combo.setFixedSize(76, 24)
+
+    widgets = [btn, cb1, cb2, combo]
+    for w in widgets:
+        layout.addWidget(w)
+
+    max_child_min_w = max(w.minimumSizeHint().width() for w in widgets)
+    max_child_w = max(w.sizeHint().width() for w in widgets)
+    sum_widths = sum(w.sizeHint().width() for w in widgets)
+    assert layout.minimumSize().width() <= max_child_min_w + 4
+    assert layout.minimumSize().width() < sum_widths
+
+    host.show()
+    try:
+        wide_w = (
+            sum(w.sizeHint().width() for w in widgets) + 6 * (len(widgets) - 1) + 20
+        )
+        wide_h = layout.heightForWidth(wide_w)
+        host.resize(wide_w, wide_h)
+        qapp.processEvents()
+        layout.activate()
+        assert wide_h <= max(w.sizeHint().height() for w in widgets) + 4
+        y_centers = [w.geometry().center().y() for w in widgets]
+        assert max(y_centers) - min(y_centers) <= 2
+
+        narrow_w = max(max_child_w + 10, 180)
+        narrow_h = layout.heightForWidth(narrow_w)
+        assert narrow_h > wide_h
+        host.resize(narrow_w, narrow_h)
+        qapp.processEvents()
+        layout.activate()
+        rects = [w.geometry() for w in widgets]
+        for r in rects:
+            assert r.left() >= 0
+            assert r.right() < narrow_w
+        for i in range(len(rects)):
+            for j in range(i + 1, len(rects)):
+                assert not rects[i].intersects(rects[j])
+    finally:
+        host.close()
+
+
+def test_flow_layout_safely_skips_and_takes_invalidated_items(qapp):
+    import shiboken6
+    from PySide6 import QtCore, QtWidgets
+    from app.ui.widgets import widget_components
+
+    host = QtWidgets.QWidget()
+    layout = widget_components.FlowLayout(host, margin=2, h_spacing=4, v_spacing=4)
+    btn1 = QtWidgets.QPushButton("One", host)
+    btn2 = QtWidgets.QPushButton("Two", host)
+    layout.addWidget(btn1)
+    layout.addWidget(btn2)
+
+    stale_item = layout._item_list[0]
+    shiboken6.delete(stale_item)
+    assert not shiboken6.isValid(stale_item)
+
+    assert layout.itemAt(0) is None
+    assert layout.itemAt(1) is layout._item_list[1]
+    assert layout.minimumSize().width() >= btn2.minimumSize().width()
+    assert layout.heightForWidth(200) > 0
+    layout.setGeometry(QtCore.QRect(0, 0, 200, 60))
+    # takeAt on an invalidated item must safely return None without RuntimeError
+    assert layout.takeAt(0) is None
+    assert layout.count() == 1
+
+    host.close()
+
+
+def test_toggle_button_kv_recalc_only_triggers_for_pass_toggles_and_respects_batch(
+    qapp, monkeypatch
+):
+    from types import SimpleNamespace
+    from PySide6 import QtCore
+    from app.ui.widgets import widget_components
+
+    scheduled: list[tuple] = []
+    monkeypatch.setattr(
+        QtCore.QTimer,
+        "singleShot",
+        lambda ms, cb: scheduled.append((ms, cb)),
+    )
+
+    face_spy = SimpleNamespace(
+        assigned_kv_map={"l0": "stale"},
+        aged_kv_map=None,
+        calculate_assigned_input_embedding=MagicMock(),
+    )
+    mw = SimpleNamespace(
+        control={},
+        parameter_widgets={},
+        target_faces={"face_1": face_spy},
+        selected_target_face_id="face_1",
+        current_kv_tensors_map=None,
+        _batch_update_in_progress=False,
+        video_processor=SimpleNamespace(
+            processing=False, process_current_frame=MagicMock()
+        ),
+    )
+
+    for non_pass_name in (
+        "DenoiserMicroGrainToggle",
+        "DenoiserColorCorrectionToggle",
+        "DenoiserCoarseGrainReductionToggle",
+    ):
+        btn = widget_components.ToggleButton(
+            main_window=mw, widget_name=non_pass_name, group_layout_data={}
+        )
+        btn.setChecked(True)
+    assert scheduled == []
+
+    pass_btn = widget_components.ToggleButton(
+        main_window=mw,
+        widget_name="DenoiserAfterFirstRestorerToggle",
+        group_layout_data={},
+    )
+    pass_btn.setChecked(True)
+    assert len(scheduled) == 1
+    _delay_ms, cb = scheduled[0]
+    cb()
+    face_spy.calculate_assigned_input_embedding.assert_called_once()
+
+    mw._batch_update_in_progress = True
+    pass_btn.setChecked(False)
+    pass_btn.setChecked(True)
+    assert len(scheduled) == 1
+
+
+def test_batch_control_restore_deduplicates_denoiser_provider_and_kv_recalc(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+    from app.ui.widgets.actions import common_actions, control_actions
+
+    class _DummyWidget:
+        def __init__(self):
+            self.value = None
+            self.enable_refresh_frame = True
+
+        def set_value(self, value):
+            self.value = value
+
+        def currentText(self):
+            return str(self.value or "Single Step (Fast)")
+
+    face = SimpleNamespace(
+        assigned_kv_map={"layer": "old"},
+        aged_kv_map={"layer": "aged"},
+        calculate_assigned_input_embedding=MagicMock(),
+    )
+
+    def _recalc_side_effect():
+        face.assigned_kv_map = {"layer": "rebuilt"}
+
+    face.calculate_assigned_input_embedding.side_effect = _recalc_side_effect
+
+    control = {
+        "UseReferenceExclusivePathToggle": True,
+        "AverageKVToggle": False,
+        "DenoiserUNetEnableBeforeRestorersToggle": False,
+        "DenoiserAfterFirstRestorerToggle": True,
+        "DenoiserAfterRestorersToggle": False,
+        "ProvidersPrioritySelection": "TensorRT-Engine",
+    }
+    widgets = {name: _DummyWidget() for name in control}
+    widgets["DenoiserModeSelectionBefore"] = _DummyWidget()
+    widgets["DenoiserModeSelectionAfterFirst"] = _DummyWidget()
+    widgets["DenoiserModeSelectionAfter"] = _DummyWidget()
+
+    refresh_mock = MagicMock()
+    monkeypatch.setattr(common_actions, "refresh_frame", refresh_mock)
+    monkeypatch.setattr(common_actions, "update_gpu_memory_progressbar", MagicMock())
+    monkeypatch.setattr(
+        control_actions.platform_support,
+        "available_execution_providers",
+        lambda: ["TensorRT-Engine", "CUDA", "CPU"],
+    )
+    monkeypatch.setattr(
+        control_actions.platform_support,
+        "default_execution_provider",
+        lambda: "TensorRT-Engine",
+    )
+    clear_gpu_mock = MagicMock()
+    monkeypatch.setattr(control_actions, "clear_gpu_memory", clear_gpu_mock)
+
+    mw = SimpleNamespace(
+        control=control,
+        parameter_widgets=widgets,
+        target_faces={"face_1": face},
+        selected_target_face_id="face_1",
+        current_kv_tensors_map=None,
+        models_processor=SimpleNamespace(provider_name="TensorRT-Engine"),
+        video_processor=SimpleNamespace(stop_processing=MagicMock()),
+        function_worker=SimpleNamespace(
+            switch_providers_priority=MagicMock(),
+            unload_denoiser_models=MagicMock(),
+            unload_denoiser_kv_extractor=MagicMock(),
+        ),
+        update_denoiser_controls_visibility_for_pass=MagicMock(),
+    )
+
+    common_actions.set_control_widgets_values(mw, enable_exec_func=True)
+    assert clear_gpu_mock.call_count == 0
+    assert face.calculate_assigned_input_embedding.call_count == 1
+    assert mw.current_kv_tensors_map == {"layer": "rebuilt"}
+    assert refresh_mock.call_count == 1
+    assert mw.update_denoiser_controls_visibility_for_pass.call_count == 3
+
+    # Nested inside an outer batch scope: defers KV recalc and refresh
+    face.calculate_assigned_input_embedding.reset_mock()
+    refresh_mock.reset_mock()
+    mw._batch_update_in_progress = True
+    mw._batch_kv_recalc_needed = False
+    try:
+        common_actions.set_control_widgets_values(mw, enable_exec_func=True)
+    finally:
+        mw._batch_update_in_progress = False
+    assert face.calculate_assigned_input_embedding.call_count == 0
+    assert mw._batch_kv_recalc_needed is True
+    assert refresh_mock.call_count == 0
+
+    # All denoiser toggles OFF in batch: unload runs once across all 4 denoiser toggles
+    mw.control["DenoiserAfterFirstRestorerToggle"] = False
+    mw.function_worker.unload_denoiser_models.reset_mock()
+    mw.function_worker.unload_denoiser_kv_extractor.reset_mock()
+    common_actions.set_control_widgets_values(mw, enable_exec_func=True)
+    assert mw.function_worker.unload_denoiser_models.call_count == 1
+    assert mw.function_worker.unload_denoiser_kv_extractor.call_count == 1
+    mw.control["DenoiserAfterFirstRestorerToggle"] = True
+
+    # Interactive toggle outside batch recalculates immediately
+    face.calculate_assigned_input_embedding.reset_mock()
+    refresh_mock.reset_mock()
+    control_actions.handle_average_kv_toggle_change(mw, True, "AverageKVToggle")
+    assert mw.control["AverageKVToggle"] is True
+    assert face.calculate_assigned_input_embedding.call_count == 1
+    assert refresh_mock.call_count == 1
+
+
+def test_layout_rejects_unknown_widget_key_and_populates_parameter_text(qapp):
+    from types import SimpleNamespace
+    import pytest
+    from PySide6 import QtWidgets
+    from app.ui.widgets.actions import layout_actions
+
+    mw = SimpleNamespace(
+        parameter_widgets={},
+        default_parameters={},
+        control={},
+        parameter_section_states={},
+        register_parameter_section=lambda *_a, **_k: None,
+    )
+    container = QtWidgets.QWidget()
+    layout_widget = QtWidgets.QVBoxLayout(container)
+    bad_layout = {
+        "BadGroup": {
+            "MysteryWidget": {
+                "level": 1,
+                "label": "Mystery",
+                "default": "x",
+                "help": "help",
+            }
+        }
+    }
+    with pytest.raises(
+        ValueError, match="Unrecognized widget type for key: MysteryWidget"
+    ):
+        layout_actions.add_widgets_to_tab_layout(
+            mw, bad_layout, layout_widget, "parameter"
+        )
+
+    sentinel_fn = lambda *_a: None  # noqa: E731
+    text_layout = {
+        "Group": {
+            "SampleText": {
+                "level": 1,
+                "label": "Sample",
+                "default": "abc",
+                "width": 100,
+                "help": "help",
+                "exec_function": sentinel_fn,
+                "exec_function_args": ["arg1"],
+            }
+        }
+    }
+    layout_actions.add_widgets_to_tab_layout(mw, text_layout, layout_widget, "control")
+    widget = mw.parameter_widgets["SampleText"]
+    assert widget.data_type == "control"
+    assert widget.exec_function is sentinel_fn
+    assert widget.exec_function_args == ["arg1"]
+
+
+def test_int_slider_debounce_reads_actual_value_and_blocks_line_edit_signals(
+    qapp, monkeypatch
+):
+    from types import SimpleNamespace
+    from PySide6 import QtWidgets
+    from app.ui.widgets.actions import common_actions, layout_actions
+
+    recorded: list[tuple] = []
+    monkeypatch.setattr(
+        common_actions,
+        "update_parameter",
+        lambda _mw, name, val, **kw: recorded.append((name, val, kw)),
+    )
+
+    mw = SimpleNamespace(
+        parameter_widgets={},
+        default_parameters={},
+        control={},
+        parameter_section_states={},
+        register_parameter_section=lambda *_a, **_k: None,
+    )
+    container = QtWidgets.QWidget()
+    layout_widget = QtWidgets.QVBoxLayout(container)
+    layout_data = {
+        "Group": {
+            "TestIntSlider": {
+                "level": 1,
+                "label": "Test Int",
+                "min_value": "0",
+                "max_value": "100",
+                "default": "10",
+                "step": 1,
+                "help": "help",
+            }
+        }
+    }
+    layout_actions.add_widgets_to_tab_layout(
+        mw, layout_data, layout_widget, "parameter"
+    )
+    slider = mw.parameter_widgets["TestIntSlider"]
+    slider.setValue(42)
+    recorded.clear()
+    text_changed_calls: list[str] = []
+    slider.line_edit.textChanged.connect(lambda txt: text_changed_calls.append(txt))
+
+    slider.debounce_timer.timeout.emit()
+
+    assert recorded == [("TestIntSlider", 42, {"enable_refresh_frame": True})]
+    assert slider.line_edit.text() == "42"
+    assert text_changed_calls == []
+
+
+def test_parameter_sliders_value_committed_and_line_edit_4digit_width(qapp):
+    from types import SimpleNamespace
+    import pytest
+    from app.ui.widgets import widget_components
+
+    mw = SimpleNamespace(
+        control={},
+        parameter_widgets={},
+        parameters={},
+        selected_target_face_id=None,
+        current_widget_parameters={},
+        videoSeekSlider=SimpleNamespace(value=lambda: 0),
+        video_processor=None,
+    )
+
+    slider = widget_components.ParameterSlider(
+        min_value=0,
+        max_value=100,
+        default_value=50,
+        step_size=1,
+        main_window=mw,
+        widget_name="TestIntSlider",
+        group_layout_data={},
+    )
+    committed: list[int] = []
+    slider.valueCommitted.connect(lambda: committed.append(slider.value()))
+    slider.set_value(80)
+    assert committed == []
+    slider.reset_to_default_value()
+    assert committed == [50]
+
+    dec = widget_components.ParameterDecimalSlider(
+        min_value=0.0,
+        max_value=2.0,
+        default_value=1.0,
+        decimals=1,
+        step_size=0.1,
+        main_window=mw,
+        widget_name="TestDecSlider",
+        group_layout_data={},
+    )
+    dec_committed: list[float] = []
+    dec.valueCommitted.connect(lambda: dec_committed.append(dec.value()))
+    dec.set_value(1.5)
+    assert dec_committed == []
+    dec.reset_to_default_value()
+    assert len(dec_committed) == 1
+    assert dec_committed[0] == pytest.approx(1.0)
+
+    le = widget_components.ParameterLineEdit(
+        min_value=-1000, max_value=4096, default_value="0", max_length=3
+    )
+    assert le.maxLength() >= 5
+    assert le.width() >= 44
+
+
+def test_batch_control_update_refresh_flag_and_recursive_visibility(qapp, monkeypatch):
+    import threading
+    from types import SimpleNamespace
+    from PySide6 import QtWidgets
+    from app.ui.widgets.actions import common_actions, layout_actions
+
+    refreshes: list[bool] = []
+    monkeypatch.setattr(
+        common_actions, "refresh_frame", lambda _mw: refreshes.append(True)
+    )
+
+    mw = SimpleNamespace(
+        parameter_widgets={},
+        default_parameters={},
+        control={},
+        parameter_section_states={},
+        register_parameter_section=lambda *_a, **_k: None,
+        videoSeekSlider=MagicMock(value=MagicMock(return_value=0)),
+        markers={},
+        video_processor=SimpleNamespace(
+            ui_state_is_dirty=False,
+            state_lock=threading.Lock(),
+            feeder_control={},
+        ),
+    )
+    container = QtWidgets.QWidget()
+    layout_widget = QtWidgets.QVBoxLayout(container)
+    layout_data = {
+        "Group": {
+            "TestToggle": {
+                "level": 1,
+                "label": "Test Toggle",
+                "default": True,
+                "help": "help",
+            }
+        }
+    }
+    layout_actions.add_widgets_to_tab_layout(mw, layout_data, layout_widget, "control")
+    toggle = mw.parameter_widgets["TestToggle"]
+    assert toggle.default_value is True
+
+    toggle.enable_refresh_frame = False
+    refreshes.clear()
+    common_actions.set_control_widgets_values(mw, enable_exec_func=False)
+    assert toggle.enable_refresh_frame is False
+    assert len(refreshes) == 1
+
+    refreshes.clear()
+    mw._batch_update_in_progress = True
+    common_actions.set_control_widgets_values(mw, enable_exec_func=False)
+    assert mw._batch_update_in_progress is True
+    assert len(refreshes) == 0
+
+    # Recursive visibility: Grandparent OFF hides Grandchild even if Parent is checked
+    gp = QtWidgets.QCheckBox()
+    gp.setChecked(False)
+    parent = QtWidgets.QCheckBox()
+    parent.setChecked(True)
+    child = QtWidgets.QCheckBox()
+    group = {
+        "GrandparentToggle": {},
+        "ParentToggle": {
+            "parentToggle": "GrandparentToggle",
+            "requiredToggleValue": True,
+        },
+        "ChildSlider": {"parentToggle": "ParentToggle", "requiredToggleValue": True},
+    }
+    gp.group_layout_data = group
+    mw_vis = SimpleNamespace(
+        parameter_widgets={
+            "GrandparentToggle": gp,
+            "ParentToggle": parent,
+            "ChildSlider": child,
+        }
+    )
+    common_actions.show_hide_related_widgets(mw_vis, gp, "GrandparentToggle")
+    assert parent.isVisibleTo(parent.parentWidget()) is False
+    assert child.isVisibleTo(child.parentWidget()) is False
+
+
+def test_set_gpu_memory_progressbar_value_clamps_and_avoids_busy_bar():
+    from types import SimpleNamespace
+    from app.ui.widgets.actions import common_actions
+
+    class _FakeColor:
+        def __init__(self, name_val):
+            self._name = name_val
+
+        def name(self):
+            return self._name
+
+    class _FakePalette:
+        def color(self, _role):
+            return _FakeColor("#222222")
+
+    class _FakeBar:
+        def __init__(self):
+            self.max_val = None
+            self.val = None
+            self.fmt = None
+            self.style = None
+            self.updated = False
+
+        def setMaximum(self, v):
+            self.max_val = v
+
+        def setValue(self, v):
+            self.val = v
+
+        def setFormat(self, f):
+            self.fmt = f
+
+        def palette(self):
+            return _FakePalette()
+
+        def setStyleSheet(self, s):
+            self.style = s
+
+        def update(self):
+            self.updated = True
+
+    mw = SimpleNamespace(vramProgressBar=_FakeBar())
+    common_actions.set_gpu_memory_progressbar_value(mw, 8192, 16384)
+    assert mw.vramProgressBar.max_val == 16384
+    assert mw.vramProgressBar.val == 8192
+    assert mw.vramProgressBar.fmt == "8.0 GB / 16.0 GB (%p%)"
+
+    common_actions.set_gpu_memory_progressbar_value(mw, 0, 0)
+    assert mw.vramProgressBar.max_val == 1
+    assert mw.vramProgressBar.val == 0
+    assert mw.vramProgressBar.fmt == "0.0 GB / 0.0 GB (%p%)"
+
+    common_actions.set_gpu_memory_progressbar_value(mw, 17000, 16303)
+    assert mw.vramProgressBar.max_val == 16303
+    assert mw.vramProgressBar.val == 16303
+
+
+def test_seek_line_edit_event_filter_and_media_card_delegate(qapp, monkeypatch):
+    from types import SimpleNamespace
+    from PySide6 import QtCore, QtGui, QtWidgets
+    from app.ui.widgets import event_filters
+    from app.ui.widgets.actions import video_control_actions
+    from app.ui.widgets.card_manager import CardDimensions, MediaCardDelegate
+
+    monkeypatch.setattr(
+        video_control_actions, "is_issue_scan_active", lambda _mw: False
+    )
+
+    slider = QtWidgets.QSlider()
+    slider.setRange(0, 50)
+    slider.setValue(12)
+    mw = SimpleNamespace(
+        videoSeekSlider=slider,
+        video_processor=SimpleNamespace(
+            max_frame_number=50, process_current_frame=MagicMock()
+        ),
+    )
+    filt = event_filters.videoSeekSliderLineEditEventFilter(mw)
+    le = QtWidgets.QLineEdit()
+    enter_ev = QtGui.QKeyEvent(
+        QtCore.QEvent.KeyPress, QtCore.Qt.Key_Return, QtCore.Qt.NoModifier
+    )
+
+    for text, expected in [("", 12), ("abc", 12), ("-5", 0), ("999", 50), ("25", 25)]:
+        le.setText(text)
+        assert filt.eventFilter(le, enter_ev) is True
+        assert slider.value() == expected
+        assert le.text() == str(expected)
+
+    dims = CardDimensions(
+        label="M",
+        icon_width=100,
+        icon_height=100,
+        padding_x=4,
+        padding_top=4,
+        text_height=20,
+    )
+    delegate = MediaCardDelegate(dims, MagicMock())
+    small_pm = QtGui.QPixmap(32, 32)
+    small_pm.fill(QtCore.Qt.GlobalColor.red)
+    result = delegate._get_scaled_pixmap(small_pm, 100, 100)
+    assert result is small_pm
+    assert result.width() == 32 and result.height() == 32
+
+
+def test_target_face_card_embedding_kps5_recalc_and_control_override():
+    import threading
+    from types import SimpleNamespace
+    from typing import Any, cast
+    import numpy as np
+    import torch
+    from app.helpers.miscellaneous import merge_embeddings
+    from app.ui.widgets.actions import control_actions
+    from app.ui.widgets.widget_components import TargetFaceCardButton
+
+    kps_a = np.array(
+        [
+            [100.0, 200.0],
+            [300.0, 200.0],
+            [200.0, 300.0],
+            [140.0, 400.0],
+            [260.0, 400.0],
+        ],
+        dtype=np.float32,
+    )
+    kps_b = kps_a + 20.0
+    kps_c = kps_a + 40.0
+    e1 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32) * 20.0
+    e2 = np.array([0.99, 0.14, 0.0, 0.0], dtype=np.float32) * 20.0
+    e3 = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32) * 20.0
+
+    mw = SimpleNamespace(
+        control={
+            "EmbMergeMethodSelection": "Mean",
+            "DenoiserUNetEnableBeforeRestorersToggle": False,
+            "DenoiserAfterFirstRestorerToggle": False,
+            "DenoiserAfterRestorersToggle": False,
+            "AverageKVToggle": True,
+        },
+        target_faces={},
+        selected_target_face_id="tf1",
+        current_kv_tensors_map=None,
+        function_worker=SimpleNamespace(denoiser_kv_extraction_lock=threading.RLock()),
+    )
+
+    tf = TargetFaceCardButton.__new__(TargetFaceCardButton)
+    tf.main_window = mw  # type: ignore[assignment]
+    tf.assigned_input_faces = {
+        "f1": {"Inswapper128ArcFace": e1, "kps_5": kps_a},
+        "f2": {"Inswapper128ArcFace": e2, "kps_5": kps_b},
+        "f3": {"Inswapper128ArcFace": e3, "kps_5": kps_c},
+    }
+    tf.assigned_merged_embeddings = {}
+    tf.assigned_input_embedding = {}
+    tf.assigned_kv_map = None
+    tf._assigned_kv_average_mode = None
+    tf.kv_data_color_transferred = False
+    mw.target_faces["tf1"] = tf
+
+    tf.calculate_assigned_input_embedding()
+    assert np.allclose(tf.assigned_input_embedding["kps_5"], kps_b, atol=1e-5)
+    assert float(np.linalg.norm(tf.assigned_input_embedding["kps_5"])) > 100.0
+    mean_emb = tf.assigned_input_embedding["Inswapper128ArcFace"].copy()
+
+    control_actions.handle_emb_merge_method_change(
+        cast(Any, mw), "Median", "EmbMergeMethodSelection"
+    )
+    assert mw.control["EmbMergeMethodSelection"] == "Median"
+    med_emb = tf.assigned_input_embedding["Inswapper128ArcFace"].copy()
+    assert np.allclose(
+        med_emb, merge_embeddings([e1, e2, e3], merge_type="Median"), atol=1e-6
+    )
+    assert not np.allclose(med_emb, mean_emb, atol=1e-3)
+    assert np.allclose(tf.assigned_input_embedding["kps_5"], kps_b, atol=1e-5)
+
+    # control_override honors AverageKVToggle without marking UI dirty
+    embed_btn = SimpleNamespace(
+        kv_map_list=[
+            {"l0": {"k": torch.ones((2, 2)), "v": torch.ones((2, 2))}},
+            {"l0": {"k": torch.full((2, 2), 2.0), "v": torch.full((2, 2), 2.0)}},
+        ],
+        kv_map=None,
+    )
+    mw2 = SimpleNamespace(
+        control={
+            "EmbMergeMethodSelection": "Mean",
+            "DenoiserUNetEnableBeforeRestorersToggle": False,
+            "DenoiserAfterFirstRestorerToggle": False,
+            "DenoiserAfterRestorersToggle": False,
+            "AverageKVToggle": True,
+        },
+        merged_embeddings={"e1": embed_btn},
+        embedding_tab_states=[],
+        input_faces={},
+        selected_target_face_id="f1",
+        current_kv_tensors_map=None,
+        models_processor=SimpleNamespace(device="cpu"),
+        video_processor=SimpleNamespace(ui_state_is_dirty=False),
+    )
+    dummy_tf = SimpleNamespace(
+        face_id="f1",
+        main_window=mw2,
+        assigned_input_faces={},
+        assigned_merged_embeddings={"e1": {"arc": np.ones(4, dtype=np.float32)}},
+        assigned_input_embedding={},
+        assigned_kv_map=None,
+        _assigned_kv_average_mode=None,
+        kv_data_color_transferred=False,
+    )
+    TargetFaceCardButton.calculate_assigned_input_embedding(
+        cast(Any, dummy_tf),
+        control_override={
+            "EmbMergeMethodSelection": "Mean",
+            "DenoiserAfterFirstRestorerToggle": True,
+            "AverageKVToggle": False,
+        },
+    )
+    assert dummy_tf.assigned_kv_map is not None
+    assert tuple(dummy_tf.assigned_kv_map["l0"]["k"].shape) == (2, 4)
+    assert dummy_tf._assigned_kv_average_mode is False
+    assert mw2.current_kv_tensors_map is dummy_tf.assigned_kv_map
+    assert mw2.video_processor.ui_state_is_dirty is False
+
+
+def test_control_actions_unload_and_denoiser_kv_handlers(monkeypatch):
+    import threading
+    from types import SimpleNamespace
+    from typing import Any, cast
+    from unittest.mock import patch
+    import torch
+    from app.ui.widgets.actions import control_actions
+
+    unloaded: list[str] = []
+    monkeypatch.setattr(
+        control_actions.common_widget_actions,
+        "update_gpu_memory_progressbar",
+        lambda _mw: None,
+    )
+
+    mp = SimpleNamespace(
+        models={
+            "combo_relu3_3_relu3_1": object(),
+            "YawNet": object(),
+            "DEIMv2Wholebody49Head": object(),
+        },
+        is_model_active_in_ui=lambda _name: False,
+        unload_model=lambda name: (unloaded.append(name), mp.models.pop(name, None)),
+    )
+    ld = SimpleNamespace(
+        _cache_lock=threading.Lock(),
+        active_landmark_models={"YawNet", "DEIMv2Wholebody49Head"},
+    )
+    fw = SimpleNamespace(
+        face_landmark_detectors=ld,
+        perform_recast=SimpleNamespace(model_group=["PerformRecastMotionExtractor"]),
+        face_editors=SimpleNamespace(current_face_editor_type="Human-Face"),
+        unload_perform_recast_models=lambda: unloaded.append("recast_group"),
+        unload_face_editor_models=lambda: unloaded.append("lp_group"),
+    )
+    mw = SimpleNamespace(
+        models_processor=mp,
+        function_worker=fw,
+        control={"LandmarkDetectToggle": False, "LandmarkDetectModelSelection": "203"},
+        current_widget_parameters={
+            "FaceExpressionEnableBothToggle": True,
+            "FaceExpressionModeSelection": "Recast",
+        },
+        parameters={},
+        selected_target_face_id=None,
+        editFacesButton=SimpleNamespace(isChecked=lambda: False),
+    )
+
+    control_actions.handle_vgg_mask_toggle_change(mw, False, "DifferencingEnableToggle")
+    assert "combo_relu3_3_relu3_1" in unloaded
+    control_actions.handle_yawnet_toggle_change(mw, False, "YawNetEnableToggle")
+    assert "YawNet" in unloaded and "DEIMv2Wholebody49Head" in unloaded
+    assert "YawNet" not in ld.active_landmark_models
+    control_actions.handle_face_expression_mode_change(
+        mw, "Recast", "FaceExpressionModeSelection"
+    )
+    assert "lp_group" in unloaded
+
+    # Denoiser toggle OFF clears target KV maps
+    tf_off = SimpleNamespace(
+        assigned_kv_map={"l0": {"k": torch.ones(2)}},
+        aged_kv_map={"l0": {"k": torch.ones(2)}},
+    )
+    mw_off = SimpleNamespace(
+        control={
+            "DenoiserUNetEnableBeforeRestorersToggle": False,
+            "DenoiserAfterFirstRestorerToggle": False,
+            "DenoiserAfterRestorersToggle": False,
+            "DenoiserModeSelectionBefore": "Single Step (Fast)",
+            "DenoiserModeSelectionAfterFirst": "Single Step (Fast)",
+            "DenoiserModeSelectionAfter": "Single Step (Fast)",
+        },
+        target_faces={"f1": tf_off},
+        current_kv_tensors_map={"l0": {"k": torch.ones(2)}},
+        models_processor=SimpleNamespace(
+            device_type="cpu",
+            unload_model=MagicMock(),
+            face_denoiser=SimpleNamespace(unload_kv_extractor=MagicMock()),
+        ),
+        function_worker=SimpleNamespace(
+            unload_denoiser_models=MagicMock(),
+            unload_kv_extractor=MagicMock(),
+            unload_denoiser_kv_extractor=MagicMock(),
+        ),
+        video_processor=SimpleNamespace(processing=False),
+        editFacesButton=SimpleNamespace(isChecked=lambda: False),
+        swapfacesButton=SimpleNamespace(isChecked=lambda: False),
+        parameter_widgets={},
+    )
+    with patch.object(control_actions, "common_widget_actions"):
+        control_actions.handle_denoiser_state_change(
+            cast(Any, mw_off), False, "DenoiserUNetEnableBeforeRestorersToggle"
+        )
+    assert tf_off.assigned_kv_map is None
+    assert tf_off.aged_kv_map is None
+    assert mw_off.current_kv_tensors_map is None
+
+    # Denoiser toggle ON promotes merged embedding KV immediately under lock
+    lock_entered = {"n": 0}
+
+    class _SpyLock:
+        def __enter__(self):
+            lock_entered["n"] += 1
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    expected_kv = {"l0": {"k": torch.ones(2)}}
+    tf_on = SimpleNamespace(
+        assigned_kv_map=None,
+        _assigned_kv_average_mode=None,
+        assigned_input_faces={},
+        assigned_merged_embeddings={"e1": {"arc": [1.0]}},
+        aged_kv_map=None,
+    )
+
+    def _recalc():
+        assert mw_on.control["DenoiserAfterFirstRestorerToggle"] is True
+        tf_on.assigned_kv_map = expected_kv
+
+    tf_on.calculate_assigned_input_embedding = MagicMock(side_effect=_recalc)
+    mw_on = SimpleNamespace(
+        control={
+            "DenoiserUNetEnableBeforeRestorersToggle": False,
+            "DenoiserAfterFirstRestorerToggle": False,
+            "DenoiserAfterRestorersToggle": False,
+            "UseReferenceExclusivePathToggle": True,
+        },
+        target_faces={"f1": tf_on},
+        selected_target_face_id="f1",
+        current_kv_tensors_map=None,
+        function_worker=SimpleNamespace(
+            denoiser_kv_extraction_lock=_SpyLock(),
+            unload_denoiser_models=MagicMock(),
+            unload_denoiser_kv_extractor=MagicMock(),
+        ),
+        parameter_widgets={},
+    )
+    with patch.object(control_actions, "common_widget_actions"):
+        control_actions.handle_denoiser_state_change(
+            cast(Any, mw_on), True, "DenoiserAfterFirstRestorerToggle"
+        )
+    assert mw_on.control["DenoiserAfterFirstRestorerToggle"] is True
+    assert lock_entered["n"] == 1
+    tf_on.calculate_assigned_input_embedding.assert_called_once_with()
+    assert tf_on.assigned_kv_map is expected_kv
+    assert mw_on.current_kv_tensors_map is expected_kv
+
+
+# ---------------------------------------------------------------------------
+# P1 Coverage: control_actions restorer, frame enhancer & face editor handlers
+# ---------------------------------------------------------------------------
+
+
+def test_control_actions_restorer_enhancer_and_face_editor_state_changes(monkeypatch):
+    import threading
+    from types import SimpleNamespace
+    from typing import Any, cast
+    from unittest.mock import MagicMock, patch
+    from app.ui.widgets.actions import control_actions
+
+    loaded: list[str] = []
+    unloaded: list[str] = []
+    mp = SimpleNamespace(
+        load_model=lambda name: loaded.append(name),
+        unload_model=lambda name: unloaded.append(name),
+        models={"PerformRecastAppearanceFeatureExtractor": object()},
+    )
+    fr_mgr = SimpleNamespace(
+        model_map={"CodeFormer": "CodeFormer", "GFPGAN-v1.4": "GFPGANv1.4"},
+        _slot_lock=threading.RLock(),
+        active_model_slot1=None,
+        active_model_slot2="CodeFormer",
+        is_model_used_by_extra_slots=lambda _m: False,
+    )
+    fe_enh = SimpleNamespace(
+        model_map={"RealEsrgan-x2-Plus": "RealEsrganx2Plus"},
+        current_enhancer_model=None,
+        unload_models=MagicMock(),
+    )
+    face_editors = SimpleNamespace(current_face_editor_type="Human-Face")
+    perform_recast = SimpleNamespace(
+        model_group=("PerformRecastAppearanceFeatureExtractor",)
+    )
+    fw = SimpleNamespace(
+        face_restorers=fr_mgr,
+        frame_enhancers=fe_enh,
+        face_editors=face_editors,
+        perform_recast=perform_recast,
+        unload_face_editor_models=MagicMock(),
+        unload_perform_recast_models=MagicMock(),
+    )
+    mw = SimpleNamespace(
+        models_processor=mp,
+        function_worker=fw,
+        current_widget_parameters={
+            "FaceRestorerTypeSelection": "CodeFormer",
+            "FaceRestorerType2Selection": "CodeFormer",
+            "FaceEditorEnableToggle": False,
+            "FaceExpressionEnableBothToggle": False,
+            "AutoMouthExpressionEnableToggle": False,
+        },
+        parameters={},
+        selected_target_face_id=None,
+        control={"FrameEnhancerTypeSelection": "RealEsrgan-x2-Plus"},
+        editFacesButton=SimpleNamespace(isChecked=lambda: False),
+    )
+
+    with patch.object(control_actions, "common_widget_actions"):
+        # 1. Restorer slot 1 shares CodeFormer with slot 2 -> skip redundant load & skip unload
+        control_actions.handle_restorer_state_change(
+            cast(Any, mw), True, "FaceRestorerEnableToggle"
+        )
+        assert loaded == []
+        assert fr_mgr.active_model_slot1 == "CodeFormer"
+
+        control_actions.handle_restorer_state_change(
+            cast(Any, mw), False, "FaceRestorerEnableToggle"
+        )
+        assert unloaded == []
+        assert fr_mgr.active_model_slot1 is None
+
+        # Unshared slot 2 disable -> unloads CodeFormer
+        control_actions.handle_restorer_state_change(
+            cast(Any, mw), False, "FaceRestorerEnable2Toggle"
+        )
+        assert unloaded == ["CodeFormer"]
+        assert fr_mgr.active_model_slot2 is None
+
+        # 2. Frame enhancer enable loads selected model; disable unloads via manager
+        control_actions.handle_frame_enhancer_state_change(
+            cast(Any, mw), True, "FrameEnhancerEnableToggle"
+        )
+        assert loaded == ["RealEsrganx2Plus"]
+        assert fe_enh.current_enhancer_model == "RealEsrganx2Plus"
+
+        control_actions.handle_frame_enhancer_state_change(
+            cast(Any, mw), False, "FrameEnhancerEnableToggle"
+        )
+        fe_enh.unload_models.assert_called_once()
+
+        # 3. Face editor toggle OFF unloads both LivePortrait & PerformRecast when all inactive
+        control_actions.handle_face_editor_enable_toggle_change(
+            cast(Any, mw), False, "FaceEditorEnableToggle"
+        )
+        fw.unload_face_editor_models.assert_called_once()
+        fw.unload_perform_recast_models.assert_called_once()

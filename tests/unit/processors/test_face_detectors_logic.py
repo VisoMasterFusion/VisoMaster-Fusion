@@ -1,165 +1,354 @@
-"""
-FD-* tests for face detector logic (NMS, bbox handling, edge cases).
-
-No ML models are loaded; all inference paths are mocked.
-"""
+"""Unit tests for FaceDetectors and BYTETracker lifecycle, locking, and scene-cut handling."""
 
 from __future__ import annotations
+
+import threading
+from types import SimpleNamespace
+from typing import Any, cast
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import torch
 
-
-# ---------------------------------------------------------------------------
-# FD-03: NMS (torchvision IoU-NMS) reduces overlapping boxes
-# ---------------------------------------------------------------------------
+from app.processors.external.yolox.tracker.byte_tracker import BYTETracker, STrack
+from app.processors.face_detectors import FaceDetectors
 
 
-def test_nms_removes_overlapping_boxes():
-    """torchvision.ops.nms should suppress heavily overlapping boxes."""
-    from torchvision.ops import nms
+def test_face_detectors_center_cache_lock_and_single_landmark_refinement():
+    mp = MagicMock()
+    mp.device = "cpu"
+    mp.device_type = "cpu"
+    mp.binding_device_id = 0
+    mp.models = {"RetinaFace": MagicMock()}
+    mp.main_window.control = {"ByteTrackEnableToggle": False}
+    fd = FaceDetectors(mp, MagicMock())
 
-    # Three boxes: first two overlap heavily, third is separate
-    boxes = torch.tensor(
-        [
-            [10.0, 10.0, 100.0, 100.0],
-            [12.0, 12.0, 102.0, 102.0],  # heavily overlaps box 0
-            [200.0, 200.0, 300.0, 300.0],  # no overlap
-        ],
-        dtype=torch.float32,
+    assert hasattr(fd, "_center_cache_lock")
+
+    received_use_lmk: list[bool] = []
+
+    def fake_detect(**kwargs):
+        received_use_lmk.append(kwargs["use_landmark_detection"])
+        return (
+            np.array([[10, 10, 50, 50]], dtype=np.float32),
+            np.zeros((1, 5, 2), dtype=np.float32),
+            np.zeros((1, 5, 2), dtype=np.float32),
+            np.array([0.95], dtype=np.float32),
+        )
+
+    fd.detector_map["RetinaFace"]["function"] = fake_detect
+    fd._refine_landmarks = MagicMock(
+        return_value=(
+            np.array([[10, 10, 50, 50]], dtype=np.float32),
+            np.zeros((1, 5, 2), dtype=np.float32),
+            np.zeros((1, 5, 2), dtype=np.float32),
+            np.array([0.95], dtype=np.float32),
+        )
     )
-    areas = ((boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])).clamp(min=0.0)
-    keep = nms(boxes, areas, iou_threshold=0.5)
-    kept_indices = keep.tolist()
 
-    # Box 1 (smaller or equal area vs box 0 depending on order) should be suppressed
-    # The separate box (index 2) should always be kept
-    assert 2 in kept_indices
-    # At most one of the two overlapping boxes should remain
-    assert not (0 in kept_indices and 1 in kept_indices), (
-        "Both overlapping boxes survived NMS — at least one should be suppressed"
+    fd.run_detect(
+        torch.zeros((3, 128, 128), dtype=torch.uint8),
+        "RetinaFace",
+        use_landmark_detection=True,
     )
+    assert received_use_lmk == [False]
+    fd._refine_landmarks.assert_called_once()
 
 
-def test_nms_keeps_all_non_overlapping_boxes():
-    from torchvision.ops import nms
-
-    boxes = torch.tensor(
-        [
-            [0.0, 0.0, 50.0, 50.0],
-            [100.0, 100.0, 150.0, 150.0],
-            [200.0, 200.0, 250.0, 250.0],
-        ],
-        dtype=torch.float32,
+def test_face_detectors_unload_models_releases_ort_lock_before_unload_model():
+    fd_lock_free: list[bool] = []
+    mp_fd = SimpleNamespace(
+        models={"RetinaFace": object()},
+        unload_model=lambda _name: (
+            fd_lock_free.append(fd._ort_model_lock.acquire(blocking=False)),
+            fd._ort_model_lock.release() if fd_lock_free[-1] else None,
+        ),
     )
-    areas = ((boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])).clamp(min=0.0)
-    keep = nms(boxes, areas, iou_threshold=0.5)
-    assert len(keep) == 3
+    fd = FaceDetectors(cast(Any, mp_fd), MagicMock())
+    fd.current_detector_model = "RetinaFace"
+    fd.unload_models()
+    assert fd_lock_free == [True]
+
+
+def test_bytetracker_removes_expired_tracks_same_frame_without_unbounded_set():
+    args = SimpleNamespace(
+        track_thresh=0.4, match_thresh=0.8, track_buffer=1, mot20=False
+    )
+    tracker = BYTETracker(args, frame_rate=30)
+    # max_time_lost = int(30/30 * 1) = 1
+    det = np.array([[10.0, 10.0, 50.0, 50.0, 0.9]], dtype=np.float32)
+    empty = np.empty((0, 5), dtype=np.float32)
+
+    t1 = tracker.update(det, (100, 100), (100, 100))
+    assert len(t1) == 1
+    # Frame 2: track becomes lost
+    tracker.update(empty, (100, 100), (100, 100))
+    assert len(tracker.lost_stracks) == 1
+    # Frame 3: frame_id - end_frame == 2 > max_time_lost(1) -> removed same frame
+    tracker.update(empty, (100, 100), (100, 100))
+    assert tracker.lost_stracks == []
+    assert tracker._removed_track_ids == set()
+
+
+def test_bytetrack_tlwh_to_xyah_guards_zero_height():
+    out = STrack.tlwh_to_xyah(np.array([10.0, 20.0, 30.0, 0.0], dtype=np.float32))
+    assert np.all(np.isfinite(out))
+
+
+def test_tracker_coasts_zero_detections_and_resets_after_3_low_match_frames():
+    class _FakeTrack:
+        def __init__(self, tid: int, tlwh):
+            self.track_id = tid
+            self.tlwh = np.array(tlwh, dtype=np.float32)
+            self.score = 0.9
+
+    class _FakeByteTracker:
+        instances = 0
+
+        def __init__(self, _args):
+            _FakeByteTracker.instances += 1
+            self.tracked_stracks = [_FakeTrack(1, [10, 10, 40, 40])]
+            self.next_outputs: list[Any] = []
+
+        def update(self, _dets, _img_hw, _img_hw2):
+            return self.next_outputs
+
+    fd = FaceDetectors.__new__(FaceDetectors)
+    fd.models_processor = cast(
+        Any,
+        SimpleNamespace(
+            device=torch.device("cpu"),
+            models={"RetinaFace": object()},
+            load_model=lambda _name: object(),
+            model_lock=threading.RLock(),
+        ),
+    )
+    fd.function_worker = cast(Any, SimpleNamespace())
+    fd._ort_model_lock = threading.Lock()
+    fd.current_detector_model = None
+    fd.tracker = None
+    fd.track_history = {}
+    fd._track_history_lock = threading.Lock()
+    fd._tracker_lock = threading.Lock()
+    fd._tracker_frame_seq = 0
+    fd._low_match_streak = 0
+    fd.lambda_s = 0.3
+
+    det_box = np.array([[10, 10, 50, 50]], dtype=np.float32)
+    kps5 = np.zeros((1, 5, 2), dtype=np.float32)
+    kps_all = np.zeros((1, 5, 2), dtype=np.float32)
+    scores = np.array([0.9], dtype=np.float32)
+    img = torch.zeros((3, 100, 100), dtype=torch.uint8)
+    control = {
+        "FaceTrackingEnableToggle": True,
+        "ByteTrackTrackBufferSlider": 2,
+    }
+
+    with patch("app.processors.face_detectors.BYTETracker", _FakeByteTracker):
+        # Frame 1: healthy match -> track_history populated at seq=1
+        def _det_matched(*_a, **_kw):
+            return det_box, kps5, kps_all, scores
+
+        fd.detector_map = {
+            "RetinaFace": {"model_name": "RetinaFace", "function": _det_matched}
+        }
+        fd.tracker = _FakeByteTracker(None)
+        fd.tracker.next_outputs = [_FakeTrack(1, [10, 10, 40, 40])]
+        fd.run_detect(img, "RetinaFace", control_override=control)
+        assert fd._tracker_frame_seq == 1
+        assert fd._low_match_streak == 0
+        assert fd.track_history[1]["last_seen"] == 1
+
+        # Frame 2 & 3: 0 detections (brief occlusion) -> no reset or streak bump
+        def _det_empty(*_a, **_kw):
+            return (
+                np.empty((0, 4), dtype=np.float32),
+                np.empty((0, 5, 2), dtype=np.float32),
+                np.empty((0, 5, 2), dtype=np.float32),
+                np.empty((0,), dtype=np.float32),
+            )
+
+        fd.detector_map = {
+            "RetinaFace": {"model_name": "RetinaFace", "function": _det_empty}
+        }
+        fd.tracker.next_outputs = []
+        fd.run_detect(img, "RetinaFace", control_override=control)
+        fd.run_detect(img, "RetinaFace", control_override=control)
+        assert fd.tracker is not None
+        assert fd._low_match_streak == 0
+        assert fd._tracker_frame_seq == 3
+
+        # Frame 4: seq=4, last_seen=1, 4-1=3 > track_buffer(2) -> stale history evicted
+        fd.run_detect(img, "RetinaFace", control_override=control)
+        assert 1 not in fd.track_history
+
+        # Frames 5, 6, 7: len(det) > 0 with 0 matches -> resets on 3rd frame
+        fd.detector_map = {
+            "RetinaFace": {"model_name": "RetinaFace", "function": _det_matched}
+        }
+        fd.tracker.next_outputs = []
+        fd.run_detect(img, "RetinaFace", control_override=control)
+        assert fd.tracker is not None and fd._low_match_streak == 1
+        fd.run_detect(img, "RetinaFace", control_override=control)
+        assert fd.tracker is not None and fd._low_match_streak == 2
+        fd.run_detect(img, "RetinaFace", control_override=control)
+        assert fd.tracker is None and fd._low_match_streak == 0
+
+
+def test_real_bytetracker_scene_cut_resets_after_3_frames():
+    fd = FaceDetectors.__new__(FaceDetectors)
+    fd.models_processor = cast(
+        Any,
+        SimpleNamespace(
+            device=torch.device("cpu"),
+            models={"RetinaFace": object()},
+            load_model=lambda _name: object(),
+            model_lock=threading.RLock(),
+        ),
+    )
+    fd.function_worker = cast(Any, SimpleNamespace())
+    fd._ort_model_lock = threading.Lock()
+    fd.current_detector_model = None
+    fd.tracker = None
+    fd.track_history = {}
+    fd._track_history_lock = threading.Lock()
+    fd._tracker_lock = threading.Lock()
+    fd._tracker_frame_seq = 0
+    fd._low_match_streak = 0
+    fd._scene_cut_baseline_ids = set()
+    fd.lambda_s = 0.3
+
+    scene_a = np.array([[10.0, 10.0, 50.0, 50.0]], dtype=np.float32)
+    scene_b = np.array([[400.0, 400.0, 460.0, 460.0]], dtype=np.float32)
+    kps5 = np.zeros((1, 5, 2), dtype=np.float32)
+    scores = np.array([0.95], dtype=np.float32)
+    img = torch.zeros((3, 512, 512), dtype=torch.uint8)
+    control = {
+        "FaceTrackingEnableToggle": True,
+        "ByteTrackTrackThreshSlider": 40,
+        "ByteTrackMatchThreshSlider": 80,
+        "ByteTrackTrackBufferSlider": 30,
+    }
+
+    # Establish Scene A track over 2 frames
+    fd.detector_map = {
+        "RetinaFace": {
+            "model_name": "RetinaFace",
+            "function": lambda *_a, **_kw: (scene_a, kps5, kps5, scores),
+        }
+    }
+    fd.run_detect(img, "RetinaFace", control_override=control)
+    fd.run_detect(img, "RetinaFace", control_override=control)
+    assert fd.tracker is not None and len(fd.tracker.tracked_stracks) == 1
+
+    # Hard cut to Scene B: baseline survival stays 0% -> 3rd cut frame resets tracker
+    fd.detector_map = {
+        "RetinaFace": {
+            "model_name": "RetinaFace",
+            "function": lambda *_a, **_kw: (scene_b, kps5, kps5, scores),
+        }
+    }
+    fd.run_detect(img, "RetinaFace", control_override=control)
+    assert fd.tracker is not None and fd._low_match_streak == 1
+    fd.run_detect(img, "RetinaFace", control_override=control)
+    assert fd.tracker is not None and fd._low_match_streak == 2
+    fd.run_detect(img, "RetinaFace", control_override=control)
+    assert fd.tracker is None and fd._low_match_streak == 0
 
 
 # ---------------------------------------------------------------------------
-# FD-05: bindex slicing produces a subset of input bboxes
+# P1 Coverage: _unrotate_bboxes, _filter_detections_gpu, _synthesize_kps, reset_tracker
 # ---------------------------------------------------------------------------
 
 
-def test_bindex_slicing():
-    """Selecting rows by index array gives the correct subset."""
+def test_unrotate_bboxes_handles_90_180_270_and_empty():
+    import cv2
+
+    empty = np.empty((0, 4), dtype=np.float32)
+    assert (
+        len(FaceDetectors._unrotate_bboxes(empty, np.eye(2, 3, dtype=np.float32))) == 0
+    )
+
+    orig_box = np.array([[40.0, 20.0, 120.0, 100.0]], dtype=np.float32)
+    center = (100.0, 100.0)
+    for angle in (90.0, 180.0, 270.0):
+        fwd = cv2.getRotationMatrix2D(center, angle, 1.0)
+        inv = cv2.getRotationMatrix2D(center, -angle, 1.0)
+        rotated = FaceDetectors._unrotate_bboxes(orig_box, fwd)
+        recovered = FaceDetectors._unrotate_bboxes(rotated, inv)
+        np.testing.assert_allclose(recovered, orig_box, atol=1e-3)
+
+
+def test_filter_detections_gpu_nms_kps_boundary_and_max_num():
+    fd = FaceDetectors.__new__(FaceDetectors)
+    fd.models_processor = SimpleNamespace(device="cpu")
+
+    # Box 0 (high score) and Box 1 (overlapping duplicate, lower score) -> NMS keeps Box 0
+    # Box 2 (disjoint, valid KPS), Box 3 (disjoint, KPS wildly outside box -> filtered out)
     bboxes = np.array(
         [
-            [10, 10, 50, 50, 0.9],
-            [20, 20, 60, 60, 0.8],
-            [30, 30, 70, 70, 0.7],
+            [10.0, 10.0, 110.0, 110.0],
+            [12.0, 12.0, 112.0, 112.0],
+            [200.0, 200.0, 300.0, 300.0],
+            [400.0, 10.0, 460.0, 70.0],
         ],
         dtype=np.float32,
     )
-    keep_indices = np.array([0, 2])
-    result = bboxes[keep_indices]
-    assert result.shape == (2, 5)
-    assert np.allclose(result[0], bboxes[0])
-    assert np.allclose(result[1], bboxes[2])
+    scores = np.array([[0.95], [0.70], [0.88], [0.99]], dtype=np.float32)
+    valid_kps_0 = np.array(
+        [[30, 40], [80, 40], [55, 60], [35, 85], [75, 85]], dtype=np.float32
+    )
+    valid_kps_2 = valid_kps_0 + np.array([190.0, 190.0], dtype=np.float32)
+    bad_kps_3 = np.array(
+        [[0, 0], [5, 5], [10, 10], [15, 15], [20, 20]], dtype=np.float32
+    )
+    kpss = np.stack([valid_kps_0, valid_kps_0, valid_kps_2, bad_kps_3], axis=0)
+
+    det, kpss_out, score_out = fd._filter_detections_gpu(
+        [scores], [bboxes], [kpss], 512, 512, torch.tensor(1.0), max_num=10
+    )
+    assert det is not None and det.shape == (2, 4)
+    assert kpss_out.shape == (2, 5, 2)
+    assert len(score_out) == 2
+
+    # max_num=1 caps output to single best detection
+    det1, kpss1, scores1 = fd._filter_detections_gpu(
+        [scores], [bboxes], [kpss], 512, 512, torch.tensor(1.0), max_num=1
+    )
+    assert det1.shape == (1, 4)
+    assert kpss1.shape == (1, 5, 2)
+    assert len(scores1) == 1
 
 
-# ---------------------------------------------------------------------------
-# FD-07: empty bbox array handled gracefully (IndexError guard)
-# ---------------------------------------------------------------------------
+def test_synthesize_kps_from_bboxes_and_reset_tracker():
+    from app.processors.external.yolox.tracker.basetrack import BaseTrack
 
+    empty_kps = FaceDetectors._synthesize_kps_from_bboxes(
+        np.empty((0, 4), dtype=np.float32)
+    )
+    assert empty_kps.shape == (0, 5, 2)
 
-def test_empty_bbox_array_len_check():
-    """len(bboxes_eq_np) == 0 should short-circuit without IndexError."""
-    bboxes = np.empty((0, 5), dtype=np.float32)
-    if len(bboxes) == 0:
-        result = "early_return"
-    else:
-        result = "processed"
-    assert result == "early_return"
+    boxes = np.array(
+        [[10.0, 20.0, 110.0, 140.0], [200.0, 50.0, 300.0, 150.0]], dtype=np.float32
+    )
+    kps = FaceDetectors._synthesize_kps_from_bboxes(boxes)
+    assert kps.shape == (2, 5, 2)
+    for i, (x1, y1, x2, y2) in enumerate(boxes):
+        assert np.all(kps[i, :, 0] > x1) and np.all(kps[i, :, 0] < x2)
+        assert np.all(kps[i, :, 1] > y1) and np.all(kps[i, :, 1] < y2)
 
+    fd = FaceDetectors.__new__(FaceDetectors)
+    fd._tracker_lock = threading.Lock()
+    fd._track_history_lock = threading.Lock()
+    fd.tracker = object()
+    fd._low_match_streak = 5
+    fd._scene_cut_baseline_ids = {1, 2}
+    fd.track_history = {1: [(0, 0, 10, 10)]}
+    BaseTrack._count = 42
 
-def test_single_bbox_reshape():
-    """1-D bbox (4,) or (5,) should be reshaped to (1, N) without error."""
-    bbox_1d = np.array([10.0, 20.0, 50.0, 60.0], dtype=np.float32)
-    if bbox_1d.ndim == 1 and bbox_1d.shape[0] in (4, 5):
-        bbox_2d = bbox_1d.reshape(1, -1)
-    assert bbox_2d.shape == (1, 4)
-
-    bbox_1d_5 = np.array([10.0, 20.0, 50.0, 60.0, 0.9], dtype=np.float32)
-    if bbox_1d_5.ndim == 1 and bbox_1d_5.shape[0] in (4, 5):
-        bbox_2d_5 = bbox_1d_5.reshape(1, -1)
-    assert bbox_2d_5.shape == (1, 5)
-
-
-# ---------------------------------------------------------------------------
-# FD-06: np.exp clipping — no overflow on extreme scores
-# ---------------------------------------------------------------------------
-
-
-def test_exp_clipping_no_overflow():
-    """Scores passed through np.exp should be clipped to avoid overflow."""
-    extreme_scores = np.array([1000.0, -1000.0, 0.0, 500.0])
-    clipped = np.clip(extreme_scores, -500, 500)
-    result = np.exp(clipped)
-    assert np.all(np.isfinite(result)), "np.exp produced inf/nan on extreme input"
-
-
-# ---------------------------------------------------------------------------
-# FD-02: BYTETracker None-guard — tracking disabled gracefully
-# ---------------------------------------------------------------------------
-
-
-def test_bytetracker_none_guard():
-    """If BYTETracker is None, tracking should be skipped without AttributeError."""
-    BYTETracker = None
-
-    tracker = None
-    if BYTETracker is not None:
-        tracker = BYTETracker()  # would fail with None
-
-    assert tracker is None
-
-
-# ---------------------------------------------------------------------------
-# FD-08: anchor init not called twice under concurrent access (race guard)
-# ---------------------------------------------------------------------------
-
-
-def test_anchor_init_once_under_concurrency():
-    """Simulate the pattern: init flag guarded by a lock is called exactly once."""
-    import threading
-
-    init_count = 0
-    lock = threading.Lock()
-    initialized = [False]
-
-    def maybe_init():
-        nonlocal init_count
-        with lock:
-            if not initialized[0]:
-                init_count += 1
-                initialized[0] = True
-
-    threads = [threading.Thread(target=maybe_init) for _ in range(10)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-
-    assert init_count == 1, f"Expected init_count=1, got {init_count}"
+    fd.reset_tracker()
+    assert fd.tracker is None
+    assert fd._low_match_streak == 0
+    assert fd._scene_cut_baseline_ids == set()
+    assert fd.track_history == {}
+    assert BaseTrack._count == 0

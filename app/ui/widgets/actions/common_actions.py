@@ -8,7 +8,11 @@ from PySide6 import QtWidgets, QtCore, QtGui
 from app.ui.widgets import widget_components
 import app.helpers.miscellaneous as misc_helpers
 from app.helpers.miscellaneous import get_video_rotation
-from app.helpers.typing_helper import ControlTypes
+from app.helpers.typing_helper import (
+    ControlTypes,
+    FacesParametersTypes,
+    ParametersTypes,
+)
 
 if TYPE_CHECKING:
     from app.ui.main_ui import MainWindow
@@ -97,6 +101,8 @@ def update_control(
     exec_function_args: Optional[list] = None,
     enable_refresh_frame: bool = True,
 ):
+    if getattr(main_window, "_syncing_marker_widgets", False):
+        return
     exec_function_args = exec_function_args or []
     current_position = main_window.videoSeekSlider.value()
 
@@ -104,7 +110,9 @@ def update_control(
     # FIX: We MUST update the dictionary value regardless of the exec_function,
     # otherwise marker data becomes stale and reverts user changes on seek.
     if main_window.markers.get(current_position):
-        main_window.markers[current_position]["control"][control_name] = control_value
+        main_window.markers[current_position].setdefault(
+            "control", cast(ControlTypes, {})
+        )[control_name] = control_value
 
     if exec_function:
         # Only execute the function if the value is different from current
@@ -162,6 +170,8 @@ def update_parameter(
     exec_function: Optional[Callable] = None,
     exec_function_args: Optional[list] = None,
 ):
+    if getattr(main_window, "_syncing_marker_widgets", False):
+        return
     exec_function_args = exec_function_args or []
     current_position = main_window.videoSeekSlider.value()
     face_id = main_window.selected_target_face_id
@@ -184,9 +194,13 @@ def update_parameter(
 
     # Update marker parameters if applicable
     if main_window.markers.get(current_position) and face_id:
-        main_window.markers[current_position]["parameters"][face_id][parameter_name] = (
-            parameter_value
+        marker_params = main_window.markers[current_position].setdefault(
+            "parameters", cast(FacesParametersTypes, {})
         )
+        face_marker_params = marker_params.setdefault(
+            face_id, cast(ParametersTypes, {})
+        )
+        face_marker_params[parameter_name] = parameter_value
 
     # Update parameters for the selected face
     if main_window.target_faces and face_id:
@@ -224,8 +238,10 @@ def update_parameter(
 
 
 def refresh_frame(main_window: "MainWindow", synchronous: bool = False):
-    # PERF-05: Skip frame refresh if a batch update is in progress
-    if getattr(main_window, "_batch_update_in_progress", False):
+    # PERF-05: Skip frame refresh if a batch update or marker widget sync is in progress
+    if getattr(main_window, "_batch_update_in_progress", False) or getattr(
+        main_window, "_syncing_marker_widgets", False
+    ):
         return
     video_processor = main_window.video_processor
     if not video_processor.processing:
@@ -616,8 +632,11 @@ def update_gpu_memory_progressbar(main_window: "MainWindow"):
 def set_gpu_memory_progressbar_value(
     main_window: "MainWindow", memory_used, memory_total
 ):
-    main_window.vramProgressBar.setMaximum(memory_total)
-    main_window.vramProgressBar.setValue(memory_used)
+    memory_total = max(0, int(memory_total))
+    memory_used = max(0, int(memory_used))
+    display_used = min(memory_used, memory_total) if memory_total > 0 else 0
+    main_window.vramProgressBar.setMaximum(max(memory_total, 1))
+    main_window.vramProgressBar.setValue(display_used)
     main_window.vramProgressBar.setFormat(
         f"{round(memory_used / 1024, 2)} GB / {round(memory_total / 1024, 2)} GB (%p%)"
     )
@@ -765,45 +784,46 @@ def extract_frame_as_image(
 
         for _attempt in range(3):
             cap = cv2.VideoCapture(media_file_path)
-            if cap.isOpened():
-                # Explicitly enable OpenCV's auto-rotation
-                if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
-                    cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
-                width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-                height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-                total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-                frame_rate = float(cap.get(cv2.CAP_PROP_FPS))
-                bitrate_kbits = float(cap.get(cv2.CAP_PROP_BITRATE))
-                if rotation_angle in (90, 270):
-                    width, height = height, width
-                metadata = misc_helpers.MediaMetadata(
-                    width=max(0, width),
-                    height=max(0, height),
-                    total_frames=max(0, total_frames),
-                    frame_rate=max(0.0, frame_rate),
-                    bitrate_kbits=max(0.0, bitrate_kbits),
-                )
-                if total_frames > 0:
-                    middle_frame_no = total_frames // 2
-                    cap.set(cv2.CAP_PROP_POS_FRAMES, middle_frame_no)
-                    ret, frame = misc_helpers.read_frame(cap, rotation_angle)
-                    cap.release()
-                    if ret:
-                        break  # success — exit retry loop
-                    cap = None  # mark for next attempt
-                else:
-                    cap.release()
-                    cap = None
-            else:
-                cap = None
+            ret = False
+            try:
+                if cap.isOpened():
+                    # Explicitly enable OpenCV's auto-rotation
+                    if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
+                        cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
+                    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+                    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+                    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+                    frame_rate = float(cap.get(cv2.CAP_PROP_FPS))
+                    bitrate_kbits = float(cap.get(cv2.CAP_PROP_BITRATE))
+                    if rotation_angle in (90, 270):
+                        width, height = height, width
+                    metadata = misc_helpers.MediaMetadata(
+                        width=max(0, width),
+                        height=max(0, height),
+                        total_frames=max(0, total_frames),
+                        frame_rate=max(0.0, frame_rate),
+                        bitrate_kbits=max(0.0, bitrate_kbits),
+                    )
+                    if total_frames > 0:
+                        middle_frame_no = total_frames // 2
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, middle_frame_no)
+                        ret, frame = misc_helpers.read_frame(cap, rotation_angle)
+            finally:
+                misc_helpers.release_capture(cap)
+            if ret:
+                break  # success — exit retry loop
             if _attempt < 2:
                 _time.sleep(0.5)  # wait before retry (file may still be flushed)
     elif file_type == "webcam":
         camera = cv2.VideoCapture(webcam_index, webcam_backend)
-        if camera.isOpened():
-            # Pass 0 for webcam rotation
-            ret, frame = misc_helpers.read_frame(camera, 0)
-            camera.release()  # Release camera immediately after grabbing one frame
+        try:
+            if camera.isOpened():
+                # Pass 0 for webcam rotation
+                ret, frame = misc_helpers.read_frame(camera, 0)
+        finally:
+            misc_helpers.release_capture(
+                camera
+            )  # Release camera immediately after grabbing one frame
 
     if isinstance(frame, np.ndarray):
         # Create a new thumbnail in the cache for next time.
@@ -908,6 +928,9 @@ def set_control_widgets_values(main_window: "MainWindow", enable_exec_func=True)
 
     previous_batch_flag = getattr(main_window, "_batch_update_in_progress", False)
     main_window._batch_update_in_progress = True
+    main_window._batch_denoiser_state_synced = False
+    if not previous_batch_flag:
+        main_window._batch_kv_recalc_needed = False
     try:
         # Iterate through control items and update widgets
         for control_name, control_value in control.items():
@@ -942,8 +965,26 @@ def set_control_widgets_values(main_window: "MainWindow", enable_exec_func=True)
                     # Restore previous frame refresh flag
                     widget.enable_refresh_frame = prev_refresh
     finally:
+        main_window._batch_denoiser_state_synced = False
         main_window._batch_update_in_progress = previous_batch_flag
         if not previous_batch_flag:
+            if getattr(main_window, "_batch_kv_recalc_needed", False):
+                main_window._batch_kv_recalc_needed = False
+                target_faces = getattr(main_window, "target_faces", None) or {}
+                for target_face in target_faces.values():
+                    if hasattr(target_face, "assigned_kv_map"):
+                        target_face.assigned_kv_map = None
+                    if hasattr(target_face, "aged_kv_map"):
+                        target_face.aged_kv_map = None
+                    if hasattr(target_face, "calculate_assigned_input_embedding"):
+                        target_face.calculate_assigned_input_embedding()
+                selected_id = getattr(main_window, "selected_target_face_id", None)
+                if selected_id and selected_id in target_faces:
+                    active_face = target_faces.get(selected_id)
+                    if active_face is not None and hasattr(
+                        active_face, "assigned_kv_map"
+                    ):
+                        main_window.current_kv_tensors_map = active_face.assigned_kv_map
             refresh_frame(main_window)
 
 

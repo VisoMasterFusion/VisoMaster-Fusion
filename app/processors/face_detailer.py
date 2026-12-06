@@ -146,35 +146,37 @@ class FaceDetailer:
         if bboxes is None or len(bboxes) == 0:
             return img_chw_uint8
 
-        was_uint8 = img_chw_uint8.dtype == torch.uint8
-        out = img_chw_uint8.to(dtype=torch.float32).clone()
-
+        # Pre-filter eligible faces BEFORE allocating an FP32 full-frame copy (MEM-07).
         # Smallest faces first — they have the most to gain.
-        valid_boxes = []
+        eligible_faces: list[tuple[int, np.ndarray, np.ndarray]] = []
         for idx, value in enumerate(bboxes):
             bbox = np.asarray(value, dtype=np.float64)
             if bbox.shape != (4,) or not np.isfinite(bbox).all():
                 continue
             if bbox[2] <= bbox[0] or bbox[3] <= bbox[1]:
                 continue
-            valid_boxes.append((idx, bbox))
-        order = sorted(valid_boxes, key=lambda item: item[1][3] - item[1][1])
-
-        refined_count = 0
-        for idx, bbox in order:
-            if refined_count >= max_faces:
-                break
             face_h = float(bbox[3] - bbox[1])
-            if face_h <= 0:
-                continue
-            # Only faces inside the configured size band are refined.
-            if face_h < min_face_px or face_h > max_face_px:
+            if face_h <= 0 or face_h < min_face_px or face_h > max_face_px:
                 continue
             kps_5 = None
             if kpss_5 is not None and len(kpss_5) > idx and kpss_5[idx] is not None:
                 kps_5 = np.asarray(kpss_5[idx], dtype=np.float64)
             if kps_5 is None or kps_5.shape != (5, 2) or not np.isfinite(kps_5).all():
                 continue  # Reference alignment needs the 5-point landmarks
+            eligible_faces.append((idx, bbox, kps_5))
+
+        if not eligible_faces:
+            return img_chw_uint8
+
+        order = sorted(eligible_faces, key=lambda item: item[1][3] - item[1][1])
+
+        was_uint8 = img_chw_uint8.dtype == torch.uint8
+        out = img_chw_uint8.to(dtype=torch.float32, copy=True)
+
+        refined_count = 0
+        for _idx, bbox, kps_5 in order:
+            if refined_count >= max_faces:
+                break
 
             try:
                 out, did_refine = self._refine_one_face(
@@ -296,12 +298,25 @@ class FaceDetailer:
         if fx1 - fx0 < 4 or fy1 - fy0 < 4:
             return frame, False
 
+        ffhq_kps = getattr(self.models_processor, "FFHQ_kps", None)
+        if not isinstance(ffhq_kps, np.ndarray) or ffhq_kps.shape != (5, 2):
+            ffhq_kps = FFHQ_KPS
+
         # Colour match: align the refined crop's per-channel statistics to the
-        # region it replaces, so an independent restoration pass does not come
-        # back subtly brighter and read as pasted on.
+        # region it replaces, restricted strictly to valid non-padded FFHQ pixels
+        # so zero-padded borders never skew mean/std (M-09).
         if color_match:
+            ffhq_valid_canvas = self._build_ffhq_validity_mask(
+                canvas,
+                kps_crop,
+                ffhq_kps,
+                frame.device,
+            )
             refined_canvas = self._colour_match_region(
-                refined_canvas, crop_canvas, (fx0, fy0, fx1, fy1)
+                refined_canvas,
+                crop_canvas,
+                (fx0, fy0, fx1, fy1),
+                valid_mask=ffhq_valid_canvas,
             )
 
         # User blend toward the original crop.
@@ -317,9 +332,6 @@ class FaceDetailer:
             feather_canvas=feather_px,
             device=frame.device,
         )
-        ffhq_kps = getattr(self.models_processor, "FFHQ_kps", None)
-        if not isinstance(ffhq_kps, np.ndarray) or ffhq_kps.shape != (5, 2):
-            ffhq_kps = FFHQ_KPS
         ffhq_valid = self._build_ffhq_validity_mask(
             side,
             kps_crop / scale,
@@ -329,12 +341,24 @@ class FaceDetailer:
         if ffhq_valid is not None:
             mask_crop = mask_crop * ffhq_valid
 
+        # Soften the outer crop boundary so large dilations never leave a 50% step seam.
+        if side >= 8:
+            border_fade = min(4, side // 8)
+            ramp = torch.linspace(
+                0.0, 1.0, border_fade, device=frame.device, dtype=torch.float32
+            )
+            mask_crop[:border_fade, :] *= ramp.view(-1, 1)
+            mask_crop[-border_fade:, :] *= ramp.flip(0).view(-1, 1)
+            mask_crop[:, :border_fade] *= ramp.view(1, -1)
+            mask_crop[:, -border_fade:] *= ramp.flip(0).view(1, -1)
+
         # Back to source-crop resolution and composite into the frame.
+        # Use antialias=False to avoid kernel bleed from zero-padded borders.
         refined_crop = F.resize(
             refined_canvas.unsqueeze(0),
             [side, side],
             interpolation=F.InterpolationMode.BILINEAR,
-            antialias=True,
+            antialias=False,
         ).squeeze(0)
         mask_crop = mask_crop.clamp_(0.0, 1.0).unsqueeze(0)  # 1,H,W
 
@@ -417,7 +441,10 @@ class FaceDetailer:
                 .to(device=device, dtype=torch.float32)
                 .unsqueeze(0)
             )
-            ones_512 = torch.ones((1, 1, 512, 512), dtype=torch.float32, device=device)
+            # Inset by 2px inside the 512x512 FFHQ quad so pixels darkened by
+            # padding_mode="zeros" bilinear interpolation along the rim are excluded.
+            ones_512 = torch.zeros((1, 1, 512, 512), dtype=torch.float32, device=device)
+            ones_512[:, :, 2:-2, 2:-2] = 1.0
             valid = kgm.warp_affine(
                 ones_512,
                 m_inv,
@@ -426,6 +453,8 @@ class FaceDetailer:
                 padding_mode="zeros",
                 align_corners=True,
             )
+            # Erode 1px to remove any residual 25% double-attenuated border band
+            valid = -nnF.max_pool2d(-valid, kernel_size=3, stride=1, padding=1)
             return valid.squeeze(0).squeeze(0).clamp_(0.0, 1.0)
         except Exception:
             return None
@@ -435,6 +464,7 @@ class FaceDetailer:
         refined: torch.Tensor,
         original: torch.Tensor,
         face_box: tuple[float, float, float, float],
+        valid_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Match per-channel mean/std of the refined face region to the original."""
         fx0, fy0, fx1, fy1 = (round(v) for v in face_box)
@@ -442,6 +472,20 @@ class FaceDetailer:
         orig_region = original[:, fy0:fy1, fx0:fx1].float()
         if ref_region.numel() == 0 or orig_region.numel() == 0:
             return refined
+
+        if valid_mask is not None:
+            vm = valid_mask[fy0:fy1, fx0:fx1] > 0.5
+            if int(vm.sum().item()) >= 16:
+                ref_vals = ref_region[:, vm]
+                orig_vals = orig_region[:, vm]
+                ref_mean = ref_vals.mean(dim=1).view(-1, 1, 1)
+                ref_std = ref_vals.std(dim=1).clamp_(min=1.0).view(-1, 1, 1)
+                orig_mean = orig_vals.mean(dim=1).view(-1, 1, 1)
+                orig_std = orig_vals.std(dim=1).clamp_(min=1.0).view(-1, 1, 1)
+                adjusted = (refined.float() - ref_mean) * (
+                    orig_std / ref_std
+                ) + orig_mean
+                return adjusted.clamp_(0.0, 255.0)
 
         ref_mean = ref_region.mean(dim=(1, 2), keepdim=True)
         ref_std = ref_region.std(dim=(1, 2), keepdim=True).clamp_(min=1.0)

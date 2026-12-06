@@ -5,9 +5,11 @@ All GPU tests are skipped by default; use -m gpu to run them explicitly.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import sys
 import threading
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -152,3 +154,85 @@ def base_control() -> dict:
         "block_shiftTypeSelection": "NEAREST",
         "AntialiasTypeSelection": "False",
     }
+
+
+# ---------------------------------------------------------------------------
+# Shared Qt application & test-isolation helpers
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="session")
+def qapp():
+    """Shared offscreen QApplication instance for Qt widget tests."""
+    from PySide6 import QtWidgets
+
+    app = QtWidgets.QApplication.instance()
+    if app is None:
+        app = QtWidgets.QApplication([])
+    return app
+
+
+class DummySignal:
+    """Minimal Qt-like signal double recording emit calls and invoking callbacks."""
+
+    def __init__(self) -> None:
+        self._callbacks: list[Any] = []
+        self.calls: list[tuple[Any, ...]] = []
+
+    def connect(self, callback: Any) -> None:
+        self._callbacks.append(callback)
+
+    def disconnect(self, callback: Any = None) -> None:
+        if callback is None:
+            self._callbacks.clear()
+        elif callback in self._callbacks:
+            self._callbacks.remove(callback)
+
+    def emit(self, *args: Any) -> None:
+        self.calls.append(args)
+        for callback in list(self._callbacks):
+            callback(*args)
+
+
+@contextmanager
+def scoped_module_stubs(stubs: dict[str, Any], reload_targets: tuple[str, ...] = ()):
+    """Temporarily inject sys.modules stubs and restore modules + parent attrs on exit."""
+    tracked = [*stubs.keys(), *reload_targets]
+    saved_modules = {name: sys.modules.get(name) for name in tracked}
+    saved_attrs: dict[tuple[str, str], tuple[bool, Any]] = {}
+    for module_name in tracked:
+        parent_name, _, attr_name = module_name.rpartition(".")
+        if not parent_name:
+            continue
+        parent = sys.modules.get(parent_name)
+        had_attr = parent is not None and hasattr(parent, attr_name)
+        saved_attrs[(parent_name, attr_name)] = (
+            had_attr,
+            getattr(parent, attr_name) if had_attr else None,
+        )
+
+    try:
+        for name, mod in stubs.items():
+            sys.modules[name] = mod
+        for name, mod in stubs.items():
+            parent_name, _, attr_name = name.rpartition(".")
+            parent = sys.modules.get(parent_name)
+            if parent is not None and attr_name:
+                setattr(parent, attr_name, mod)
+        for target in reload_targets:
+            sys.modules.pop(target, None)
+        yield
+    finally:
+        for name, original in saved_modules.items():
+            if original is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = original
+        for (parent_name, attr_name), (had_attr, original_attr) in saved_attrs.items():
+            parent = sys.modules.get(parent_name)
+            if parent is None:
+                continue
+            if had_attr:
+                setattr(parent, attr_name, original_attr)
+            elif hasattr(parent, attr_name):
+                delattr(parent, attr_name)

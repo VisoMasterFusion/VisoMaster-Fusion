@@ -10,6 +10,7 @@
 
 import os
 import subprocess
+import threading
 import urllib.error
 import urllib.request
 from datetime import datetime
@@ -22,6 +23,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 
 RELEASE_BAT_URL = "https://github.com/VisoMasterFusion/VisoMaster-Fusion/releases/latest/download/Start_Portable.bat"
 _remote_bat_cache: Path | None = None
+_remote_bat_cache_lock = threading.Lock()
 
 
 def _get_release_bat(force: bool = False) -> Path | None:
@@ -30,11 +32,15 @@ def _get_release_bat(force: bool = False) -> Path | None:
     Returns the local path on success, or None if the download failed.
     """
     global _remote_bat_cache
-    if _remote_bat_cache and _remote_bat_cache.exists() and not force:
-        return _remote_bat_cache
+    with _remote_bat_cache_lock:
+        if _remote_bat_cache and _remote_bat_cache.exists() and not force:
+            return _remote_bat_cache
 
     target = PATHS["PORTABLE_DIR"] / "Start_Portable.bat.new"
-    tmp_target = PATHS["PORTABLE_DIR"] / "Start_Portable.bat.new.part"
+    tmp_target = (
+        PATHS["PORTABLE_DIR"]
+        / f"Start_Portable.bat.new.{os.getpid()}.{threading.get_ident()}.part"
+    )
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         ssl_context = None
@@ -50,9 +56,10 @@ def _get_release_bat(force: bool = False) -> Path | None:
         ) as resp:
             data = resp.read()
         tmp_target.write_bytes(data)
-        os.replace(tmp_target, target)
-        _remote_bat_cache = target
-        return target
+        with _remote_bat_cache_lock:
+            os.replace(tmp_target, target)
+            _remote_bat_cache = target
+            return target
     except (urllib.error.URLError, TimeoutError, OSError) as e:
         print(f"[Launcher] Could not download latest Start_Portable.bat: {e}")
         tmp_target.unlink(missing_ok=True)
@@ -257,8 +264,9 @@ def trigger_self_update_if_needed(parent_widget=None):
 
     updater_script_content = (
         "@echo off\n"
+        "chcp 65001 >nul\n"
         "echo Waiting for launcher to exit...\n"
-        "timeout /t 3 /nobreak >nul\n"
+        "ping 127.0.0.1 -n 4 >nul\n"
         "echo Replacing Start_Portable.bat...\n"
         f'copy /y "{remote_bat_esc}" "{root_bat_esc}"\n'
         "if %errorlevel% neq 0 (\n"
@@ -294,9 +302,13 @@ def trigger_self_update_if_needed(parent_widget=None):
         print(f"[Launcher] Updater launched -> {updater_path}")
     except Exception as e:
         print(f"[Launcher] ERROR launching updater -> {e}")
+        QMessageBox.critical(
+            parent_widget, "Update Error", f"Could not launch the updater script:\n{e}"
+        )
+        return
 
     print("[Launcher] Update initiated. It is safe to close this window.")
     sys.stdout.flush()
 
-    # Quit current application to allow replacement
+    # Quit current application to allow replacement (only after Popen succeeded)
     QApplication.quit()

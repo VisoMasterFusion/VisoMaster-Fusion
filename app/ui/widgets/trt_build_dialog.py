@@ -44,6 +44,7 @@ class TrtBuildDialog(QtWidgets.QDialog):
         self._started_monotonic = 0.0
         self._expected_seconds: float | None = None
         self._build_active = False
+        self._build_generation = 0
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(12, 12, 12, 12)
@@ -119,6 +120,7 @@ class TrtBuildDialog(QtWidgets.QDialog):
         means the work is not a cancellable engine build (e.g. a one-time
         shape-inference step), which hides the counter and disables Cancel.
         """
+        self._build_generation += 1
         self._build_active = True
         self.setWindowTitle(title)
         self.model_label.setText(model_label)
@@ -184,6 +186,7 @@ class TrtBuildDialog(QtWidgets.QDialog):
         self.time_label.setText(text)
 
     def _confirm_cancel(self) -> None:
+        gen = self._build_generation
         box = QtWidgets.QMessageBox(self)
         box.setIcon(QtWidgets.QMessageBox.Icon.Warning)
         box.setWindowTitle("Cancel engine build")
@@ -199,7 +202,11 @@ class TrtBuildDialog(QtWidgets.QDialog):
         box.setDefaultButton(QtWidgets.QMessageBox.StandardButton.No)
         # Force on-top so the confirmation cannot hide behind the dialog.
         box.setWindowFlag(QtCore.Qt.WindowType.WindowStaysOnTopHint, True)
-        if box.exec() == QtWidgets.QMessageBox.StandardButton.Yes:
+        if (
+            box.exec() == QtWidgets.QMessageBox.StandardButton.Yes
+            and self._build_active
+            and self._build_generation == gen
+        ):
             self.cancel_button.setEnabled(False)
             self.stage_label.setText("Cancelling - waiting for the build worker...")
             self.cancel_requested.emit()

@@ -255,7 +255,7 @@ def _make_scan_main_window(keep_controls=False):
         media_path="dummy.mp4",
         current_frame_number=24,
         current_frame=None,
-        stop_processing=lambda: False,
+        stop_processing=lambda *_a, **_k: False,
         process_current_frame=lambda: None,
         _get_issue_scan_ranges=lambda: [(0, 24)],
         get_issue_scan_unavailable_reason=_issue_scan_unavailable_reason,
@@ -837,18 +837,12 @@ def test_run_issue_scan_allows_vr180_mode(monkeypatch):
     main_window = _make_scan_main_window()
     main_window.control["VR180ModeEnableToggle"] = True
     messagebox_calls = []
-    worker_calls = []
+    created_workers: list[_FakeIssueScanWorker] = []
 
-    class _FakeScanWorker:
-        def __init__(self, _main_window):
-            worker_calls.append("created")
-            self._scan_scope_text = "All frames"
-
-        def __getattr__(self, _name):
-            return SimpleNamespace(connect=lambda *_a, **_k: None)
-
-        def start(self):
-            worker_calls.append("started")
+    def _make_worker(mw):
+        w = _FakeIssueScanWorker(mw)
+        created_workers.append(w)
+        return w
 
     monkeypatch.setattr(
         "app.ui.widgets.actions.video_control_actions.common_widget_actions.create_and_show_messagebox",
@@ -856,7 +850,7 @@ def test_run_issue_scan_allows_vr180_mode(monkeypatch):
     )
     monkeypatch.setattr(
         "app.ui.widgets.actions.video_control_actions.ui_workers.IssueScanWorker",
-        _FakeScanWorker,
+        _make_worker,
     )
     monkeypatch.setattr(
         "app.ui.widgets.actions.video_control_actions._start_issue_scan_ui",
@@ -869,7 +863,8 @@ def test_run_issue_scan_allows_vr180_mode(monkeypatch):
 
     run_issue_scan(main_window)
 
-    assert worker_calls == ["created", "started"]
+    assert len(created_workers) == 1
+    assert created_workers[0].started is True
     assert messagebox_calls == []
 
 
@@ -878,18 +873,12 @@ def test_run_issue_scan_allows_marker_enabled_vr180_mode(monkeypatch):
     main_window.markers = {12: {"control": {"VR180ModeEnableToggle": True}}}
     main_window.video_processor._get_issue_scan_ranges = lambda: [(0, 24)]
     messagebox_calls = []
-    worker_calls = []
+    created_workers: list[_FakeIssueScanWorker] = []
 
-    class _FakeScanWorker:
-        def __init__(self, _main_window):
-            worker_calls.append("created")
-            self._scan_scope_text = "All frames"
-
-        def __getattr__(self, _name):
-            return SimpleNamespace(connect=lambda *_a, **_k: None)
-
-        def start(self):
-            worker_calls.append("started")
+    def _make_worker(mw):
+        w = _FakeIssueScanWorker(mw)
+        created_workers.append(w)
+        return w
 
     monkeypatch.setattr(
         "app.ui.widgets.actions.video_control_actions.common_widget_actions.create_and_show_messagebox",
@@ -897,7 +886,7 @@ def test_run_issue_scan_allows_marker_enabled_vr180_mode(monkeypatch):
     )
     monkeypatch.setattr(
         "app.ui.widgets.actions.video_control_actions.ui_workers.IssueScanWorker",
-        _FakeScanWorker,
+        _make_worker,
     )
     monkeypatch.setattr(
         "app.ui.widgets.actions.video_control_actions._start_issue_scan_ui",
@@ -910,7 +899,8 @@ def test_run_issue_scan_allows_marker_enabled_vr180_mode(monkeypatch):
 
     run_issue_scan(main_window)
 
-    assert worker_calls == ["created", "started"]
+    assert len(created_workers) == 1
+    assert created_workers[0].started is True
     assert messagebox_calls == []
 
 
@@ -1773,7 +1763,7 @@ def test_target_media_load_clears_single_frame_preview_caches(monkeypatch):
             "SendVirtCamFramesEnableToggle": False,
         },
         video_processor=SimpleNamespace(
-            stop_processing=lambda: False,
+            stop_processing=lambda *_a, **_k: False,
             _clear_single_frame_preview_caches=lambda: clear_calls.append(True),
             current_frame_number=99,
             media_path="old.mp4",

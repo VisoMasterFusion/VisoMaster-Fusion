@@ -41,11 +41,6 @@ MODELS_TOGGLE_MAP: Dict[str, List[ToggleDef]] = {
         ToggleDef("DenoiserAfterFirstRestorerToggle", ToggleScope.GLOBAL),
         ToggleDef("DenoiserAfterRestorersToggle", ToggleScope.GLOBAL),
     ],
-    "KVExtractor": [
-        ToggleDef("DenoiserUNetEnableBeforeRestorersToggle", ToggleScope.GLOBAL),
-        ToggleDef("DenoiserAfterFirstRestorerToggle", ToggleScope.GLOBAL),
-        ToggleDef("DenoiserAfterRestorersToggle", ToggleScope.GLOBAL),
-    ],
     # --- FRAME ENHANCERS (Background / Full Image) ---
     "RealEsrganx2Plus": [ToggleDef("FrameEnhancerEnableToggle", ToggleScope.GLOBAL)],
     "RealEsrganx4Plus": [ToggleDef("FrameEnhancerEnableToggle", ToggleScope.GLOBAL)],
@@ -112,8 +107,11 @@ MODELS_TOGGLE_MAP: Dict[str, List[ToggleDef]] = {
         ToggleDef("FaceRestorerEnableToggle", ToggleScope.PER_FACE),
         ToggleDef("FaceRestorerEnable2Toggle", ToggleScope.PER_FACE),
     ],
-    # --- RE-AGING ---
+    # --- RE-AGING & AUTO-MOUTH ---
     "FaceReaging": [ToggleDef("FaceReagingEnableToggle", ToggleScope.PER_FACE)],
+    "MouthActionDetector": [
+        ToggleDef("AutoMouthExpressionEnableToggle", ToggleScope.PER_FACE)
+    ],
     # --- FACE MASKS / OCCLUDERS / TEXTURES ---
     "Occluder": [ToggleDef("OccluderEnableToggle", ToggleScope.PER_FACE)],
     "XSeg": [ToggleDef("DFLXSegEnableToggle", ToggleScope.PER_FACE)],
@@ -127,6 +125,11 @@ MODELS_TOGGLE_MAP: Dict[str, List[ToggleDef]] = {
         ToggleDef("TransferTextureEnableToggle", ToggleScope.PER_FACE),
         ToggleDef("DifferencingEnableToggle", ToggleScope.PER_FACE),
         ToggleDef("DFLXSegEnableToggle", ToggleScope.PER_FACE),  # Pour le XSegMouth
+        ToggleDef("AutoMouthExpressionEnableToggle", ToggleScope.PER_FACE),
+        ToggleDef("FaceMakeupEnableToggle", ToggleScope.PER_FACE),
+        ToggleDef("HairMakeupEnableToggle", ToggleScope.PER_FACE),
+        ToggleDef("EyeBrowsMakeupEnableToggle", ToggleScope.PER_FACE),
+        ToggleDef("LipsMakeupEnableToggle", ToggleScope.PER_FACE),
     ],
     "combo_relu3_3_relu3_1": [
         ToggleDef("TransferTextureEnableToggle", ToggleScope.PER_FACE),
@@ -137,37 +140,21 @@ MODELS_TOGGLE_MAP: Dict[str, List[ToggleDef]] = {
         ToggleDef("FaceExpressionEnableBothToggle", ToggleScope.PER_FACE),
         ToggleDef("AutoMouthExpressionEnableToggle", ToggleScope.PER_FACE),
         ToggleDef("FaceEditorEnableToggle", ToggleScope.PER_FACE),
-        ToggleDef("FaceMakeupEnableToggle", ToggleScope.PER_FACE),
-        ToggleDef("HairMakeupEnableToggle", ToggleScope.PER_FACE),
-        ToggleDef("EyeBrowsMakeupEnableToggle", ToggleScope.PER_FACE),
-        ToggleDef("LipsMakeupEnableToggle", ToggleScope.PER_FACE),
     ],
     "LivePortraitAppearanceFeatureExtractor": [
         ToggleDef("FaceExpressionEnableBothToggle", ToggleScope.PER_FACE),
         ToggleDef("AutoMouthExpressionEnableToggle", ToggleScope.PER_FACE),
         ToggleDef("FaceEditorEnableToggle", ToggleScope.PER_FACE),
-        ToggleDef("FaceMakeupEnableToggle", ToggleScope.PER_FACE),
-        ToggleDef("HairMakeupEnableToggle", ToggleScope.PER_FACE),
-        ToggleDef("EyeBrowsMakeupEnableToggle", ToggleScope.PER_FACE),
-        ToggleDef("LipsMakeupEnableToggle", ToggleScope.PER_FACE),
     ],
     "LivePortraitStitching": [
         ToggleDef("FaceExpressionEnableBothToggle", ToggleScope.PER_FACE),
         ToggleDef("AutoMouthExpressionEnableToggle", ToggleScope.PER_FACE),
         ToggleDef("FaceEditorEnableToggle", ToggleScope.PER_FACE),
-        ToggleDef("FaceMakeupEnableToggle", ToggleScope.PER_FACE),
-        ToggleDef("HairMakeupEnableToggle", ToggleScope.PER_FACE),
-        ToggleDef("EyeBrowsMakeupEnableToggle", ToggleScope.PER_FACE),
-        ToggleDef("LipsMakeupEnableToggle", ToggleScope.PER_FACE),
     ],
     "LivePortraitStitchingEye": [
         ToggleDef("FaceExpressionEnableBothToggle", ToggleScope.PER_FACE),
         ToggleDef("AutoMouthExpressionEnableToggle", ToggleScope.PER_FACE),
         ToggleDef("FaceEditorEnableToggle", ToggleScope.PER_FACE),
-        ToggleDef("FaceMakeupEnableToggle", ToggleScope.PER_FACE),
-        ToggleDef("HairMakeupEnableToggle", ToggleScope.PER_FACE),
-        ToggleDef("EyeBrowsMakeupEnableToggle", ToggleScope.PER_FACE),
-        ToggleDef("LipsMakeupEnableToggle", ToggleScope.PER_FACE),
         ToggleDef(
             "FaceExpressionRetargetingEyesBothEnableToggle", ToggleScope.PER_FACE
         ),
@@ -176,10 +163,6 @@ MODELS_TOGGLE_MAP: Dict[str, List[ToggleDef]] = {
         ToggleDef("FaceExpressionEnableBothToggle", ToggleScope.PER_FACE),
         ToggleDef("AutoMouthExpressionEnableToggle", ToggleScope.PER_FACE),
         ToggleDef("FaceEditorEnableToggle", ToggleScope.PER_FACE),
-        ToggleDef("FaceMakeupEnableToggle", ToggleScope.PER_FACE),
-        ToggleDef("HairMakeupEnableToggle", ToggleScope.PER_FACE),
-        ToggleDef("EyeBrowsMakeupEnableToggle", ToggleScope.PER_FACE),
-        ToggleDef("LipsMakeupEnableToggle", ToggleScope.PER_FACE),
         ToggleDef(
             "FaceExpressionRetargetingLipsBothEnableToggle", ToggleScope.PER_FACE
         ),
@@ -188,19 +171,6 @@ MODELS_TOGGLE_MAP: Dict[str, List[ToggleDef]] = {
         ToggleDef("FaceExpressionEnableBothToggle", ToggleScope.PER_FACE),
         ToggleDef("AutoMouthExpressionEnableToggle", ToggleScope.PER_FACE),
         ToggleDef("FaceEditorEnableToggle", ToggleScope.PER_FACE),
-        ToggleDef("FaceMakeupEnableToggle", ToggleScope.PER_FACE),
-        ToggleDef("HairMakeupEnableToggle", ToggleScope.PER_FACE),
-        ToggleDef("EyeBrowsMakeupEnableToggle", ToggleScope.PER_FACE),
-        ToggleDef("LipsMakeupEnableToggle", ToggleScope.PER_FACE),
-    ],
-    "LivePortraitWarpingSpadeFix": [
-        ToggleDef("FaceExpressionEnableBothToggle", ToggleScope.PER_FACE),
-        ToggleDef("AutoMouthExpressionEnableToggle", ToggleScope.PER_FACE),
-        ToggleDef("FaceEditorEnableToggle", ToggleScope.PER_FACE),
-        ToggleDef("FaceMakeupEnableToggle", ToggleScope.PER_FACE),
-        ToggleDef("HairMakeupEnableToggle", ToggleScope.PER_FACE),
-        ToggleDef("EyeBrowsMakeupEnableToggle", ToggleScope.PER_FACE),
-        ToggleDef("LipsMakeupEnableToggle", ToggleScope.PER_FACE),
     ],
     "PerformRecastAppearanceFeatureExtractor": [
         ToggleDef("FaceExpressionEnableBothToggle", ToggleScope.PER_FACE)

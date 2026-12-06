@@ -44,6 +44,8 @@ def clear_target_faces(main_window: "MainWindow", refresh_frame=True):
             target_face.assigned_merged_embeddings.clear()
         if hasattr(target_face, "aged_input_embedding"):
             target_face.aged_input_embedding.clear()
+        if hasattr(target_face, "assigned_kv_map"):
+            target_face.assigned_kv_map = None
         if hasattr(target_face, "aged_kv_map"):
             target_face.aged_kv_map = None
         target_face.deleteLater()
@@ -68,7 +70,8 @@ def clear_target_faces(main_window: "MainWindow", refresh_frame=True):
     video_control_actions.update_scan_review_button_states(main_window)
 
     # Force VRAM cleanup
-    if torch.cuda.is_available():
+    gc.collect()
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
         torch.cuda.empty_cache()
 
     # --- DIRTY FLAG : CLEAR TARGETS ---
@@ -94,6 +97,8 @@ def clear_input_faces(main_window: "MainWindow"):
             input_face.embedding_store.clear()
         if hasattr(input_face, "cropped_face"):
             input_face.cropped_face = None
+        if hasattr(input_face, "kv_map"):
+            input_face.kv_map = None
         input_face.deleteLater()
 
     main_window.input_faces.clear()
@@ -103,7 +108,8 @@ def clear_input_faces(main_window: "MainWindow"):
         target_face.calculate_assigned_input_embedding()
 
     # Force VRAM cleanup
-    if torch.cuda.is_available():
+    gc.collect()
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
         torch.cuda.empty_cache()
 
     # --- DIRTY FLAG : CLEAR INPUTS ---
@@ -127,8 +133,10 @@ def clear_merged_embeddings(main_window: "MainWindow"):
     for embed_button in list(main_window.merged_embeddings.values()):
         if hasattr(embed_button, "embedding_store"):
             embed_button.embedding_store.clear()
-        if hasattr(embed_button, "kv_map"):
-            embed_button.kv_map = None
+        if hasattr(embed_button, "_kv_map"):
+            embed_button._kv_map = None
+        if hasattr(embed_button, "_kv_map_list"):
+            embed_button._kv_map_list = None
         embed_button.deleteLater()
 
     removed_ids = set(main_window.merged_embeddings)
@@ -150,7 +158,8 @@ def clear_merged_embeddings(main_window: "MainWindow"):
             states[idx]["list_widget"] = main_window.inputEmbeddingsList
 
     # Force VRAM cleanup
-    if torch.cuda.is_available():
+    gc.collect()
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
         torch.cuda.empty_cache()
 
     # --- DIRTY FLAG : CLEAR MERGED EMBEDDINGS ---
@@ -168,7 +177,7 @@ def uncheck_all_input_faces(main_window: "MainWindow"):
     # Force Garbage Collection for dangling merged tensors
     gc.collect()
     # Force PyTorch to release cached VRAM back to the OS
-    if torch.cuda.is_available():
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
         torch.cuda.empty_cache()
 
 
@@ -181,7 +190,7 @@ def uncheck_all_merged_embeddings(main_window: "MainWindow"):
     # Force Garbage Collection for dangling merged tensors
     gc.collect()
     # Force PyTorch to release cached VRAM back to the OS
-    if torch.cuda.is_available():
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
         torch.cuda.empty_cache()
 
 
@@ -204,14 +213,20 @@ def find_target_faces(main_window: "MainWindow", clear_removed_faces: bool = Fal
         if video_processor.file_type == "image":
             frame = misc_helpers.read_image_file(video_processor.media_path)
         elif video_processor.file_type == "video" and media_capture:
-            # Position frame before read
-            media_capture.set(
-                cv2.CAP_PROP_POS_FRAMES, video_processor.current_frame_number
-            )
-            # Pass rotation
-            ret, frame = misc_helpers.read_frame(
-                media_capture, video_processor.media_rotation
-            )
+            # Stop active playback before reading from media_capture to avoid
+            # racing the background decode loop on the same VideoCapture handle.
+            if getattr(video_processor, "processing", False):
+                video_processor.stop_processing(refresh_current_frame=False)
+                media_capture = video_processor.media_capture
+            if media_capture:
+                # Position frame before read
+                media_capture.set(
+                    cv2.CAP_PROP_POS_FRAMES, video_processor.current_frame_number
+                )
+                # Pass rotation
+                ret, frame = misc_helpers.read_frame(
+                    media_capture, video_processor.media_rotation
+                )
         elif video_processor.file_type == "webcam" and media_capture:
             # --- WEBCAM GUARD & THREAD SAFETY ---
             if video_processor.processing:
@@ -264,16 +279,22 @@ def find_target_faces(main_window: "MainWindow", clear_removed_faces: bool = Fal
                 from app.processors.video_utils.vr_detection import (
                     detect_and_embed_vr_faces,
                 )
+                from app.processors.utils import platform_support
 
-                vr_detections = detect_and_embed_vr_faces(
-                    main_window.function_worker,
-                    img,
-                    control,
-                    extract_embeddings=True,
-                    recognition_models=[recognition_model],
-                    deduplicate_stereo=True,
-                    similarity_type=similarity_type,
-                )
+                try:
+                    vr_detections = detect_and_embed_vr_faces(
+                        main_window.function_worker,
+                        img,
+                        control,
+                        extract_embeddings=True,
+                        recognition_models=[recognition_model],
+                        deduplicate_stereo=True,
+                        similarity_type=similarity_type,
+                    )
+                finally:
+                    platform_support.clear_all_vram_caches(
+                        getattr(main_window.models_processor, "device_type", "")
+                    )
                 for vr_det in vr_detections:
                     face_emb = vr_det.embeddings.get(recognition_model)
                     if face_emb is None:
@@ -332,7 +353,7 @@ def find_target_faces(main_window: "MainWindow", clear_removed_faces: bool = Fal
                     # Check if this face has already been found
                     for face_id, target_face in main_window.target_faces.items():
                         parameters = main_window.parameters[target_face.face_id]
-                        threshhold = parameters.get("SimilarityThresholdSlider", 0.6)
+                        threshhold = parameters.get("SimilarityThresholdSlider", 60.0)
                         if main_window.function_worker.findCosineDistance(
                             target_face.get_embedding(recognition_model),
                             face[1],
@@ -347,7 +368,7 @@ def find_target_faces(main_window: "MainWindow", clear_removed_faces: bool = Fal
                                 main_window.function_worker.findCosineDistance(
                                     removed_emb, face[1]
                                 )
-                                >= 0.6
+                                >= 60.0
                             ):
                                 found = True
                                 break

@@ -97,3 +97,13 @@ def test_create_thumbnail_rgba_frame(manager, fake_media_file):
     manager.create_thumbnail(rgba, fake_media_file)
     png_path, jpg_path = manager.get_thumbnail_path(fake_media_file)
     assert os.path.exists(png_path) or os.path.exists(jpg_path)
+
+
+def test_create_thumbnail_handles_unicode_paths(tmp_path):
+    uni_dir = tmp_path / "thumbs_日本語_é"
+    tm = ThumbnailManager(thumbnail_dir=str(uni_dir))
+    img_path = tmp_path / "img_日本語.png"
+    img_path.write_bytes(b"fake-image-bytes")
+    frame = np.zeros((32, 32, 3), dtype=np.uint8)
+    out = tm.create_thumbnail(frame, str(img_path))
+    assert os.path.isfile(out)

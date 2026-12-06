@@ -225,20 +225,6 @@ def test_ring_conversion_anchors():
 # ---------------------------------------------------------------------------
 
 
-def test_guard_threshold_is_documented_as_uncalibrated():
-    """
-    The threshold is a plausible value, not a measured one. If someone tunes it they
-    should also update the note, so keep the two coupled.
-    """
-    import inspect
-
-    from app.processors import face_masks
-
-    src = inspect.getsource(face_masks)
-    assert "_SEG_GUARD_MIN_ABS_YAW = 60.0" in src
-    assert "NOT CALIBRATED" in src
-
-
 def test_kappa_gate_defaults_to_off():
     """
     2.0 is YawNet's neutral prior (softplus(1.85)), not a confidence floor, so the
@@ -369,20 +355,14 @@ def test_ring_handles_tiny_and_huge_faces():
 
 
 def test_yawnet_kappa_gate_is_exposed_in_the_ui():
-    """
-    kappa has no established threshold, so the control must stay reachable for users
-    to calibrate against their own footage.
-    """
-    import ast
-    import io
+    """Ensure YawNetMinKappaDecimalSlider stays reachable in SETTINGS_LAYOUT_DATA."""
+    from app.ui.widgets.settings_layout_data import SETTINGS_LAYOUT_DATA
 
-    src = io.open("app/ui/widgets/settings_layout_data.py", encoding="utf-8").read()
     keys = {
-        k.value
-        for node in ast.walk(ast.parse(src))
-        if isinstance(node, ast.Dict)
-        for k in node.keys
-        if isinstance(k, ast.Constant) and isinstance(k.value, str)
+        key
+        for section in SETTINGS_LAYOUT_DATA.values()
+        if isinstance(section, dict)
+        for key in section
     }
     assert "YawNetMinKappaDecimalSlider" in keys
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from dataclasses import dataclass
@@ -40,7 +41,7 @@ def _read_version_from_file(project_root: Path) -> str | None:
             return None
         version = raw_version.strip()
         return version or None
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+    except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError, OSError):
         return None
 
 
@@ -52,12 +53,17 @@ def _extract_base_version(base_title: str) -> str:
 
 def _resolve_short_commit_hash(project_root_path: str | Path) -> str | None:
     try:
+        creationflags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        )
         result = subprocess.run(
             ["git", "rev-parse", "--short", "HEAD"],
             cwd=Path(project_root_path),
             capture_output=True,
             text=True,
             check=True,
+            timeout=2,
+            creationflags=creationflags,
         )
     except (subprocess.SubprocessError, FileNotFoundError, OSError):
         return None

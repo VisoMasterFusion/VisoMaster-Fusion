@@ -21,9 +21,16 @@ from app.helpers.vr_geometry import (
     COVERAGE_DEFAULT_DEG,
     COVERAGE_MAX_DEG,
     COVERAGE_MIN_DEG,
+    EYE_MODE_BOTH,
+    EYE_MODE_BOTH_SBS,
+    EYE_MODE_BOTH_TB,
+    EYE_MODE_SINGLE,
     LAT_SPAN_MAX_DEG,
     PROJECTION_EQUIRECTANGULAR,
     PROJECTION_FISHEYE,
+    STEREO_LAYOUT_MONO,
+    STEREO_LAYOUT_SBS,
+    STEREO_LAYOUT_TB,
     VRGeometry,
     frame_pixel_rays,
     rays_to_frame_pixels,
@@ -407,11 +414,16 @@ def test_pixel_ray_pixel_round_trip(coverage, projection, is_left_eye):
 def test_equirect_bbox_width_is_corrected_for_latitude():
     geometry = sbs()
     bbox = (100.0, 20.0, 120.0, 40.0)
-    at_equator, _ = geometry.bbox_angular_size_deg(bbox, phi_deg=0.0)
-    at_latitude, _ = geometry.bbox_angular_size_deg(bbox, phi_deg=60.0)
-    # VR-C1: equirectangular stretches longitude by 1/cos(phi), so true angular
-    # width = pixel_width_deg * cos(phi).  At 60°, cos(60°) = 0.5.
+    at_equator, h0 = geometry.bbox_angular_size_deg(bbox, phi_deg=0.0)
+    at_45, h45 = geometry.bbox_angular_size_deg(bbox, phi_deg=45.0)
+    at_latitude, h60 = geometry.bbox_angular_size_deg(bbox, phi_deg=60.0)
+    at_neg_latitude, _ = geometry.bbox_angular_size_deg(bbox, phi_deg=-60.0)
+    # Equirectangular stretches longitude by 1/cos(phi), so true angular
+    # width = pixel_width_deg * cos(phi), symmetric in phi, with constant height.
+    assert at_45 == pytest.approx(at_equator * math.cos(math.radians(45.0)))
     assert at_latitude == pytest.approx(at_equator * 0.5)
+    assert at_neg_latitude == pytest.approx(at_latitude)
+    assert h0 == pytest.approx(h45) == pytest.approx(h60)
 
 
 def test_equirect_bbox_latitude_correction_is_clamped_near_pole():
@@ -446,7 +458,7 @@ def test_bbox_size_scales_with_coverage():
 # ---------------------------------------------------------------------------
 
 
-def test_tile_grid_matches_the_previous_hardcoded_count_at_defaults():
+def test_tile_grid_default_sbs_has_26_symmetric_tiles():
     grid = sbs().tile_grid()
     # Symmetric per-eye grid: 3 main tiles × 2 eyes × 3 bands (18)
     # + 2 outer tiles × 2 eyes × 2 bands (8) = 26 tiles, none on theta=0.0 seam.
@@ -544,3 +556,155 @@ def test_geometry_is_hashable_so_it_can_key_the_projection_caches():
     assert hash(sbs()) == hash(sbs())
     assert hash(sbs(coverage_deg=200.0)) != hash(sbs())
     assert {sbs(): 1}[sbs()] == 1
+
+
+# ---------------------------------------------------------------------------
+# Stereo layouts (TB/SBS/mono), odd widths, rectangular fisheye & ROI bounds
+# ---------------------------------------------------------------------------
+
+
+def test_odd_frame_width_partitions_sbs_cleanly():
+    geom = VRGeometry(frame_height=90, frame_width=181)
+    assert geom.eye_width == 90
+    assert geom.eye_x_bounds(True) == (0.0, 89.0)
+    assert geom.eye_x_bounds(False) == (90.0, 180.0)
+
+    _, valid_left = frame_pixel_rays(geom, True, CPU)
+    _, valid_right = frame_pixel_rays(geom, False, CPU)
+    assert valid_left is not None and valid_right is not None
+    assert bool((valid_left | valid_right).all()), "No column may be dropped"
+    assert not bool((valid_left & valid_right).any()), "Eyes must not overlap"
+
+
+def test_rectangular_fisheye_uses_shorter_eye_dimension():
+    geom = VRGeometry(
+        frame_height=100,
+        frame_width=360,
+        both_eyes=True,
+        projection=PROJECTION_FISHEYE,
+        coverage_deg=180.0,
+    )
+    expected = (99.0 / 2.0) / math.radians(90.0)
+    assert geom.fisheye_pixels_per_radian(True) == pytest.approx(expected)
+
+    geom_wide = VRGeometry(
+        frame_width=2000,
+        frame_height=500,
+        both_eyes=True,
+        projection=PROJECTION_FISHEYE,
+        coverage_deg=180.0,
+        stereo_layout=STEREO_LAYOUT_SBS,
+    )
+    ppr = geom_wide.fisheye_pixels_per_radian(True)
+    expected_deg_per_px = 180.0 / (math.pi * ppr)
+    w_deg, h_deg = geom_wide.bbox_angular_size_deg([100, 100, 200, 200], phi_deg=0.0)
+    assert abs(w_deg - 100.0 * expected_deg_per_px) < 1e-4
+    assert abs(h_deg - 100.0 * expected_deg_per_px) < 1e-4
+    assert w_deg > 30.0
+
+
+@pytest.mark.parametrize(
+    "eye_mode,expected_layout,expected_both",
+    [
+        (EYE_MODE_BOTH, STEREO_LAYOUT_SBS, True),
+        (EYE_MODE_BOTH_SBS, STEREO_LAYOUT_SBS, True),
+        (EYE_MODE_BOTH_TB, STEREO_LAYOUT_TB, True),
+        (EYE_MODE_SINGLE, STEREO_LAYOUT_MONO, False),
+    ],
+)
+def test_from_control_maps_stereo_layouts(eye_mode, expected_layout, expected_both):
+    geom = VRGeometry.from_control(
+        {"VR180EyeModeSelection": eye_mode}, frame_height=180, frame_width=360
+    )
+    assert geom.stereo_layout == expected_layout
+    assert geom.both_eyes is expected_both
+
+
+@pytest.mark.parametrize("projection", [PROJECTION_EQUIRECTANGULAR, PROJECTION_FISHEYE])
+@pytest.mark.parametrize("is_left_eye", [True, False])
+def test_tb_pixel_ray_pixel_round_trip(projection, is_left_eye):
+    h, w = 240, 120
+    geom = VRGeometry(
+        frame_height=h,
+        frame_width=w,
+        stereo_layout=STEREO_LAYOUT_TB,
+        projection=projection,
+        coverage_deg=180.0,
+    )
+    assert geom.is_tb is True
+    assert geom.eye_y_bounds(True) == (0.0, 119.0)
+    assert geom.eye_y_bounds(False) == (120.0, 239.0)
+    assert geom.eye_x_bounds(True) == (0.0, 119.0)
+    assert geom.is_left_eye_pixel(60, 50) is True
+    assert geom.is_left_eye_pixel(60, 180) is False
+
+    pt, pp, p_eye = geom.partner_eye_angles(-90.0, 10.0, True)
+    assert (pt, pp, p_eye) == (pytest.approx(90.0), pytest.approx(10.0), False)
+
+    rays, valid = frame_pixel_rays(geom, is_left_eye, CPU)
+    assert valid is not None
+    x_px, y_px = rays_to_frame_pixels(rays, geom, is_left_eye)
+
+    cols = torch.arange(w, dtype=torch.float32).unsqueeze(0).expand(h, w)
+    rows = torch.arange(h, dtype=torch.float32).unsqueeze(1).expand(h, w)
+    keep = valid.clone()
+    if not geom.is_fisheye:
+        y_min, y_max = geom.eye_y_bounds(is_left_eye)
+        keep = keep & (rows > y_min + 1) & (rows < y_max - 1)
+
+    assert bool(keep.any())
+    assert torch.allclose(x_px[keep], cols[keep], atol=0.05)
+    assert torch.allclose(y_px[keep], rows[keep], atol=0.05)
+
+
+def test_compute_crop_equirect_rois_wraps_in_360_mode():
+    geom = VRGeometry(
+        frame_height=180,
+        frame_width=360,
+        stereo_layout=STEREO_LAYOUT_MONO,
+        coverage_deg=360.0,
+    )
+    rois_center = geom.compute_crop_equirect_rois(
+        fov_deg=60.0, theta_deg=0.0, phi_deg=0.0, is_left_eye=None, margin_px=4
+    )
+    assert len(rois_center) == 1
+    y0, y1, x0, x1 = rois_center[0]
+    assert (y1 - y0) < 120 and (x1 - x0) < 120
+
+    rois_wrap = geom.compute_crop_equirect_rois(
+        fov_deg=60.0, theta_deg=180.0, phi_deg=0.0, is_left_eye=None, margin_px=4
+    )
+    assert len(rois_wrap) == 2
+    assert rois_wrap[0][2] == 0
+    assert rois_wrap[1][3] == 360
+
+
+def test_tb_flag_and_adaptive_fisheye_roi_bounds():
+    geom_tb = VRGeometry(
+        frame_height=1920,
+        frame_width=1920,
+        projection=PROJECTION_EQUIRECTANGULAR,
+        coverage_deg=360.0,
+        stereo_layout=STEREO_LAYOUT_TB,
+    )
+    assert geom_tb.is_tb is True
+
+    geom_fe = VRGeometry(
+        frame_height=1920,
+        frame_width=3840,
+        projection=PROJECTION_FISHEYE,
+        coverage_deg=180.0,
+        stereo_layout=STEREO_LAYOUT_SBS,
+    )
+    assert geom_fe.is_fisheye is True
+    rois_center = geom_fe.compute_crop_equirect_rois(
+        fov_deg=45.0, theta_deg=0.0, phi_deg=0.0, is_left_eye=True
+    )
+    rois_edge = geom_fe.compute_crop_equirect_rois(
+        fov_deg=45.0, theta_deg=-90.0, phi_deg=35.0, is_left_eye=True
+    )
+    assert len(rois_center) >= 1 and len(rois_edge) >= 1
+    lx0, lx1 = geom_fe.eye_x_bounds(True)
+    for y0, y1, x0, x1 in rois_edge:
+        assert lx0 <= x0 < x1 <= lx1 + 1
+        assert 0 <= y0 < y1 <= geom_fe.frame_height

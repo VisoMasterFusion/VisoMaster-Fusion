@@ -16,10 +16,12 @@
 #   3. The button will appear automatically on the respective page.
 # ---------------------------------------------------------------------------
 
+import importlib
 import subprocess
 import sys
 import threading
 from datetime import datetime, timezone
+import shiboken6
 from PySide6 import QtWidgets, QtGui, QtCore
 from PySide6.QtWidgets import QMessageBox
 
@@ -560,6 +562,20 @@ class LauncherWindow(QtWidgets.QWidget):
         )
         QtWidgets.QApplication.quit()
 
+    @staticmethod
+    def _reload_models_list():
+        """Reload models_data after git operations so models_list reflects the checked-out commit."""
+        global models_list
+        try:
+            import app.processors.models_data as md_mod
+            from . import cfgtools as cfgtools_mod
+
+            importlib.reload(md_mod)
+            models_list = md_mod.models_list
+            cfgtools_mod.models_list = md_mod.models_list
+        except Exception as e:
+            print(f"[Launcher] Warning: Could not reload models_data: {e}")
+
     def on_switch_branch(self, new_branch: str):
         """Action to switch the git branch."""
         current_branch = get_branch_from_cfg()
@@ -591,6 +607,7 @@ class LauncherWindow(QtWidgets.QWidget):
                 write_portable_cfg({"BRANCH": new_branch})
 
                 # After switching, update config and force dependency check
+                self._reload_models_list()
                 update_current_commit_in_cfg()
                 update_last_updated_in_cfg()
 
@@ -626,6 +643,7 @@ class LauncherWindow(QtWidgets.QWidget):
                 branch = get_branch_from_cfg()
                 self._run_git_checked(["fetch", "origin", branch])
                 self._run_git_checked(["reset", "--hard", f"origin/{branch}"])
+                self._reload_models_list()
                 update_current_commit_in_cfg()
                 update_last_updated_in_cfg()
                 self.commits = fetch_commit_list(ROLLBACK_COMMIT_LIMIT)
@@ -633,8 +651,7 @@ class LauncherWindow(QtWidgets.QWidget):
                 self._refresh_update_indicators()
                 print("[Launcher] Update complete.")
                 # After updating, check if the launcher script itself needs an update
-                if is_launcher_update_available():
-                    self._refresh_update_indicators()
+                if self.launcher_update_available:
                     QMessageBox.information(
                         self,
                         "Launcher Update Available",
@@ -673,6 +690,7 @@ class LauncherWindow(QtWidgets.QWidget):
                 # A more forceful repair: reset to HEAD
                 print("[Launcher] Forcefully resetting all tracked files to HEAD...")
                 self._run_git_checked(["reset", "--hard", "HEAD"])
+                self._reload_models_list()
                 update_current_commit_in_cfg()
                 update_last_updated_in_cfg()
                 write_checksum_state(
@@ -682,7 +700,6 @@ class LauncherWindow(QtWidgets.QWidget):
                 self._load_checksum_status()
                 self._refresh_update_indicators()
                 if is_launcher_update_available():
-                    self._refresh_update_indicators()
                     QMessageBox.information(
                         self,
                         "Launcher Update",
@@ -873,14 +890,14 @@ class LauncherWindow(QtWidgets.QWidget):
         with with_busy_state(self, busy=True, text="Reverting..."):
             try:
                 self._run_git_checked(["reset", "--hard", commit_hash])
+                self._reload_models_list()
                 update_current_commit_in_cfg()
                 update_last_updated_in_cfg()
                 print("[Launcher] Revert complete.")
                 self.commits = fetch_commit_list(ROLLBACK_COMMIT_LIMIT)
-                self._rebuild_page("page_rollback", self._build_rollback_page)
+                # _refresh_update_indicators rebuilds page_rollback once when active
                 self._refresh_update_indicators()
-                if is_launcher_update_available():
-                    self._refresh_update_indicators()
+                if self.launcher_update_available:
                     QMessageBox.information(
                         self,
                         "Launcher Update",
@@ -934,9 +951,15 @@ class LauncherWindow(QtWidgets.QWidget):
             scroll = current.findChild(QtWidgets.QScrollArea)
 
             def finalize_resize():
+                if not shiboken6.isValid(self) or not shiboken6.isValid(current):
+                    return
+                if self.stack.currentWidget() is not current:
+                    return
                 # After layout settles, measure the true content height
-                if scroll and scroll.widget():
+                if scroll and shiboken6.isValid(scroll) and scroll.widget():
                     inner = scroll.widget()
+                    if not shiboken6.isValid(inner):
+                        return
                     inner.adjustSize()
                     content_height = (
                         inner.height() + scroll.horizontalScrollBar().height() + 80

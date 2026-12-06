@@ -54,7 +54,19 @@ def rename_preset(main_window: "MainWindow", item: "QListWidgetItem"):
         main_window, "Rename Preset", "Enter new name:", text=old_name
     )
 
-    if ok and new_name and new_name != old_name:
+    if ok and new_name:
+        safe_new_name = _sanitize_preset_name(new_name)
+        if not safe_new_name:
+            QtWidgets.QMessageBox.warning(
+                main_window,
+                "Invalid Preset Name",
+                "Preset name contains no valid filename characters.",
+                QtWidgets.QMessageBox.Ok,
+            )
+            return
+        if safe_new_name == old_name:
+            return
+        new_name = safe_new_name
         presets_dir = main_window.project_root_path / "presets"
         old_path = presets_dir / f"{old_name}.json"
         new_path = presets_dir / f"{new_name}.json"
@@ -179,6 +191,15 @@ def save_current_as_preset(main_window: "MainWindow"):
             )
             if not ok or not name:
                 return
+            safe_name = _sanitize_preset_name(name)
+            if not safe_name:
+                QtWidgets.QMessageBox.warning(
+                    main_window,
+                    "Invalid Preset Name",
+                    "Preset name contains no valid filename characters.",
+                )
+                continue
+            name = safe_name
             if name in preset_name_list:
                 ok = QtWidgets.QMessageBox.question(
                     main_window,
@@ -194,7 +215,10 @@ def save_current_as_preset(main_window: "MainWindow"):
             else:
                 break
     else:
-        current_item = main_window.presetsList.currentItem()
+        selected_items = preset_list.selectedItems()
+        if not selected_items:
+            return
+        current_item = selected_items[0]
         name = current_item.text()
         ok = QtWidgets.QMessageBox.question(
             main_window,
@@ -296,6 +320,12 @@ def apply_selected_preset(main_window: "MainWindow"):
         except (OSError, json.JSONDecodeError) as e:
             print(f"[WARN] Failed to read control preset '{preset_path_ctl}': {e}")
 
+    from app.ui.widgets.actions import save_load_actions
+
+    sanitized_params = save_load_actions.sanitize_state_dictionary(
+        preset_params, main_window.default_parameters.data
+    )
+
     # Preserve current input/output directories
     if main_window.selected_target_face_id:
         face_id = main_window.selected_target_face_id
@@ -305,7 +335,7 @@ def apply_selected_preset(main_window: "MainWindow"):
         output_folder = current_params.get("OutputFolder")
 
         # Update parameters with preset while preserving paths
-        new_params = preset_params.copy()
+        new_params = sanitized_params.copy()
         if input_folder:
             new_params["InputFolder"] = input_folder
         if output_folder:
@@ -314,6 +344,7 @@ def apply_selected_preset(main_window: "MainWindow"):
         main_window.parameters[face_id] = ParametersDict(
             new_params, main_window.default_parameters.data
         )  # type: ignore
+        main_window.current_widget_parameters = main_window.parameters[face_id].copy()
         common_widget_actions.set_widgets_values_using_face_id_parameters(
             main_window, face_id
         )
@@ -322,7 +353,7 @@ def apply_selected_preset(main_window: "MainWindow"):
         current_input = main_window.current_widget_parameters.get("InputFolder", "")
         current_output = main_window.current_widget_parameters.get("OutputFolder", "")
 
-        new_params = preset_params.copy()
+        new_params = sanitized_params.copy()
         if current_input:
             new_params["InputFolder"] = current_input
         if current_output:
@@ -337,10 +368,45 @@ def apply_selected_preset(main_window: "MainWindow"):
         )
 
     if main_window.controlPresetButton.isChecked() and preset_ctl:
-        new_ctl = preset_ctl.copy()
-        new_ctl.pop("OutputMediaFolder", None)
-        main_window.control.update(new_ctl)
-        common_widget_actions.set_control_widgets_values(main_window)
+        swap_btn = getattr(main_window, "swapfacesButton", None)
+        edit_btn = getattr(main_window, "editFacesButton", None)
+        prev_swap = swap_btn.isChecked() if swap_btn is not None else None
+        prev_edit = edit_btn.isChecked() if edit_btn is not None else None
+        prev_provider = main_window.control.get("ProvidersPrioritySelection")
+
+        sanitized_ctl = save_load_actions.sanitize_state_dictionary(
+            preset_ctl, main_window.control
+        )
+        sanitized_ctl.pop("OutputMediaFolder", None)
+        main_window.control.update(sanitized_ctl)
+        main_window._batch_prev_provider = prev_provider
+        try:
+            common_widget_actions.set_control_widgets_values(main_window)
+        finally:
+            main_window._batch_prev_provider = None
+
+        for btn, prev_state in ((swap_btn, prev_swap), (edit_btn, prev_edit)):
+            if (
+                btn is not None
+                and prev_state is not None
+                and btn.isChecked() != prev_state
+            ):
+                prev_blocked = btn.blockSignals(True)
+                try:
+                    btn.setChecked(prev_state)
+                finally:
+                    btn.blockSignals(prev_blocked)
+        if hasattr(main_window, "_sync_runtime_toggle_mirrors"):
+            main_window._sync_runtime_toggle_mirrors()
+        try:
+            from app.ui.widgets.actions import list_view_actions
+
+            list_view_actions.set_target_folder_auto_watch(
+                main_window,
+                bool(main_window.control.get("AutoLoadTargetFolderToggle", False)),
+            )
+        except Exception:
+            pass
 
     # Sync dirty flag and live feeder state under state_lock
     vp = getattr(main_window, "video_processor", None)

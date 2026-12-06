@@ -12,12 +12,21 @@ import numpy as np
 import pytest
 import torch
 
+from app.helpers.vr_geometry import STEREO_LAYOUT_TB, VRGeometry
 from app.helpers.vr_utils import (
     EquirectangularConverter,
     PerspectiveConverter,
-    _SOBEL_X_KERNEL,
-    _SOBEL_Y_KERNEL,
-    _get_sobel_kernels,
+)
+from app.processors.external import Equirec2Perspec_vr as e2p_mod
+from app.processors.external import Perspec2Equirec_vr as p2e_mod
+from app.processors.external.Equirec2Perspec_vr import (
+    Equirectangular as E2P_Equirectangular,
+    clear_persp_cache,
+    clear_persp_grid_cache,
+)
+from app.processors.external.Perspec2Equirec_vr import (
+    Perspective as P2E_Perspective,
+    clear_p2e_caches,
 )
 
 CPU = torch.device("cpu")
@@ -39,22 +48,6 @@ def make_equirect(h: int = 90, w: int = 180) -> np.ndarray:
 def make_crop_tensor(h: int = 64, w: int = 64) -> torch.Tensor:
     """Random uint8 CHW tensor to use as a processed crop."""
     return torch.randint(0, 256, (3, h, w), dtype=torch.uint8)
-
-
-# ---------------------------------------------------------------------------
-# Module-level kernel tests
-# ---------------------------------------------------------------------------
-
-
-def test_sobel_kernels_shape():
-    assert _SOBEL_X_KERNEL.shape == (1, 1, 3, 3)
-    assert _SOBEL_Y_KERNEL.shape == (1, 1, 3, 3)
-
-
-def test_get_sobel_kernels_moves_to_device():
-    kx, ky = _get_sobel_kernels(CPU)
-    assert kx.device.type == "cpu"
-    assert ky.device.type == "cpu"
 
 
 # ---------------------------------------------------------------------------
@@ -374,52 +367,331 @@ class TestEyeRegionMask:
             "Small mask was fully destroyed; erosion guard (erosion_kernel_size=1) not effective"
         )
 
-    def test_mask_region_side_threshold_logic(self):
-        """Q-IMP-03: mask_region_side < 48 → _erosion_k=1; ≥ 48 → normal path."""
-        # Below threshold: sqrt(100) = 10 < 48
-        small_true_pixels = 100
-        side_small = int(small_true_pixels**0.5)
-        assert side_small < 48
-        _erosion_k_small = 1 if side_small < 48 else 25
-        assert _erosion_k_small == 1
-
-        # At/above threshold: sqrt(2304) = 48, not < 48
-        large_true_pixels = 2304
-        side_large = int(large_true_pixels**0.5)
-        assert side_large >= 48
-        _erosion_k_large = 1 if side_large < 48 else 25
-        assert _erosion_k_large == 25
-
 
 # ---------------------------------------------------------------------------
-# Q-BUG-02: .round_().byte() vs .byte() truncation bias
+# Stereo wrapping, Top-Bottom isolation, RGBA ROI P2E, caches & bicubic clamp
 # ---------------------------------------------------------------------------
 
 
-def test_byte_truncates_toward_zero():
-    """Q-BUG-02: .byte() floors toward zero, producing a systematic negative bias."""
-    t = torch.tensor([127.9, 200.6, 50.7], dtype=torch.float32)
-    truncated = t.byte()
-    # Each value is floored: 127.9→127, 200.6→200, 50.7→50
-    assert truncated[0].item() == 127
-    assert truncated[1].item() == 200
-    assert truncated[2].item() == 50
+def _make_circle_alpha(size: int, radius_frac: float = 0.25) -> torch.Tensor:
+    yy, xx = torch.meshgrid(
+        torch.linspace(-1.0, 1.0, size),
+        torch.linspace(-1.0, 1.0, size),
+        indexing="ij",
+    )
+    r = torch.sqrt(xx**2 + yy**2)
+    return (r <= radius_frac).float().unsqueeze(0)
 
 
-def test_round_then_byte_gives_nearest_integer():
-    """Q-BUG-02: .round_().byte() rounds to nearest, correcting the bias."""
-    t = torch.tensor([127.9, 200.6, 50.7], dtype=torch.float32)
-    rounded = t.clone().round_().byte()
-    # 127.9→128, 200.6→201, 50.7→51
-    assert rounded[0].item() == 128
-    assert rounded[1].item() == 201
-    assert rounded[2].item() == 51
+def test_calculate_theta_phi_accepts_5_element_bbox():
+    img = np.zeros((90, 180, 3), dtype=np.uint8)
+    ec = EquirectangularConverter(img, CPU)
+    bbox5 = np.array([20.0, 30.0, 60.0, 60.0, 0.97], dtype=np.float32)
+    theta5, phi5 = ec.calculate_theta_phi_from_bbox(bbox5)
+    theta4, phi4 = ec.calculate_theta_phi_from_bbox(bbox5[:4])
+    assert theta5 == pytest.approx(theta4)
+    assert phi5 == pytest.approx(phi4)
 
 
-def test_round_then_byte_reduces_mean_error():
-    """Q-BUG-02: rounding has lower mean absolute error than truncation."""
-    t = torch.tensor([50.7, 100.8, 150.9, 200.6], dtype=torch.float32)
-    nearest = t.round()
-    err_trunc = (t.byte().float() - nearest).abs().mean().item()
-    err_round = (t.clone().round_().byte().float() - nearest).abs().mean().item()
-    assert err_round <= err_trunc
+def test_360_sbs_wraps_strictly_within_eye_no_cross_eye_bleed():
+    h, w = 90, 360
+    img = torch.zeros((3, h, w), dtype=torch.uint8)
+    img[0, :, :180] = 255
+    img[2, :, 180:] = 255
+
+    geom = VRGeometry(frame_height=h, frame_width=w, both_eyes=True, coverage_deg=360.0)
+    assert geom.wraps_longitude is True
+
+    e2p = E2P_Equirectangular(img)
+    crop_left = e2p.GetPerspective(
+        FOV=90.0,
+        THETA=0.0,
+        PHI=0.0,
+        height=32,
+        width=32,
+        geometry=geom,
+        is_left_eye=True,
+    )
+    assert int(crop_left[2].max().item()) == 0
+    assert int(crop_left[0].min().item()) == 255
+
+    crop_right = e2p.GetPerspective(
+        FOV=90.0,
+        THETA=360.0,
+        PHI=0.0,
+        height=32,
+        width=32,
+        geometry=geom,
+        is_left_eye=False,
+    )
+    assert int(crop_right[0].max().item()) == 0
+    assert int(crop_right[2].min().item()) == 255
+
+
+def test_p2e_geometry_none_matches_explicit_geometry():
+    h, w = 90, 180
+    crop = torch.full((3, 32, 32), 200, dtype=torch.uint8)
+    explicit_geom = VRGeometry(frame_height=h, frame_width=w)
+
+    out_none, mask_none = P2E_Perspective(
+        crop, FOV=60.0, THETA=-90.0, PHI=0.0, geometry=None, is_left_eye=True
+    ).GetEquirec(h, w)
+    out_exp, mask_exp = P2E_Perspective(
+        crop, FOV=60.0, THETA=-90.0, PHI=0.0, geometry=explicit_geom, is_left_eye=True
+    ).GetEquirec(h, w)
+    assert torch.equal(mask_none, mask_exp)
+    assert torch.equal(out_none, out_exp)
+
+
+def test_tb_stitch_isolates_top_and_bottom_eyes():
+    h, w = 180, 90
+    geom = VRGeometry(
+        frame_height=h,
+        frame_width=w,
+        stereo_layout=STEREO_LAYOUT_TB,
+        coverage_deg=180.0,
+    )
+    base = torch.zeros((3, h, w), dtype=torch.uint8)
+    pc = PerspectiveConverter(base, CPU, geometry=geom)
+
+    crop = torch.full((3, 32, 32), 220, dtype=torch.uint8)
+    alpha = torch.ones((1, 32, 32), dtype=torch.float32)
+
+    target_top = base.clone()
+    pc.stitch_single_perspective(
+        target_top,
+        crop,
+        theta=-90.0,
+        phi=0.0,
+        fov=60.0,
+        is_left_eye=True,
+        persp_alpha_mask=alpha,
+    )
+    assert int(target_top[:, :90, :].max().item()) > 200
+    assert int(target_top[:, 90:, :].sum().item()) == 0
+
+    target_bot = base.clone()
+    pc.stitch_single_perspective(
+        target_bot,
+        crop,
+        theta=90.0,
+        phi=0.0,
+        fov=60.0,
+        is_left_eye=False,
+        persp_alpha_mask=alpha,
+    )
+    assert int(target_bot[:, 90:, :].max().item()) > 200
+    assert int(target_bot[:, :90, :].sum().item()) == 0
+
+
+def test_face_mask_p2e_leaves_background_bit_identical():
+    h, w = 180, 360
+    geom = VRGeometry(frame_height=h, frame_width=w)
+    yy, xx = torch.meshgrid(torch.arange(h), torch.arange(w), indexing="ij")
+    checker = (((yy + xx) % 2) * 200 + 20).to(torch.uint8)
+    target = checker.unsqueeze(0).repeat(3, 1, 1).clone()
+    original = target.clone()
+
+    pc = PerspectiveConverter(target, CPU, geometry=geom)
+    crop = torch.full((3, 64, 64), 250, dtype=torch.uint8)
+    alpha = _make_circle_alpha(64, radius_frac=0.2)
+
+    pc.stitch_single_perspective(
+        target,
+        crop,
+        theta=-90.0,
+        phi=0.0,
+        fov=60.0,
+        is_left_eye=True,
+        persp_alpha_mask=alpha,
+    )
+
+    assert int(target[0, 90, 90].item()) >= 245
+    assert torch.equal(target[:, 65:75, 65:75], original[:, 65:75, 65:75])
+    assert torch.equal(target[:, 105:115, 105:115], original[:, 105:115, 105:115])
+    assert torch.equal(target[:, :, 180:], original[:, :, 180:])
+
+
+def test_two_nearby_faces_do_not_overwrite_each_other():
+    h, w = 180, 360
+    geom = VRGeometry(frame_height=h, frame_width=w)
+    target = torch.zeros((3, h, w), dtype=torch.uint8)
+    pc = PerspectiveConverter(target, CPU, geometry=geom)
+
+    alpha = _make_circle_alpha(64, radius_frac=0.2)
+    face1_crop = torch.zeros((3, 64, 64), dtype=torch.uint8)
+    face1_crop[0] = 240
+    face2_crop = torch.zeros((3, 64, 64), dtype=torch.uint8)
+    face2_crop[1] = 240
+
+    pc.stitch_single_perspective(
+        target,
+        face1_crop,
+        theta=-105.0,
+        phi=0.0,
+        fov=60.0,
+        is_left_eye=True,
+        persp_alpha_mask=alpha,
+    )
+    face1_center_before = target[:, 90, 75].clone()
+    assert int(face1_center_before[0].item()) >= 235
+
+    pc.stitch_single_perspective(
+        target,
+        face2_crop,
+        theta=-75.0,
+        phi=0.0,
+        fov=60.0,
+        is_left_eye=True,
+        persp_alpha_mask=alpha,
+    )
+    assert torch.equal(target[:, 90, 75], face1_center_before)
+    assert int(target[1, 90, 105].item()) >= 235
+
+
+def test_get_equirec_roi_matches_full_frame_get_equirec():
+    h, w = 120, 240
+    geom = VRGeometry(frame_height=h, frame_width=w)
+    torch.manual_seed(42)
+    crop = torch.randint(10, 245, (3, 48, 48), dtype=torch.uint8)
+
+    p2e = P2E_Perspective(
+        crop, FOV=60.0, THETA=-90.0, PHI=15.0, geometry=geom, is_left_eye=True
+    )
+    full_rgb, full_mask = p2e.GetEquirec(h, w)
+    roi_list = p2e.GetEquirecROI(h, w, geometry=geom, persp_alpha_mask=None)
+
+    assert len(roi_list) == 1
+    y0, y1, x0, x1, rgb_roi, alpha_roi = roi_list[0]
+    assert (y1 - y0) * (x1 - x0) < (h * w) // 2
+
+    roi_covered = torch.zeros_like(full_mask)
+    roi_covered[:, y0:y1, x0:x1] = True
+    assert bool((full_mask <= roi_covered).all())
+
+    mask_slice = full_mask[0, y0:y1, x0:x1]
+    assert torch.equal(alpha_roi[0] > 0.5, mask_slice)
+    roi_u8 = rgb_roi.clamp(0.0, 255.0).round().byte()
+    diff = (
+        roi_u8[:, mask_slice].int() - full_rgb[:, y0:y1, x0:x1][:, mask_slice].int()
+    ).abs()
+    assert int(diff.max().item()) <= 1
+
+
+def test_e2p_unit_grid_cache_reuses_entry_across_fovs():
+    clear_persp_grid_cache()
+    img = torch.zeros((3, 90, 180), dtype=torch.uint8)
+    e2p = E2P_Equirectangular(img)
+    for fov in (35.0, 50.0, 75.0, 90.0, 110.0):
+        _ = e2p.GetPerspective(FOV=fov, THETA=-90.0, PHI=0.0, height=32, width=32)
+    assert len(e2p_mod._PERSP_GRID_CACHE) == 1
+
+
+def test_p2e_cache_promotes_on_hit():
+    clear_p2e_caches()
+    h, w = 60, 120
+    geom = VRGeometry(frame_height=h, frame_width=w)
+    crop = torch.zeros((3, 16, 16), dtype=torch.uint8)
+    max_entries = p2e_mod._P2E_GRID_MASK_CACHE_MAX
+
+    thetas = [-120.0 + i * 10.0 for i in range(max_entries)]
+    for t in thetas:
+        P2E_Perspective(
+            crop, FOV=50.0, THETA=t, PHI=0.0, geometry=geom, is_left_eye=True
+        ).GetEquirec(h, w)
+
+    P2E_Perspective(
+        crop, FOV=50.0, THETA=thetas[0], PHI=0.0, geometry=geom, is_left_eye=True
+    ).GetEquirec(h, w)
+
+    P2E_Perspective(
+        crop, FOV=50.0, THETA=-40.0, PHI=0.0, geometry=geom, is_left_eye=True
+    ).GetEquirec(h, w)
+
+    cached_thetas = [k[0] for k in p2e_mod._P2E_GRID_MASK_CACHE.keys()]
+    assert thetas[0] in cached_thetas
+    assert thetas[1] not in cached_thetas
+
+
+def test_bicubic_ringing_is_clamped_in_e2p_and_p2e():
+    h, w = 90, 180
+    img = torch.zeros((3, h, w), dtype=torch.uint8)
+    img[:, :, 45:90] = 255
+
+    e2p = E2P_Equirectangular(img)
+    persp = e2p.GetPerspective(FOV=60.0, THETA=-90.0, PHI=0.0, height=48, width=48)
+    assert persp.dtype == torch.uint8
+    assert int(persp.min().item()) >= 0
+    assert int(persp.max().item()) <= 255
+
+    crop = torch.zeros((3, 48, 48), dtype=torch.uint8)
+    crop[:, :, 24:] = 255
+    alpha = torch.zeros((1, 48, 48), dtype=torch.float32)
+    alpha[:, 12:36, 12:36] = 1.0
+
+    geom = VRGeometry(frame_height=h, frame_width=w)
+    p2e = P2E_Perspective(
+        crop, FOV=60.0, THETA=-90.0, PHI=0.0, geometry=geom, is_left_eye=True
+    )
+    eq_u8, _ = p2e.GetEquirec(h, w)
+    assert eq_u8.dtype == torch.uint8
+    assert int(eq_u8.min().item()) >= 0
+    assert int(eq_u8.max().item()) <= 255
+
+    rois = p2e.GetEquirecROI(h, w, geometry=geom, persp_alpha_mask=alpha)
+    assert rois
+    for _y0, _y1, _x0, _x1, rgb_roi, alpha_roi in rois:
+        assert float(rgb_roi.min().item()) >= 0.0
+        assert float(rgb_roi.max().item()) <= 255.0
+        assert float(alpha_roi.min().item()) >= 0.0
+        assert float(alpha_roi.max().item()) <= 1.0
+
+
+def test_vr_caches_safe_on_cpu():
+    clear_persp_cache()
+    clear_p2e_caches()
+
+    img = torch.zeros((3, 64, 128), dtype=torch.uint8)
+    e2p = E2P_Equirectangular(img)
+    crop1 = e2p.GetPerspective(90.0, -45.0, 0.0, 32, 32)
+    crop2 = e2p.GetPerspective(90.0, -45.0, 0.0, 32, 32)
+    assert crop1.shape == (3, 32, 32)
+    assert crop2.shape == (3, 32, 32)
+    assert len(e2p_mod._PERSP_GRID_CACHE) == 1
+    assert len(next(iter(e2p_mod._PERSP_GRID_CACHE.values()))) == 3
+
+    p2e = P2E_Perspective(crop1, 90.0, -45.0, 0.0)
+    eq1, mask1 = p2e.GetEquirec(64, 128)
+    eq2, mask2 = p2e.GetEquirec(64, 128)
+    assert eq1.shape == (3, 64, 128)
+    assert eq2.shape == (3, 64, 128)
+    assert mask1.shape == (1, 64, 128)
+    assert mask2.shape == (1, 64, 128)
+    assert len(p2e_mod._P2E_GRID_MASK_CACHE) == 1
+    assert len(next(iter(p2e_mod._P2E_GRID_MASK_CACHE.values()))) == 3
+
+
+def test_vr_cache_byte_budget_evicts_while_keeping_at_least_one_entry(monkeypatch):
+    clear_p2e_caches()
+    monkeypatch.setattr(p2e_mod, "_FRAME_XYZ_GRID_CACHE_MAX_BYTES", 200)
+    try:
+        geom1 = VRGeometry(
+            frame_width=16,
+            frame_height=16,
+            stereo_layout="sbs",
+            projection="equirectangular",
+            coverage_deg=180.0,
+        )
+        geom2 = VRGeometry(
+            frame_width=24,
+            frame_height=24,
+            stereo_layout="sbs",
+            projection="equirectangular",
+            coverage_deg=180.0,
+        )
+        p2e_mod._get_frame_xyz_grid_cached(geom1, True)
+        assert len(p2e_mod._FRAME_XYZ_GRID_CACHE) == 1
+        p2e_mod._get_frame_xyz_grid_cached(geom2, True)
+        assert list(p2e_mod._FRAME_XYZ_GRID_CACHE.keys()) == [(geom2, True)]
+    finally:
+        clear_p2e_caches()

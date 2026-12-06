@@ -352,6 +352,8 @@ FACE_EDITOR_LAYOUT_DATA: Any = {  # noqa: F811
             "label": "Face Makeup",
             "default": False,
             "help": "Enable face makeup. Except for hair, eyebrows, eyes and lips.",
+            "exec_function": control_actions.handle_makeup_toggle_change,
+            "exec_function_args": ["FaceMakeupEnableToggle"],
         },
         "FaceMakeupRedSlider": {
             "level": 2,
@@ -410,6 +412,8 @@ FACE_EDITOR_LAYOUT_DATA: Any = {  # noqa: F811
             "label": "Hair Makeup",
             "default": False,
             "help": "Enable hair makeup.",
+            "exec_function": control_actions.handle_makeup_toggle_change,
+            "exec_function_args": ["HairMakeupEnableToggle"],
         },
         "HairMakeupRedSlider": {
             "level": 2,
@@ -468,6 +472,8 @@ FACE_EDITOR_LAYOUT_DATA: Any = {  # noqa: F811
             "label": "EyeBrows Makeup",
             "default": False,
             "help": "Enable eyebrows makeup.",
+            "exec_function": control_actions.handle_makeup_toggle_change,
+            "exec_function_args": ["EyeBrowsMakeupEnableToggle"],
         },
         "EyeBrowsMakeupRedSlider": {
             "level": 2,
@@ -526,6 +532,8 @@ FACE_EDITOR_LAYOUT_DATA: Any = {  # noqa: F811
             "label": "Lips Makeup",
             "default": False,
             "help": "Enable lips makeup.",
+            "exec_function": control_actions.handle_makeup_toggle_change,
+            "exec_function_args": ["LipsMakeupEnableToggle"],
         },
         "LipsMakeupRedSlider": {
             "level": 2,

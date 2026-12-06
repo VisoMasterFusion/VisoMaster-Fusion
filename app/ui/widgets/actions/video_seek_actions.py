@@ -420,6 +420,7 @@ class ThumbnailExtractionWorker(QtCore.QThread):
         target_height,
         rotation_angle: int | None = None,
         prefer_gpu: bool = False,
+        gpu_id: int | None = None,
         parent=None,
     ):
         super().__init__(parent)
@@ -431,6 +432,7 @@ class ThumbnailExtractionWorker(QtCore.QThread):
         # Seek-bar thumbnails default to CPU OpenCV (prefer_gpu=False) so scrolling,
         # zooming, and resizing never spin up/tear down GPU NVDEC decoder sessions.
         self.prefer_gpu = bool(prefer_gpu)
+        self.gpu_id = gpu_id
         self._is_cancelled = False
 
     def cancel(self):
@@ -446,16 +448,16 @@ class ThumbnailExtractionWorker(QtCore.QThread):
             else get_video_rotation(self.media_path)
         )
         cap = misc_helpers.open_video_capture(
-            self.media_path, prefer_gpu=self.prefer_gpu
+            self.media_path, prefer_gpu=self.prefer_gpu, gpu_id=self.gpu_id
         )
 
-        if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
-            cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
-
-        if not cap.isOpened():
-            return
-
         try:
+            if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
+                cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
+
+            if not cap.isOpened():
+                return
+
             for frame_num in self.frame_intervals:
                 if self._is_cancelled:
                     break
@@ -493,7 +495,7 @@ class ThumbnailExtractionWorker(QtCore.QThread):
 
                     self.thumbnail_ready.emit(frame_num, q_img)
         finally:
-            cap.release()
+            misc_helpers.release_capture(cap)
 
 
 class ThumbnailTrackWidget(QtWidgets.QWidget):
@@ -567,10 +569,12 @@ class ThumbnailTrackWidget(QtWidgets.QWidget):
             return
         self.worker = None
         worker.cancel()
-        try:
-            worker.thumbnail_ready.disconnect(self.on_thumbnail_ready)
-        except (RuntimeError, TypeError):
-            pass
+        if not getattr(worker, "_thumbnail_signal_disconnected", False):
+            try:
+                worker.thumbnail_ready.disconnect(self.on_thumbnail_ready)
+            except (RuntimeError, TypeError):
+                pass
+            worker._thumbnail_signal_disconnected = True
         # Hold the Python reference until the thread emits `finished`
         self._retiring_workers.add(worker)
 
@@ -591,10 +595,12 @@ class ThumbnailTrackWidget(QtWidgets.QWidget):
         self._retire_active_worker()
         for worker in list(self._retiring_workers):
             worker.cancel()
-            try:
-                worker.thumbnail_ready.disconnect(self.on_thumbnail_ready)
-            except (RuntimeError, TypeError):
-                pass
+            if not getattr(worker, "_thumbnail_signal_disconnected", False):
+                try:
+                    worker.thumbnail_ready.disconnect(self.on_thumbnail_ready)
+                except (RuntimeError, TypeError):
+                    pass
+                worker._thumbnail_signal_disconnected = True
             if worker.isRunning():
                 worker.wait(timeout_ms)
             self._retiring_workers.discard(worker)
@@ -740,6 +746,12 @@ class ThumbnailTrackWidget(QtWidgets.QWidget):
                     prefer_gpu=False,
                     parent=self,
                 )
+                if hasattr(worker, "gpu_id"):
+                    worker.gpu_id = getattr(
+                        getattr(self.main_window, "models_processor", None),
+                        "gpu_id",
+                        None,
+                    )
                 worker.thumbnail_ready.connect(self.on_thumbnail_ready)
                 worker.finished.connect(lambda w=worker: self._on_worker_finished(w))
                 self.worker = worker

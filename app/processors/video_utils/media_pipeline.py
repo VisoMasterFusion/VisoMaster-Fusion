@@ -1,5 +1,4 @@
 import os
-import copy
 import time
 import threading
 import queue
@@ -8,6 +7,7 @@ import cv2
 import psutil
 import numpy
 import torch
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple, List, Union, cast
 
 # --- QT & FFmpeg Logger Suppression ---
@@ -44,11 +44,18 @@ def fast_state_copy(obj: Any) -> Any:
     but strictly passes heavy arrays (PyTorch Tensors, NumPy arrays) by reference
     to prevent RAM and VRAM memory leaks.
     """
-    if isinstance(obj, dict):
+    if isinstance(obj, misc_helpers.ParametersDict):
+        return misc_helpers.ParametersDict(
+            {k: fast_state_copy(v) for k, v in obj.data.items()},
+            obj._default_parameters,
+        )
+    elif isinstance(obj, dict):
         new_dict = type(obj)()
         for k, v in obj.items():
             new_dict[k] = fast_state_copy(v)
         return new_dict
+    elif isinstance(obj, Mapping):
+        return {k: fast_state_copy(v) for k, v in obj.items()}
     elif isinstance(obj, list):
         return [fast_state_copy(v) for v in obj]
     elif isinstance(obj, tuple):
@@ -147,6 +154,8 @@ class MediaPipeline(QObject):
         self.manual_dropped_skip_count: int = 0
         self.read_error_skip_count: int = 0
         self.stopped_by_error_limit: bool = False
+        self._preserve_skip_counts_on_start: bool = False
+        self._last_applied_display_marker_key: Optional[int] = None
 
         # --- Persistent CUDA Stream & Pinned Ring Buffers ---
         self._detector_stream: Optional[torch.cuda.Stream] = None
@@ -201,9 +210,16 @@ class MediaPipeline(QObject):
 
         if is_gpu_frame:
             budget_bytes: int = 768 * 1024 * 1024  # 768 MB VRAM cap for queued frames
-            if torch.cuda.is_available() and torch.cuda.is_initialized():
+            mp = getattr(self.main_window, "models_processor", None)
+            device_type = getattr(mp, "device_type", "cuda")
+            gpu_id = getattr(mp, "gpu_id", 0)
+            if (
+                device_type == "cuda"
+                and torch.cuda.is_available()
+                and torch.cuda.is_initialized()
+            ):
                 try:
-                    free_vram, _ = torch.cuda.mem_get_info()
+                    free_vram, _ = torch.cuda.mem_get_info(gpu_id)
                     budget_bytes = min(
                         budget_bytes, max(256 * 1024 * 1024, int(free_vram * 0.20))
                     )
@@ -238,6 +254,7 @@ class MediaPipeline(QObject):
             self.segment_jumps.clear()
             self._consecutive_write_failures = 0
             self._last_applied_display_marker_key = None
+            self._pending_preceding_marker_sync = False
             self._webcam_consecutive_read_errors = 0
         self._metronome_start_session_id += 1
         self.precise_metronome.stop()
@@ -276,7 +293,7 @@ class MediaPipeline(QObject):
         valid_future_path: set[int] = set()
         linear_tail_start: Optional[int] = None
 
-        if self.vp.file_type == "video" and not draining_tail:
+        if self.vp.file_type == "video":
             with self.state_lock:
                 curr = self.vp.next_frame_to_display
                 wrap_target: int = self._wrap_frame_target
@@ -381,11 +398,23 @@ class MediaPipeline(QObject):
 
     # --- PRODUCER (FEEDER THREAD) ---
 
-    def start_feeder(self, mode: str, recording: bool) -> None:
+    def reset_skip_tracking(self) -> None:
+        """Clears per-run/per-segment skipped frame counters and tracking set."""
+        self.consecutive_read_errors = 0
+        self.skipped_frames.clear()
+        self.total_skipped_frames = 0
+        self.manual_dropped_skip_count = 0
+        self.read_error_skip_count = 0
+
+    def start_feeder(
+        self, mode: str, recording: bool, preserve_skip_counts: bool = False
+    ) -> None:
         """Initializes and starts the feeder background thread(s)."""
         print(
             f"[INFO] Starting feeder pipeline (Mode: {mode}, Recording: {recording})..."
         )
+
+        self._preserve_skip_counts_on_start = bool(preserve_skip_counts)
 
         with self.state_lock:
             self._pending_display_signals = 0
@@ -393,6 +422,7 @@ class MediaPipeline(QObject):
             self.segment_jumps.clear()
             self._consecutive_write_failures = 0
             self._last_applied_display_marker_key = None
+            self._pending_preceding_marker_sync = False
             self._webcam_consecutive_read_errors = 0
 
         if self.vp.file_type == "webcam":
@@ -431,6 +461,23 @@ class MediaPipeline(QObject):
             self.feeder_thread = threading.Thread(target=self._decode_loop, daemon=True)
             self.feeder_thread.start()
 
+    def _get_decoder_control(self, key: str, default=None):
+        """Read a control value from the thread-safe feeder_control snapshot."""
+        lock = getattr(self, "state_lock", None)
+        if lock is not None:
+            with lock:
+                fc = getattr(self.vp, "feeder_control", None)
+                if isinstance(fc, dict):
+                    return fc.get(key, default)
+        else:
+            fc = getattr(self.vp, "feeder_control", None)
+            if isinstance(fc, dict):
+                return fc.get(key, default)
+        ctrl = getattr(self.main_window, "control", None)
+        if isinstance(ctrl, dict):
+            return ctrl.get(key, default)
+        return default
+
     def _decode_loop(self) -> None:
         """
         STAGE 1: Dedicated Decoder Thread.
@@ -452,15 +499,33 @@ class MediaPipeline(QObject):
         )
 
         self.consecutive_read_errors = 0
-        self.skipped_frames.clear()
-        self.total_skipped_frames = 0
-        self.manual_dropped_skip_count = 0
-        self.read_error_skip_count = 0
+        if not getattr(self, "_preserve_skip_counts_on_start", False):
+            self.reset_skip_tracking()
+        self._preserve_skip_counts_on_start = False
 
-        cached_resize_toggle = self.main_window.control.get(
-            "GlobalInputResizeToggle", False
+        freeze_input_height = bool(
+            getattr(self.vp, "recording", False) or is_segment_mode
+        )
+        cached_resize_key = (
+            self._get_decoder_control("GlobalInputResizeToggle", False),
+            self._get_decoder_control("GlobalInputResizeSizeSelection"),
         )
         cached_target_height = self.vp._get_target_input_height()
+
+        # N-M29: Under FFmpeg FPS-cap, current_frame_number is in output-frame space
+        # while main_window.dropped_frames stores source-frame indices.
+        raw_dropped = set(getattr(self.main_window, "dropped_frames", set()) or set())
+        if (
+            getattr(self.vp, "_used_ffmpeg_cap", False)
+            and hasattr(self.vp, "source_to_output_frame")
+            and self.vp.fps > 0
+            and self.vp.recording_source_fps > 0
+        ):
+            dropped_frames_set = {
+                int(self.vp.source_to_output_frame(int(f))) for f in raw_dropped
+            }
+        else:
+            dropped_frames_set = {int(f) for f in raw_dropped}
 
         while stop_flag_check():
             try:
@@ -481,7 +546,7 @@ class MediaPipeline(QObject):
                         continue
                     if self.vp.current_frame_number > self.vp.current_segment_end_frame:
                         next_idx = self.vp.current_segment_index + 1
-                        is_playback_loop_enabled = self.main_window.control.get(
+                        is_playback_loop_enabled = self._get_decoder_control(
                             "VideoPlaybackLoopToggle", False
                         )
 
@@ -518,7 +583,7 @@ class MediaPipeline(QObject):
                         continue
                 else:
                     if self.vp.current_frame_number > self.vp.max_frame_number:
-                        is_playback_loop_enabled = self.main_window.control.get(
+                        is_playback_loop_enabled = self._get_decoder_control(
                             "VideoPlaybackLoopToggle", False
                         )
                         if is_playback_loop_enabled and not self.vp.recording:
@@ -535,28 +600,68 @@ class MediaPipeline(QObject):
                         else:
                             break
 
-                # 2. Handle Manual Frame Drops
+                # 2. Handle Manual Frame Drops (supports both standard capture & FPS-cap FFmpeg pipe)
                 if (
-                    (is_segment_mode or self.vp.recording)
-                    and not self.vp.ffmpeg_input_sp
-                    and self.vp.current_frame_number in self.main_window.dropped_frames
-                ):
-                    self._mark_skipped_frame(
-                        self.vp.current_frame_number, "manual_drop"
+                    is_segment_mode or self.vp.recording
+                ) and self.vp.current_frame_number in dropped_frames_set:
+                    if self.vp.ffmpeg_input_sp:
+                        ret_drop, _ = self.vp._read_frame_from_ffmpeg_input_stream()
+                        if not ret_drop:
+                            fn = self.vp.current_frame_number
+                            with self.state_lock:
+                                clamped_end = max(
+                                    self.vp.next_frame_to_display - 1, fn - 1
+                                )
+                                if (
+                                    is_segment_mode
+                                    and self.vp.current_segment_end_frame is not None
+                                ):
+                                    self.vp.current_segment_end_frame = min(
+                                        self.vp.current_segment_end_frame, clamped_end
+                                    )
+                                else:
+                                    self.vp.max_frame_number = min(
+                                        self.vp.max_frame_number, clamped_end
+                                    )
+                            break
+                        self._mark_skipped_frame(
+                            self.vp.current_frame_number, "manual_drop"
+                        )
+                        self.vp.current_frame_number += 1
+                        continue
+
+                    # Coalesce consecutive dropped frames into a single seek_frame() call
+                    end_limit = (
+                        self.vp.current_segment_end_frame
+                        if is_segment_mode
+                        and self.vp.current_segment_end_frame is not None
+                        else self.vp.max_frame_number
                     )
-                    self.vp.current_frame_number += 1
-                    misc_helpers.seek_frame(
-                        self.vp.media_capture, self.vp.current_frame_number
-                    )
+                    while (
+                        stop_flag_check()
+                        and self.vp.current_frame_number in dropped_frames_set
+                        and self.vp.current_frame_number <= end_limit
+                    ):
+                        self._mark_skipped_frame(
+                            self.vp.current_frame_number, "manual_drop"
+                        )
+                        self.vp.current_frame_number += 1
+                    if self.vp.current_frame_number <= end_limit:
+                        misc_helpers.seek_frame(
+                            self.vp.media_capture, self.vp.current_frame_number
+                        )
                     continue
 
-                # 3. Determine Input Resolution
-                current_resize_toggle = self.main_window.control.get(
-                    "GlobalInputResizeToggle", False
-                )
-                if current_resize_toggle != cached_resize_toggle:
-                    cached_resize_toggle = current_resize_toggle
-                    cached_target_height = self.vp._get_target_input_height()
+                # 3. Determine Input Resolution (frozen during recording/segment export so
+                # FFmpeg rawvideo frame dimensions never change mid-stream)
+                if not freeze_input_height:
+                    current_resize_key = (
+                        self._get_decoder_control("GlobalInputResizeToggle", False),
+                        self._get_decoder_control("GlobalInputResizeSizeSelection"),
+                    )
+                    if current_resize_key != cached_resize_key:
+                        cached_resize_key = current_resize_key
+                        cached_target_height = self.vp._get_target_input_height()
                 target_height = cached_target_height
 
                 # 4. Read Frame (PyNvVideoCodec VRAM path when available, OpenCV/FFmpeg CPU fallback)
@@ -619,7 +724,7 @@ class MediaPipeline(QObject):
                                     f"[INFO] Decoder Thread: Read failure near playback segment tail (frame={fn}). Forcing segment jump."
                                 )
                                 next_idx = self.vp.current_segment_index + 1
-                                is_playback_loop_enabled = self.main_window.control.get(
+                                is_playback_loop_enabled = self._get_decoder_control(
                                     "VideoPlaybackLoopToggle", False
                                 )
                                 if next_idx < len(self.vp.segments_to_process):
@@ -648,12 +753,18 @@ class MediaPipeline(QObject):
                                         )
                                     break
 
-                                jump_from = max(
-                                    self.vp.next_frame_to_display - 1, fn - 1
-                                )
                                 jump_to = next_start
                                 with self.state_lock:
+                                    # M-01: Single atomic lock so display_next_frame cannot advance
+                                    # past jump_from in between. If next_frame_to_display >= fn,
+                                    # jump_from failed to decode and will never enter frames_to_display,
+                                    # so mark it skipped so display_next_frame fires the jump immediately.
+                                    jump_from = max(
+                                        self.vp.next_frame_to_display, fn - 1
+                                    )
                                     self.segment_jumps[jump_from] = jump_to
+                                    if jump_from >= fn:
+                                        self.skipped_frames.add(jump_from)
                                     if jump_to < jump_from:
                                         self._wrap_frame_target = jump_from
                                     self.vp.current_segment_index = next_idx
@@ -680,10 +791,14 @@ class MediaPipeline(QObject):
                         not is_segment_mode
                         and fn >= self.vp.max_frame_number - TAIL_TOLERANCE
                     ):
-                        is_playback_loop_enabled = self.main_window.control.get(
+                        is_playback_loop_enabled = self._get_decoder_control(
                             "VideoPlaybackLoopToggle", False
                         )
-                        if is_playback_loop_enabled and not self.vp.recording:
+                        if (
+                            is_playback_loop_enabled
+                            and not self.vp.recording
+                            and fn > 0
+                        ):
                             print(
                                 f"[INFO] Decoder Thread: Read failure near file end (frame={fn}/{self.vp.max_frame_number}), flowing seamlessly to start."
                             )
@@ -735,8 +850,8 @@ class MediaPipeline(QObject):
                                     self.vp.max_frame_number, clamped_end
                                 )
 
-                        if is_segment_mode:
-                            self.vp.is_processing_segments = False
+                        # Do NOT clear is_processing_segments here: current_segment_end_frame
+                        # was clamped above so breaking triggers clean tail drain -> _incomplete.
                         break
 
                     print(
@@ -770,10 +885,12 @@ class MediaPipeline(QObject):
                 print(
                     f"[ERROR] Error in _decode_loop (Mode: {'Segment' if is_segment_mode else 'Standard'}): {e}"
                 )
-                if is_segment_mode:
-                    self.vp.is_processing_segments = False
-                else:
-                    self.vp.processing = False
+                fatal_sig = getattr(self.vp, "fatal_processing_error_signal", None)
+                if fatal_sig is not None and hasattr(fatal_sig, "emit"):
+                    try:
+                        fatal_sig.emit(f"Video decoder loop failed: {e}")
+                    except Exception:
+                        pass
                 break
 
         # --- SHUTDOWN & CLEANUP ---
@@ -786,16 +903,25 @@ class MediaPipeline(QObject):
 
         # Emit Poison Pill to safely shut down the Detector Thread
         while True:
+            det_thread = getattr(self.vp, "detector_thread", None)
+            if det_thread is not None and not det_thread.is_alive():
+                break
             # If the user pressed stop, immediately purge the queue to push the poison pill instantly,
             # bypassing the natural backpressure mechanism.
             if not stop_flag_check():
                 with self.raw_frame_queue.mutex:
                     self.raw_frame_queue.queue.clear()
+                    if hasattr(self.raw_frame_queue, "unfinished_tasks"):
+                        self.raw_frame_queue.unfinished_tasks = 0
+                    if hasattr(self.raw_frame_queue, "not_full"):
+                        self.raw_frame_queue.not_full.notify_all()
 
             try:
                 self.raw_frame_queue.put(None, timeout=0.5)
                 break
             except queue.Full:
+                if not stop_flag_check():
+                    break
                 continue
 
     def _mark_skipped_frame(self, frame_number: int, reason: str) -> None:
@@ -807,6 +933,36 @@ class MediaPipeline(QObject):
             self.manual_dropped_skip_count += 1
         elif reason == "read_error":
             self.read_error_skip_count += 1
+
+    def _allocate_ring_buffer(
+        self, frame_shape: Tuple[int, ...], count: int
+    ) -> list[numpy.ndarray]:
+        """Allocates a ring buffer of uint8 frames, falling back to pageable RAM if pinned allocation fails."""
+        mp = getattr(self.main_window, "models_processor", None)
+        device_type = getattr(mp, "device_type", "cuda")
+        use_pinned = (
+            device_type == "cuda"
+            and torch.cuda.is_available()
+            and torch.cuda.is_initialized()
+        )
+        buffers: list[numpy.ndarray] = []
+        warned_pinned_fallback = False
+        for _ in range(count):
+            if use_pinned:
+                try:
+                    t = torch.empty(frame_shape, dtype=torch.uint8).pin_memory()
+                    buffers.append(t.numpy())
+                    continue
+                except (RuntimeError, MemoryError, OSError) as e:
+                    use_pinned = False
+                    if not warned_pinned_fallback:
+                        warned_pinned_fallback = True
+                        print(
+                            f"[WARN] Pinned memory allocation failed for shape {frame_shape} ({e}); "
+                            "falling back to pageable host RAM for remaining ring buffer slots."
+                        )
+            buffers.append(numpy.empty(frame_shape, dtype=numpy.uint8))
+        return buffers
 
     def _detector_loop(self) -> None:
         """
@@ -828,15 +984,27 @@ class MediaPipeline(QObject):
             f"[INFO] Detector Thread: Starting detection loop (Mode: {'Segment' if is_segment_mode else 'Standard'})."
         )
 
-        # --- ISOLATED PERSISTENT CUDA STREAM ---
+        # --- ISOLATED PERSISTENT CUDA STREAM (M-17 multi-GPU safe) ---
+        mp = getattr(self.main_window, "models_processor", None)
+        device_type = getattr(mp, "device_type", "cuda")
+        gpu_id = getattr(mp, "gpu_id", 0)
         detector_stream: Optional[torch.cuda.Stream] = None
-        if torch.cuda.is_available():
-            if self._detector_stream is None:
-                self._detector_stream = torch.cuda.Stream()
+        if device_type == "cuda" and torch.cuda.is_available():
+            try:
+                torch.cuda.set_device(gpu_id)
+            except Exception:
+                pass
+            if (
+                self._detector_stream is None
+                or getattr(self, "_detector_stream_gpu_id", None) != gpu_id
+            ):
+                self._detector_stream = torch.cuda.Stream(device=gpu_id)
+                self._detector_stream_gpu_id = gpu_id
             detector_stream = self._detector_stream
             torch.cuda.set_stream(detector_stream)
 
-        last_marker_data = None
+        last_marker_key: Optional[int] = None
+        last_marker_obj_id: Optional[int] = None
         prev_frame_num: Optional[int] = None
         self.ui_state_is_dirty = True
         current_frame_shape: Optional[Tuple[int, ...]] = None
@@ -868,10 +1036,11 @@ class MediaPipeline(QObject):
                     break
 
                 frame_num_to_process, frame_raw = raw_item
-                if (
+                is_non_contiguous = (
                     prev_frame_num is not None
                     and frame_num_to_process != prev_frame_num + 1
-                ):
+                )
+                if is_non_contiguous:
                     self.vp.sequential_detector.reset_state()
                 prev_frame_num = frame_num_to_process
                 is_gpu_frame = isinstance(frame_raw, torch.Tensor)
@@ -924,10 +1093,11 @@ class MediaPipeline(QObject):
                             )
 
                             if (
-                                torch.cuda.is_available()
+                                device_type == "cuda"
+                                and torch.cuda.is_available()
                                 and torch.cuda.is_initialized()
                             ):
-                                free_vram, _ = torch.cuda.mem_get_info()
+                                free_vram, _ = torch.cuda.mem_get_info(gpu_id)
                                 is_vram_safe = free_vram >= 1073741824
 
                             last_mem_check_time = current_time
@@ -946,35 +1116,48 @@ class MediaPipeline(QObject):
 
                 # 3. State Isolation (Preventing Thread Bleed)
                 with self.state_lock:
-                    marker_key = self._resolve_marker_frame(frame_num_to_process)
+                    # N-H30 / N-H31: On backwards wrap or non-contiguous jump, reset
+                    # applied marker tracking and resolve nearest preceding marker.
+                    if is_non_contiguous:
+                        last_marker_key = None
+                        last_marker_obj_id = None
+                    marker_key = self._resolve_marker_frame(
+                        frame_num_to_process, include_preceding=is_non_contiguous
+                    )
                     marker_data = (
                         self.main_window.markers.get(marker_key)
                         if marker_key is not None
                         else None
                     )
-                    if marker_data and marker_data != last_marker_data:
+                    if marker_data is not None and (
+                        marker_key != last_marker_key
+                        or id(marker_data) != last_marker_obj_id
+                    ):
                         print(
-                            f"[INFO] Frame {frame_num_to_process} is a marker (key={marker_key}). Updating feeder state."
+                            f"[INFO] Frame {frame_num_to_process} applying marker (key={marker_key}). Updating feeder state."
                         )
-                        self.feeder_parameters = copy.deepcopy(
-                            marker_data["parameters"]
-                        )
-                        new_control = cast(ControlTypes, {})
-                        for (
-                            widget_name,
-                            widget,
-                        ) in self.main_window.parameter_widgets.items():
-                            if widget_name in self.main_window.control:
-                                new_control[widget_name] = widget.default_value
-
-                        if "control" in marker_data and isinstance(
-                            marker_data["control"], dict
-                        ):
-                            new_control.update(
-                                cast(ControlTypes, marker_data["control"]).copy()
+                        active_face_ids = [
+                            str(fid)
+                            for fid in getattr(
+                                self.main_window, "target_faces", {}
+                            ).keys()
+                        ]
+                        self.feeder_parameters, self.feeder_control = (
+                            video_control_actions.merge_marker_state(
+                                self.feeder_parameters
+                                if self.feeder_parameters is not None
+                                else cast(FacesParametersTypes, {}),
+                                self.feeder_control
+                                if self.feeder_control is not None
+                                else cast(ControlTypes, {}),
+                                marker_data,
+                                getattr(self.main_window, "parameter_widgets", None),
+                                getattr(self.main_window, "default_parameters", {}),
+                                active_face_ids,
                             )
-                        self.feeder_control = new_control
-                        last_marker_data = marker_data
+                        )
+                        last_marker_key = marker_key
+                        last_marker_obj_id = id(marker_data)
                         self.ui_state_is_dirty = True
 
                     if getattr(self, "ui_state_is_dirty", True) or not hasattr(
@@ -989,19 +1172,30 @@ class MediaPipeline(QObject):
                         local_control_for_worker = cast(
                             ControlTypes, self._cached_control.copy()
                         )
+                    elif isinstance(self._cached_control, Mapping):
+                        local_control_for_worker = cast(
+                            ControlTypes, dict(self._cached_control)
+                        )
                     else:
                         local_control_for_worker = fast_state_copy(self._cached_control)
 
                     local_params_for_worker = cast(FacesParametersTypes, {})
                     if self._cached_params is not None:
                         for face_id, face_data in self._cached_params.items():
-                            if isinstance(face_data, dict):
+                            if isinstance(
+                                face_data, (dict, misc_helpers.ParametersDict)
+                            ):
                                 local_params_for_worker[face_id] = cast(
                                     Any, face_data.copy()
+                                )
+                            elif isinstance(face_data, Mapping):
+                                local_params_for_worker[face_id] = cast(
+                                    Any, dict(face_data)
                                 )
                             else:
                                 local_params_for_worker[face_id] = face_data
 
+                cross_gpu_copied = False
                 if is_gpu_frame:
                     # Zero-copy VRAM path: ensure frame tensor lives on models_processor.device
                     # so multi-GPU setups never hit cross-device errors in SequentialDetector.
@@ -1012,6 +1206,7 @@ class MediaPipeline(QObject):
                             target_dev = torch.device(mp_device)
                             if frame_raw.device != target_dev:
                                 frame_raw = frame_raw.to(target_dev, non_blocking=True)
+                                cross_gpu_copied = True
                         except Exception:
                             pass
                     frame_for_worker: Union[numpy.ndarray, torch.Tensor] = frame_raw
@@ -1028,20 +1223,13 @@ class MediaPipeline(QObject):
                         < required_ring_len
                     ):
                         self._video_pinned_ring_shape = current_frame_shape
-                        self._video_pinned_ring_buffer = []
-                        use_pinned = (
-                            torch.cuda.is_available() and torch.cuda.is_initialized()
+                        if hasattr(self, "_video_pinned_ring_buffer") and isinstance(
+                            self._video_pinned_ring_buffer, list
+                        ):
+                            self._video_pinned_ring_buffer.clear()
+                        self._video_pinned_ring_buffer = self._allocate_ring_buffer(
+                            current_frame_shape, required_ring_len
                         )
-                        for _ in range(required_ring_len):
-                            if use_pinned:
-                                t = torch.empty(
-                                    current_frame_shape, dtype=torch.uint8
-                                ).pin_memory()
-                                self._video_pinned_ring_buffer.append(t.numpy())
-                            else:
-                                self._video_pinned_ring_buffer.append(
-                                    numpy.empty(current_frame_shape, dtype=numpy.uint8)
-                                )
                         self._video_pinned_ring_idx = 0
 
                     frame_rgb_cpu = self._video_pinned_ring_buffer[
@@ -1054,34 +1242,58 @@ class MediaPipeline(QObject):
                     frame_for_worker = frame_rgb_cpu
                     frame_tensor_gpu = None
 
-                # 4. Sequential Detection Check & M-03 UI toggle snapshot
-                is_swap_active = self.main_window.swapfacesButton.isChecked()
-                is_edit_active = self.main_window.editFacesButton.isChecked()
-                local_control_for_worker["swap_enabled"] = bool(is_swap_active)
-                local_control_for_worker["edit_enabled"] = bool(is_edit_active)
-                if hasattr(self.main_window, "faceCompareCheckBox"):
+                # 4. Sequential Detection Check & M-03 UI toggle snapshot (plain Python bools only; never touch Qt widgets off GUI thread)
+                is_swap_active = (
+                    bool(local_control_for_worker["swap_enabled"])
+                    if "swap_enabled" in local_control_for_worker
+                    else bool(getattr(self.main_window, "swap_faces_enabled", True))
+                )
+                is_edit_active = (
+                    bool(local_control_for_worker["edit_enabled"])
+                    if "edit_enabled" in local_control_for_worker
+                    else bool(getattr(self.main_window, "edit_faces_enabled", False))
+                )
+                local_control_for_worker["swap_enabled"] = is_swap_active
+                local_control_for_worker["edit_enabled"] = is_edit_active
+                if "is_view_face_compare" not in local_control_for_worker:
                     local_control_for_worker["is_view_face_compare"] = bool(
-                        self.main_window.faceCompareCheckBox.isChecked()
+                        getattr(self.main_window, "view_face_compare_enabled", False)
                     )
-                if hasattr(self.main_window, "faceMaskCheckBox"):
+                if "is_view_face_mask" not in local_control_for_worker:
                     local_control_for_worker["is_view_face_mask"] = bool(
-                        self.main_window.faceMaskCheckBox.isChecked()
+                        getattr(self.main_window, "view_face_mask_enabled", False)
                     )
 
-                if len(self.main_window.target_faces) > 0 and (
-                    is_swap_active or is_edit_active
-                ):
+                show_bboxes = bool(
+                    local_control_for_worker.get(
+                        "ShowAllDetectedFacesBBoxToggle", False
+                    )
+                    or local_control_for_worker.get("ShowByteTrackBBoxToggle", False)
+                )
+                precomputed_face_embs = None
+                if (
+                    len(self.main_window.target_faces) > 0
+                    and (is_swap_active or is_edit_active)
+                ) or show_bboxes:
                     self.vp._video_had_targets = True
-                    is_master_edit_active = self.main_window.editFacesButton.isChecked()
                     bboxes, kpss_5, kpss, kpss_203 = self.vp.sequential_detector.run(
                         frame_rgb=frame_rgb_cpu,
                         local_control_for_worker=local_control_for_worker,
                         local_params_for_worker=local_params_for_worker,
-                        is_master_edit_active=is_master_edit_active,
+                        is_master_edit_active=is_edit_active,
                         frame_tensor=frame_tensor_gpu,
                         frame_number=frame_num_to_process,
                     )
+                    precomputed_face_embs = getattr(
+                        self.vp.sequential_detector,
+                        "_last_frame_face_embeddings",
+                        None,
+                    )
                 else:
+                    # N-H34: When SequentialDetector is skipped after an async cross-GPU
+                    # copy on detector_stream, sync before handing frame_raw to FrameWorker.
+                    if cross_gpu_copied and detector_stream is not None:
+                        detector_stream.synchronize()
                     bboxes = numpy.empty((0, 4), dtype=numpy.float32)
                     kpss_5 = numpy.empty((0, 5, 2), dtype=numpy.float32)
                     kpss = numpy.empty((0, 68, 2), dtype=numpy.float32)
@@ -1090,6 +1302,9 @@ class MediaPipeline(QObject):
                     if self.vp._video_had_targets:
                         self.vp.sequential_detector.reset_state()
                         self.vp._video_had_targets = False
+
+                if cross_gpu_copied and detector_stream is not None:
+                    detector_stream.synchronize()
 
                 task = (
                     frame_num_to_process,
@@ -1100,6 +1315,7 @@ class MediaPipeline(QObject):
                     kpss_5,
                     kpss,
                     kpss_203,
+                    precomputed_face_embs,
                 )
 
                 # 5. Feed WorkerPool
@@ -1115,191 +1331,298 @@ class MediaPipeline(QObject):
                 print(
                     f"[ERROR] Error in _detector_loop (Mode: {'Segment' if is_segment_mode else 'Standard'}): {e}"
                 )
-                if is_segment_mode:
-                    self.vp.is_processing_segments = False
-                else:
-                    self.vp.processing = False
+                fatal_sig = getattr(self.vp, "fatal_processing_error_signal", None)
+                if fatal_sig is not None and hasattr(fatal_sig, "emit"):
+                    try:
+                        fatal_sig.emit(f"Video detector loop failed: {e}")
+                    except Exception:
+                        pass
                 break
 
         # --- Reliable End-of-Loop Cleanup (Unblock workers) ---
-        for _ in self.vp.worker_pool_manager.worker_threads:
-            while True:
-                # If forcefully stopped, purge the queue so pills go through instantly,
-                # overriding the backpressure bottleneck.
-                if not stop_flag_check():
-                    with self.vp.frame_queue.mutex:
-                        self.vp.frame_queue.queue.clear()
+        # N-H32: On forced stop, clear the queue ONCE before inserting poison pills
+        # (re-clearing inside the loop previously erased prior pills), and reset
+        # unfinished_tasks + notify producers. On natural EOF, break if no workers
+        # remain alive so a full queue never deadlocks shutdown.
+        worker_threads = list(
+            getattr(self.vp.worker_pool_manager, "worker_threads", []) or []
+        )
+        if not stop_flag_check():
+            with self.vp.frame_queue.mutex:
+                self.vp.frame_queue.queue.clear()
+                self.vp.frame_queue.unfinished_tasks = 0
+                self.vp.frame_queue.not_full.notify_all()
+                self.vp.frame_queue.all_tasks_done.notify_all()
 
+        pills_needed = len(worker_threads)
+        for _ in range(pills_needed):
+            while True:
+                if not any(t.is_alive() for t in worker_threads):
+                    break
                 try:
                     self.vp.frame_queue.put(None, timeout=0.5)
                     break
                 except queue.Full:
-                    # If natural EOF, wait patiently for workers to drain valid frames
-                    # before pushing the poison pill, preventing dropped signals.
+                    if not stop_flag_check():
+                        # Forced stop while queue filled again — avoid spinning forever
+                        break
                     continue
 
         # --- Synchronize & Restore Default CUDA Stream (keep _detector_stream persistent) ---
-        if torch.cuda.is_available() and detector_stream is not None:
+        if (
+            device_type == "cuda"
+            and torch.cuda.is_available()
+            and detector_stream is not None
+        ):
             detector_stream.synchronize()
-            torch.cuda.set_stream(torch.cuda.default_stream())
+            torch.cuda.set_stream(torch.cuda.default_stream(gpu_id))
 
         print("[INFO] Detector Thread finished.")
 
     def _feed_webcam(self) -> None:
         """Continuous extraction loop for Live Webcam hardware."""
-        self.ui_state_is_dirty = True
-        while self.vp.processing:
+        mp = getattr(self.main_window, "models_processor", None)
+        if getattr(mp, "device_type", "cuda") == "cuda" and torch.cuda.is_available():
             try:
-                in_flight_frames = (
-                    len(self.webcam_frames_to_display.queue)
-                    + self.vp.frame_queue.qsize()
-                )
-                if in_flight_frames >= self.vp.max_display_buffer_size:
-                    time.sleep(0.02)  # Increased to 20ms to drop CPU spin usage
-                    continue
-
-                consecutive_webcam_errors = getattr(
-                    self, "_webcam_consecutive_read_errors", 0
-                )
-                ret, frame_bgr = misc_helpers.read_frame(
-                    self.vp.media_capture, 0, preview_target_height=None
-                )
-
-                # Explicit Mypy guard for frame_bgr
-                if not ret or frame_bgr is None:
-                    consecutive_webcam_errors += 1
-                    self._webcam_consecutive_read_errors = consecutive_webcam_errors
-                    print(
-                        f"[WARN] Feeder: Failed to read webcam frame ({consecutive_webcam_errors}/30)."
+                torch.cuda.set_device(getattr(mp, "gpu_id", 0))
+            except Exception:
+                pass
+        self.ui_state_is_dirty = True
+        aborted_on_error = False
+        try:
+            while self.vp.processing:
+                try:
+                    pending_worker_tasks = (
+                        self.vp._safe_unfinished_tasks()
+                        if hasattr(self.vp, "_safe_unfinished_tasks")
+                        else self.vp.frame_queue.qsize()
                     )
-                    if consecutive_webcam_errors >= 30:
-                        print(
-                            "[ERROR] Feeder: Exceeded consecutive webcam read error limit. Stopping."
-                        )
-                        self.vp.processing = False
-                        break
-                    time.sleep(0.05)
-                    continue
-                self._webcam_consecutive_read_errors = 0
+                    in_flight_frames = (
+                        len(self.webcam_frames_to_display.queue) + pending_worker_tasks
+                    )
+                    if in_flight_frames >= self.vp.max_display_buffer_size:
+                        time.sleep(0.02)  # Increased to 20ms to drop CPU spin usage
+                        continue
 
-                # --- ZERO-COPY PINNED RING BUFFER (BGR -> RGB) ---
-                current_shape = frame_bgr.shape
-                if (
-                    not hasattr(self, "_webcam_pinned_ring_buffer")
-                    or getattr(self, "_webcam_pinned_ring_shape", None) != current_shape
-                ):
-                    self._webcam_pinned_ring_shape = current_shape
+                    consecutive_webcam_errors = getattr(
+                        self, "_webcam_consecutive_read_errors", 0
+                    )
+                    ret, frame_bgr = misc_helpers.read_frame(
+                        self.vp.media_capture, 0, preview_target_height=None
+                    )
+
+                    # Explicit Mypy guard for frame_bgr
+                    if not ret or frame_bgr is None:
+                        consecutive_webcam_errors += 1
+                        self._webcam_consecutive_read_errors = consecutive_webcam_errors
+                        print(
+                            f"[WARN] Feeder: Failed to read webcam frame ({consecutive_webcam_errors}/30)."
+                        )
+                        if consecutive_webcam_errors >= 30:
+                            print(
+                                "[ERROR] Feeder: Exceeded consecutive webcam read error limit. Stopping."
+                            )
+                            # H-07: Do NOT pre-clear vp.processing before emitting fatal signal;
+                            # stop_processing() needs was_active=True to perform full teardown.
+                            aborted_on_error = True
+                            fatal_sig = getattr(
+                                self.vp, "fatal_processing_error_signal", None
+                            )
+                            if fatal_sig is not None and hasattr(fatal_sig, "emit"):
+                                try:
+                                    fatal_sig.emit(
+                                        "Webcam disconnected: exceeded 30 consecutive read errors."
+                                    )
+                                except Exception:
+                                    pass
+                            else:
+                                self.vp.processing = False
+                            break
+                        time.sleep(0.05)
+                        continue
+                    self._webcam_consecutive_read_errors = 0
+
+                    # --- ZERO-COPY PINNED RING BUFFER (BGR -> RGB) ---
+                    current_shape = frame_bgr.shape
                     buffer_count = (
                         self.vp.max_display_buffer_size + self.vp.num_threads + 6
                     )
-                    self._webcam_pinned_ring_buffer = []
-                    is_cuda = torch.cuda.is_available()
-                    for _ in range(buffer_count):
-                        if is_cuda:
-                            t = torch.empty(
-                                current_shape, dtype=torch.uint8
-                            ).pin_memory()
-                            self._webcam_pinned_ring_buffer.append(t.numpy())
-                        else:
-                            self._webcam_pinned_ring_buffer.append(
-                                numpy.empty(current_shape, dtype=numpy.uint8)
-                            )
-                    self._webcam_pinned_ring_idx = 0
-                    print(
-                        f"[INFO] Webcam: Initialized Zero-Copy RGB Ring Buffer for shape {current_shape} ({buffer_count} frames)"
-                    )
-
-                pinned_dst = self._webcam_pinned_ring_buffer[
-                    self._webcam_pinned_ring_idx
-                ]
-                self._webcam_pinned_ring_idx = (self._webcam_pinned_ring_idx + 1) % len(
-                    self._webcam_pinned_ring_buffer
-                )
-
-                cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB, dst=pinned_dst)
-                frame_rgb = pinned_dst
-
-                with self.main_window.models_processor.model_lock:
-                    if getattr(self, "ui_state_is_dirty", True) or not hasattr(
-                        self, "_webcam_cached_params"
+                    if (
+                        not hasattr(self, "_webcam_pinned_ring_buffer")
+                        or getattr(self, "_webcam_pinned_ring_shape", None)
+                        != current_shape
+                        or len(getattr(self, "_webcam_pinned_ring_buffer", []))
+                        < buffer_count
                     ):
-                        self._webcam_cached_params = fast_state_copy(
-                            self.main_window.parameters
+                        self._webcam_pinned_ring_shape = current_shape
+                        if hasattr(self, "_webcam_pinned_ring_buffer") and isinstance(
+                            self._webcam_pinned_ring_buffer, list
+                        ):
+                            self._webcam_pinned_ring_buffer.clear()
+                        self._webcam_pinned_ring_buffer = self._allocate_ring_buffer(
+                            current_shape, buffer_count
                         )
-                        self._webcam_cached_control = fast_state_copy(
-                            self.main_window.control
+                        self._webcam_pinned_ring_idx = 0
+                        print(
+                            f"[INFO] Webcam: Initialized Zero-Copy RGB Ring Buffer for shape {current_shape} ({buffer_count} frames)"
                         )
-                        self.ui_state_is_dirty = False
-                        print("[INFO] Global State changed : Dirty flag cleared")
 
-                    local_params_for_worker = fast_state_copy(
-                        self._webcam_cached_params
-                    )
-                    local_control_for_worker = fast_state_copy(
-                        self._webcam_cached_control
-                    )
+                    pinned_dst = self._webcam_pinned_ring_buffer[
+                        self._webcam_pinned_ring_idx
+                    ]
+                    self._webcam_pinned_ring_idx = (
+                        self._webcam_pinned_ring_idx + 1
+                    ) % len(self._webcam_pinned_ring_buffer)
 
-                # 5. Sequential Detection Check & M-03 UI toggle snapshot
-                is_swap_active = self.main_window.swapfacesButton.isChecked()
-                is_edit_active = self.main_window.editFacesButton.isChecked()
-                local_control_for_worker["swap_enabled"] = bool(is_swap_active)
-                local_control_for_worker["edit_enabled"] = bool(is_edit_active)
-                if hasattr(self.main_window, "faceCompareCheckBox"):
-                    local_control_for_worker["is_view_face_compare"] = bool(
-                        self.main_window.faceCompareCheckBox.isChecked()
-                    )
-                if hasattr(self.main_window, "faceMaskCheckBox"):
-                    local_control_for_worker["is_view_face_mask"] = bool(
-                        self.main_window.faceMaskCheckBox.isChecked()
-                    )
+                    cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB, dst=pinned_dst)
+                    frame_rgb = pinned_dst
 
-                if len(self.main_window.target_faces) > 0 and (
-                    is_swap_active or is_edit_active
-                ):
-                    self.vp._webcam_had_targets = True
-                    is_master_edit_active = is_edit_active
-                    bboxes, kpss_5, kpss, kpss_203 = self.vp.sequential_detector.run(
-                        frame_rgb=frame_rgb,
-                        local_control_for_worker=local_control_for_worker,
-                        local_params_for_worker=local_params_for_worker,
-                        is_master_edit_active=is_master_edit_active,
-                        frame_number=0,
+                    with self.main_window.models_processor.model_lock:
+                        if getattr(self, "ui_state_is_dirty", True) or not hasattr(
+                            self, "_webcam_cached_params"
+                        ):
+                            self._webcam_cached_params = fast_state_copy(
+                                self.main_window.parameters
+                            )
+                            self._webcam_cached_control = fast_state_copy(
+                                self.main_window.control
+                            )
+                            self.ui_state_is_dirty = False
+                            print("[INFO] Global State changed : Dirty flag cleared")
+
+                        local_params_for_worker = fast_state_copy(
+                            self._webcam_cached_params
+                        )
+                        local_control_for_worker = fast_state_copy(
+                            self._webcam_cached_control
+                        )
+
+                    # 5. Sequential Detection Check & M-03 UI toggle snapshot (plain Python bools only)
+                    is_swap_active = (
+                        bool(local_control_for_worker["swap_enabled"])
+                        if "swap_enabled" in local_control_for_worker
+                        else bool(getattr(self.main_window, "swap_faces_enabled", True))
                     )
-                else:
-                    bboxes = numpy.empty((0, 4), dtype=numpy.float32)
-                    kpss_5 = numpy.empty((0, 5, 2), dtype=numpy.float32)
-                    kpss = numpy.empty((0, 68, 2), dtype=numpy.float32)
-                    kpss_203 = numpy.empty((0, 203, 2), dtype=numpy.float32)
+                    is_edit_active = (
+                        bool(local_control_for_worker["edit_enabled"])
+                        if "edit_enabled" in local_control_for_worker
+                        else bool(
+                            getattr(self.main_window, "edit_faces_enabled", False)
+                        )
+                    )
+                    local_control_for_worker["swap_enabled"] = is_swap_active
+                    local_control_for_worker["edit_enabled"] = is_edit_active
+                    if "is_view_face_compare" not in local_control_for_worker:
+                        local_control_for_worker["is_view_face_compare"] = bool(
+                            getattr(
+                                self.main_window, "view_face_compare_enabled", False
+                            )
+                        )
+                    if "is_view_face_mask" not in local_control_for_worker:
+                        local_control_for_worker["is_view_face_mask"] = bool(
+                            getattr(self.main_window, "view_face_mask_enabled", False)
+                        )
 
-                    if self.vp._webcam_had_targets:
-                        self.vp.sequential_detector.reset_state()
-                        self.vp._webcam_had_targets = False
+                    show_bboxes = bool(
+                        local_control_for_worker.get(
+                            "ShowAllDetectedFacesBBoxToggle", False
+                        )
+                        or local_control_for_worker.get(
+                            "ShowByteTrackBBoxToggle", False
+                        )
+                    )
+                    precomputed_face_embs = None
+                    if (
+                        len(self.main_window.target_faces) > 0
+                        and (is_swap_active or is_edit_active)
+                    ) or show_bboxes:
+                        self.vp._webcam_had_targets = True
+                        bboxes, kpss_5, kpss, kpss_203 = (
+                            self.vp.sequential_detector.run(
+                                frame_rgb=frame_rgb,
+                                local_control_for_worker=local_control_for_worker,
+                                local_params_for_worker=local_params_for_worker,
+                                is_master_edit_active=is_edit_active,
+                                frame_number=0,
+                            )
+                        )
+                        precomputed_face_embs = getattr(
+                            self.vp.sequential_detector,
+                            "_last_frame_face_embeddings",
+                            None,
+                        )
+                    else:
+                        bboxes = numpy.empty((0, 4), dtype=numpy.float32)
+                        kpss_5 = numpy.empty((0, 5, 2), dtype=numpy.float32)
+                        kpss = numpy.empty((0, 68, 2), dtype=numpy.float32)
+                        kpss_203 = numpy.empty((0, 203, 2), dtype=numpy.float32)
 
-                task = (
-                    0,
-                    frame_rgb,
-                    local_params_for_worker,
-                    local_control_for_worker,
-                    bboxes,
-                    kpss_5,
-                    kpss,
-                    kpss_203,
-                )
-                while self.vp.processing:
+                        if self.vp._webcam_had_targets:
+                            self.vp.sequential_detector.reset_state()
+                            self.vp._webcam_had_targets = False
+
+                    task = (
+                        0,
+                        frame_rgb,
+                        local_params_for_worker,
+                        local_control_for_worker,
+                        bboxes,
+                        kpss_5,
+                        kpss,
+                        kpss_203,
+                        precomputed_face_embs,
+                    )
+                    while self.vp.processing:
+                        try:
+                            self.vp.frame_queue.put(task, timeout=0.2)
+                            break
+                        except queue.Full:
+                            continue
+
+                except Exception as e:
+                    print(f"[ERROR] Error in _feed_webcam loop: {e}")
+                    aborted_on_error = True
+                    fatal_sig = getattr(self.vp, "fatal_processing_error_signal", None)
+                    if fatal_sig is not None and hasattr(fatal_sig, "emit"):
+                        try:
+                            fatal_sig.emit(f"Webcam feeder failed: {e}")
+                        except Exception:
+                            pass
+                    else:
+                        self.vp.processing = False
+                    break
+        finally:
+            # H-07: Emit poison pills on webcam feeder exit so pool workers do not hang
+            wpm = getattr(self.vp, "worker_pool_manager", None)
+            worker_threads = list(getattr(wpm, "worker_threads", []) or [])
+            if (aborted_on_error or not self.vp.processing) and hasattr(
+                self.vp.frame_queue, "mutex"
+            ):
+                with self.vp.frame_queue.mutex:
+                    if hasattr(self.vp.frame_queue, "queue"):
+                        self.vp.frame_queue.queue.clear()
+                    if hasattr(self.vp.frame_queue, "unfinished_tasks"):
+                        self.vp.frame_queue.unfinished_tasks = 0
+                    if hasattr(self.vp.frame_queue, "not_full"):
+                        self.vp.frame_queue.not_full.notify_all()
+                    if hasattr(self.vp.frame_queue, "all_tasks_done"):
+                        self.vp.frame_queue.all_tasks_done.notify_all()
+            for _ in worker_threads:
+                while any(t.is_alive() for t in worker_threads):
                     try:
-                        self.vp.frame_queue.put(task, timeout=0.2)
+                        self.vp.frame_queue.put(None, timeout=0.2)
                         break
                     except queue.Full:
+                        if aborted_on_error or not self.vp.processing:
+                            break
                         continue
-
-            except Exception as e:
-                print(f"[ERROR] Error in _feed_webcam loop: {e}")
-                self.vp.processing = False
 
     # --- CONSUMER (METRONOME) ---
 
-    def _resolve_marker_frame(self, frame_num: int) -> Optional[int]:
-        """Map an output frame number to a source marker key (nearest-preceding when FPS-capped)."""
+    def _resolve_marker_frame(
+        self, frame_num: int, *, include_preceding: bool = False
+    ) -> Optional[int]:
+        """Map an output frame number to a source marker key (nearest-preceding when FPS-capped or jumping)."""
         markers = getattr(self.main_window, "markers", None)
         if not markers:
             return None
@@ -1315,7 +1638,14 @@ class MediaPipeline(QObject):
                 m for m in markers.keys() if isinstance(m, int) and m <= source_frame
             ]
             return max(preceding) if preceding else None
-        return frame_num if frame_num in markers else None
+        if frame_num in markers:
+            return frame_num
+        if include_preceding:
+            preceding = [
+                m for m in markers.keys() if isinstance(m, int) and m <= frame_num
+            ]
+            return max(preceding) if preceding else None
+        return None
 
     def _source_video_fps(self) -> float:
         source_fps = float(getattr(self.vp, "recording_source_fps", 0.0) or 0.0)
@@ -1429,15 +1759,23 @@ class MediaPipeline(QObject):
         )
 
     def _handle_tail_drain_wait(self, frame_number_to_display: int) -> bool:
-        """Safeguard to prevent the encoding from hanging infinitely if a worker thread dies at the end of a video."""
+        """Safeguard to prevent the encoding from hanging infinitely if a worker thread dies at the end of a video.
+
+        Returns True while in-flight work remains and the stall timeout has not elapsed;
+        returns False once waiting is over so display_next_frame() flushes or finalizes.
+        """
         if frame_number_to_display in self.frames_to_display:
             self.vp.tail_pending_stall_start_sec = 0.0
             return False
 
         pending_tasks = self.vp._safe_unfinished_tasks()
-        if pending_tasks == 0:
+        with self.state_lock:
+            pending_signals = getattr(self, "_pending_display_signals", 0)
+        has_work_in_flight = (pending_tasks > 0) or (pending_signals > 0)
+
+        if not has_work_in_flight or self.vp.tail_force_finalize_due_to_stall:
             self.vp.tail_pending_stall_start_sec = 0.0
-            return True
+            return False
 
         now_sec = time.perf_counter()
         if self.vp.tail_pending_stall_start_sec <= 0.0:
@@ -1453,7 +1791,7 @@ class MediaPipeline(QObject):
             print(
                 f"[WARN] Tail-drain stalled for too long ({TAIL_PENDING_STALL_TIMEOUT_SEC:.1f}s). Forcing finalization."
             )
-            return True
+            return False
 
         return True
 
@@ -1488,6 +1826,9 @@ class MediaPipeline(QObject):
         Pulls a finished frame, updates PySide6 GUI, and writes to FFmpeg.
         Audio plays independently via QMediaPlayer to prevent stuttering.
         """
+        if not self.vp.processing:
+            return
+
         is_playback_loop_enabled = self.main_window.control.get(
             "VideoPlaybackLoopToggle", False
         )
@@ -1522,8 +1863,11 @@ class MediaPipeline(QObject):
             if hit_eof:
                 # Check worker pool state to prevent premature truncation
                 pending_tasks = self.vp._safe_unfinished_tasks()
+                with self.state_lock:
+                    pending_signals = getattr(self, "_pending_display_signals", 0)
                 is_drain_complete = not self.frames_to_display and (
-                    pending_tasks == 0 or self.vp.tail_force_finalize_due_to_stall
+                    (pending_tasks == 0 and pending_signals == 0)
+                    or self.vp.tail_force_finalize_due_to_stall
                 )
 
                 if self.vp.is_processing_segments:
@@ -1555,6 +1899,7 @@ class MediaPipeline(QObject):
                             else:
                                 self.vp.next_frame_to_display = 0
                             self._wrap_frame_target = -1
+                        self._pending_preceding_marker_sync = True
 
                         self.main_window.videoSeekSlider.blockSignals(True)
                         self.main_window.videoSeekSlider.setValue(
@@ -1618,33 +1963,83 @@ class MediaPipeline(QObject):
                 draining_tail
                 and self.frames_to_display
                 and frame_number_to_display not in self.frames_to_display
-                and (
-                    self.vp._safe_unfinished_tasks() == 0
-                    or self.vp.tail_force_finalize_due_to_stall
-                )
             ):
-                # The next frame will not come (lost or skipped): flush what is
-                # left. While a worker may still deliver it, wait for it instead,
-                # or a late frame would be written after the ones that follow it.
-                frame_number_to_display = min(self.frames_to_display)
+                with self.state_lock:
+                    pending_signals_now = getattr(self, "_pending_display_signals", 0)
+                if (
+                    self.vp._safe_unfinished_tasks() == 0 and pending_signals_now == 0
+                ) or self.vp.tail_force_finalize_due_to_stall:
+                    # The next frame will not come (lost or skipped): flush what is
+                    # left. While a worker or queued signal may still deliver it, wait
+                    # for it instead, or a late frame would be written out of order.
+                    frame_number_to_display = min(self.frames_to_display)
 
             original_frame = frame_number_to_display
+            skipped_jump_target = None
             while (
                 frame_number_to_display in self.skipped_frames
                 and frame_number_to_display <= self.vp.max_frame_number
             ):
+                # M-01: If a segment jump originates on a skipped frame, execute the
+                # jump instead of advancing past jump_from to jump_from + 1 (deadlock).
+                with self.state_lock:
+                    if (
+                        hasattr(self, "segment_jumps")
+                        and frame_number_to_display in self.segment_jumps
+                    ):
+                        skipped_jump_target = self.segment_jumps.pop(
+                            frame_number_to_display
+                        )
+                        self.vp.next_frame_to_display = skipped_jump_target
+                        if self._wrap_frame_target == frame_number_to_display:
+                            self._wrap_frame_target = -1
+                        break
                 frame_number_to_display += 1
 
-            if frame_number_to_display > original_frame:
+            if skipped_jump_target is not None:
+                print(
+                    f"[INFO] Metronome: Executing segment jump from skipped frame {frame_number_to_display} to {skipped_jump_target}."
+                )
+                self._pending_preceding_marker_sync = True
+                frame_number_to_display = skipped_jump_target
+                if hasattr(self.main_window, "videoSeekSlider"):
+                    self.main_window.videoSeekSlider.blockSignals(True)
+                    self.main_window.videoSeekSlider.setValue(skipped_jump_target)
+                    self.main_window.videoSeekSlider.blockSignals(False)
+                if hasattr(self, "stop_live_sound"):
+                    self.stop_live_sound()
+                self.live_sound_seek_time = None
+                live_btn = getattr(self.main_window, "liveSoundButton", None)
+                if (
+                    live_btn is not None
+                    and live_btn.isChecked()
+                    and hasattr(self, "start_live_sound")
+                ):
+                    self.start_live_sound()
+            elif frame_number_to_display > original_frame:
                 skipped_count = frame_number_to_display - original_frame
                 print(
                     f"[INFO] Display: Advancing past {skipped_count} skipped frame(s), jumping to frame {frame_number_to_display}"
                 )
                 self.vp.next_frame_to_display = frame_number_to_display
+                self._pending_preceding_marker_sync = True
 
             if frame_number_to_display not in self.frames_to_display:
                 if draining_tail:
                     if self._handle_tail_drain_wait(frame_number_to_display):
+                        return
+                    # Tail drain finished (no work in flight or stall timeout forced).
+                    # Flush any remaining buffered future frames, or finalize immediately.
+                    if self.frames_to_display:
+                        frame_number_to_display = min(self.frames_to_display)
+                    else:
+                        self.precise_metronome.stop()
+                        if self.vp.is_processing_segments:
+                            self.vp.stop_current_segment()
+                        elif self.vp.recording:
+                            self.vp._finalize_default_style_recording()
+                        else:
+                            self.vp.stop_processing()
                         return
                 elif self._abort_if_pipeline_cannot_produce_frame(
                     frame_number_to_display
@@ -1712,9 +2107,17 @@ class MediaPipeline(QObject):
                 return
 
         if self.vp.file_type != "webcam":
-            marker_key = self._resolve_marker_frame(frame_number_to_display)
+            use_preceding_marker = bool(
+                getattr(self, "_pending_preceding_marker_sync", False)
+            )
+            if use_preceding_marker:
+                self._pending_preceding_marker_sync = False
+            marker_key = self._resolve_marker_frame(
+                frame_number_to_display, include_preceding=use_preceding_marker
+            )
             if marker_key is not None and (
-                not self.vp._used_ffmpeg_cap
+                use_preceding_marker
+                or not self.vp._used_ffmpeg_cap
                 or marker_key != getattr(self, "_last_applied_display_marker_key", None)
             ):
                 self._last_applied_display_marker_key = marker_key
@@ -1722,9 +2125,10 @@ class MediaPipeline(QObject):
                     video_control_actions.update_parameters_and_control_from_marker(
                         self.main_window, marker_key
                     )
-                    video_control_actions.update_widget_values_from_markers(
-                        self.main_window, marker_key
-                    )
+                    if not self.vp.recording and not self.vp.is_processing_segments:
+                        video_control_actions.update_widget_values_from_markers(
+                            self.main_window, marker_key
+                        )
 
         slider_display_frame = frame_number_to_display
         if (
@@ -1814,6 +2218,7 @@ class MediaPipeline(QObject):
 
             if jump_occurred and next_f is not None:
                 print(f"[INFO] Metronome: Executing segment jump to frame {next_f}.")
+                self._pending_preceding_marker_sync = True
                 self.main_window.videoSeekSlider.blockSignals(True)
                 self.main_window.videoSeekSlider.setValue(next_f)
                 self.main_window.videoSeekSlider.blockSignals(False)
@@ -1826,7 +2231,11 @@ class MediaPipeline(QObject):
                     self.start_live_sound()
 
             if not jump_occurred:
-                self.vp.next_frame_to_display += 1
+                with self.state_lock:
+                    self.vp.next_frame_to_display = max(
+                        self.vp.next_frame_to_display + 1,
+                        frame_number_to_display + 1,
+                    )
 
     # --- AUDIO SYNCHRONIZATION ---
     def resolve_live_preview_start(
@@ -1855,13 +2264,15 @@ class MediaPipeline(QObject):
             self.vp.media_path,
         ]
         try:
-            result = subprocess.run(
-                args,
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
-            )
+            run_kwargs: Dict[str, Any] = {
+                "capture_output": True,
+                "text": True,
+                "timeout": 15,
+                "check": False,
+            }
+            if os.name == "nt":
+                run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            result = subprocess.run(args, **run_kwargs)
             if result.returncode != 0:
                 raise RuntimeError(result.stderr.strip() or "ffprobe failed")
 

@@ -98,3 +98,20 @@ def test_copy_mapping_data_accepts_parameters_dict(defaults):
 def test_copy_mapping_data_rejects_non_mapping():
     assert copy_mapping_data(None) == {}
     assert copy_mapping_data(123) == {}
+
+
+def test_getitem_deep_copies_mutable_defaults_without_mutating_data_and_copy():
+    defaults = {"a": 1, "items": [1, 2]}
+    pd = ParametersDict({"x": 10}, defaults)
+
+    got = pd["items"]
+    got.append(3)
+    assert "items" not in pd.data
+    assert defaults["items"] == [1, 2]
+    assert pd["items"] == [1, 2]
+
+    cp = pd.copy()
+    assert isinstance(cp, ParametersDict)
+    assert cp.data == {"x": 10}
+    cp["x"] = 99
+    assert pd["x"] == 10
