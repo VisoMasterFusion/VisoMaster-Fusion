@@ -570,6 +570,12 @@ SETTINGS_LAYOUT_DATA: Any = {
             "default": False,
             "help": "Keep the selected Input Faces Or Embeddings when switching Target Media.",
         },
+        "KeepFoundFacesToggle": {
+            "level": 1,
+            "label": "Keep Found Faces",
+            "default": False,
+            "help": "Keep found faces and their swap assignments when switching target media.",
+        },
         "SwapOnlyBestMatchEnableToggle": {
             "level": 1,
             "label": "Swap Input Face only once",

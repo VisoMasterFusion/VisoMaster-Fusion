@@ -376,18 +376,19 @@ class TargetMediaCardButton(CardButton):
         ):
             media_pipeline.release_live_sound_source()
 
-    def reset_related_widgets_and_values(self):
+    def reset_related_widgets_and_values(self, *, keep_target_faces=False):
         main_window = self.main_window
 
         # Set up videoSeekLineEdit
         video_control_actions.set_up_video_seek_line_edit(main_window)
-        # Clear current target faces
-        card_actions.clear_target_faces(main_window, refresh_frame=False)
+        if not keep_target_faces:
+            card_actions.clear_target_faces(main_window, refresh_frame=False)
         main_window._removed_target_face_embeddings = []
         # Check if the user wants to keep input faces/embeddings selected
         # Keep Inputs checked if KeepInput, AutoSwap or Batch is active
         if not (
-            main_window.control.get("KeepInputToggle", False)
+            keep_target_faces
+            or main_window.control.get("KeepInputToggle", False)
             or getattr(main_window, "is_batch_processing", False)
             or main_window.control.get("AutoSwapToggle", False)
         ):
@@ -398,7 +399,8 @@ class TargetMediaCardButton(CardButton):
         # Remove all markers
         video_control_actions.remove_all_markers(main_window)
 
-        main_window.cur_selected_target_face_button = False
+        if not keep_target_faces:
+            main_window.cur_selected_target_face_button = False
 
         # Reset buttons and slider
         video_control_actions.reset_media_buttons(main_window)
@@ -459,6 +461,10 @@ class TargetMediaCardButton(CardButton):
             media_pipeline.release_live_sound_source()
         main_window.video_processor._clear_single_frame_preview_caches()
 
+        keep_target_faces = (
+            main_window.control.get("KeepFoundFacesToggle", False)
+            and bool(main_window.target_faces)
+        )
         if main_window.selected_target_face_id:
             main_window.current_widget_parameters = main_window.parameters[
                 main_window.selected_target_face_id
@@ -467,8 +473,9 @@ class TargetMediaCardButton(CardButton):
         # Reset the frame counter
         main_window.video_processor.current_frame_number = 0
         main_window.video_processor.media_path = self.media_path
-        main_window.parameters = {}
-        main_window.selected_target_face_id = None
+        if not keep_target_faces:
+            main_window.parameters = {}
+            main_window.selected_target_face_id = None
         main_window.video_processor.current_frame = []
 
         # Release the previous media_capture if it exists
@@ -564,7 +571,7 @@ class TargetMediaCardButton(CardButton):
                 main_window, pixmap, 0, reset_fit=True
             )
 
-        self.reset_related_widgets_and_values()
+        self.reset_related_widgets_and_values(keep_target_faces=keep_target_faces)
 
         main_window.video_processor.file_type = self.file_type
         main_window.videoSeekSlider.blockSignals(
@@ -594,10 +601,10 @@ class TargetMediaCardButton(CardButton):
         # Update the graphics frame after the reset
         main_window.graphicsViewFrame.update()
 
-        # Set Parameter widget values to default
-        common_widget_actions.set_widgets_values_using_face_id_parameters(
-            main_window=main_window, face_id=None
-        )
+        if not keep_target_faces:
+            common_widget_actions.set_widgets_values_using_face_id_parameters(
+                main_window=main_window, face_id=None
+            )
 
         main_window.loading_new_media = True
         common_widget_actions.refresh_frame(main_window, synchronous=True)
@@ -1389,6 +1396,10 @@ class TargetFaceCardButton(CardButton):
         )
         self.remove_action = QtGui.QAction("Remove from List", self)
         self.remove_action.triggered.connect(self.remove_target_face_from_list)
+        self.remove_others_action = QtGui.QAction("Remove Other Faces from List", self)
+        self.remove_others_action.triggered.connect(
+            lambda: self.remove_target_face_from_list(remove_others=True)
+        )
         self.popMenu.addAction(self.parameters_copy_action)
         self.popMenu.addAction(self.parameters_paste_action)
         self.popMenu.addAction(self.save_parameters_action)
@@ -1399,6 +1410,7 @@ class TargetFaceCardButton(CardButton):
         self.popMenu.addAction(self.large_thumbnails_action)
         self.popMenu.addSeparator()
         self.popMenu.addAction(self.remove_action)
+        self.popMenu.addAction(self.remove_others_action)
 
     def on_context_menu(self, point):
         # show context menu
@@ -1413,6 +1425,9 @@ class TargetFaceCardButton(CardButton):
             self.load_parameters_action.setEnabled(not scan_active)
             self.load_parameters_and_settings_action.setEnabled(not scan_active)
             self.remove_action.setEnabled(not scan_active)
+            self.remove_others_action.setEnabled(
+                not scan_active and len(self.main_window.target_faces) > 1
+            )
             self.small_thumbnails_action.setChecked(current_face_size == (70, 70))
             self.large_thumbnails_action.setChecked(current_face_size == (96, 96))
             self._exec_context_menu(point)
@@ -1428,14 +1443,26 @@ class TargetFaceCardButton(CardButton):
                 "small_thumbnails_action",
                 "large_thumbnails_action",
                 "remove_action",
+                "remove_others_action",
             )
 
-    def remove_target_face_from_list(self):
+    def remove_target_face_from_list(self, *, remove_others=False):
         main_window = self.main_window
         if video_control_actions.block_if_issue_scan_active(
             main_window, "remove a target face"
         ):
             return
+
+        if remove_others:
+            if main_window.target_faces.get(self.face_id) is not self:
+                return
+            faces_to_remove = [
+                face for face in main_window.target_faces.values() if face is not self
+            ]
+            if not faces_to_remove:
+                return
+        else:
+            faces_to_remove = [self]
 
         if main_window.video_processor.processing:
             # --- WEBCAM GUARD ---
@@ -1446,8 +1473,38 @@ class TargetFaceCardButton(CardButton):
             else:
                 main_window.video_processor.stop_processing()
 
-        i = self.get_item_position()
-        main_window.targetFacesList.takeItem(i)
+        for face in faces_to_remove:
+            face._remove_from_target_face_list()
+
+        from app.ui.widgets.actions import list_view_actions
+
+        list_view_actions.refresh_target_face_display_labels(main_window)
+        if main_window.target_faces:
+            face_to_select = (
+                self if remove_others else next(iter(main_window.target_faces.values()))
+            )
+            face_to_select.click()
+        else:
+            common_widget_actions.set_widgets_values_using_face_id_parameters(
+                main_window, face_id=None
+            )
+            main_window.selected_target_face_id = None
+            video_control_actions.refresh_issue_frames_for_selected_face(main_window)
+        video_control_actions.update_scan_review_button_states(main_window)
+        for face in faces_to_remove:
+            video_control_actions.remove_face_parameters_and_control_from_markers(
+                main_window, face.face_id, preserve_other_markers=remove_others
+            )
+        common_widget_actions.refresh_frame(main_window)
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    def _remove_from_target_face_list(self):
+        main_window = self.main_window
+        row = self.get_item_position()
+        if row is not None:
+            main_window.targetFacesList.takeItem(row)
 
         # Remember this face so AutoSwap / seek will not re-add it
         # until the user presses Find Faces again.
@@ -1466,29 +1523,10 @@ class TargetFaceCardButton(CardButton):
             pass
 
         main_window.target_faces.pop(self.face_id)
-        from app.ui.widgets.actions import list_view_actions
-
-        list_view_actions.refresh_target_face_display_labels(main_window)
         # Pop parameters using the target's face_id
         main_window.parameters.pop(self.face_id)
         if hasattr(main_window, "issue_frames_by_face"):
             main_window.issue_frames_by_face.pop(str(self.face_id), None)
-        # Click and Select the first target face if target_faces are not empty
-        if main_window.target_faces:
-            list(main_window.target_faces.values())[0].click()
-
-        # Otherwise reset parameter widgets value to the default
-        else:
-            common_widget_actions.set_widgets_values_using_face_id_parameters(
-                main_window, face_id=None
-            )
-            main_window.selected_target_face_id = None
-            video_control_actions.refresh_issue_frames_for_selected_face(main_window)
-        video_control_actions.update_scan_review_button_states(main_window)
-        video_control_actions.remove_face_parameters_and_control_from_markers(
-            main_window, self.face_id
-        )  # Remove parameters for the face from all markers
-        common_widget_actions.refresh_frame(self.main_window)
 
         # Explicitly release large data before Qt schedules widget destruction.
         # KV maps can be 10-100 MB; embeddings are smaller but numpy arrays that
@@ -1503,9 +1541,6 @@ class TargetFaceCardButton(CardButton):
         self.assigned_merged_embeddings.clear()
 
         self.deleteLater()
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
 
     def get_display_label(self) -> str:
         item_position = self.get_item_position()

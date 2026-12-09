@@ -1518,7 +1518,8 @@ def select_target_medias(
 
         _dispose_target_media_buttons(main_window)
         clear_stop_loading_target_media(main_window)
-        card_actions.clear_target_faces(main_window)
+        if not main_window.control.get("KeepFoundFacesToggle", False):
+            card_actions.clear_target_faces(main_window)
 
         main_window.selected_video_button = None
         main_window.target_videos = {}
@@ -1635,7 +1636,8 @@ def reload_loaded_target_folders(main_window: "MainWindow") -> None:
 
     _dispose_target_media_buttons(main_window)
     clear_stop_loading_target_media(main_window)
-    card_actions.clear_target_faces(main_window)
+    if not main_window.control.get("KeepFoundFacesToggle", False):
+        card_actions.clear_target_faces(main_window)
     main_window.selected_video_button = None
     main_window.target_videos = {}
     main_window._dropped_target_file_paths = dropped_files

@@ -17,6 +17,34 @@ def _stub(name: str) -> MagicMock:
     return m
 
 
+def test_remove_other_faces_preserves_timeline_data(video_actions_env):
+    slider = MagicMock()
+    window = SimpleNamespace(
+        videoSeekSlider=slider,
+        markers={
+            10: {"parameters": {"removed": {}}},
+            20: {"parameters": {"kept": {}, "removed": {}}},
+            30: {"parameters": {"removed": {}}, "control": {"setting": True}},
+        },
+        issue_frames_by_face={"kept": {21}},
+        dropped_frames={22},
+        job_marker_pairs=[(5, 40)],
+    )
+
+    video_actions_env.module.remove_face_parameters_and_control_from_markers(
+        window, "removed", preserve_other_markers=True
+    )
+
+    assert window.markers == {
+        20: {"parameters": {"kept": {}}},
+        30: {"parameters": {}, "control": {"setting": True}},
+    }
+    slider.remove_marker_and_paint.assert_called_once_with(10)
+    assert window.issue_frames_by_face == {"kept": {21}}
+    assert window.dropped_frames == {22}
+    assert window.job_marker_pairs == [(5, 40)]
+
+
 @pytest.fixture(scope="module")
 def video_actions_env():
     stubbed_modules = {

@@ -1444,21 +1444,32 @@ def run_issue_scan(main_window: "MainWindow"):
     worker.start()
 
 
-def remove_face_parameters_and_control_from_markers(main_window: "MainWindow", face_id):
+def remove_face_parameters_and_control_from_markers(
+    main_window: "MainWindow", face_id, *, preserve_other_markers: bool = False
+):
     """
     Removes all stored parameter entries for *face_id* from every marker.
 
     If any marker's parameter dict becomes empty after the removal, all markers are
     deleted because there is no longer any face data to track.
     """
-    for _, marker_data in main_window.markers.items():
+    empty_positions = []
+    for position, marker_data in main_window.markers.items():
+        if preserve_other_markers and face_id not in marker_data["parameters"]:
+            continue
         marker_data["parameters"].pop(
             face_id, None
         )  # Use .pop with default to avoid KeyError
         # If the parameters is empty, then there is no longer any marker to be set for any target face
         if not marker_data["parameters"]:
+            if preserve_other_markers:
+                if not marker_data.get("control"):
+                    empty_positions.append(position)
+                continue
             delete_all_markers(main_window)
             break
+    for position in empty_positions:
+        remove_marker(main_window, position)
 
 
 def remove_all_markers(main_window: "MainWindow"):
