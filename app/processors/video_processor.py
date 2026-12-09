@@ -16,7 +16,15 @@ import numpy
 import torch
 import pyvirtualcam
 import copy
-from PySide6.QtCore import QObject, QTimer, Signal, Slot
+from PySide6.QtCore import (
+    QCoreApplication,
+    QEventLoop,
+    QObject,
+    QThread,
+    QTimer,
+    Signal,
+    Slot,
+)
 
 # Internal project imports
 from app.processors.workers.frame_worker import FrameWorker
@@ -181,6 +189,9 @@ class VideoProcessor(QObject):
         self.temp_file: str = ""  # Temporary video file (without audio)
         # Counters for accurate duration calculation
         self.frames_written: int = 0  # Number of frames successfully sent to FFmpeg
+        self.segment_frames_written_total: int = (
+            0  # Cumulative frames across completed segments
+        )
         self.last_displayed_frame: int | None = (
             None  # Last frame number that was displayed/written
         )
@@ -528,9 +539,9 @@ class VideoProcessor(QObject):
                         print(
                             f"[WARN] Catastrophic failure sending frame to virtualcam: {e}"
                         )
-                        # If the driver crashes midway, trip the circuit breaker and disable to prevent spam.
-                        self._virtcam_error_latch = True
+                        # If the driver crashes midway, disable and keep the circuit breaker latched to prevent spam.
                         self.disable_virtualcam()
+                        self._virtcam_error_latch = True
 
     def set_number_of_threads(self, value):
         """Updates the thread count for the *next* worker pool."""
@@ -561,17 +572,15 @@ class VideoProcessor(QObject):
             print(
                 "[INFO] Processing already in progress (play or segment). Ignoring start request."
             )
-            # Reset recording flag so a caller that set it before this guard fires
-            # does not leave the application in a state where recording=True but
-            # nothing is actually recording.
-            if self.recording and not self.is_processing_segments:
-                self.recording = False
-                video_control_actions.reset_media_buttons(self.main_window)
             return
 
         if self.file_type != "video":
             print("[WARN] Process video: Only applicable for video files.")
             return
+
+        cancel_sf = getattr(self, "_cancel_single_frame_preview_state", None)
+        if callable(cancel_sf):
+            cancel_sf()
 
         if not (self.media_capture and self.media_capture.isOpened()):
             # Attempt lazy reopen — the capture may have been released during finalization
@@ -652,6 +661,8 @@ class VideoProcessor(QObject):
         # 3. Set State Flags
         self.processing = True  # General flag ON
         self.is_processing_segments = False
+        self.segment_frames_written_total = 0
+        self.frames_written = 0
         self.is_playing_segments = False  # Flag for segmented playback via UI toggle
         self.playback_started = False
         self.stopped_by_error_limit = False  # Reset error limit flag for new processing
@@ -659,11 +670,6 @@ class VideoProcessor(QObject):
         self.tail_force_finalize_due_to_stall = False
         self._fatal_processing_error_latched = False
         self.last_processing_error = None
-
-        # Initialize feeder state with the current UI global state
-        with self.state_lock:
-            self.feeder_parameters = copy.deepcopy(self.main_window.parameters)
-            self.feeder_control = copy.deepcopy(self.main_window.control)
 
         # Seed global PyTorch/CUDA RNG once per video session from the denoiser seed
         # slider. This ensures reproducible denoiser output for the whole video without
@@ -784,6 +790,47 @@ class VideoProcessor(QObject):
                 self.media_pipeline.resolve_live_preview_start(
                     actual_start_frame, src_fps
                 )
+            )
+
+        # N-H30: Apply nearest preceding marker (<= actual_start_frame) AFTER resolving
+        # segment/loop/keyframe start snapping and BEFORE reading target_height or
+        # snapshotting feeder_parameters/feeder_control.
+        if getattr(self.main_window, "markers", None):
+            video_control_actions.update_parameters_and_control_from_marker(
+                self.main_window, actual_start_frame
+            )
+            if not self.recording:
+                video_control_actions.update_widget_values_from_markers(
+                    self.main_window, actual_start_frame
+                )
+
+        # Snapshot feeder state AFTER marker resolution, including GUI-thread toggle bools (M-03)
+        with self.state_lock:
+            self.feeder_parameters = copy.deepcopy(self.main_window.parameters)
+            self.feeder_control = copy.deepcopy(self.main_window.control)
+            self.feeder_control["swap_enabled"] = bool(
+                getattr(
+                    self.main_window,
+                    "swap_faces_enabled",
+                    self.main_window.swapfacesButton.isChecked()
+                    if hasattr(self.main_window, "swapfacesButton")
+                    else True,
+                )
+            )
+            self.feeder_control["edit_enabled"] = bool(
+                getattr(
+                    self.main_window,
+                    "edit_faces_enabled",
+                    self.main_window.editFacesButton.isChecked()
+                    if hasattr(self.main_window, "editFacesButton")
+                    else False,
+                )
+            )
+            self.feeder_control["is_view_face_compare"] = bool(
+                getattr(self.main_window, "view_face_compare_enabled", False)
+            )
+            self.feeder_control["is_view_face_mask"] = bool(
+                getattr(self.main_window, "view_face_mask_enabled", False)
             )
 
         print(f"[INFO] Sync: Seeking directly to source-frame {actual_start_frame}...")
@@ -950,17 +997,29 @@ class VideoProcessor(QObject):
         # Initialize timing BEFORE starting the metronome to ensure immediate execution.
         self.media_pipeline.last_display_schedule_time_sec = time.perf_counter()
 
-        print(
-            f"[INFO] Starting feeder thread via Pipeline (Mode: video, Recording: {self.recording})..."
-        )
-        self.media_pipeline.start_feeder(mode="video", recording=self.recording)
-
         if self.recording:
             self.media_pipeline.max_frames_to_display_size = 8
-            # Recording: start the display metronome immediately
-            print("[INFO] Recording mode: Starting metronome immediately.")
-            self.media_pipeline.start_metronome(9999.0, is_first_start=True)
+            # Start recording writer BEFORE feeder so the very first completed worker
+            # frame routes directly to RecordingWriterThread (no GUI-signal/direct race).
+            if hasattr(self.media_pipeline, "start_recording_writer"):
+                print("[INFO] Recording mode: Starting dedicated recording writer thread.")
+                self.media_pipeline.start_recording_writer(is_first_start=True)
+                print(
+                    f"[INFO] Starting feeder thread via Pipeline (Mode: video, Recording: {self.recording})..."
+                )
+                self.media_pipeline.start_feeder(mode="video", recording=self.recording)
+            else:
+                print(
+                    f"[INFO] Starting feeder thread via Pipeline (Mode: video, Recording: {self.recording})..."
+                )
+                self.media_pipeline.start_feeder(mode="video", recording=self.recording)
+                print("[INFO] Recording mode: Starting metronome immediately.")
+                self.media_pipeline.start_metronome(9999.0, is_first_start=True)
         else:
+            print(
+                f"[INFO] Starting feeder thread via Pipeline (Mode: video, Recording: {self.recording})..."
+            )
+            self.media_pipeline.start_feeder(mode="video", recording=self.recording)
             if self.main_window.control.get("VideoPlaybackBufferingToggle", False):
                 self.media_pipeline.max_frames_to_display_size = (
                     self.preroll_target + 10
@@ -1046,7 +1105,7 @@ class VideoProcessor(QObject):
 
         if self.processing or self.is_processing_segments:
             print("[INFO] Stopping active processing to process single frame.")
-            if not self.stop_processing():
+            if not self.stop_processing(refresh_current_frame=False):
                 print("[WARN] Could not stop active processing cleanly.")
 
         # No media loaded (cleared / deselected) — do not attempt to read
@@ -1239,9 +1298,46 @@ class VideoProcessor(QObject):
             return
         self._fatal_processing_error_latched = True
         self.last_processing_error = reason
-        self.stop_processing()
+        if getattr(self, "_finalizing_depth", 0) > 0:
+            return
+        self.stop_processing(refresh_current_frame=False, _from_fatal_error=True)
 
-    def stop_processing(self) -> bool:
+    def _signal_workers_stop_early(self) -> None:
+        """Sets stop_event on active pool workers early so they exit promptly during teardown."""
+        wpm = getattr(self, "worker_pool_manager", None)
+        workers = (
+            list(getattr(wpm, "worker_threads", ()) or ()) if wpm is not None else []
+        )
+        for worker in workers:
+            stop_ev = getattr(worker, "stop_event", None)
+            if stop_ev is not None and not stop_ev.is_set():
+                try:
+                    stop_ev.set()
+                except Exception:
+                    pass
+
+    def _release_media_capture_safely(self, feeder_still_alive: bool = False) -> None:
+        """Releases media_capture without blocking the GUI thread on an active feeder read lock."""
+        cap = self.media_capture
+        self.media_capture = None
+        if cap is None:
+            return
+        if feeder_still_alive:
+            print(
+                "[WARN] Feeder thread still active after timeout; releasing media capture asynchronously on a daemon thread to avoid GUI deadlock."
+            )
+            threading.Thread(
+                target=misc_helpers.release_capture,
+                args=(cap,),
+                name="AsyncCaptureRelease",
+                daemon=True,
+            ).start()
+        else:
+            misc_helpers.release_capture(cap)
+
+    def stop_processing(
+        self, refresh_current_frame: bool = True, *, _from_fatal_error: bool = False
+    ) -> bool:
         """
         General Stop / Abort Function.
         This is the master function to stop *any* active processing
@@ -1250,6 +1346,9 @@ class VideoProcessor(QObject):
         Returns:
             True if any active processing was stopped or a broken capture was recovered.
         """
+        if getattr(self, "_finalizing_depth", 0) > 0:
+            return False
+
         # Step 0: Capture current state for return value and cleanup logic
         was_active = self.processing or self.is_processing_segments or self.recording
         was_recording_default_style = self.recording
@@ -1279,6 +1378,8 @@ class VideoProcessor(QObject):
         self.processing = False
         self.is_processing_segments = False
         self.recording = False
+        if not _from_fatal_error:
+            self._fatal_processing_error_latched = False
         self.tail_pending_stall_start_sec = 0.0
         self.tail_force_finalize_due_to_stall = False
         self.triggered_by_job_manager = False
@@ -1288,6 +1389,11 @@ class VideoProcessor(QObject):
         # 2. Stop utility timers and audio
         self.gpu_memory_update_timer.stop()
         self.preroll_timer.stop()
+        stop_writer = getattr(
+            getattr(self, "media_pipeline", None), "stop_recording_writer", None
+        )
+        if callable(stop_writer):
+            stop_writer()
         if hasattr(self, "media_pipeline") and hasattr(
             self.media_pipeline, "reset_playback_buffers_state"
         ):
@@ -1295,22 +1401,32 @@ class VideoProcessor(QObject):
         self.stop_live_sound()
         self._stop_recording_ffmpeg_input_stream()
 
-        # Face tracker defaults (use thread-safe reset from new manager)
-        self.sequential_detector.reset_state()
+        # 3a. Clear queues, wake blocked producers, and signal workers early BEFORE
+        # joining producer threads so a full queue cannot stall join(), and so
+        # media_capture is never released while feeder_thread holds its lock.
+        def _clear_queue_and_wake_producers(q) -> None:
+            with q.mutex:
+                q.queue.clear()
+                if hasattr(q, "unfinished_tasks"):
+                    q.unfinished_tasks = 0
+                q.not_full.notify_all()
+                q.all_tasks_done.notify_all()
 
-        # 3a. Release the capture object to unblock the feeder.
-        # The feeder calls read_frame() in a loop; releasing here causes the next read
-        # to fail immediately, driving the feeder's EOF branch and exit.
-        print("[INFO] Releasing media capture to unblock feeder thread...")
-        if self.media_capture:
-            misc_helpers.release_capture(self.media_capture)
-            self.media_capture = None
+        _clear_queue_and_wake_producers(self.frame_queue)
+        if hasattr(self, "media_pipeline") and hasattr(
+            self.media_pipeline, "raw_frame_queue"
+        ):
+            _clear_queue_and_wake_producers(self.media_pipeline.raw_frame_queue)
+
+        self._signal_workers_stop_early()
 
         # 3b. Wait for the producer threads to fully exit.
         print("[INFO] Waiting for producer threads to complete...")
+        feeder_still_alive = False
         if self.feeder_thread and self.feeder_thread.is_alive():
             self.feeder_thread.join(timeout=3.0)
-            if self.feeder_thread.is_alive():
+            feeder_still_alive = self.feeder_thread.is_alive()
+            if feeder_still_alive:
                 print("[WARN] Feeder thread did not join gracefully within 3s timeout.")
         self.feeder_thread = None
 
@@ -1323,13 +1439,26 @@ class VideoProcessor(QObject):
         self.detector_thread = None
         print("[INFO] Producer threads joined.")
 
+        # 3c. Release media capture safely AFTER feeder join (or asynchronously if
+        # feeder is wedged inside a read call so the GUI thread never deadlocks).
+        if self.media_capture:
+            print("[INFO] Releasing media capture...")
+            self._release_media_capture_safely(feeder_still_alive=feeder_still_alive)
+
         # 3c. Clear display buffers and join worker threads.
         # VP-24: We clear the queue and then send poison pills to wake workers
         # blocked on queue.get().
-        for key in list(self.frames_to_display.keys()):
-            arr = self.frames_to_display.pop(key)
-            del arr
-        self.frames_to_display.clear()
+        state_lock = getattr(self, "state_lock", None)
+        if state_lock is not None:
+            with state_lock:
+                drained = list(self.frames_to_display.values())
+                self.frames_to_display.clear()
+            del drained
+        else:
+            for key in list(self.frames_to_display.keys()):
+                arr = self.frames_to_display.pop(key, None)
+                del arr
+            self.frames_to_display.clear()
         self._clear_single_frame_preview_caches()
         while not self.webcam_frames_to_display.empty():
             try:
@@ -1337,22 +1466,25 @@ class VideoProcessor(QObject):
                 del arr
             except queue.Empty:
                 break
-        with self.frame_queue.mutex:
-            self.frame_queue.queue.clear()
+        _clear_queue_and_wake_producers(self.frame_queue)
 
         # --- Clear the raw frame queue ---
         if hasattr(self, "media_pipeline") and hasattr(
             self.media_pipeline, "raw_frame_queue"
         ):
-            with self.media_pipeline.raw_frame_queue.mutex:
-                self.media_pipeline.raw_frame_queue.queue.clear()
+            _clear_queue_and_wake_producers(self.media_pipeline.raw_frame_queue)
 
         print("[INFO] Waiting for worker threads to complete...")
         self.join_and_clear_threads()
         print("[INFO] Worker threads joined.")
 
         wpm = getattr(self, "worker_pool_manager", None)
-        if not (wpm is not None and getattr(wpm, "worker_threads", None)):
+        has_live = (
+            wpm.has_live_workers()
+            if (wpm is not None and hasattr(wpm, "has_live_workers"))
+            else bool(wpm is not None and getattr(wpm, "worker_threads", None))
+        )
+        if not has_live:
             # Release page-locked ring buffers now that producer & worker threads have exited.
             if hasattr(self, "media_pipeline") and hasattr(
                 self.media_pipeline, "release_pinned_ring_buffers"
@@ -1373,7 +1505,9 @@ class VideoProcessor(QObject):
         # 5. Stop and cleanup FFmpeg encoder
         if self.encoder.is_running():
             print("[INFO] Closing and waiting for active FFmpeg encoder...")
-            self.encoder.close_process(abort=True)
+            VideoProcessor._run_blocking_off_gui(
+                lambda: self.encoder.close_process(abort=True), owner=self
+            )
 
         # 6. Cleanup temp files based on stopped mode.
         if was_processing_segments:
@@ -1414,7 +1548,15 @@ class VideoProcessor(QObject):
             # --- Stop Revert Bug ---
             # Do NOT use max(start_frame, last_processed) as it breaks seamless looping.
             # Only revert to start_frame if absolutely no frames were displayed.
-            if self.next_frame_to_display == getattr(self, "processing_start_frame", 0):
+            # Under _used_ffmpeg_cap, next_frame_to_display is in 0-based output space
+            # while processing_start_frame is in source-frame space.
+            expected_start_out = (
+                self.source_to_output_frame(start_frame)
+                if self._used_ffmpeg_cap
+                else start_frame
+            )
+            no_frames_displayed = self.next_frame_to_display == expected_start_out
+            if no_frames_displayed:
                 current_slider_pos = start_frame
             else:
                 current_slider_pos = max(0, last_processed)
@@ -1437,7 +1579,9 @@ class VideoProcessor(QObject):
                 print("[WARN] Failed to re-open media capture after active stop.")
         elif self.file_type == "webcam":
             # For webcam, re-opening essentially prepares it for the next 'Play' click.
+            # Allow the OS camera driver brief settling time to release the handle.
             try:
+                time.sleep(0.5)
                 webcam_index = int(
                     self.main_window.control.get("WebcamDeviceSelection", 0)
                 )
@@ -1475,7 +1619,8 @@ class VideoProcessor(QObject):
         layout_actions.enable_all_parameters_and_control_widget(self.main_window)
         video_control_actions.reset_media_buttons(self.main_window)
 
-        print("[INFO] Clearing GPU Cache and running garbage collection.")
+        print("[INFO] Running garbage collection and clearing GPU Cache.")
+        gc.collect()
         try:
             if torch.cuda.is_available() and torch.cuda.is_initialized():
                 torch.cuda.empty_cache()
@@ -1483,7 +1628,6 @@ class VideoProcessor(QObject):
             pass
         except Exception as e:
             print(f"[WARN] Error clearing Torch cache: {e}")
-        gc.collect()
 
         try:
             self.disable_virtualcam()
@@ -1522,8 +1666,10 @@ class VideoProcessor(QObject):
         # MP-REFRESH: Force a refresh of the current frame to match current UI state.
         # This prevents confusion if parameters were changed but not yet processed
         # by a worker before the manual stop.
-        if self.file_type in ["video", "image"] and not (
-            was_recording_default_style or was_processing_segments
+        if (
+            refresh_current_frame
+            and self.file_type in ["video", "image"]
+            and not (was_recording_default_style or was_processing_segments)
         ):
             print(
                 "[INFO] Stop Processing: Triggering final frame refresh to match UI state (raw preview suppressed)."
@@ -2059,13 +2205,23 @@ class VideoProcessor(QObject):
         # sought).  Default to 0 for standard playback/recordings that start
         # at the beginning.
         start_frame = getattr(self, "processing_start_frame", 0) or 0
+        if (
+            getattr(self, "_used_ffmpeg_cap", False)
+            and getattr(self, "recording_source_fps", 0) > 0
+            and getattr(self, "fps", 0) > 0
+        ):
+            start_frame = max(0, self.source_to_output_frame(start_frame))
 
         if not self.skipped_frames:
             # No skipped frames - single segment from start_frame to end
             return [(start_frame, actual_end_frame)]
 
-        # Sort skipped frames and ignore any that occur before start_frame
-        sorted_skipped = [f for f in sorted(self.skipped_frames) if f >= start_frame]
+        # Sort skipped frames and ignore any outside [start_frame, actual_end_frame]
+        sorted_skipped = [
+            f
+            for f in sorted(self.skipped_frames)
+            if start_frame <= f <= actual_end_frame
+        ]
         segments = []
         segment_start = start_frame
 
@@ -2110,10 +2266,15 @@ class VideoProcessor(QObject):
         base_control: ControlTypes,
         base_params: FacesParametersTypes,
         control_defaults_snapshot: Optional[ControlTypes] = None,
+        defer_missing_embeddings: bool = False,
     ) -> IssueScanTargetSnapshot:
         return (
             self._get_issue_scanner_instance().prepare_issue_scan_target_faces_snapshot(
-                scan_ranges, base_control, base_params, control_defaults_snapshot
+                scan_ranges,
+                base_control,
+                base_params,
+                control_defaults_snapshot,
+                defer_missing_embeddings=defer_missing_embeddings,
             )
         )
 
@@ -2129,8 +2290,23 @@ class VideoProcessor(QObject):
         target_faces_snapshot: Optional[IssueScanTargetSnapshot] = None,
         control_defaults_snapshot: Optional[dict] = None,
         reset_frame_number: Optional[int] = None,
+        markers_snapshot: Optional[dict] = None,
+        dropped_frames_snapshot_override: Optional[set[int]] = None,
+        default_params_snapshot: Optional[dict] = None,
+        is_master_edit_snapshot: Optional[bool] = None,
     ) -> Optional[dict]:
         try:
+            extra_kwargs: dict[str, Any] = {}
+            if markers_snapshot is not None:
+                extra_kwargs["markers_snapshot"] = markers_snapshot
+            if dropped_frames_snapshot_override is not None:
+                extra_kwargs["dropped_frames_snapshot_override"] = (
+                    dropped_frames_snapshot_override
+                )
+            if default_params_snapshot is not None:
+                extra_kwargs["default_params_snapshot"] = default_params_snapshot
+            if is_master_edit_snapshot is not None:
+                extra_kwargs["is_master_edit_snapshot"] = is_master_edit_snapshot
             return self._get_issue_scanner_instance().scan_issue_frames(
                 progress_callback,
                 issue_found_callback,
@@ -2141,16 +2317,21 @@ class VideoProcessor(QObject):
                 base_params,
                 target_faces_snapshot,
                 control_defaults_snapshot,
+                **extra_kwargs,
             )
         finally:
             # The scanner walks the media with its own capture, so restore the
-            # live playback position afterwards. Without this the next play or
-            # seek resumes from the last scanned frame.
-            self.current_frame_number = (
-                reset_frame_number
-                if reset_frame_number is not None
-                else int(self.main_window.videoSeekSlider.value())
-            )
+            # live playback position afterwards. Avoid touching Qt videoSeekSlider
+            # off the GUI thread when reset_frame_number was not passed.
+            if reset_frame_number is not None:
+                self.current_frame_number = int(reset_frame_number)
+            else:
+                app = QCoreApplication.instance()
+                on_gui = app is None or QThread.currentThread() == app.thread()
+                if on_gui and hasattr(self.main_window, "videoSeekSlider"):
+                    self.current_frame_number = int(
+                        self.main_window.videoSeekSlider.value()
+                    )
 
     def _probe_video_duration(self, file_path: str) -> float | None:
         """
@@ -2319,7 +2500,7 @@ class VideoProcessor(QObject):
                 "-y",
                 remuxed_segment_path,
             ]
-            subprocess.run(args, check=True)
+            subprocess.run(args, check=True, timeout=600)
             os.replace(remuxed_segment_path, current_segment_path)
             print(
                 f"[INFO] Segment {segment_num}: rebuilt audio after skipping {self.total_skipped_frames} frame(s)."
@@ -2360,19 +2541,30 @@ class VideoProcessor(QObject):
         leading to RAM spikes during segment transitions or video finalization.
         """
         # 1. Explicitly purge the Display Dictionary
-        for key in list(self.frames_to_display.keys()):
-            arr = self.frames_to_display.pop(key)
-            del arr
-        self.frames_to_display.clear()
+        state_lock = getattr(self, "state_lock", None)
+        if state_lock is not None:
+            with state_lock:
+                drained = list(self.frames_to_display.values())
+                self.frames_to_display.clear()
+            del drained
+        else:
+            for key in list(self.frames_to_display.keys()):
+                arr = self.frames_to_display.pop(key, None)
+                del arr
+            self.frames_to_display.clear()
 
-        # 2. Explicitly purge the Worker Frame Queue
+        # 2. Explicitly purge the Worker Frame Queue and wake blocked producers
         with self.frame_queue.mutex:
             while len(self.frame_queue.queue) > 0:
                 item = self.frame_queue.queue.popleft()
                 del item
             self.frame_queue.queue.clear()
+            if hasattr(self.frame_queue, "unfinished_tasks"):
+                self.frame_queue.unfinished_tasks = 0
+            self.frame_queue.not_full.notify_all()
+            self.frame_queue.all_tasks_done.notify_all()
 
-        # 3. Explicitly purge the Decoder Raw Queue
+        # 3. Explicitly purge the Decoder Raw Queue and wake blocked producers
         if hasattr(self, "media_pipeline") and hasattr(
             self.media_pipeline, "raw_frame_queue"
         ):
@@ -2381,6 +2573,54 @@ class VideoProcessor(QObject):
                     item = self.media_pipeline.raw_frame_queue.queue.popleft()
                     del item
                 self.media_pipeline.raw_frame_queue.queue.clear()
+                if hasattr(self.media_pipeline.raw_frame_queue, "unfinished_tasks"):
+                    self.media_pipeline.raw_frame_queue.unfinished_tasks = 0
+                self.media_pipeline.raw_frame_queue.not_full.notify_all()
+                self.media_pipeline.raw_frame_queue.all_tasks_done.notify_all()
+
+    @staticmethod
+    def _run_blocking_off_gui(fn, owner: Any = None):
+        """Runs a blocking finalization step off the Qt GUI thread while pumping paint events.
+
+        When ``owner`` is supplied, increments ``owner._finalizing_depth`` across the
+        ``processEvents`` loop so queued signals or single-frame timers cannot re-enter
+        stop/finalization or launch new workers mid-teardown.
+        """
+        app = QCoreApplication.instance()
+        on_gui = app is not None and QThread.currentThread() == app.thread()
+        if not on_gui:
+            return fn()
+
+        outcome: dict[str, Any] = {}
+        done = threading.Event()
+
+        def _worker() -> None:
+            try:
+                outcome["result"] = fn()
+            except BaseException as exc:
+                outcome["error"] = exc
+            finally:
+                done.set()
+
+        if owner is not None:
+            owner._finalizing_depth = getattr(owner, "_finalizing_depth", 0) + 1
+        try:
+            t = threading.Thread(
+                target=_worker, name="RecordingFinalizeWorker", daemon=True
+            )
+            t.start()
+            while not done.is_set():
+                app.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+                done.wait(0.02)
+            t.join()
+        finally:
+            if owner is not None:
+                owner._finalizing_depth = max(
+                    0, getattr(owner, "_finalizing_depth", 1) - 1
+                )
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome.get("result")
 
     def _finalize_default_style_recording(self):
         """Finalizes a successful default-style recording (adds audio, cleans up)."""
@@ -2397,24 +2637,49 @@ class VideoProcessor(QObject):
 
         try:
             self.processing = False  # Stop metronome
+            if hasattr(self, "_cancel_single_frame_preview_state"):
+                self._cancel_single_frame_preview_state()
 
             # 1. Stop timers and any residual audio subprocess
             self.gpu_memory_update_timer.stop()
             self.preroll_timer.stop()
+            if hasattr(self, "media_pipeline") and self.media_pipeline is not None:
+                stop_writer = getattr(
+                    self.media_pipeline, "stop_recording_writer", None
+                )
+                if callable(stop_writer):
+                    try:
+                        stop_writer()
+                    except Exception:
+                        pass
+                metronome = getattr(self.media_pipeline, "precise_metronome", None)
+                if metronome is not None:
+                    try:
+                        metronome.stop()
+                    except Exception:
+                        pass
+                reset_bufs = getattr(
+                    self.media_pipeline, "reset_playback_buffers_state", None
+                )
+                if callable(reset_bufs):
+                    try:
+                        reset_bufs()
+                    except Exception:
+                        pass
             self.stop_live_sound()
             self._stop_recording_ffmpeg_input_stream()
 
-            # 2. Release capture early to unblock the feeder.
-            print("[INFO] Releasing media capture to unblock feeder thread...")
-            if self.media_capture:
-                misc_helpers.release_capture(self.media_capture)
-                self.media_capture = None
+            # 2. Wake any queue-blocked producers and signal workers early BEFORE joining.
+            self._purge_queues_and_buffers()
+            VideoProcessor._signal_workers_stop_early(self)
 
             # 3. Wait for the producer threads to exit fully.
             print("[INFO] Waiting for producer threads to complete...")
+            feeder_still_alive = False
             if self.feeder_thread and self.feeder_thread.is_alive():
                 self.feeder_thread.join(timeout=3.0)
-                if self.feeder_thread.is_alive():
+                feeder_still_alive = self.feeder_thread.is_alive()
+                if feeder_still_alive:
                     print(
                         "[WARN] Feeder thread did not exit cleanly during finalization."
                     )
@@ -2429,6 +2694,13 @@ class VideoProcessor(QObject):
             self.detector_thread = None
             print("[INFO] Producer threads joined.")
 
+            # Release capture safely AFTER feeder join (or asynchronously if wedged).
+            if getattr(self, "media_capture", None):
+                print("[INFO] Releasing media capture...")
+                VideoProcessor._release_media_capture_safely(
+                    self, feeder_still_alive=feeder_still_alive
+                )
+
             # 4. Clear buffers and join worker threads.
             self._purge_queues_and_buffers()
 
@@ -2436,7 +2708,12 @@ class VideoProcessor(QObject):
             self.join_and_clear_threads()
             print("[INFO] Worker threads joined.")
             wpm = getattr(self, "worker_pool_manager", None)
-            if not (wpm is not None and getattr(wpm, "worker_threads", None)):
+            has_live = (
+                wpm.has_live_workers()
+                if (wpm is not None and hasattr(wpm, "has_live_workers"))
+                else bool(wpm is not None and getattr(wpm, "worker_threads", None))
+            )
+            if not has_live:
                 if hasattr(self, "media_pipeline") and hasattr(
                     self.media_pipeline, "release_pinned_ring_buffers"
                 ):
@@ -2458,10 +2735,13 @@ class VideoProcessor(QObject):
 
                 # Safely close the pipe and wait for the file to finalize
                 # (skip standalone VUI remux here because audio mux immediately remuxes temp_file).
-                try:
-                    self.encoder.close_process(skip_vui_remux=True)
-                except TypeError:
-                    self.encoder.close_process()
+                def _close_default_encoder() -> None:
+                    try:
+                        self.encoder.close_process(skip_vui_remux=True)
+                    except TypeError:
+                        self.encoder.close_process()
+
+                VideoProcessor._run_blocking_off_gui(_close_default_encoder, owner=self)
 
                 # VP-HEVC-INFO: Notify the user about Windows Explorer thumbnail
                 # support for HEVC outputs. Default codec is hevc_nvenc / libx265.
@@ -2469,7 +2749,9 @@ class VideoProcessor(QObject):
 
             # 6. Calculate audio segment times.
             self.play_end_time, end_frame_for_calc, _, duration_probed = (
-                self._compute_play_end()
+                VideoProcessor._run_blocking_off_gui(
+                    self._compute_play_end, owner=self
+                )
             )
             actual_frames_processed = max(0, int(self.frames_written))
             # Compute source span duration (in seconds). When FPS-cap (FFmpeg input)
@@ -2627,6 +2909,14 @@ class VideoProcessor(QObject):
                         start_frame_for_calc = (
                             getattr(self, "processing_start_frame", 0) or 0
                         )
+                        if (
+                            self._used_ffmpeg_cap
+                            and self.recording_source_fps > 0
+                            and self.fps > 0
+                        ):
+                            start_frame_for_calc = max(
+                                0, self.source_to_output_frame(start_frame_for_calc)
+                            )
                         actual_end_frame = (
                             self.last_displayed_frame
                             if self.last_displayed_frame is not None
@@ -2637,23 +2927,30 @@ class VideoProcessor(QObject):
                                 f"invalid frame boundaries: start={start_frame_for_calc}, end={actual_end_frame}"
                             )
                         segments = self._identify_frame_segments(actual_end_frame)
-                        audio_ok, audio_files = (
-                            FFmpegPostProcessor.extract_audio_segments(
+                        audio_fps = (
+                            self.fps
+                            if (self._used_ffmpeg_cap and self.fps > 0)
+                            else self.recording_source_fps
+                        )
+                        audio_ok, audio_files = VideoProcessor._run_blocking_off_gui(
+                            lambda: FFmpegPostProcessor.extract_audio_segments(
                                 media_path=str(self.media_path),
-                                fps=self.recording_source_fps,
+                                fps=audio_fps,
                                 segments=segments,
                                 temp_audio_dir=temp_audio_dir,
                                 frame_origin=start_frame_for_calc,
                                 time_offset_sec=self.play_start_time,
-                            )
+                            ),
+                            owner=self,
                         )
                         if not audio_ok or not audio_files:
                             raise RuntimeError("failed to extract segmented audio")
 
-                        final_audio_path = (
-                            FFmpegPostProcessor.concatenate_audio_segments(
+                        final_audio_path = VideoProcessor._run_blocking_off_gui(
+                            lambda: FFmpegPostProcessor.concatenate_audio_segments(
                                 audio_files=audio_files, temp_audio_dir=temp_audio_dir
-                            )
+                            ),
+                            owner=self,
                         )
                         if not final_audio_path:
                             raise RuntimeError("failed to concatenate segmented audio")
@@ -2759,8 +3056,14 @@ class VideoProcessor(QObject):
                             final_file_path,
                         ]
 
-                    subprocess.run(args, check=True)
-                    final_output_duration = self._probe_video_duration(final_file_path)
+                    VideoProcessor._run_blocking_off_gui(
+                        lambda: subprocess.run(args, check=True, timeout=600),
+                        owner=self,
+                    )
+                    final_output_duration = VideoProcessor._run_blocking_off_gui(
+                        lambda: self._probe_video_duration(final_file_path),
+                        owner=self,
+                    )
                     if final_output_duration is not None:
                         print(
                             f"[INFO] Final output duration probe: {final_output_duration:.3f}s"
@@ -2885,25 +3188,36 @@ class VideoProcessor(QObject):
             self.tail_pending_stall_start_sec = 0.0
             self.tail_force_finalize_due_to_stall = False
 
+            seq_det = getattr(self, "sequential_detector", None)
+            reset_seq_fn = getattr(seq_det, "reset_state", None)
+            if callable(reset_seq_fn):
+                try:
+                    reset_seq_fn()
+                except Exception:
+                    pass
+
             layout_actions.enable_all_parameters_and_control_widget(self.main_window)
             video_control_actions.reset_media_buttons(self.main_window)
 
-            print("[INFO] Clearing GPU Cache.")
+            print("[INFO] Running garbage collection and clearing GPU Cache.")
+            gc.collect()
             try:
                 if torch.cuda.is_available() and torch.cuda.is_initialized():
                     torch.cuda.empty_cache()
             except Exception:
                 pass
-            gc.collect()
 
             try:
                 self.disable_virtualcam()
             except Exception:
                 pass
 
+            was_job_triggered = self.triggered_by_job_manager
+            self.triggered_by_job_manager = False
             if (
-                self.main_window.control.get("OpenOutputToggle")
-                and not self.triggered_by_job_manager
+                final_file_path
+                and self.main_window.control.get("OpenOutputToggle")
+                and not was_job_triggered
             ):
                 try:
                     list_view_actions.open_output_media_folder(self.main_window)
@@ -3040,12 +3354,23 @@ class VideoProcessor(QObject):
 
         print("[INFO] --- Initializing multi-segment recording... ---")
 
+        # H-03: Refresh FPS metadata from active capture before recording segments.
+        detected_fps = float(self.media_capture.get(cv2.CAP_PROP_FPS) or 0.0)
+        if detected_fps > 0.0:
+            self.recording_source_fps = detected_fps
+            self.fps = detected_fps
+        elif self.fps > 0.0:
+            self.recording_source_fps = float(self.fps)
+
         # 2. Set State Flags
         self.is_processing_segments = True
         self.recording = False
         self.processing = True  # Master flag
         self.triggered_by_job_manager = triggered_by_job_manager
+        self._fatal_processing_error_latched = False
+        self.last_processing_error = None
         self.stopped_by_error_limit = False  # Reset error limit flag for new processing
+        self._multi_segment_had_real_read_errors = False
         # Ensure all elements in 'segments' are strictly tuples of integers.
         sanitized_segments = []
         for seg in segments:
@@ -3059,6 +3384,8 @@ class VideoProcessor(QObject):
         self.current_segment_index = -1
         self.temp_segment_files = []
         self.segment_temp_dir = None
+        self.segment_frames_written_total = 0
+        self.frames_written = 0
         output_folder = video_control_actions.resolve_output_folder(
             self.main_window, str(self.media_path)
         )
@@ -3124,7 +3451,14 @@ class VideoProcessor(QObject):
             self.stop_processing()
             return
 
-        # 4. Seek to the start frame of the segment
+        # 4. Apply nearest preceding marker (<= start_frame) BEFORE reading target_height
+        # and Frame 0 so encoder dimensions match marker-updated GlobalInputResize* (N-H30).
+        if getattr(self.main_window, "markers", None):
+            video_control_actions.update_parameters_and_control_from_marker(
+                self.main_window, start_frame
+            )
+
+        # Seek to the start frame of the segment
         print(f"[INFO] Seeking to start frame {start_frame}...")
         misc_helpers.seek_frame(self.media_capture, start_frame)
 
@@ -3141,8 +3475,8 @@ class VideoProcessor(QObject):
             self.current_frame = numpy.ascontiguousarray(
                 frame_bgr[..., ::-1]
             )  # BGR to RGB
-            # Must re-set position, as read() advances it
-            misc_helpers.seek_frame(self.media_capture, start_frame)
+            # C-01: Do NOT rewind media_capture back to start_frame; read_frame()
+            # has already positioned it at start_frame + 1 for the feeder thread.
             self.current_frame_number = start_frame
             self.next_frame_to_display = start_frame
             # Update slider for visual feedback
@@ -3158,6 +3492,20 @@ class VideoProcessor(QObject):
 
         # 5. Clear containers AND START WORKER POOL for the new segment
         self.frames_to_display.clear()
+        if (
+            int(getattr(self, "read_error_skip_count", 0)) > 0
+            or int(getattr(self, "consecutive_read_errors", 0)) > 0
+        ):
+            self._multi_segment_had_real_read_errors = True
+        if hasattr(self, "media_pipeline") and hasattr(
+            self.media_pipeline, "reset_skip_tracking"
+        ):
+            self.media_pipeline.reset_skip_tracking()
+        # H-03: Reset per-segment recording/tail-drain counters
+        self.frames_written = 0
+        self.last_displayed_frame = None
+        self.tail_pending_stall_start_sec = 0.0
+        self.tail_force_finalize_due_to_stall = False
         print(
             f"[INFO] Starting {self.num_threads} persistent worker thread(s) for segment..."
         )
@@ -3174,9 +3522,9 @@ class VideoProcessor(QObject):
         frame_height, frame_width, _ = self.current_frame.shape
         start_frame, end_frame = self.segments_to_process[self.current_segment_index]
 
-        # Calculate time boundaries for audio extraction mapping
+        # Calculate time boundaries for audio extraction mapping (inclusive end_frame)
         start_time_sec = start_frame / self.fps if self.fps > 0 else 0.0
-        end_time_sec = end_frame / self.fps if self.fps > 0 else 0.0
+        end_time_sec = (end_frame + 1) / self.fps if self.fps > 0 else 0.0
 
         mp = getattr(self.main_window, "models_processor", None)
         gpu_id = getattr(mp, "gpu_id", None) if mp is not None else None
@@ -3200,23 +3548,36 @@ class VideoProcessor(QObject):
             self.stop_processing()
             return
 
-        # 7. Synchronously process the first frame of the segment
+        # 7. Synchronously process the first frame of the segment (unless manually dropped)
         # VP-15: Use synchronous=True so the first frame is fully processed and the
         # single_frame_processed_signal has fired before the metronome starts.
         # This prevents the metronome from ticking before any frame is in frames_to_display.
         current_start_frame = self.current_frame_number
-        print(
-            f"[INFO] Sync: Synchronously processing first frame {current_start_frame} of segment..."
-        )
         with self.frame_queue.mutex:
             self.frame_queue.queue.clear()
 
-        self.start_frame_worker(
-            current_start_frame,
-            self.current_frame,
-            is_single_frame=True,
-            synchronous=True,
-        )
+        dropped_frames = getattr(self.main_window, "dropped_frames", set()) or set()
+        if current_start_frame in dropped_frames:
+            print(
+                f"[INFO] Segment start frame {current_start_frame} is manually dropped; skipping."
+            )
+            if hasattr(self, "media_pipeline") and hasattr(
+                self.media_pipeline, "_mark_skipped_frame"
+            ):
+                self.media_pipeline._mark_skipped_frame(
+                    current_start_frame, "manual_drop"
+                )
+            self.next_frame_to_display = current_start_frame + 1
+        else:
+            print(
+                f"[INFO] Sync: Synchronously processing first frame {current_start_frame} of segment..."
+            )
+            self.start_frame_worker(
+                current_start_frame,
+                self.current_frame,
+                is_single_frame=True,
+                synchronous=True,
+            )
 
         # 8. Update counters
         # self.current_frame_number was set to start_frame (e.g., 100)
@@ -3227,20 +3588,92 @@ class VideoProcessor(QObject):
         target_fps = 9999.0  # Always max speed for segments
         is_first = self.current_segment_index == 0
 
-        # Push the UI state into the pipeline before starting the thread
+        # Push the UI state into the pipeline before starting the thread (with M-03 bool mirrors)
         with self.state_lock:
             self.feeder_parameters = copy.deepcopy(self.main_window.parameters)
             self.feeder_control = copy.deepcopy(self.main_window.control)
+            self.feeder_control["swap_enabled"] = bool(
+                getattr(
+                    self.main_window,
+                    "swap_faces_enabled",
+                    self.main_window.swapfacesButton.isChecked()
+                    if hasattr(self.main_window, "swapfacesButton")
+                    else True,
+                )
+            )
+            self.feeder_control["edit_enabled"] = bool(
+                getattr(
+                    self.main_window,
+                    "edit_faces_enabled",
+                    self.main_window.editFacesButton.isChecked()
+                    if hasattr(self.main_window, "editFacesButton")
+                    else False,
+                )
+            )
+            self.feeder_control["is_view_face_compare"] = bool(
+                getattr(self.main_window, "view_face_compare_enabled", False)
+            )
+            self.feeder_control["is_view_face_mask"] = bool(
+                getattr(self.main_window, "view_face_mask_enabled", False)
+            )
 
-        print(
-            f"[INFO] Starting feeder thread via Pipeline (Mode: segment {self.current_segment_index})..."
-        )
-        self.media_pipeline.start_feeder(
-            mode=f"segment {self.current_segment_index}", recording=True
-        )
+        # Start recording writer BEFORE feeder so the first completed worker frame
+        # goes straight to RecordingWriterThread without racing GUI-thread signals.
+        if hasattr(self.media_pipeline, "start_recording_writer"):
+            self.media_pipeline.start_recording_writer(is_first_start=is_first)
+            print(
+                f"[INFO] Starting feeder thread via Pipeline (Mode: segment {self.current_segment_index})..."
+            )
+            self.media_pipeline.start_feeder(
+                mode=f"segment {self.current_segment_index}",
+                recording=True,
+                preserve_skip_counts=True,
+            )
+        else:
+            print(
+                f"[INFO] Starting feeder thread via Pipeline (Mode: segment {self.current_segment_index})..."
+            )
+            self.media_pipeline.start_feeder(
+                mode=f"segment {self.current_segment_index}",
+                recording=True,
+                preserve_skip_counts=True,
+            )
+            self.media_pipeline.start_metronome(target_fps, is_first_start=is_first)
 
-        # Start the display metronome
-        self.media_pipeline.start_metronome(target_fps, is_first_start=is_first)
+    def _release_pipeline_resources_if_workers_idle(
+        self, release_pinned: bool = True
+    ) -> None:
+        """Releases pinned ring buffers and deferred model unloads when no worker threads remain live."""
+        wpm = getattr(self, "worker_pool_manager", None)
+        if wpm is not None and hasattr(wpm, "has_live_workers"):
+            if wpm.has_live_workers():
+                return
+        else:
+            worker_threads = getattr(wpm, "worker_threads", None) or []
+            if any(getattr(t, "is_alive", lambda: False)() for t in worker_threads):
+                return
+
+        if release_pinned:
+            media_pipeline = getattr(self, "media_pipeline", None)
+            release_ring_fn = getattr(
+                media_pipeline, "release_pinned_ring_buffers", None
+            )
+            if callable(release_ring_fn):
+                try:
+                    release_ring_fn()
+                except Exception as e:
+                    print(f"[WARN] Failed to release pinned ring buffers: {e}")
+
+        main_window = getattr(self, "main_window", None)
+        models_processor = getattr(main_window, "models_processor", None)
+        exec_deferred_fn = getattr(
+            models_processor, "execute_all_deferred_unloads", None
+        )
+        if callable(exec_deferred_fn):
+            try:
+                exec_deferred_fn()
+            except Exception as e:
+                print(f"[WARN] Failed to execute deferred model unloads: {e}")
 
     def stop_current_segment(self):
         """
@@ -3254,8 +3687,39 @@ class VideoProcessor(QObject):
         segment_num = self.current_segment_index + 1
         print(f"[INFO] --- Stopping Segment {segment_num} --- ")
 
-        # 1. Stop timers
+        # 1. Stop timers and audio
         self.gpu_memory_update_timer.stop()
+        media_pipeline = getattr(self, "media_pipeline", None)
+        stop_writer = getattr(media_pipeline, "stop_recording_writer", None)
+        if callable(stop_writer):
+            try:
+                stop_writer()
+            except Exception:
+                pass
+        metronome = getattr(media_pipeline, "precise_metronome", None)
+        if metronome is not None:
+            try:
+                metronome.stop()
+            except Exception:
+                pass
+        preroll_timer = getattr(media_pipeline, "preroll_timer", None)
+        if preroll_timer is not None:
+            try:
+                preroll_timer.stop()
+            except Exception:
+                pass
+        stop_sound_fn = getattr(media_pipeline, "stop_live_sound", None)
+        if callable(stop_sound_fn):
+            try:
+                stop_sound_fn()
+            except Exception:
+                pass
+        stop_ffmpeg_in_fn = getattr(self, "_stop_recording_ffmpeg_input_stream", None)
+        if callable(stop_ffmpeg_in_fn):
+            try:
+                stop_ffmpeg_in_fn()
+            except Exception:
+                pass
 
         # 2a. Wait for the producer threads
         print(f"[INFO] Waiting for producer threads from segment {segment_num}...")
@@ -3267,7 +3731,6 @@ class VideoProcessor(QObject):
                 print(
                     f"[ERROR] Feeder thread from segment {segment_num} did not join within timeout. Aborting segment processing."
                 )
-                self.feeder_thread = None
                 self.stop_processing()
                 return
 
@@ -3277,7 +3740,6 @@ class VideoProcessor(QObject):
                 print(
                     f"[ERROR] Detector thread from segment {segment_num} did not join within timeout. Aborting segment processing."
                 )
-                self.detector_thread = None
                 self.stop_processing()
                 return
 
@@ -3290,15 +3752,40 @@ class VideoProcessor(QObject):
         self.join_and_clear_threads()
         print("[INFO] Workers joined.")
 
-        # --- Clear raw frame queue ---
+        seq_det = getattr(self, "sequential_detector", None)
+        reset_seq_fn = getattr(seq_det, "reset_state", None)
+        if callable(reset_seq_fn):
+            try:
+                reset_seq_fn()
+            except Exception:
+                pass
+
+        # --- Clear raw frame queue & execute deferred unloads (keep pinned ring buffers across segments) ---
         self._purge_queues_and_buffers()
+        VideoProcessor._release_pipeline_resources_if_workers_idle(
+            self, release_pinned=False
+        )
 
         # 3. Finalize FFmpeg for this segment
         if self.encoder.is_running():
             print(
                 f"[INFO] Closing and waiting for active FFmpeg encoder (segment {segment_num})..."
             )
-            self.encoder.close_process()
+            VideoProcessor._run_blocking_off_gui(
+                self.encoder.close_process, owner=self
+            )
+            mux_warn = getattr(self.encoder, "last_audio_mux_warning", None)
+            if mux_warn:
+                print(f"[WARN] Segment {segment_num} audio mux warning: {mux_warn}")
+                try:
+                    common_widget_actions.create_and_show_toast_message(
+                        self.main_window,
+                        "Segment Audio Mux Warning",
+                        f"Segment {segment_num}: {mux_warn} Video-only segment was preserved.",
+                        style_type="warning",
+                    )
+                except Exception:
+                    pass
         else:
             print(
                 f"[WARN] No active FFmpeg encoder found when stopping segment {segment_num}."
@@ -3311,10 +3798,44 @@ class VideoProcessor(QObject):
 
         # If frames were skipped in this segment, rebuild segment audio
         # from valid frame ranges so concatenated output stays in sync.
-        self._rebuild_segment_audio_if_needed(segment_num)
+        VideoProcessor._run_blocking_off_gui(
+            lambda: self._rebuild_segment_audio_if_needed(segment_num), owner=self
+        )
+
+        # Accumulate completed segment frames atomically so telemetry (e.g. vmf_api) has a
+        # monotonic cross-segment total even though process_next_segment resets frames_written.
+        state_lock = getattr(self, "state_lock", None)
+        if state_lock is not None:
+            with state_lock:
+                self.segment_frames_written_total = int(
+                    getattr(self, "segment_frames_written_total", 0) or 0
+                ) + int(getattr(self, "frames_written", 0) or 0)
+                self.frames_written = 0
+        else:
+            self.segment_frames_written_total = int(
+                getattr(self, "segment_frames_written_total", 0) or 0
+            ) + int(getattr(self, "frames_written", 0) or 0)
+            self.frames_written = 0
 
         # 4. Process the *next* segment
         self.process_next_segment()
+
+    @property
+    def total_frames_written(self) -> int:
+        """Cumulative frames written for the active/last recording (including across segments)."""
+        state_lock = getattr(self, "state_lock", None)
+        if state_lock is not None:
+            with state_lock:
+                seg_total = int(getattr(self, "segment_frames_written_total", 0) or 0)
+                cur_written = int(getattr(self, "frames_written", 0) or 0)
+                is_seg = bool(getattr(self, "is_processing_segments", False))
+        else:
+            seg_total = int(getattr(self, "segment_frames_written_total", 0) or 0)
+            cur_written = int(getattr(self, "frames_written", 0) or 0)
+            is_seg = bool(getattr(self, "is_processing_segments", False))
+        if is_seg or seg_total > 0:
+            return seg_total + cur_written
+        return cur_written
 
     def finalize_segment_concatenation(self):
         """Concatenates all valid temporary segment files into the final output file."""
@@ -3327,201 +3848,281 @@ class VideoProcessor(QObject):
                 f"Output will be saved with '_incomplete' suffix. Total skipped frames: {self.total_skipped_frames}."
             )
 
-        # Failsafe: If this is called while an ffmpeg process is still running
+        was_triggered_by_job = getattr(self, "triggered_by_job_manager", False)
+
+        # 1. Reset state flags FIRST and stop any active timers/producers/workers if
+        # called mid-segment (e.g. manual stop after some segments completed).
+        self.processing = False
+        self.is_processing_segments = False
+        self.recording = False
+
+        cancel_sf = getattr(self, "_cancel_single_frame_preview_state", None)
+        if callable(cancel_sf):
+            cancel_sf()
+
+        for timer_attr in ("gpu_memory_update_timer", "preroll_timer"):
+            t = getattr(self, timer_attr, None)
+            if t is not None and hasattr(t, "stop"):
+                try:
+                    t.stop()
+                except Exception:
+                    pass
+
+        mp_pipe = getattr(self, "media_pipeline", None)
+        if mp_pipe is not None:
+            stop_writer = getattr(mp_pipe, "stop_recording_writer", None)
+            if callable(stop_writer):
+                try:
+                    stop_writer()
+                except Exception:
+                    pass
+            metronome = getattr(mp_pipe, "precise_metronome", None)
+            if metronome is not None and hasattr(metronome, "stop"):
+                try:
+                    metronome.stop()
+                except Exception:
+                    pass
+            reset_bufs = getattr(mp_pipe, "reset_playback_buffers_state", None)
+            if callable(reset_bufs):
+                try:
+                    reset_bufs()
+                except Exception:
+                    pass
+
+        for fn_attr in ("stop_live_sound", "_stop_recording_ffmpeg_input_stream"):
+            fn = getattr(self, fn_attr, None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    pass
+
+        purge_fn = getattr(self, "_purge_queues_and_buffers", None)
+        if callable(purge_fn):
+            purge_fn()
+        VideoProcessor._signal_workers_stop_early(self)
+
+        feeder_still_alive = False
+        feeder = getattr(self, "feeder_thread", None)
+        if feeder is not None and feeder.is_alive():
+            feeder.join(timeout=3.0)
+            feeder_still_alive = feeder.is_alive()
+            if feeder_still_alive:
+                print(
+                    "[WARN] Feeder thread did not exit cleanly during segment finalization."
+                )
+        if hasattr(self, "feeder_thread"):
+            self.feeder_thread = None
+
+        detector = getattr(self, "detector_thread", None)
+        if detector is not None and detector.is_alive():
+            detector.join(timeout=3.0)
+            if detector.is_alive():
+                print(
+                    "[WARN] Detector thread did not exit cleanly during segment finalization."
+                )
+        if hasattr(self, "detector_thread"):
+            self.detector_thread = None
+
+        if getattr(self, "media_capture", None) is not None:
+            VideoProcessor._release_media_capture_safely(
+                self, feeder_still_alive=feeder_still_alive
+            )
+
+        if callable(purge_fn):
+            purge_fn()
+
+        join_fn = getattr(self, "join_and_clear_threads", None)
+        if callable(join_fn):
+            join_fn()
+
+        # Failsafe: Stop any active segment FFmpeg encoder AFTER threads are joined
         if self.encoder.is_running():
             segment_num = self.current_segment_index + 1
             print(
                 f"[INFO] Finalizing: Stopping active FFmpeg process for segment {segment_num}..."
             )
-            self.encoder.close_process()
-
-        was_triggered_by_job = self.triggered_by_job_manager
-
-        # 1. Reset state flags
-        self.processing = False
-        self.is_processing_segments = False
-        self.recording = False
-
-        # 2. Find all valid (non-empty) segment files
-        valid_segment_files = [
-            f
-            for f in self.temp_segment_files
-            if f and os.path.exists(f) and os.path.getsize(f) > 0
-        ]
-
-        if not valid_segment_files:
-            print("[WARN] No valid temporary segment files found to concatenate.")
-            common_widget_actions.create_and_show_toast_message(
-                self.main_window,
-                "No Video Created",
-                "No valid recorded segments were found, so no video file was saved.",
-                style_type="warning",
-            )
-            self._cleanup_temp_dir()
-            layout_actions.enable_all_parameters_and_control_widget(self.main_window)
-            video_control_actions.reset_media_buttons(self.main_window)
-            self.segments_to_process = []
-            self.current_segment_index = -1
-            self.temp_segment_files = []
-            self.triggered_by_job_manager = False
-            self.active_output_folder = ""
-            return
-
-        # 3. Determine final output path
-        job_name = (
-            getattr(self.main_window, "current_job_name", None)
-            if was_triggered_by_job
-            else None
-        )
-        use_job_name = (
-            getattr(self.main_window, "use_job_name_for_output", False)
-            if was_triggered_by_job
-            else False
-        )
-        output_file_name = (
-            getattr(self.main_window, "output_file_name", None)
-            if was_triggered_by_job
-            else None
-        )
-        output_folder = self.active_output_folder
-
-        job_name, output_file_name = self._apply_job_timestamp_to_output_name(
-            was_triggered_by_job,
-            job_name,
-            use_job_name,
-            output_file_name,
-        )
-
-        final_file_path = misc_helpers.get_output_file_path(
-            self.media_path,
-            output_folder,
-            job_name=job_name,
-            use_job_name_for_output=use_job_name,
-            output_file_name=output_file_name,
-        )
-
-        # Add suffix only for real read-error stops.
-        has_real_read_errors = (
-            int(self.read_error_skip_count) > 0 or int(self.consecutive_read_errors) > 0
-        )
-        if self.stopped_by_error_limit and has_real_read_errors:
-            path_obj = Path(final_file_path)
-            final_file_path = str(
-                path_obj.parent / f"{path_obj.stem}_incomplete{path_obj.suffix}"
-            )
-            print(
-                f"[WARN] Output marked as incomplete due to excessive read errors: {final_file_path}"
+            VideoProcessor._run_blocking_off_gui(
+                self.encoder.close_process, owner=self
             )
 
-        output_dir = os.path.dirname(final_file_path)
-
-        # Check if output_dir is not an empty string before creating it
-        if output_dir and not os.path.exists(output_dir):
-            try:
-                # Added exist_ok=True for thread-safety
-                os.makedirs(output_dir, exist_ok=True)
-                print(f"[INFO] Created output directory: {output_dir}")
-            except OSError as e:
-                print(f"[ERROR] Failed to create output directory {output_dir}: {e}")
-                self.main_window.display_messagebox_signal.emit(
-                    "File Error",
-                    f"Could not create output directory:\n{output_dir}\n\n{e}",
-                    self.main_window,
-                )
-                self._cleanup_temp_dir()
-                layout_actions.enable_all_parameters_and_control_widget(
-                    self.main_window
-                )
-                video_control_actions.reset_media_buttons(self.main_window)
-                self.active_output_folder = ""
-                return
-
-        if Path(final_file_path).is_file():
-            print(f"[INFO] Removing existing final file: {final_file_path}")
-            try:
-                os.remove(final_file_path)
-            except OSError as e:
-                print(f"[ERROR] Failed to remove existing file {final_file_path}: {e}")
-                self.main_window.display_messagebox_signal.emit(
-                    "File Error",
-                    f"Could not delete existing file:\n{final_file_path}\n\n{e}",
-                    self.main_window,
-                )
-                self._cleanup_temp_dir()
-                layout_actions.enable_all_parameters_and_control_widget(
-                    self.main_window
-                )
-                video_control_actions.reset_media_buttons(self.main_window)
-                self.active_output_folder = ""
-                return
-
-        # 4. Create FFmpeg list file
-        list_file_path = os.path.join(self.segment_temp_dir, "mylist.txt")
         concatenation_successful = False
-        concat_args = []  # VP-33: initialise before try so except blocks can reference it safely
+        final_file_path = ""
+        output_dir = ""
+        ran_concat_stage = False
+
         try:
-            print(f"[INFO] Creating ffmpeg list file: {list_file_path}")
-            with open(list_file_path, "w", encoding="utf-8") as f_list:
-                for segment_path in valid_segment_files:
-                    abs_path = os.path.abspath(segment_path)
-                    # FFmpeg concat requires forward slashes, even on Windows
-                    formatted_path = abs_path.replace("\\", "/")
-                    f_list.write(f"file '{formatted_path}'" + os.linesep)
-
-            # 5. Run final concatenation command
-            print(
-                f"[INFO] Concatenating {len(valid_segment_files)} valid segments into {final_file_path}..."
-            )
-            concat_args = [
-                "ffmpeg",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "concat",
-                "-safe",
-                "0",
-                "-i",
-                list_file_path,
-                "-c:v",
-                "copy",
-                "-c:a",
-                "copy",
-                # REMOVED: "-af", "aresample=async=1000" (Breaks CFR sync and incompatible with -c:a copy)
-                final_file_path,
+            # 2. Find all valid (non-empty) segment files
+            valid_segment_files = [
+                f
+                for f in self.temp_segment_files
+                if f and os.path.exists(f) and os.path.getsize(f) > 0
             ]
-            subprocess.run(concat_args, check=True)
-            concatenation_successful = True
-            log_prefix = "Job Manager: " if was_triggered_by_job else ""
-            print(
-                f"[INFO] --- {log_prefix}Successfully created final video: {final_file_path} ---"
+
+            if not valid_segment_files:
+                print("[WARN] No valid temporary segment files found to concatenate.")
+                common_widget_actions.create_and_show_toast_message(
+                    self.main_window,
+                    "No Video Created",
+                    "No valid recorded segments were found, so no video file was saved.",
+                    style_type="warning",
+                )
+                return
+
+            # 3. Determine final output path
+            job_name = (
+                getattr(self.main_window, "current_job_name", None)
+                if was_triggered_by_job
+                else None
+            )
+            use_job_name = (
+                getattr(self.main_window, "use_job_name_for_output", False)
+                if was_triggered_by_job
+                else False
+            )
+            output_file_name = (
+                getattr(self.main_window, "output_file_name", None)
+                if was_triggered_by_job
+                else None
+            )
+            output_folder = self.active_output_folder
+
+            job_name, output_file_name = self._apply_job_timestamp_to_output_name(
+                was_triggered_by_job,
+                job_name,
+                use_job_name,
+                output_file_name,
             )
 
-        except subprocess.CalledProcessError as e:
-            print(f"[ERROR] FFmpeg command failed during final concatenation: {e}")
-            print(f"FFmpeg arguments: {' '.join(concat_args)}")
-            if self._attempt_segment_video_only_fallback(
-                list_file_path,
-                final_file_path,
-                f"FFmpeg command failed during concatenation:\n{e}\nCould not create final video.",
-            ):
-                concatenation_successful = True
-        except FileNotFoundError:
-            print("[ERROR] FFmpeg not found. Ensure it's in your system PATH.")
-            self.main_window.display_messagebox_signal.emit(
-                "Recording Error", "FFmpeg not found.", self.main_window
+            final_file_path = misc_helpers.get_output_file_path(
+                self.media_path,
+                output_folder,
+                job_name=job_name,
+                use_job_name_for_output=use_job_name,
+                output_file_name=output_file_name,
             )
-        except Exception as e:
-            print(f"[ERROR] An unexpected error occurred during finalization: {e}")
-            if self._attempt_segment_video_only_fallback(
-                list_file_path,
-                final_file_path,
-                f"An unexpected error occurred:\n{e}",
-            ):
+
+            # Add suffix only for real read-error stops.
+            has_real_read_errors = (
+                int(self.read_error_skip_count) > 0
+                or int(self.consecutive_read_errors) > 0
+                or bool(getattr(self, "_multi_segment_had_real_read_errors", False))
+            )
+            if self.stopped_by_error_limit and has_real_read_errors:
+                path_obj = Path(final_file_path)
+                final_file_path = str(
+                    path_obj.parent / f"{path_obj.stem}_incomplete{path_obj.suffix}"
+                )
+                print(
+                    f"[WARN] Output marked as incomplete due to excessive read errors: {final_file_path}"
+                )
+
+            output_dir = os.path.dirname(final_file_path)
+
+            # Check if output_dir is not an empty string before creating it
+            if output_dir and not os.path.exists(output_dir):
+                try:
+                    # Added exist_ok=True for thread-safety
+                    os.makedirs(output_dir, exist_ok=True)
+                    print(f"[INFO] Created output directory: {output_dir}")
+                except OSError as e:
+                    print(
+                        f"[ERROR] Failed to create output directory {output_dir}: {e}"
+                    )
+                    self.main_window.display_messagebox_signal.emit(
+                        "File Error",
+                        f"Could not create output directory:\n{output_dir}\n\n{e}",
+                        self.main_window,
+                    )
+                    return
+
+            if Path(final_file_path).is_file():
+                print(f"[INFO] Removing existing final file: {final_file_path}")
+                try:
+                    os.remove(final_file_path)
+                except OSError as e:
+                    print(
+                        f"[ERROR] Failed to remove existing file {final_file_path}: {e}"
+                    )
+                    self.main_window.display_messagebox_signal.emit(
+                        "File Error",
+                        f"Could not delete existing file:\n{final_file_path}\n\n{e}",
+                        self.main_window,
+                    )
+                    return
+
+            # 4. Create FFmpeg list file
+            ran_concat_stage = True
+            list_file_path = os.path.join(self.segment_temp_dir, "mylist.txt")
+            concat_args = []  # VP-33: initialise before try so except blocks can reference it safely
+            try:
+                print(f"[INFO] Creating ffmpeg list file: {list_file_path}")
+                with open(list_file_path, "w", encoding="utf-8") as f_list:
+                    for segment_path in valid_segment_files:
+                        abs_path = os.path.abspath(segment_path)
+                        # FFmpeg concat requires forward slashes, even on Windows, and escaped single quotes
+                        formatted_path = abs_path.replace("\\", "/").replace(
+                            "'", "'\\''"
+                        )
+                        f_list.write(f"file '{formatted_path}'" + os.linesep)
+
+                # 5. Run final concatenation command
+                print(
+                    f"[INFO] Concatenating {len(valid_segment_files)} valid segments into {final_file_path}..."
+                )
+                concat_args = [
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                    list_file_path,
+                    "-c:v",
+                    "copy",
+                    "-c:a",
+                    "copy",
+                    # REMOVED: "-af", "aresample=async=1000" (Breaks CFR sync and incompatible with -c:a copy)
+                    final_file_path,
+                ]
+                VideoProcessor._run_blocking_off_gui(
+                    lambda: subprocess.run(concat_args, check=True, timeout=600),
+                    owner=self,
+                )
                 concatenation_successful = True
+                log_prefix = "Job Manager: " if was_triggered_by_job else ""
+                print(
+                    f"[INFO] --- {log_prefix}Successfully created final video: {final_file_path} ---"
+                )
+
+            except subprocess.CalledProcessError as e:
+                print(f"[ERROR] FFmpeg command failed during final concatenation: {e}")
+                print(f"FFmpeg arguments: {' '.join(concat_args)}")
+                if self._attempt_segment_video_only_fallback(
+                    list_file_path,
+                    final_file_path,
+                    f"FFmpeg command failed during concatenation:\n{e}\nCould not create final video.",
+                ):
+                    concatenation_successful = True
+            except FileNotFoundError:
+                print("[ERROR] FFmpeg not found. Ensure it's in your system PATH.")
+                self.main_window.display_messagebox_signal.emit(
+                    "Recording Error", "FFmpeg not found.", self.main_window
+                )
+            except Exception as e:
+                print(f"[ERROR] An unexpected error occurred during finalization: {e}")
+                if self._attempt_segment_video_only_fallback(
+                    list_file_path,
+                    final_file_path,
+                    f"An unexpected error occurred:\n{e}",
+                ):
+                    concatenation_successful = True
 
         finally:
-            # 6. Cleanup
+            # 6. Cleanup (unified across happy path and all early exits — MEM-12)
             self._cleanup_temp_dir()
 
             if concatenation_successful:
@@ -3532,48 +4133,72 @@ class VideoProcessor(QObject):
                     f"Saved video to file: {final_file_path}",
                 )
 
-            # 7. Reset state
+            # 7. Reset state & release pipeline / VRAM resources
             self.segments_to_process = []
             self.current_segment_index = -1
             self.temp_segment_files = []
             self.current_segment_end_frame = None
             self.triggered_by_job_manager = False
             self.active_output_folder = ""
+            self._used_ffmpeg_cap = False
+            self.tail_pending_stall_start_sec = 0.0
+            self.tail_force_finalize_due_to_stall = False
+            self._multi_segment_had_real_read_errors = False
+
             print("[INFO] Purging residual frames and pills from queues...")
+            purge_fn = getattr(self, "_purge_queues_and_buffers", None)
+            if callable(purge_fn):
+                purge_fn()
 
-            # --- Clear raw frame queue ---
-            self._purge_queues_and_buffers()
-
-            # 8. Final timing
-            self.end_time = time.perf_counter()
-            processing_time_sec = self.end_time - self.start_time
-            formatted_duration = self._format_duration(
-                processing_time_sec
-            )  # Use the new helper
-
-            if concatenation_successful:
-                print(
-                    f"[INFO] Total segment processing and concatenation finished in {formatted_duration}"
-                )
-            else:
-                print(
-                    f"[WARN] Segment processing/concatenation failed after {formatted_duration}."
-                )
-
-            # --- Inject the absolute FPS summary for multi-segment jobs ---
-            try:
-                num_frames_processed = getattr(
-                    self.media_pipeline, "absolute_frames_processed", 0
-                )
-            except Exception:
-                num_frames_processed = 0
-
-            self._log_processing_summary(processing_time_sec, num_frames_processed)
-
-            # 9. Final cleanup and UI reset
-            print(
-                "[INFO] Clearing GPU Cache and running garbage collection post-concatenation."
+            VideoProcessor._release_pipeline_resources_if_workers_idle(
+                self, release_pinned=True
             )
+
+            media_pipeline = getattr(self, "media_pipeline", None)
+            reset_buf_fn = getattr(media_pipeline, "reset_playback_buffers_state", None)
+            if callable(reset_buf_fn):
+                try:
+                    reset_buf_fn()
+                except Exception:
+                    pass
+
+            seq_det = getattr(self, "sequential_detector", None)
+            reset_seq_fn = getattr(seq_det, "reset_state", None)
+            if callable(reset_seq_fn):
+                try:
+                    reset_seq_fn()
+                except Exception:
+                    pass
+
+            if ran_concat_stage:
+                # 8. Final timing
+                self.end_time = time.perf_counter()
+                processing_time_sec = self.end_time - self.start_time
+                formatted_duration = self._format_duration(processing_time_sec)
+
+                if concatenation_successful:
+                    print(
+                        f"[INFO] Total segment processing and concatenation finished in {formatted_duration}"
+                    )
+                else:
+                    print(
+                        f"[WARN] Segment processing/concatenation failed after {formatted_duration}."
+                    )
+
+                try:
+                    num_frames_processed = getattr(
+                        self.media_pipeline, "absolute_frames_processed", 0
+                    )
+                except Exception:
+                    num_frames_processed = 0
+
+                self._log_processing_summary(processing_time_sec, num_frames_processed)
+
+            # 9. Final cleanup and UI reset (GC before empty_cache — MEM-10)
+            print(
+                "[INFO] Running garbage collection and clearing GPU Cache post-concatenation."
+            )
+            gc.collect()
             try:
                 if torch.cuda.is_available() and torch.cuda.is_initialized():
                     torch.cuda.empty_cache()
@@ -3581,15 +4206,24 @@ class VideoProcessor(QObject):
                 pass
             except Exception as e:
                 print(f"[WARN] Error clearing Torch cache: {e}")
-            gc.collect()
+
+            disable_vcam_fn = getattr(self, "disable_virtualcam", None)
+            if callable(disable_vcam_fn):
+                try:
+                    disable_vcam_fn()
+                except Exception:
+                    pass
 
             # Reset media capture
             if self.file_type == "video" and self.media_path:
-                current_slider_pos = self.main_window.videoSeekSlider.value()
-                if self._reopen_video_capture(current_slider_pos):
-                    print("[INFO] Video capture re-opened and seeked.")
-                else:
-                    print("[WARN] Failed to re-open media capture after segments.")
+                slider = getattr(self.main_window, "videoSeekSlider", None)
+                reopen_fn = getattr(self, "_reopen_video_capture", None)
+                if slider is not None and callable(reopen_fn):
+                    current_slider_pos = slider.value()
+                    if reopen_fn(current_slider_pos):
+                        print("[INFO] Video capture re-opened and seeked.")
+                    else:
+                        print("[WARN] Failed to re-open media capture after segments.")
             elif self.file_type == "video":
                 print("[WARN] media_path not set, cannot re-open video capture.")
 
@@ -3597,7 +4231,12 @@ class VideoProcessor(QObject):
             video_control_actions.reset_media_buttons(self.main_window)
             print("[INFO] Multi-segment processing flow finished.")
 
-            if self.main_window.control["OpenOutputToggle"]:
+            if (
+                concatenation_successful
+                and output_dir
+                and self.main_window.control.get("OpenOutputToggle", False)
+                and not was_triggered_by_job
+            ):
                 try:
                     list_view_actions.open_output_media_folder(
                         self.main_window, output_dir
@@ -3605,8 +4244,8 @@ class VideoProcessor(QObject):
                 except Exception:
                     pass
 
-            # Emit signal to notify JobProcessor that processing has finished SUCCESSFULLY
-            print("[INFO] Emitting processing_stopped_signal (multi-segment success).")
+            # Emit signal to notify JobProcessor that processing has finished
+            print("[INFO] Emitting processing_stopped_signal (multi-segment).")
             self.processing_stopped_signal.emit()
 
     def _cleanup_temp_dir(self):
@@ -3633,6 +4272,14 @@ class VideoProcessor(QObject):
         if self.file_type != "webcam":
             print("[WARN] Process_webcam: Only applicable for webcam input.")
             return
+
+        cancel_sf = getattr(self, "_cancel_single_frame_preview_state", None)
+        if callable(cancel_sf):
+            cancel_sf()
+
+        self._fatal_processing_error_latched = False
+        self.last_processing_error = None
+        backend_name = "Default"
 
         # 1. Retrieve User Settings from the UI Control Dictionary
         try:

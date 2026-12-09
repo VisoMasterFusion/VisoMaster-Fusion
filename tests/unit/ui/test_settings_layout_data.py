@@ -75,7 +75,7 @@ def test_default_in_options_when_present():
 
 def test_vr180_eye_mode_options():
     entry = SETTINGS_LAYOUT_DATA["Swap settings"]["VR180EyeModeSelection"]
-    assert entry["options"] == ["Both Eyes", "Single Eye"]
+    assert entry["options"] == ["Both Eyes", "Both Eyes (TB)", "Single Eye"]
 
 
 # ---------------------------------------------------------------------------
@@ -246,3 +246,192 @@ def test_pynv_playback_and_recording_settings_exist():
     assert tuning_sel["default"] == "high_quality"
     assert tuning_sel.get("parentToggle") == "FFMpegOptionsToggle"
     assert tuning_sel.get("requiredToggleValue") is True
+
+
+def test_emb_merge_method_selection_wired_to_recalculate_handler():
+    from app.ui.widgets.actions import control_actions
+
+    entry = SETTINGS_LAYOUT_DATA["Swap settings"]["EmbMergeMethodSelection"]
+    assert entry["options"] == ["Mean", "Median"]
+    assert entry["default"] == "Mean"
+    assert entry.get("exec_function") is control_actions.handle_emb_merge_method_change
+    assert entry.get("exec_function_args") == ["EmbMergeMethodSelection"]
+
+
+def test_vr_settings_layout_levels_options_and_toggle_handler():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+    from app.ui.widgets.actions import control_actions
+
+    swap = SETTINGS_LAYOUT_DATA["Swap settings"]
+    toggle = swap["VR180ModeEnableToggle"]
+    assert toggle["level"] == 1
+    assert toggle["exec_function"] is control_actions.handle_vr_mode_toggle_change
+
+    for key in (
+        "VR180EyeModeSelection",
+        "VRProjectionSelection",
+        "VRCoverageSlider",
+        "VR180TileDetectionToggle",
+        "VR180MaxFOVSlider",
+        "VR180CropResolutionSelection",
+    ):
+        assert swap[key]["level"] == 2, f"{key} must have level=2"
+        assert swap[key]["parentToggle"] == "VR180ModeEnableToggle"
+
+    assert swap["VR180EyeModeSelection"]["default"] == "Both Eyes"
+    assert swap["VR180CropResolutionSelection"]["options"] == [
+        "Auto",
+        "512",
+        "768",
+        "1024",
+    ]
+    assert swap["VR180CropResolutionSelection"]["default"] == "512"
+
+    seq_reset = MagicMock()
+    tracker_reset = MagicMock()
+    main_window = SimpleNamespace(
+        control={"VR180ModeEnableToggle": False},
+        video_processor=SimpleNamespace(
+            sequential_detector=SimpleNamespace(reset_state=seq_reset)
+        ),
+        function_worker=SimpleNamespace(reset_face_tracker=tracker_reset),
+    )
+    with patch(
+        "app.ui.widgets.actions.video_control_actions.update_scan_review_button_states"
+    ) as mock_update_scan:
+        control_actions.handle_vr_mode_toggle_change(main_window, True)
+    assert main_window.control["VR180ModeEnableToggle"] is True
+    seq_reset.assert_called_once()
+    tracker_reset.assert_called_once()
+    mock_update_scan.assert_called_once_with(main_window)
+
+
+def test_swapper_layout_selection_suffix_and_color_toggles_refresh():
+    from app.ui.widgets.swapper_layout_data import SWAPPER_LAYOUT_DATA
+
+    swapper_group = SWAPPER_LAYOUT_DATA["Swapper"]
+    assert "FaceAlignmentInterpolationSelection" in swapper_group
+    assert "FaceAlignmentInterpolation" not in swapper_group
+
+    found = {}
+    for widgets in SWAPPER_LAYOUT_DATA.values():
+        if not isinstance(widgets, dict):
+            continue
+        for key in ("AutoColorEnableToggle", "EndingColorTransferEnableToggle"):
+            if key in widgets:
+                found[key] = widgets[key]
+    assert set(found.keys()) == {
+        "AutoColorEnableToggle",
+        "EndingColorTransferEnableToggle",
+    }
+    for key, spec in found.items():
+        assert spec.get("enable_refresh_frame", True) is True, key
+
+
+def test_models_toggle_map_and_clip_enable_toggle_lifecycle(monkeypatch):
+    from types import SimpleNamespace
+    from app.ui.widgets.actions import common_actions, control_actions
+    from app.ui.widgets.models_toggle_data import MODELS_TOGGLE_MAP
+
+    assert "MouthActionDetector" in MODELS_TOGGLE_MAP
+    assert any(
+        t.key == "AutoMouthExpressionEnableToggle"
+        for t in MODELS_TOGGLE_MAP["MouthActionDetector"]
+    )
+    for lp_name in (
+        "LivePortraitMotionExtractor",
+        "LivePortraitAppearanceFeatureExtractor",
+        "LivePortraitStitching",
+        "LivePortraitWarpingSpade",
+    ):
+        assert "FaceMakeupEnableToggle" not in {
+            t.key for t in MODELS_TOGGLE_MAP[lp_name]
+        }
+
+    fp_toggles = {t.key for t in MODELS_TOGGLE_MAP["FaceParser"]}
+    for required in (
+        "AutoMouthExpressionEnableToggle",
+        "FaceMakeupEnableToggle",
+        "HairMakeupEnableToggle",
+        "EyeBrowsMakeupEnableToggle",
+        "LipsMakeupEnableToggle",
+    ):
+        assert required in fp_toggles
+
+    loaded: list[str] = []
+    unloaded_clip: list[str] = []
+    monkeypatch.setattr(
+        common_actions, "update_gpu_memory_progressbar", lambda _mw: None
+    )
+    mw_mask = SimpleNamespace(
+        models_processor=SimpleNamespace(
+            load_model=lambda m: loaded.append(m),
+            unload_model=lambda _m: None,
+            unload_clip_session=lambda: unloaded_clip.append("clip"),
+            is_model_active_in_ui=lambda _m: False,
+            clip_session=["dummy_clip"],
+        )
+    )
+    control_actions.handle_face_mask_state_change(mw_mask, True, "ClipEnableToggle")
+    assert loaded == []
+    control_actions.handle_face_mask_state_change(mw_mask, False, "ClipEnableToggle")
+    assert unloaded_clip == ["clip"]
+
+
+# ---------------------------------------------------------------------------
+# P1 Coverage: DENOISER_LAYOUT_DATA schema validation
+# ---------------------------------------------------------------------------
+
+
+def test_denoiser_layout_data_schema_consistency():
+    from app.ui.widgets.denoiser_layout_data import DENOISER_LAYOUT_DATA
+
+    valid_types = {
+        "ToggleButton",
+        "ParameterSlider",
+        "ParameterDecimalSlider",
+        "SelectionBox",
+        "ParameterText",
+        "Separator",
+    }
+    assert "ReF-LDM Denoiser" in DENOISER_LAYOUT_DATA
+
+    for _group_name, group_widgets in DENOISER_LAYOUT_DATA.items():
+        all_keys = set(group_widgets.keys())
+        for key, spec in group_widgets.items():
+            if not isinstance(spec, dict) or spec.get("widget_type") == "Separator":
+                continue
+            wtype = spec.get("widget_type")
+            assert wtype in valid_types, f"{key}: invalid widget_type {wtype!r}"
+            assert isinstance(spec.get("label"), str) and spec["label"], (
+                f"{key}: missing label"
+            )
+            assert "default" in spec, f"{key}: missing default"
+
+            if wtype in ("ParameterSlider", "ParameterDecimalSlider"):
+                lo = float(spec["min_value"])
+                hi = float(spec["max_value"])
+                df = float(spec["default"])
+                assert lo <= df <= hi, f"{key}: default {df} outside [{lo}, {hi}]"
+
+            if wtype == "SelectionBox":
+                options = spec["options"]
+                assert spec["default"] in options, f"{key}: default not in options"
+
+            parent_toggle = spec.get("parentToggle")
+            if isinstance(parent_toggle, str):
+                assert parent_toggle in all_keys, (
+                    f"{key}: unknown parentToggle {parent_toggle}"
+                )
+            elif isinstance(parent_toggle, list):
+                for pt in parent_toggle:
+                    assert pt in all_keys, f"{key}: unknown parentToggle {pt}"
+
+        for pass_key in (
+            "DenoiserUNetEnableBeforeRestorersToggle",
+            "DenoiserAfterFirstRestorerToggle",
+            "DenoiserAfterRestorersToggle",
+            "UseReferenceExclusivePathToggle",
+        ):
+            assert callable(group_widgets[pass_key].get("exec_function"))

@@ -21,7 +21,7 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
-from app.ui import main_ui  # noqa: F401 -- initialize real modules before isolated imports
+from app.ui import main_ui  # initialize real modules before isolated imports
 from app.ui.widgets.actions import list_view_actions as real_list_view_actions
 
 # ---------------------------------------------------------------------------
@@ -1315,3 +1315,576 @@ def test_load_workspace_restores_target_media_filters_without_double_loading_web
     assert filter_calls == ["final-filter"]
     assert webcam_calls == ["final-webcam"]
     assert flushed_batches == ["flush"]
+
+
+def test_apply_workspace_window_state_maximized_skips_sizehint_resize_when_already_maximized(
+    monkeypatch,
+):
+    restored_rect = _FakeGeometry(120, 130, 1400, 900)
+    monkeypatch.setattr(
+        save_load_actions,
+        "_get_clamped_window_geometry",
+        lambda *_args, **_kwargs: restored_rect,
+    )
+
+    # Already maximized: must NOT shrink to sizeHint() before showMaximized().
+    already_max_window = SimpleNamespace(
+        _fullscreen_restore_was_maximized=False,
+        _fullscreen_restore_geometry=None,
+        isMaximized=lambda: True,
+        isFullScreen=lambda: False,
+        resize=MagicMock(),
+        sizeHint=lambda: "size-hint",
+        showMaximized=MagicMock(),
+        showFullScreen=MagicMock(),
+        showNormal=MagicMock(),
+        setGeometry=MagicMock(),
+        menuBar=lambda: SimpleNamespace(show=MagicMock()),
+        is_full_screen=False,
+        x=lambda: 0,
+        y=lambda: 0,
+        width=lambda: 2560,
+        height=lambda: 1369,
+    )
+    needs_clamp = _apply_workspace_window_state(
+        already_max_window,
+        {"isMaximized": True, "isFullScreen": False},
+    )
+    assert needs_clamp is False
+    already_max_window.resize.assert_not_called()
+    already_max_window.showMaximized.assert_called_once()
+
+    # Transitioning from maximized -> normal must call showNormal() before setGeometry().
+    call_order = []
+    max_to_normal_window = SimpleNamespace(
+        _fullscreen_restore_was_maximized=False,
+        _fullscreen_restore_geometry=None,
+        isMaximized=lambda: True,
+        isFullScreen=lambda: False,
+        resize=MagicMock(),
+        sizeHint=lambda: "size-hint",
+        showMaximized=MagicMock(),
+        showFullScreen=MagicMock(),
+        showNormal=MagicMock(side_effect=lambda: call_order.append("showNormal")),
+        setGeometry=MagicMock(
+            side_effect=lambda rect: call_order.append(("setGeometry", rect))
+        ),
+        menuBar=lambda: SimpleNamespace(show=MagicMock()),
+        is_full_screen=False,
+        x=lambda: 0,
+        y=lambda: 0,
+        width=lambda: 2560,
+        height=lambda: 1369,
+    )
+    needs_clamp_normal = _apply_workspace_window_state(
+        max_to_normal_window,
+        {
+            "isMaximized": False,
+            "isFullScreen": False,
+            "x": 120,
+            "y": 130,
+            "width": 1400,
+            "height": 900,
+        },
+    )
+    assert needs_clamp_normal is True
+    assert call_order == ["showNormal", ("setGeometry", restored_rect)]
+
+
+def _create_isolated_main_window(monkeypatch, tmp_path):
+    """Instantiate a real MainWindow with processor stubs and isolated workspace path."""
+    import os
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6 import QtCore, QtWidgets
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+    class _DummySignal:
+        def connect(self, *_args, **_kwargs):
+            pass
+
+    class _StubModelsProcessor:
+        def __init__(self, _mw):
+            self.show_build_dialog = _DummySignal()
+            self.hide_build_dialog = _DummySignal()
+            self.provider_name = "CPU"
+            self.device = "cpu"
+            self.dfm_models = {}
+            self.current_landmark_model_name = None
+
+        def get_gpu_memory(self):
+            return 0, 0
+
+        def __getattr__(self, _name):
+            return MagicMock()
+
+    class _StubFunctionWorker:
+        def __init__(self, _mp):
+            self.face_restorers = MagicMock()
+
+        def __getattr__(self, _name):
+            return MagicMock()
+
+    class _StubVideoProcessor:
+        def __init__(self, _mw):
+            self.processing = False
+            self.recording = False
+            self.media_path = None
+            self.file_type = None
+            self.media_capture = None
+            self.current_frame_number = 0
+            self.max_frame_number = 0
+            self.frame_display_signal = _DummySignal()
+            self.webcam_frame_display_signal = _DummySignal()
+            self.single_frame_display_signal = _DummySignal()
+            self.play_timer = QtCore.QTimer()
+            self.fps = 30.0
+            self.num_threads = 1
+
+        def stop_processing(self, *_args, **_kwargs):
+            return False
+
+        def stop_capturing(self):
+            pass
+
+        def process_current_frame(self):
+            pass
+
+        def stop_live_sound(self):
+            pass
+
+        def set_number_of_threads(self, n):
+            self.num_threads = n
+
+        def __getattr__(self, _name):
+            return MagicMock()
+
+    monkeypatch.setattr(main_ui, "ModelsProcessor", _StubModelsProcessor)
+    monkeypatch.setattr(main_ui, "FunctionWorker", _StubFunctionWorker)
+    monkeypatch.setattr(main_ui, "VideoProcessor", _StubVideoProcessor)
+    monkeypatch.setattr(main_ui.MainWindow, "load_last_workspace", lambda self: None)
+
+    window = main_ui.MainWindow(gpu_id=0)
+    window.quit_without_saving = True
+    window.last_workspace_path = tmp_path / "last_workspace.json"
+    return app, window
+
+
+def test_dock_layout_persists_across_save_and_reload_normal_window(
+    monkeypatch, tmp_path
+):
+    from PySide6 import QtCore
+    from app.ui.widgets.actions import save_load_actions as real_save_load_actions
+
+    app, w1 = _create_isolated_main_window(monkeypatch, tmp_path)
+    w2 = None
+    try:
+        ws_path = tmp_path / "workspace_roundtrip.json"
+        w1.resize(2560, 1369)
+        w1.show()
+        for _ in range(5):
+            app.processEvents()
+        w1.resizeDocks(
+            [w1.input_Target_DockWidget, w1.controlOptionsDockWidget],
+            [350, 531],
+            QtCore.Qt.Orientation.Horizontal,
+        )
+        for _ in range(5):
+            app.processEvents()
+        assert w1.input_Target_DockWidget.width() == 350
+        assert w1.controlOptionsDockWidget.width() == 531
+
+        monkeypatch.setattr(w1, "isMaximized", lambda: False)
+        monkeypatch.setattr(w1, "isFullScreen", lambda: False)
+        real_save_load_actions.save_current_workspace(w1, str(ws_path))
+
+        _, w2 = _create_isolated_main_window(monkeypatch, tmp_path)
+        fake_screen = SimpleNamespace(
+            availableGeometry=lambda: QtCore.QRect(0, 0, 2560, 1400),
+            geometry=lambda: QtCore.QRect(0, 0, 2560, 1440),
+        )
+        monkeypatch.setattr(w2, "screen", lambda: fake_screen)
+        monkeypatch.setattr(
+            real_save_load_actions,
+            "_get_clamped_window_geometry",
+            lambda _mw, x, y, w, h: QtCore.QRect(int(x), int(y), int(w), int(h)),
+        )
+        monkeypatch.setattr(
+            real_save_load_actions,
+            "_clamp_window_frame_to_available_geometry",
+            lambda _mw: None,
+        )
+        monkeypatch.setattr(
+            real_save_load_actions.list_view_actions,
+            "load_target_webcams",
+            lambda *_args, **_kwargs: None,
+        )
+        monkeypatch.setattr(
+            real_save_load_actions.common_widget_actions,
+            "refresh_frame",
+            lambda *_args, **_kwargs: None,
+        )
+        monkeypatch.setattr(
+            real_save_load_actions.QtWidgets.QMessageBox,
+            "critical",
+            MagicMock(side_effect=AssertionError("Unexpected QMessageBox.critical")),
+        )
+
+        # Load workspace before w2.show(), matching startup order.
+        real_save_load_actions.load_saved_workspace(w2, str(ws_path))
+        w2.show()
+        for _ in range(10):
+            app.processEvents()
+
+        assert w2._pending_dock_state is None
+        assert w2.input_Target_DockWidget.width() == 350
+        assert w2.controlOptionsDockWidget.width() == 531
+    finally:
+        for win in (w1, w2):
+            if win is not None:
+                win.quit_without_saving = True
+                win.hide()
+                win.deleteLater()
+        app.processEvents()
+
+
+# ---------------------------------------------------------------------------
+# KV map purging, malformed workspace guards, presets & provider load order
+# ---------------------------------------------------------------------------
+
+
+def test_purge_unused_kv_maps_protects_completed_jobs_and_kv_map_list(
+    tmp_path, monkeypatch
+):
+    from PySide6 import QtWidgets
+    from app.ui.widgets.actions import save_load_actions as real_save_load_actions
+
+    kv_dir = tmp_path / "model_assets" / "reference_kv_data"
+    kv_dir.mkdir(parents=True)
+    completed_dir = tmp_path / "jobs" / "completed"
+    completed_dir.mkdir(parents=True)
+
+    protected_pt = kv_dir / "protected_job.pt"
+    protected_pt.write_bytes(b"keep-me")
+    orphan_pt = kv_dir / "orphan.pt"
+    orphan_pt.write_bytes(b"delete-me")
+
+    missing_ws = str(tmp_path / "gone_workspace.json")
+    (kv_dir / "kv_registry.json").write_text(
+        json.dumps({"protected_job.pt": [missing_ws], "orphan.pt": [missing_ws]}),
+        encoding="utf-8",
+    )
+    (completed_dir / "job1.json").write_text(
+        json.dumps(
+            {
+                "embeddings_data": {
+                    "e1": {
+                        "kv_map_list": [
+                            "model_assets/reference_kv_data/protected_job.pt"
+                        ]
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox,
+        "question",
+        staticmethod(lambda *_a, **_k: QtWidgets.QMessageBox.Yes),
+    )
+    monkeypatch.setattr(
+        real_save_load_actions.common_widget_actions,
+        "create_and_show_toast_message",
+        lambda *_a, **_k: None,
+    )
+
+    mw = SimpleNamespace(project_root_path=tmp_path)
+    real_save_load_actions.purge_unused_kv_maps(mw)
+
+    assert protected_pt.exists()
+    assert not orphan_pt.exists()
+
+
+def test_workspace_load_handles_malformed_json_and_non_dict_root(tmp_path, monkeypatch):
+    from app.ui.widgets.actions import (
+        save_load_actions as real_save_load_actions,
+        video_control_actions,
+    )
+
+    monkeypatch.setattr(
+        video_control_actions, "block_if_issue_scan_active", lambda *_a, **_k: False
+    )
+    mw = SimpleNamespace()
+
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{not valid", encoding="utf-8")
+    assert (
+        real_save_load_actions.get_auto_load_workspace_toggle(mw, str(bad_json))
+        is False
+    )
+    real_save_load_actions.load_saved_workspace(mw, str(bad_json))
+
+    list_json = tmp_path / "list.json"
+    list_json.write_text("[1, 2, 3]", encoding="utf-8")
+    assert (
+        real_save_load_actions.get_auto_load_workspace_toggle(mw, str(list_json))
+        is False
+    )
+    real_save_load_actions.load_saved_workspace(mw, str(list_json))
+
+    bad_ctl = tmp_path / "bad_ctl.json"
+    bad_ctl.write_text(json.dumps({"control": "not_a_dict"}), encoding="utf-8")
+    assert (
+        real_save_load_actions.get_auto_load_workspace_toggle(mw, str(bad_ctl)) is False
+    )
+    real_save_load_actions.load_saved_workspace(mw, str(bad_ctl))
+
+    assert not hasattr(real_save_load_actions, "save_current_job")
+
+
+def test_preset_sanitization_and_apply_syncs_feeder_and_excludes_output_folder(
+    tmp_path, monkeypatch
+):
+    import threading
+    from app.ui.widgets.actions import (
+        common_actions,
+        preset_actions,
+        video_control_actions,
+    )
+
+    sanitized = preset_actions._sanitize_preset_name("../../evil:name*")
+    assert ".." not in sanitized
+    assert "/" not in sanitized
+    assert ":" not in sanitized
+    assert "*" not in sanitized
+
+    presets_dir = tmp_path / "presets"
+    presets_dir.mkdir()
+    (presets_dir / "p1.json").write_text(json.dumps({"Sharpness": 2}), encoding="utf-8")
+    (presets_dir / "p1_ctl.json").write_text(
+        json.dumps({"OutputMediaFolder": "/evil/out", "ThreadsSlider": 4}),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        video_control_actions, "block_if_issue_scan_active", lambda *_a, **_k: False
+    )
+    monkeypatch.setattr(
+        common_actions,
+        "set_widgets_values_using_face_id_parameters",
+        lambda *_a, **_k: None,
+    )
+    monkeypatch.setattr(
+        common_actions, "set_control_widgets_values", lambda *_a, **_k: None
+    )
+    monkeypatch.setattr(common_actions, "refresh_frame", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        common_actions, "create_and_show_toast_message", lambda *_a, **_k: None
+    )
+
+    vp = SimpleNamespace(
+        ui_state_is_dirty=False,
+        state_lock=threading.Lock(),
+        feeder_control={"OutputMediaFolder": "/safe/out"},
+        feeder_parameters={},
+    )
+    mw = SimpleNamespace(
+        project_root_path=tmp_path,
+        presetsList=MagicMock(
+            currentItem=MagicMock(return_value=SimpleNamespace(text=lambda: "p1"))
+        ),
+        selected_target_face_id="f1",
+        parameters={"f1": ParametersDict({"Sharpness": 1}, {"Sharpness": 1})},
+        default_parameters=ParametersDict({"Sharpness": 1}, {"Sharpness": 1}),
+        control={"OutputMediaFolder": "/safe/out", "ThreadsSlider": 1},
+        controlPresetButton=MagicMock(isChecked=MagicMock(return_value=True)),
+        video_processor=vp,
+    )
+    preset_actions.apply_selected_preset(mw)
+    assert mw.control["OutputMediaFolder"] == "/safe/out"
+    assert mw.control["ThreadsSlider"] == 4
+    assert vp.ui_state_is_dirty is True
+    assert vp.feeder_control["ThreadsSlider"] == 4
+    assert "f1" in vp.feeder_parameters
+
+
+def test_workspace_load_applies_execution_provider_before_loading_faces(
+    monkeypatch, tmp_path
+):
+    from app.ui.widgets.actions import (
+        control_actions,
+        save_load_actions as real_save_load_actions,
+    )
+
+    app, win = _create_isolated_main_window(monkeypatch, tmp_path)
+    try:
+        face_img = tmp_path / "face.png"
+        face_img.write_bytes(b"fake")
+        ws_path = tmp_path / "provider_order_ws.json"
+        ws_path.write_text(
+            json.dumps(
+                {
+                    "control": {"ProvidersPrioritySelection": "CUDA"},
+                    "input_faces_data": {
+                        "if1": {"media_path": str(face_img)},
+                    },
+                    "target_medias_data": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        win.models_processor.provider_name = "TensorRT"
+
+        events: list[str] = []
+
+        def _spy_change_provider(_mw, provider):
+            events.append(f"provider:{provider}")
+            win.models_processor.provider_name = provider
+
+        class _SpyFacesWorker(_NoOpLoaderWorker):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                events.append("faces_worker")
+
+        monkeypatch.setattr(
+            control_actions, "change_execution_provider", _spy_change_provider
+        )
+        monkeypatch.setattr(
+            real_save_load_actions.ui_workers,
+            "InputFacesLoaderWorker",
+            _SpyFacesWorker,
+        )
+        monkeypatch.setattr(
+            real_save_load_actions.list_view_actions,
+            "load_target_webcams",
+            lambda *_a, **_k: None,
+        )
+        monkeypatch.setattr(
+            real_save_load_actions.common_widget_actions,
+            "refresh_frame",
+            lambda *_a, **_k: None,
+        )
+
+        real_save_load_actions.load_saved_workspace(win, str(ws_path))
+
+        assert "provider:CUDA" in events
+        assert "faces_worker" in events
+        assert events.index("provider:CUDA") < events.index("faces_worker")
+    finally:
+        win.quit_without_saving = True
+        win.hide()
+        win.deleteLater()
+        app.processEvents()
+
+
+# ---------------------------------------------------------------------------
+# P1 Coverage: KV registry lifecycle & preset_actions save/rename/delete
+# ---------------------------------------------------------------------------
+
+
+def test_kv_registry_load_update_and_unregister_lifecycle(tmp_path):
+    from app.ui.widgets.actions import save_load_actions as real_save_load_actions
+
+    kv_dir = tmp_path / "model_assets" / "reference_kv_data"
+    kv_dir.mkdir(parents=True)
+    reg_path = kv_dir / "kv_registry.json"
+
+    # Missing & corrupted registry safely return {}
+    assert real_save_load_actions._load_registry(reg_path) == {}
+    reg_path.write_text("{corrupt", encoding="utf-8")
+    assert real_save_load_actions._load_registry(reg_path) == {}
+
+    mw = SimpleNamespace(project_root_path=tmp_path)
+    ws_a = str((tmp_path / "ws_a.json").resolve())
+    ws_b = str((tmp_path / "ws_b.json").resolve())
+
+    real_save_load_actions._update_registry(mw, "kv_1.pt", [ws_a, ws_b])
+    real_save_load_actions._update_registry(mw, "kv_1.pt", ws_a)  # duplicate ignored
+    loaded = real_save_load_actions._load_registry(reg_path)
+    assert loaded["kv_1.pt"] == [ws_a, ws_b]
+
+    assert real_save_load_actions.unregister_parent_from_kv_registry(mw, ws_a) is True
+    assert real_save_load_actions._load_registry(reg_path)["kv_1.pt"] == [ws_b]
+    assert real_save_load_actions.unregister_parent_from_kv_registry(mw, ws_a) is False
+
+
+def test_preset_actions_save_rename_and_delete_lifecycle(tmp_path, monkeypatch):
+    from PySide6 import QtWidgets
+    from app.ui.widgets.actions import common_actions, preset_actions
+
+    class _FakeList:
+        def __init__(self):
+            self._items: list[str] = []
+
+        def selectedItems(self):
+            return []
+
+        def count(self):
+            return len(self._items)
+
+        def item(self, idx):
+            return SimpleNamespace(text=lambda s=self._items[idx]: s)
+
+        def clear(self):
+            self._items.clear()
+
+        def addItem(self, text):
+            self._items.append(text)
+
+    presets_list = _FakeList()
+    mw = SimpleNamespace(
+        project_root_path=tmp_path,
+        presetsList=presets_list,
+        selected_target_face_id=None,
+        current_widget_parameters=ParametersDict(
+            {"Sharpness": 5, "InputFolder": "C:/in"}, {"Sharpness": 5}
+        ),
+        control={"ThreadsSlider": 6, "OutputMediaFolder": "C:/private"},
+        controlPresetButton=SimpleNamespace(isChecked=lambda: True),
+    )
+
+    monkeypatch.setattr(
+        common_actions, "create_and_show_toast_message", lambda *_a, **_k: None
+    )
+    monkeypatch.setattr(
+        QtWidgets.QInputDialog,
+        "getText",
+        staticmethod(lambda *_a, **_k: ("my_preset", True)),
+    )
+    preset_actions.save_current_as_preset(mw)
+
+    presets_dir = tmp_path / "presets"
+    assert (presets_dir / "my_preset.json").exists()
+    assert (presets_dir / "my_preset_ctl.json").exists()
+    saved_params = json.loads(
+        (presets_dir / "my_preset.json").read_text(encoding="utf-8")
+    )
+    assert "InputFolder" not in saved_params
+    assert saved_params["Sharpness"] == 5
+    saved_ctl = json.loads(
+        (presets_dir / "my_preset_ctl.json").read_text(encoding="utf-8")
+    )
+    assert "OutputMediaFolder" not in saved_ctl
+    assert saved_ctl["ThreadsSlider"] == 6
+    assert "my_preset" in presets_list._items
+
+    # Rename preset + _ctl.json companion
+    monkeypatch.setattr(
+        QtWidgets.QInputDialog,
+        "getText",
+        staticmethod(lambda *_a, **_k: ("renamed_preset", True)),
+    )
+    preset_actions.rename_preset(mw, SimpleNamespace(text=lambda: "my_preset"))
+    assert not (presets_dir / "my_preset.json").exists()
+    assert (presets_dir / "renamed_preset.json").exists()
+    assert (presets_dir / "renamed_preset_ctl.json").exists()
+
+    # Delete preset sends both files to trash
+    trashed: list[str] = []
+    monkeypatch.setattr(preset_actions, "send2trash", lambda p: trashed.append(p))
+    preset_actions.delete_preset(mw, SimpleNamespace(text=lambda: "renamed_preset"))
+    assert str(presets_dir / "renamed_preset.json") in trashed
+    assert str(presets_dir / "renamed_preset_ctl.json") in trashed

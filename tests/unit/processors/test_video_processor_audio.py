@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import queue
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import MagicMock, patch
 import numpy as np
+import pytest
 import torch
 
 from app.processors.video_processor import VideoProcessor
@@ -842,3 +845,824 @@ def test_pending_audio_seek_ignored_after_stop_or_new_session():
     pipe.release_live_sound_source()
     assert len(source_calls) == 1
     assert source_calls[0].isEmpty()
+
+
+# ---------------------------------------------------------------------------
+# FFmpegEncoder & FFmpegPostProcessor
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("codec", ["h264", "av1", "hevc"])
+def test_sdr_ffmpeg_args_bt709_tv_and_no_rgb(codec):
+    from app.processors.video_utils.video_encoding import FFmpegEncoder
+
+    encoder = FFmpegEncoder()
+    captured_args: list[str] = []
+
+    def fake_popen(args, **_kwargs):
+        captured_args.extend(args)
+        proc = MagicMock()
+        proc.poll.return_value = None
+        return proc
+
+    with (
+        patch("torch.cuda.is_available", return_value=True),
+        patch("torch.cuda.get_device_capability", return_value=(8, 9)),
+        patch(
+            "app.processors.video_utils.video_encoding.subprocess.Popen",
+            side_effect=fake_popen,
+        ),
+    ):
+        ok = encoder.start_process(
+            output_filename="out.mp4",
+            frame_width=640,
+            frame_height=480,
+            fps=30.0,
+            control={
+                "NvEncCodecSelection": codec,
+                "HDREncodeToggle": False,
+                "PyNvVideoCodecEncodeToggle": False,
+            },
+        )
+    assert ok is True
+    assert captured_args[captured_args.index("-c:v") + 1] == f"{codec}_nvenc"
+    assert captured_args[captured_args.index("-colorspace") + 1] == "bt709"
+    assert "rgb" not in captured_args
+    assert captured_args[captured_args.index("-color_range") + 1] == "tv"
+
+
+@pytest.mark.parametrize(
+    "codec,platform,expected_encoder",
+    [
+        ("h264", "linux", "libx264"),
+        ("hevc", "linux", "libx265"),
+        ("av1", "linux", "libsvtav1"),
+        ("h264", "darwin", "h264_videotoolbox"),
+        ("hevc", "darwin", "hevc_videotoolbox"),
+    ],
+)
+def test_cpu_and_videotoolbox_fallback_when_no_cuda(codec, platform, expected_encoder):
+    from app.processors.video_utils.video_encoding import FFmpegEncoder
+
+    encoder = FFmpegEncoder()
+    captured_args: list[str] = []
+
+    def fake_popen(args, **_kwargs):
+        captured_args.extend(args)
+        proc = MagicMock()
+        proc.poll.return_value = None
+        return proc
+
+    with (
+        patch("torch.cuda.is_available", return_value=False),
+        patch("app.processors.video_utils.video_encoding.sys.platform", platform),
+        patch(
+            "app.processors.video_utils.video_encoding.subprocess.Popen",
+            side_effect=fake_popen,
+        ),
+    ):
+        ok = encoder.start_process(
+            output_filename="out.mp4",
+            frame_width=640,
+            frame_height=480,
+            fps=30.0,
+            control={
+                "NvEncCodecSelection": codec,
+                "HDREncodeToggle": False,
+                "PyNvVideoCodecEncodeToggle": False,
+            },
+        )
+    assert ok is True
+    assert captured_args[captured_args.index("-c:v") + 1] == expected_encoder
+
+
+def test_rocm_skips_nvenc_and_odd_dims_pad(monkeypatch, tmp_path):
+    import torch
+    from app.processors.video_utils.video_encoding import FFmpegEncoder
+
+    enc = FFmpegEncoder()
+    captured_args: list[str] = []
+
+    class _DummyPopen:
+        def __init__(self, args, **_kwargs):
+            captured_args.extend(args)
+            self.stdin = MagicMock()
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.version, "hip", "6.2.0", raising=False)
+    monkeypatch.setattr("subprocess.Popen", _DummyPopen)
+
+    ok = enc.start_process(
+        output_filename=str(tmp_path / "out.mp4"),
+        frame_width=641,
+        frame_height=481,
+        fps=30.0,
+        control={
+            "PyNvVideoCodecEncodeToggle": False,
+            "FFVideoCodecSelection": "H264",
+            "FFQualitySlider": 20,
+        },
+        gpu_id=1,
+    )
+    assert ok is True
+    assert "nvenc" not in captured_args[captured_args.index("-c:v") + 1]
+    assert (
+        "pad=ceil(iw/2)*2:ceil(ih/2)*2" in captured_args[captured_args.index("-vf") + 1]
+    )
+
+
+def test_pre_ada_av1_falls_back_to_hevc_and_passes_gpu_id(monkeypatch, tmp_path):
+    import torch
+    from app.processors.video_utils.video_encoding import FFmpegEncoder
+
+    enc = FFmpegEncoder()
+    captured_args: list[str] = []
+
+    class _DummyPopen:
+        def __init__(self, args, **_kwargs):
+            captured_args.extend(args)
+            self.stdin = MagicMock()
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _gid=0: (8, 6))
+    monkeypatch.setattr("subprocess.Popen", _DummyPopen)
+
+    ok = enc.start_process(
+        output_filename=str(tmp_path / "out.mp4"),
+        frame_width=640,
+        frame_height=480,
+        fps=30.0,
+        control={
+            "PyNvVideoCodecEncodeToggle": False,
+            "FFVideoCodecSelection": "AV1",
+            "FFQualitySlider": 20,
+        },
+        gpu_id=2,
+    )
+    assert ok is True
+    assert captured_args[captured_args.index("-c:v") + 1] == "hevc_nvenc"
+    assert captured_args[captured_args.index("-gpu") + 1] == "2"
+
+
+def test_hdr_x265_params_sanitized(monkeypatch, tmp_path):
+    import torch
+    from app.processors.video_utils.video_encoding import FFmpegEncoder
+
+    enc = FFmpegEncoder()
+    captured_args: list[str] = []
+
+    class _DummyPopen:
+        def __init__(self, args, **_kwargs):
+            captured_args.extend(args)
+            self.stdin = MagicMock()
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr("subprocess.Popen", _DummyPopen)
+
+    ok = enc.start_process(
+        output_filename=str(tmp_path / "hdr.mp4"),
+        frame_width=640,
+        frame_height=480,
+        fps=30.0,
+        control={
+            "PyNvVideoCodecEncodeToggle": False,
+            "HDREncodeToggle": True,
+            "FFQualitySlider": 20,
+        },
+    )
+    assert ok is True
+    x265_val = captured_args[captured_args.index("-x265-params") + 1]
+    assert "'" not in x265_val
+    assert "t-aq=" not in x265_val
+
+
+def test_probe_source_video_metrics_cache_lru_and_mtime_invalidation(
+    monkeypatch, tmp_path
+):
+    import json
+    from app.processors.video_utils.video_encoding import FFmpegEncoder
+
+    enc = FFmpegEncoder()
+    enc._source_metrics_cache_max = 2
+    calls = {"n": 0}
+
+    def _fake_run(_args, **_kwargs):
+        calls["n"] += 1
+        payload = {
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "width": 1920,
+                    "height": 1080,
+                    "bit_rate": str(1_000_000 * calls["n"]),
+                    "avg_frame_rate": "30/1",
+                }
+            ]
+        }
+        return SimpleNamespace(returncode=0, stdout=json.dumps(payload))
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+
+    f1 = tmp_path / "v1.mp4"
+    f2 = tmp_path / "v2.mp4"
+    f3 = tmp_path / "v3.mp4"
+    for f in (f1, f2, f3):
+        f.write_bytes(b"0123")
+
+    m1 = enc.probe_source_video_metrics(str(f1))
+    assert m1 is not None and calls["n"] == 1
+    assert enc.probe_source_video_metrics(str(f1)) == m1
+    assert calls["n"] == 1
+
+    f1.write_bytes(b"0123456789")
+    m1_new = enc.probe_source_video_metrics(str(f1))
+    assert calls["n"] == 2
+    assert m1_new["bit_rate"] != m1["bit_rate"]
+
+    enc.probe_source_video_metrics(str(f2))
+    enc.probe_source_video_metrics(str(f3))
+    assert len(enc._source_metrics_cache) <= 2
+
+
+def test_concatenate_audio_segments_escapes_single_quotes_and_utf8(tmp_path):
+    from app.processors.video_utils.video_encoding import FFmpegPostProcessor
+
+    f1 = tmp_path / "O'Brien_café_1.m4a"
+    f2 = tmp_path / "O'Brien_café_2.m4a"
+    f1.write_bytes(b"a")
+    f2.write_bytes(b"b")
+
+    with patch("subprocess.run") as mock_run:
+        mock_run.return_value = SimpleNamespace(returncode=0)
+        out = FFmpegPostProcessor.concatenate_audio_segments(
+            [str(f1), str(f2)], str(tmp_path)
+        )
+    assert out is not None
+    manifest = (tmp_path / "concat_manifest.txt").read_text(encoding="utf-8")
+    assert "O'\\''Brien_café_1.m4a" in manifest
+    assert "O'\\''Brien_café_2.m4a" in manifest
+
+
+# ---------------------------------------------------------------------------
+# MediaPipeline: marker lookup, dead encoder, tail drain, decode & webcam
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_marker_frame_under_ffmpeg_cap():
+    vp = SimpleNamespace(
+        _used_ffmpeg_cap=True,
+        fps=30.0,
+        recording_source_fps=60.0,
+        output_to_source_frame=lambda f: f * 2,
+    )
+    main_window = SimpleNamespace(markers={0: {"p": 1}, 11: {"p": 2}, 50: {"p": 3}})
+    mp = MediaPipeline.__new__(MediaPipeline)
+    mp.vp = cast(Any, vp)
+    mp.main_window = cast(Any, main_window)
+
+    assert mp._resolve_marker_frame(6) == 11
+    assert mp._resolve_marker_frame(25) == 50
+
+
+def test_display_next_frame_aborts_on_dead_encoder():
+    fatal_emitted: list[str] = []
+    fatal_sig = SimpleNamespace(emit=lambda msg: fatal_emitted.append(msg))
+    encoder = MagicMock()
+    encoder.is_running.return_value = False
+
+    vp = SimpleNamespace(
+        file_type="video",
+        processing=True,
+        recording=True,
+        is_processing_segments=False,
+        is_playing_segments=False,
+        next_frame_to_display=0,
+        max_frame_number=10,
+        current_segment_end_frame=None,
+        current_segment_index=0,
+        tail_pending_stall_start_sec=0.0,
+        tail_force_finalize_due_to_stall=False,
+        frames_written=0,
+        last_displayed_frame=None,
+        encoder=encoder,
+        fatal_processing_error_signal=fatal_sig,
+        processing_heartbeat_signal=MagicMock(),
+        send_frame_to_virtualcam=MagicMock(),
+        _safe_unfinished_tasks=lambda: 0,
+        _used_ffmpeg_cap=False,
+        fps=30.0,
+        recording_source_fps=30.0,
+    )
+    mp = MediaPipeline.__new__(MediaPipeline)
+    mp.vp = cast(Any, vp)
+    mp.main_window = cast(
+        Any, SimpleNamespace(control={"VideoPlaybackLoopToggle": False}, markers={})
+    )
+    mp.state_lock = threading.Lock()
+    mp._wrap_frame_target = -1
+    mp.frames_to_display = {0: np.zeros((16, 16, 3), dtype=np.uint8)}
+    mp.skipped_frames = set()
+    mp.precise_metronome = MagicMock()
+    mp.last_display_schedule_time_sec = 0.0
+    mp.target_delay_sec = 0.005
+    mp.heartbeat_frame_counter = 0
+    mp.absolute_frames_processed = 0
+    mp.is_draining_tail = lambda: False  # type: ignore[method-assign]
+
+    mp.display_next_frame()
+
+    assert len(fatal_emitted) == 1
+    assert "stopped unexpectedly" in fatal_emitted[0]
+    assert vp.frames_written == 0
+
+
+def _make_tail_pipeline(
+    *, recording=True, is_segments=False, pending_tasks=0, pending_signals=0
+):
+    vp = SimpleNamespace(
+        file_type="video",
+        processing=True,
+        recording=recording,
+        is_processing_segments=is_segments,
+        is_playing_segments=False,
+        next_frame_to_display=10,
+        max_frame_number=10,
+        current_segment_end_frame=10 if is_segments else None,
+        current_segment_index=0,
+        tail_pending_stall_start_sec=0.0,
+        tail_force_finalize_due_to_stall=False,
+        frames_written=0,
+        last_displayed_frame=None,
+        encoder=MagicMock(is_running=lambda: True),
+        processing_heartbeat_signal=MagicMock(),
+        send_frame_to_virtualcam=MagicMock(),
+        _safe_unfinished_tasks=lambda: pending_tasks,
+        _used_ffmpeg_cap=False,
+        fps=30.0,
+        recording_source_fps=30.0,
+        stop_current_segment=MagicMock(),
+        _finalize_default_style_recording=MagicMock(),
+        stop_processing=MagicMock(),
+    )
+    mp = MediaPipeline.__new__(MediaPipeline)
+    mp.vp = cast(Any, vp)
+    mp.main_window = cast(
+        Any,
+        SimpleNamespace(
+            control={"VideoPlaybackLoopToggle": False},
+            markers={},
+            videoSeekSlider=MagicMock(),
+            models_processor=SimpleNamespace(check_deferred_unloads=MagicMock()),
+        ),
+    )
+    mp.state_lock = threading.Lock()
+    mp._wrap_frame_target = -1
+    mp._pending_display_signals = pending_signals
+    mp.segment_jumps = {}
+    mp.frames_to_display = {}
+    mp.skipped_frames = set()
+    mp.precise_metronome = MagicMock()
+    mp.last_display_schedule_time_sec = 0.0
+    mp.target_delay_sec = 0.005
+    mp.heartbeat_frame_counter = 0
+    mp.absolute_frames_processed = 0
+    mp._update_playback_fps_display = MagicMock()  # type: ignore[method-assign]
+    mp.is_draining_tail = lambda: True  # type: ignore[method-assign]
+    return mp, vp
+
+
+def test_tail_drain_finalizes_immediately_and_after_stall_and_rejects_stale_frame():
+    import time
+    from app.processors.video_utils.media_pipeline import TAIL_PENDING_STALL_TIMEOUT_SEC
+
+    mp, vp = _make_tail_pipeline(recording=True, pending_tasks=0, pending_signals=0)
+    mp.display_next_frame()
+    vp._finalize_default_style_recording.assert_called_once()
+
+    mp_stall, vp_stall = _make_tail_pipeline(
+        recording=True, pending_tasks=2, pending_signals=0
+    )
+    vp_stall.tail_pending_stall_start_sec = time.perf_counter() - (
+        TAIL_PENDING_STALL_TIMEOUT_SEC + 1.0
+    )
+    mp_stall.display_next_frame()
+    assert vp_stall.tail_force_finalize_due_to_stall is True
+    vp_stall._finalize_default_style_recording.assert_called_once()
+
+    mp_stale, vp_stale = _make_tail_pipeline(recording=True)
+    vp_stale.next_frame_to_display = 10
+    mp_stale.store_frame_to_display(
+        5, np.zeros((8, 8, 3), dtype=np.uint8), from_signal=False
+    )
+    assert 5 not in mp_stale.frames_to_display
+
+
+def test_tail_drain_waits_for_pending_signals_and_advances_next_frame_past_gap(qapp):
+    # 1. With _pending_display_signals=1 and frame 10 missing while frame 12 is buffered:
+    #    must wait without jumping to 12 or finalizing!
+    mp_wait, vp_wait = _make_tail_pipeline(
+        recording=False, pending_tasks=0, pending_signals=1
+    )
+    vp_wait.next_frame_to_display = 10
+    vp_wait.max_frame_number = 12
+    mp_wait.frames_to_display = {12: np.zeros((8, 8, 3), dtype=np.uint8)}
+    mp_wait.display_next_frame()
+    assert vp_wait.next_frame_to_display == 10
+    assert 12 in mp_wait.frames_to_display
+    vp_wait.stop_processing.assert_not_called()
+
+    # 2. Once _pending_display_signals=0 and no unfinished tasks:
+    #    jumps to frame 12, displays it, and advances next_frame_to_display to 13!
+    mp_wait._pending_display_signals = 0
+    vp_wait.display_current_frame_signal = MagicMock()
+    with patch(
+        "app.processors.video_utils.media_pipeline.graphics_view_actions.update_graphics_view"
+    ):
+        mp_wait.display_next_frame()
+    assert 12 not in mp_wait.frames_to_display
+    assert vp_wait.next_frame_to_display == 13
+
+
+def test_decode_loop_preserves_premarked_segment_start_drop():
+    import queue
+
+    vp = SimpleNamespace(
+        is_processing_segments=False,
+        is_playing_segments=False,
+        processing=False,
+        _get_target_input_height=lambda: None,
+    )
+    mp = MediaPipeline.__new__(MediaPipeline)
+    mp.vp = cast(Any, vp)
+    mp.main_window = cast(Any, SimpleNamespace(control={}))
+    mp.skipped_frames = {100}
+    mp.total_skipped_frames = 1
+    mp.manual_dropped_skip_count = 1
+    mp.read_error_skip_count = 0
+    mp.consecutive_read_errors = 0
+    mp._preserve_skip_counts_on_start = True
+    mp.raw_frame_queue = queue.Queue()
+
+    mp._decode_loop()
+
+    assert 100 in mp.skipped_frames
+    assert mp.manual_dropped_skip_count == 1
+    assert mp.total_skipped_frames == 1
+    assert mp._preserve_skip_counts_on_start is False
+
+
+def test_feed_webcam_emits_fatal_signal_or_clears_processing_after_read_errors():
+    import queue
+
+    # 1. With fatal_processing_error_signal present: emits signal and keeps vp.processing=True for teardown
+    fatal_msgs: list[str] = []
+    vp_sig = SimpleNamespace(
+        processing=True,
+        max_display_buffer_size=4,
+        num_threads=2,
+        frame_queue=queue.Queue(maxsize=4),
+        media_capture=MagicMock(),
+        fatal_processing_error_signal=SimpleNamespace(emit=fatal_msgs.append),
+    )
+    mp_sig = MediaPipeline.__new__(MediaPipeline)
+    mp_sig.vp = cast(Any, vp_sig)
+    mp_sig.main_window = cast(Any, SimpleNamespace())
+    mp_sig.webcam_frames_to_display = queue.Queue()
+
+    with (
+        patch(
+            "app.processors.video_utils.media_pipeline.misc_helpers.read_frame",
+            return_value=(False, None),
+        ),
+        patch("app.processors.video_utils.media_pipeline.time.sleep"),
+    ):
+        mp_sig._feed_webcam()
+
+    assert len(fatal_msgs) == 1
+    assert "30 consecutive read errors" in fatal_msgs[0]
+    assert vp_sig.processing is True
+    assert mp_sig._webcam_consecutive_read_errors == 30
+
+    # 2. Without fatal_processing_error_signal: falls back to setting vp.processing=False
+    vp_no_sig = SimpleNamespace(
+        processing=True,
+        max_display_buffer_size=4,
+        num_threads=2,
+        frame_queue=queue.Queue(maxsize=4),
+        media_capture=MagicMock(),
+    )
+    mp_no_sig = MediaPipeline.__new__(MediaPipeline)
+    mp_no_sig.vp = cast(Any, vp_no_sig)
+    mp_no_sig.main_window = cast(Any, SimpleNamespace())
+    mp_no_sig.webcam_frames_to_display = queue.Queue()
+
+    with (
+        patch(
+            "app.processors.video_utils.media_pipeline.misc_helpers.read_frame",
+            return_value=(False, None),
+        ),
+        patch("app.processors.video_utils.media_pipeline.time.sleep"),
+    ):
+        mp_no_sig._feed_webcam()
+
+    assert vp_no_sig.processing is False
+    assert mp_no_sig._webcam_consecutive_read_errors == 30
+
+
+# ---------------------------------------------------------------------------
+# VideoProcessor: duplicate guard, stop_processing, segments & virtualcam
+# ---------------------------------------------------------------------------
+
+
+def test_duplicate_process_video_does_not_clobber_active_recording():
+    vp = VideoProcessor.__new__(VideoProcessor)
+    vp.processing = True
+    vp.recording = True
+    vp.is_processing_segments = False
+    vp.main_window = cast(Any, SimpleNamespace())
+
+    with patch(
+        "app.processors.video_processor.video_control_actions.reset_media_buttons"
+    ) as mock_reset:
+        vp.process_video()
+
+    assert vp.recording is True
+    mock_reset.assert_not_called()
+
+
+def test_stop_processing_respects_refresh_flag_and_preserves_segment_frames_written():
+    import time
+
+    vp = VideoProcessor.__new__(VideoProcessor)
+    vp.processing = True
+    vp.is_processing_segments = False
+    vp.recording = False
+    vp.segment_frames_written_total = 50
+    vp.file_type = "video"
+    vp.media_path = None
+    vp.media_capture = None
+    vp.media_pipeline = cast(
+        Any,
+        SimpleNamespace(
+            feeder_thread=None,
+            detector_thread=None,
+            preroll_timer=MagicMock(),
+            reset_playback_buffers_state=MagicMock(),
+            release_pinned_ring_buffers=MagicMock(),
+            absolute_frames_processed=0,
+            frames_to_display={},
+            webcam_frames_to_display=SimpleNamespace(empty=lambda: True),
+            raw_frame_queue=SimpleNamespace(
+                mutex=threading.Lock(),
+                queue=MagicMock(),
+                not_full=MagicMock(),
+                all_tasks_done=MagicMock(),
+            ),
+        ),
+    )
+    vp.gpu_memory_update_timer = MagicMock()
+    vp.sequential_detector = MagicMock()
+    vp.worker_pool_manager = cast(
+        Any,
+        SimpleNamespace(
+            frame_queue=SimpleNamespace(
+                mutex=threading.Lock(),
+                queue=MagicMock(),
+                not_full=MagicMock(),
+                all_tasks_done=MagicMock(),
+            )
+        ),
+    )
+    vp.encoder = cast(Any, SimpleNamespace(is_running=lambda: False))
+    vp.stop_live_sound = MagicMock()
+    vp._stop_recording_ffmpeg_input_stream = MagicMock()
+    vp._cancel_single_frame_preview_state = MagicMock()
+    vp._clear_single_frame_preview_caches = MagicMock()
+    vp.join_and_clear_threads = MagicMock()
+    vp._cleanup_temp_dir = MagicMock()
+    vp.disable_virtualcam = MagicMock()
+    vp._compute_play_end = MagicMock(return_value=(0.0, 0, 0, None))
+    vp._log_processing_summary = MagicMock()
+    vp.process_current_frame = MagicMock()
+    vp.processing_stopped_signal = MagicMock()
+    vp.start_time = time.perf_counter()
+    vp.main_window = cast(
+        Any,
+        SimpleNamespace(
+            models_processor=SimpleNamespace(execute_all_deferred_unloads=MagicMock()),
+            control={},
+        ),
+    )
+
+    with (
+        patch(
+            "app.processors.video_processor.layout_actions.enable_all_parameters_and_control_widget"
+        ),
+        patch(
+            "app.processors.video_processor.video_control_actions.reset_media_buttons"
+        ),
+    ):
+        vp.stop_processing(refresh_current_frame=False)
+
+    vp.process_current_frame.assert_not_called()
+    assert vp.segment_frames_written_total == 50
+
+
+def test_finalize_segment_concatenation_cleans_up_on_early_return(tmp_path):
+    import queue
+
+    released_rings: list[bool] = []
+    deferred_execs: list[bool] = []
+    seq_resets: list[bool] = []
+    emitted: list[bool] = []
+
+    dummy = SimpleNamespace(
+        encoder=SimpleNamespace(is_running=lambda: False, close_process=lambda: None),
+        current_segment_index=0,
+        triggered_by_job_manager=False,
+        processing=True,
+        is_processing_segments=True,
+        recording=True,
+        temp_segment_files=[],
+        segment_temp_dir=str(tmp_path),
+        segments_to_process=[(0, 10)],
+        current_segment_end_frame=10,
+        active_output_folder=str(tmp_path),
+        media_path=None,
+        stopped_by_error_limit=False,
+        consecutive_read_errors=0,
+        read_error_skip_count=0,
+        total_skipped_frames=0,
+        frames_to_display={},
+        frame_queue=queue.Queue(),
+        file_type="image",
+        worker_pool_manager=SimpleNamespace(worker_threads=[]),
+        media_pipeline=SimpleNamespace(
+            release_pinned_ring_buffers=lambda: released_rings.append(True),
+            reset_playback_buffers_state=lambda: None,
+        ),
+        sequential_detector=SimpleNamespace(
+            reset_state=lambda: seq_resets.append(True)
+        ),
+        main_window=SimpleNamespace(
+            control={"EnableMediaToastToggle": False, "OpenOutputToggle": False},
+            models_processor=SimpleNamespace(
+                execute_all_deferred_unloads=lambda: deferred_execs.append(True)
+            ),
+        ),
+        _cleanup_temp_dir=lambda: None,
+        _purge_queues_and_buffers=lambda: None,
+        processing_stopped_signal=SimpleNamespace(emit=lambda: emitted.append(True)),
+    )
+
+    with (
+        patch(
+            "app.processors.video_processor.torch.cuda.is_available",
+            return_value=False,
+        ),
+        patch(
+            "app.processors.video_processor.layout_actions.enable_all_parameters_and_control_widget"
+        ),
+        patch(
+            "app.processors.video_processor.video_control_actions.reset_media_buttons"
+        ),
+    ):
+        VideoProcessor.finalize_segment_concatenation(cast(Any, dummy))
+
+    assert released_rings == [True]
+    assert deferred_execs == [True]
+    assert seq_resets == [True]
+    assert emitted == [True]
+
+
+def test_virtualcam_send_failure_keeps_error_latch_true():
+    vp = VideoProcessor.__new__(VideoProcessor)
+    vp.virtcam_lock = threading.RLock()
+    vp._virtcam_error_latch = False
+    vp.main_window = cast(
+        Any, SimpleNamespace(control={"SendVirtCamFramesEnableToggle": True})
+    )
+
+    broken_cam = MagicMock()
+    broken_cam.height = 16
+    broken_cam.width = 16
+    broken_cam.send.side_effect = RuntimeError("OBS driver disconnected")
+    vp.virtcam = broken_cam
+
+    def fake_disable():
+        vp.virtcam = None
+        vp._virtcam_error_latch = False
+
+    vp.disable_virtualcam = MagicMock(side_effect=fake_disable)  # type: ignore[method-assign]
+
+    frame = np.zeros((16, 16, 3), dtype=np.uint8)
+    vp.send_frame_to_virtualcam(frame)
+
+    vp.disable_virtualcam.assert_called_once()
+    assert vp._virtcam_error_latch is True
+
+
+def test_video_processor_total_frames_written_is_cumulative_across_segments():
+    vp = VideoProcessor.__new__(VideoProcessor)
+    vp.is_processing_segments = True
+    vp.frames_written = 50
+    vp.segment_frames_written_total = 0
+    assert vp.total_frames_written == 50
+
+    vp.segment_frames_written_total += vp.frames_written
+    vp.frames_written = 0
+    assert vp.total_frames_written == 50
+
+    vp.frames_written = 40
+    assert vp.total_frames_written == 90
+
+
+# ---------------------------------------------------------------------------
+# P0 Coverage: video_encoding FPS parsing, adaptive quality & video-only concat
+# ---------------------------------------------------------------------------
+
+
+def test_ffmpeg_encoder_parse_ffprobe_fps_and_adaptive_quality():
+    from app.processors.video_utils.video_encoding import FFmpegEncoder
+
+    assert FFmpegEncoder._parse_ffprobe_fps("30000/1001") == pytest.approx(
+        30000.0 / 1001.0
+    )
+    assert FFmpegEncoder._parse_ffprobe_fps("60") == pytest.approx(60.0)
+    assert FFmpegEncoder._parse_ffprobe_fps("0/0") is None
+    assert FFmpegEncoder._parse_ffprobe_fps("-24") is None
+    assert FFmpegEncoder._parse_ffprobe_fps("not_a_number") is None
+    assert FFmpegEncoder._parse_ffprobe_fps(None) is None
+
+    enc = FFmpegEncoder()
+    # Manual passthrough when toggles disabled or source_metrics missing
+    assert enc.get_adaptive_recording_quality({}, 21, 1920, 1080, None) == 21
+    auto_ctl = {
+        "FFMpegOptionsToggle": True,
+        "FFAutoMatchSourceQualityToggle": True,
+    }
+    assert enc.get_adaptive_recording_quality(auto_ctl, 21, 1920, 1080, None) == 21
+
+    # High-bitrate AV1 source yields better quality (lower CRF) than low-bitrate H.264 source
+    high_metrics = {
+        "width": 1920.0,
+        "height": 1080.0,
+        "fps": 30.0,
+        "bit_rate": 30_000_000.0,
+        "codec_name": "av1",
+    }
+    low_metrics = {
+        "width": 1920.0,
+        "height": 1080.0,
+        "fps": 30.0,
+        "bit_rate": 800_000.0,
+        "codec_name": "h264",
+    }
+    q_high = enc.get_adaptive_recording_quality(
+        auto_ctl, 23, 1920, 1080, high_metrics, output_fps=30.0
+    )
+    q_low = enc.get_adaptive_recording_quality(
+        auto_ctl, 23, 1920, 1080, low_metrics, output_fps=30.0
+    )
+    assert 12 <= q_high < q_low <= 36
+
+    # Upscaling increases target bpppf -> lower or equal CRF than downscaling
+    q_up = enc.get_adaptive_recording_quality(
+        auto_ctl, 23, 3840, 2160, low_metrics, output_fps=30.0
+    )
+    q_down = enc.get_adaptive_recording_quality(
+        auto_ctl, 23, 960, 540, low_metrics, output_fps=30.0
+    )
+    assert 12 <= q_up <= q_down <= 36
+
+
+def test_ffmpeg_postprocessor_concatenate_segments_video_only(monkeypatch):
+    import subprocess
+    from app.processors.video_utils import video_encoding
+    from app.processors.video_utils.video_encoding import FFmpegPostProcessor
+
+    captured: list[list[str]] = []
+
+    def _ok_run(args, **_kwargs):
+        captured.append(list(args))
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(video_encoding.subprocess, "run", _ok_run)
+    assert (
+        FFmpegPostProcessor.concatenate_segments_video_only("list.txt", "out.mp4")
+        is True
+    )
+    assert "-an" in captured[0]
+    assert "-c:v" in captured[0]
+    assert "copy" in captured[0]
+
+    def _fail_run(args, **_kwargs):
+        raise subprocess.CalledProcessError(1, args)
+
+    monkeypatch.setattr(video_encoding.subprocess, "run", _fail_run)
+    assert (
+        FFmpegPostProcessor.concatenate_segments_video_only("list.txt", "out.mp4")
+        is False
+    )

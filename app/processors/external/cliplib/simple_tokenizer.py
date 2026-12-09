@@ -1,6 +1,7 @@
 import gzip
 import html
 import os
+import threading
 from functools import lru_cache
 
 import ftfy
@@ -74,12 +75,15 @@ class SimpleTokenizer(object):
         self.encoder = dict(zip(vocab, range(len(vocab))))
         self.decoder = {v: k for k, v in self.encoder.items()}
         self.bpe_ranks = dict(zip(merges, range(len(merges))))
+        self._cache_lock = threading.Lock()
         self.cache = {'<|startoftext|>': '<|startoftext|>', '<|endoftext|>': '<|endoftext|>'}
         self.pat = re.compile(r"""<\|startoftext\|>|<\|endoftext\|>|'s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+""", re.IGNORECASE)
 
     def bpe(self, token):
-        if token in self.cache:
-            return self.cache[token]
+        with self._cache_lock:
+            cached = self.cache.get(token)
+        if cached is not None:
+            return cached
         word = tuple(token[:-1]) + ( token[-1] + '</w>',)
         pairs = get_pairs(word)
 
@@ -115,7 +119,8 @@ class SimpleTokenizer(object):
             else:
                 pairs = get_pairs(word)
         word = ' '.join(word)
-        self.cache[token] = word
+        with self._cache_lock:
+            self.cache[token] = word
         return word
 
     def encode(self, text):

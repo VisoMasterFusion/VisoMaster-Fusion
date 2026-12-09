@@ -464,5 +464,95 @@ class HttpGuardTests(unittest.TestCase):
             self._post({"Authorization": "Bearer secret-token"})
 
 
+class EnvUncAndPruneTests(unittest.TestCase):
+    def test_env_var_unc_guard_and_control_updates_refusal(self):
+        import os
+
+        with mock.patch.dict(os.environ, {"EVIL_UNC_SHARE": r"\\evil-host\share"}):
+            self.assertTrue(commands._is_network_path("%EVIL_UNC_SHARE%\\out"))
+            with self.assertRaisesRegex(vmf_cli.ApiError, "network or device path"):
+                vmf_cli._abs("%EVIL_UNC_SHARE%\\out")
+
+            mw = SimpleNamespace(control={"OutputMediaFolder": "C:/safe"})
+            errs = commands._apply_control_updates(
+                mw, {"OutputMediaFolder": "%EVIL_UNC_SHARE%\\out"}
+            )
+            self.assertEqual(len(errs), 1)
+            self.assertIn("network or device path", errs[0])
+            self.assertEqual(mw.control["OutputMediaFolder"], "C:/safe")
+
+    def test_cli_and_cmd_set_reject_unc_output_folder_and_allow_reset_button(self):
+        self.assertIn("inputFacesSearchResetButton", commands.NOT_DESTRUCTIVE)
+
+        args = SimpleNamespace(
+            cmd="set", key="OutputMediaFolder", value=r"\\evil\share\out", face_id=None
+        )
+        with self.assertRaisesRegex(vmf_cli.ApiError, "network or device path"):
+            vmf_cli.run_cli(args)
+
+        sc = schema_mod.Schema(
+            entries={
+                "OutputMediaFolder": schema_mod.Entry(
+                    key="OutputMediaFolder",
+                    scope="control",
+                    layout="SETTINGS_LAYOUT_DATA",
+                    group="Output",
+                    kind="text",
+                    default="",
+                )
+            }
+        )
+        mw = SimpleNamespace(control={"OutputMediaFolder": ""}, target_faces={})
+        ctx = SimpleNamespace(mw=mw, schema=sc)
+        with self.assertRaisesRegex(commands.CommandError, "network or device path"):
+            commands.cmd_set(ctx, "OutputMediaFolder", r"\\evil\share\out")
+
+    def test_prune_auto_backups_and_unregister_kv_registry(self):
+        import os
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            backup_dir = tmp_path / "backups"
+            backup_dir.mkdir()
+            old_ts = time.time() - 40 * 86400
+
+            auto_files = []
+            for i in range(4):
+                f = backup_dir / f"2025010{i}-000000-before-apply.json"
+                f.write_text("{}", encoding="utf-8")
+                os.utime(f, (old_ts + i, old_ts + i))
+                auto_files.append(f)
+
+            named = backup_dir / "20250101-000000-my-named-backup.json"
+            named.write_text("{}", encoding="utf-8")
+            os.utime(named, (old_ts, old_ts))
+
+            reg_path = tmp_path / "kv_registry.json"
+            reg_path.write_text(
+                json.dumps(
+                    {
+                        "kv_abc.pt": [
+                            str(auto_files[0].resolve()),
+                            str(named.resolve()),
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            deleted = commands._prune(
+                backup_dir, "*-before-*.json", keep=2, min_age_days=30
+            )
+            self.assertEqual(len(deleted), 2)
+            self.assertTrue(named.exists())
+
+            removed = commands._unregister_pruned_kv_registry_paths(
+                deleted, registry_path=reg_path
+            )
+            self.assertEqual(removed, 1)
+            updated_reg = json.loads(reg_path.read_text(encoding="utf-8"))
+            self.assertEqual(updated_reg["kv_abc.pt"], [str(named.resolve())])
+
+
 if __name__ == "__main__":
     unittest.main()

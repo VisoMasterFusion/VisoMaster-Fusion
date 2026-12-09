@@ -5,7 +5,6 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
-import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -37,14 +36,6 @@ from app.ui.widgets.sortable_widgets import (
     SortingMode,
     TargetVideosListWidget,
 )
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    app = QtWidgets.QApplication.instance()
-    if app is None:
-        app = QtWidgets.QApplication([])
-    return app
 
 
 def _make_dummy_pixmap(
@@ -965,6 +956,7 @@ def test_remove_target_items_releases_capture_before_send2trash(
     btn.media_id = "vid_1"
     btn.folder_key = ""
     btn.media_capture = MagicMock()
+    btn.media_capture.release.side_effect = lambda: events.append("release")
     btn.deselect_currently_selected_video.side_effect = lambda _mw: events.append(
         "deselect"
     )
@@ -992,7 +984,7 @@ def test_remove_target_items_releases_capture_before_send2trash(
     )
 
     target_videos_list_actions._remove_target_items(mw, [item], to_trash=True)
-    assert events == ["deselect", f"trash:{media_file}"]
+    assert events == ["release", f"trash:{media_file}", "deselect"]
 
 
 def test_retire_loader_worker_cleans_up_when_finished_fires(qapp):
@@ -1036,3 +1028,442 @@ def test_retire_loader_worker_cleans_up_when_finished_fires(qapp):
     worker.finished.emit()
     assert worker not in mw._retiring_loader_workers
     assert worker.deleted is True
+
+
+def _make_panel_harness():
+    from app.ui.core.main_window import Ui_MainWindow
+    from app.ui.main_ui import MainWindow
+
+    class _PanelHarness(QtWidgets.QMainWindow, Ui_MainWindow):
+        theme_changed = QtCore.Signal()
+
+    harness = _PanelHarness()
+    harness.setupUi(harness)
+    harness._make_toggle_icon = MainWindow._make_toggle_icon.__get__(harness)
+    return harness, MainWindow
+
+
+def test_left_panels_allow_narrow_dock_width_with_flow_toolbar(qapp):
+    """Both Target Media and Input Faces panels must shrink down to a single
+    toolbar item's width, even when their sort/filter drawer is expanded."""
+    from app.ui.widgets import sortable_widgets
+
+    harness, MainWindow = _make_panel_harness()
+
+    MainWindow._rebuild_target_media_panel(harness)
+    MainWindow._rebuild_input_faces_panel(harness)
+
+    harness.targetVideosSortComboBox.clear()
+    for label, mode in sortable_widgets.initialize_combobox_items:
+        harness.targetVideosSortComboBox.addItem(label, mode)
+    harness.inputFacesSortComboBox.clear()
+    for label, mode in sortable_widgets.IMAGE_SORT_COMBOBOX_ITEMS:
+        harness.inputFacesSortComboBox.addItem(label, mode)
+
+    target_container = harness.input_Target_DockWidget.widget()
+    faces_container = harness.input_Faces_DockWidget.widget()
+    assert target_container is not None
+    assert faces_container is not None
+
+    target_row1 = [
+        harness.buttonTargetVideosPath,
+        harness.targetVideosSubfoldersCheckBox,
+        harness.targetVideosKeepFoldersCheckBox,
+        harness.targetVideosSizeComboBox,
+    ]
+    faces_row1 = [
+        harness.buttonInputFacesPath,
+        harness.inputFacesSubfoldersCheckBox,
+        harness.inputFacesKeepFoldersCheckBox,
+        harness.inputFacesSizeComboBox,
+    ]
+    target_max_single = max(w.minimumSizeHint().width() for w in target_row1)
+    target_sum = sum(w.minimumSizeHint().width() for w in target_row1)
+    faces_max_single = max(w.minimumSizeHint().width() for w in faces_row1)
+    faces_sum = sum(w.minimumSizeHint().width() for w in faces_row1)
+
+    target_collapsed_w = target_container.minimumSizeHint().width()
+    faces_collapsed_w = faces_container.minimumSizeHint().width()
+    assert target_collapsed_w <= target_max_single + 16
+    assert target_collapsed_w < target_sum // 2
+    assert faces_collapsed_w <= faces_max_single + 16
+    assert faces_collapsed_w < faces_sum // 2
+
+    harness.targetVideosFilterContainer.setVisible(True)
+    harness.inputFacesFilterContainer.setVisible(True)
+    assert target_container.minimumSizeHint().width() <= target_max_single + 16
+    assert faces_container.minimumSizeHint().width() <= faces_max_single + 16
+
+    harness.close()
+
+
+def test_panel_rebuild_synchronously_purges_old_contents_and_keeps_flow_items_valid(
+    qapp,
+):
+    import gc
+    import shiboken6
+
+    harness, MainWindow = _make_panel_harness()
+    old_target_contents = harness.dockWidgetContents
+    old_faces_contents = harness.dockWidgetContents_Faces
+
+    MainWindow._rebuild_target_media_panel(harness)
+    MainWindow._rebuild_input_faces_panel(harness)
+
+    assert not shiboken6.isValid(old_target_contents)
+    assert not shiboken6.isValid(old_faces_contents)
+
+    flow_layouts = [
+        harness._target_media_toolbar_layout,
+        harness._target_media_type_filter_layout,
+        harness._input_faces_toolbar_layout,
+    ]
+    assert all(isinstance(fl, widget_components.FlowLayout) for fl in flow_layouts)
+
+    for _ in range(3):
+        qapp.processEvents()
+        gc.collect()
+
+    for fl in flow_layouts:
+        assert shiboken6.isValid(fl)
+        assert fl.count() > 0
+        for idx, item in enumerate(fl._item_list):
+            assert shiboken6.isValid(item)
+            assert shiboken6.ownedByPython(item)
+            assert fl.itemAt(idx) is item
+        assert fl.minimumSize().width() >= 0
+        assert fl.heightForWidth(220) >= 0
+
+    assert widget_components.FlowLayout.setGeometry in (
+        widget_components.FlowLayout._SHIBOKEN_OVERRIDE_REFS
+    )
+    assert widget_components.FlowLayout.minimumSize in (
+        widget_components.FlowLayout._SHIBOKEN_OVERRIDE_REFS
+    )
+
+    harness.close()
+
+
+# ---------------------------------------------------------------------------
+# 9. InputFacesLoaderWorker & card_actions (VR find, clear/reaging, removed threshold)
+# ---------------------------------------------------------------------------
+
+
+def test_input_faces_loader_ignores_landmark_refinement_and_bytetrack(qapp, tmp_path):
+    import cv2
+    import torch
+    from app.ui.widgets import ui_workers
+
+    img_path = tmp_path / "portrait.png"
+    sample_bgr = np.full((64, 64, 3), 128, dtype=np.uint8)
+    assert cv2.imwrite(str(img_path), sample_bgr)
+
+    detect_calls: list[dict] = []
+    recognize_calls: list[dict] = []
+    raw_kps_5 = np.array(
+        [[20.0, 22.0], [44.0, 22.0], [32.0, 34.0], [24.0, 46.0], [40.0, 46.0]],
+        dtype=np.float32,
+    )
+
+    def _fake_run_detect(_img, detect_mode, **kwargs):
+        detect_calls.append({"detect_mode": detect_mode, **kwargs})
+        return (
+            np.array([[10, 10, 54, 54]], dtype=np.float32),
+            np.array([raw_kps_5]),
+            np.array([raw_kps_5]),
+        )
+
+    def _fake_run_recognize_direct(_img, face_kps, _similarity_type, model_name):
+        recognize_calls.append({"kps": face_kps.copy(), "model": model_name})
+        return (
+            np.ones(512, dtype=np.float32),
+            torch.zeros((112, 112, 3), dtype=torch.uint8),
+        )
+
+    mw = SimpleNamespace(
+        control={
+            "DetectorModelSelection": "RetinaFace",
+            "DetectorScoreSlider": 50,
+            "LandmarkDetectToggle": True,
+            "LandmarkDetectModelSelection": "203",
+            "LandmarkDetectScoreSlider": 50,
+            "DetectFromPointsToggle": True,
+            "FaceTrackingEnableToggle": True,
+            "AutoRotationToggle": False,
+            "RecognitionModelSelection": "Inswapper128ArcFace",
+        },
+        models_processor=SimpleNamespace(device="cpu"),
+        inputFacesList=QtWidgets.QListWidget(),
+        function_worker=SimpleNamespace(
+            run_detect=_fake_run_detect,
+            run_recognize_direct=_fake_run_recognize_direct,
+        ),
+    )
+
+    emitted: list[tuple] = []
+    worker = ui_workers.InputFacesLoaderWorker(
+        main_window=mw,
+        folder_name=False,
+        files_list=[str(img_path)],
+        face_ids=["face_1"],
+    )
+    worker.thumbnail_ready.connect(lambda *args: emitted.append(args))
+    worker.run()
+    qapp.processEvents()
+
+    assert len(detect_calls) == 1
+    assert detect_calls[0]["use_landmark_detection"] is False
+    assert detect_calls[0]["bypass_bytetrack"] is True
+    assert len(recognize_calls) == 1
+    assert np.allclose(recognize_calls[0]["kps"], raw_kps_5)
+    assert len(emitted) == 1
+    assert np.allclose(emitted[0][2]["kps_5"], raw_kps_5)
+
+
+def test_find_target_faces_uses_vr_detection_when_vr_mode_enabled(qapp):
+    from unittest.mock import patch
+    import torch
+    from app.processors.video_utils.vr_detection import VRFaceDetection
+    from app.ui.widgets.actions import card_actions
+
+    fake_emb = np.array([0.5, 0.5, 0.5, 0.5], dtype=np.float32)
+    fake_thumb = torch.full((64, 64, 3), 128, dtype=torch.uint8)
+    fake_crop = torch.full((3, 512, 512), 128, dtype=torch.uint8)
+    kps_5 = np.array(
+        [[180, 200], [320, 200], [250, 260], [200, 330], [300, 330]], dtype=np.float32
+    )
+    fake_det = VRFaceDetection(
+        bbox=np.array([10.0, 10.0, 100.0, 100.0], dtype=np.float32),
+        kps_5=kps_5,
+        cropped_face_rgb_chw=fake_crop,
+        embeddings={"Inswapper128ArcFace": fake_emb},
+        theta=-90.0,
+        phi=0.0,
+        fov=60.0,
+        is_left_eye=True,
+        score=0.95,
+        cropped_thumbnail_hwc=fake_thumb,
+    )
+
+    added_cards: list[dict] = []
+
+    def fake_add_card(_mw, face_img, emb_store, q_image, face_id):
+        added_cards.append(
+            {
+                "shape": face_img.shape,
+                "emb_store": emb_store,
+                "face_id": face_id,
+                "q_image_valid": not q_image.isNull(),
+            }
+        )
+
+    main_window = SimpleNamespace(
+        control={
+            "VR180ModeEnableToggle": True,
+            "VR180EyeModeSelection": "Both Eyes",
+            "VRProjectionSelection": "Equirectangular",
+            "VRCoverageSlider": 180,
+            "VR180TileDetectionToggle": False,
+            "VR180MaxFOVSlider": 120,
+            "VR180CropResolutionSelection": "512",
+            "DetectorModelSelection": "RetinaFace",
+            "MaxFacesToDetectSlider": 10,
+            "DetectorScoreSlider": 50,
+            "LandmarkDetectModelSelection": "203",
+            "LandmarkDetectScoreSlider": 50,
+            "LandmarkMeanEyesToggle": False,
+            "RecognitionModelSelection": "Inswapper128ArcFace",
+        },
+        video_processor=SimpleNamespace(
+            media_path="vr_test.png",
+            file_type="image",
+            media_capture=None,
+            processing=False,
+        ),
+        models_processor=SimpleNamespace(device="cpu"),
+        function_worker=SimpleNamespace(
+            run_detect=MagicMock(
+                side_effect=AssertionError("raw run_detect must not run in VR mode")
+            ),
+            findCosineDistance=lambda _a, _b: 0.0,
+        ),
+        target_faces={},
+        parameters={},
+        selected_target_face_id=None,
+        _removed_target_face_embeddings=[],
+    )
+
+    with (
+        patch(
+            "app.ui.widgets.actions.video_control_actions.block_if_issue_scan_active",
+            return_value=False,
+        ),
+        patch(
+            "app.ui.widgets.actions.card_actions.misc_helpers.read_image_file",
+            return_value=np.zeros((160, 320, 3), dtype=np.uint8),
+        ),
+        patch(
+            "app.processors.video_utils.vr_detection.detect_and_embed_vr_faces",
+            return_value=[fake_det],
+        ) as mock_vr_detect,
+        patch(
+            "app.ui.widgets.actions.card_actions.list_view_actions.add_media_thumbnail_to_target_faces_list",
+            side_effect=fake_add_card,
+        ),
+        patch(
+            "app.ui.widgets.actions.card_actions.common_widget_actions.refresh_frame"
+        ),
+        patch(
+            "app.ui.widgets.actions.card_actions.common_widget_actions.update_gpu_memory_progressbar"
+        ),
+        patch(
+            "app.ui.widgets.actions.video_control_actions.update_scan_review_button_states"
+        ),
+    ):
+        card_actions.find_target_faces(main_window)
+
+    mock_vr_detect.assert_called_once()
+    assert mock_vr_detect.call_args.kwargs["deduplicate_stereo"] is True
+    assert len(added_cards) == 1
+    assert added_cards[0]["shape"] == (64, 64, 3)
+    assert added_cards[0]["q_image_valid"] is True
+    np.testing.assert_array_equal(
+        added_cards[0]["emb_store"]["Inswapper128ArcFace"], fake_emb
+    )
+
+
+def test_find_target_faces_removed_face_threshold_uses_60_on_0_100_scale(qapp):
+    from unittest.mock import patch
+    import torch
+    from app.ui.widgets.actions import card_actions
+
+    removed_emb = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    face_keep_emb = np.array(
+        [0.0, 1.0, 0.0, 0.0], dtype=np.float32
+    )  # sim=45.0 (< 60.0)
+    face_skip_emb = np.array(
+        [0.9, 0.1, 0.0, 0.0], dtype=np.float32
+    )  # sim=75.0 (>= 60.0)
+    kps_2 = np.zeros((2, 5, 2), dtype=np.float32)
+    thumb = torch.full((32, 32, 3), 100, dtype=torch.uint8)
+
+    rec_embs = iter([face_keep_emb, face_skip_emb])
+
+    def _fake_cosine(_a, b):
+        return 75.0 if float(b[0]) > 0.5 else 45.0
+
+    added_embs: list[np.ndarray] = []
+
+    main_window = SimpleNamespace(
+        control={
+            "VR180ModeEnableToggle": False,
+            "DetectorModelSelection": "RetinaFace",
+            "MaxFacesToDetectSlider": 10,
+            "DetectorScoreSlider": 50,
+            "LandmarkDetectToggle": False,
+            "LandmarkDetectModelSelection": "203",
+            "LandmarkDetectScoreSlider": 50,
+            "LandmarkMeanEyesToggle": False,
+            "DetectFromPointsToggle": False,
+            "AutoRotationToggle": False,
+            "RecognitionModelSelection": "Inswapper128ArcFace",
+            "SimilarityTypeSelection": "Opal",
+        },
+        video_processor=SimpleNamespace(
+            media_path="test.png",
+            file_type="image",
+            media_capture=None,
+            processing=False,
+        ),
+        models_processor=SimpleNamespace(device="cpu"),
+        function_worker=SimpleNamespace(
+            run_detect=lambda *_a, **_k: (
+                np.array([[0, 0, 50, 50], [60, 0, 110, 50]], dtype=np.float32),
+                kps_2,
+                kps_2,
+            ),
+            run_recognize_direct=lambda *_a, **_k: (next(rec_embs), thumb),
+            findCosineDistance=_fake_cosine,
+        ),
+        target_faces={},
+        parameters={},
+        selected_target_face_id=None,
+        _removed_target_face_embeddings=[removed_emb],
+    )
+
+    with (
+        patch(
+            "app.ui.widgets.actions.video_control_actions.block_if_issue_scan_active",
+            return_value=False,
+        ),
+        patch(
+            "app.ui.widgets.actions.card_actions.misc_helpers.read_image_file",
+            return_value=np.zeros((128, 128, 3), dtype=np.uint8),
+        ),
+        patch(
+            "app.ui.widgets.actions.card_actions.list_view_actions.add_media_thumbnail_to_target_faces_list",
+            side_effect=lambda _mw, _img, store, _q, _fid: added_embs.append(
+                store["Inswapper128ArcFace"]
+            ),
+        ),
+        patch(
+            "app.ui.widgets.actions.card_actions.common_widget_actions.refresh_frame"
+        ),
+        patch(
+            "app.ui.widgets.actions.card_actions.common_widget_actions.update_gpu_memory_progressbar"
+        ),
+        patch(
+            "app.ui.widgets.actions.video_control_actions.update_scan_review_button_states"
+        ),
+    ):
+        card_actions.find_target_faces(main_window)
+
+    # 45.0 (< 60.0) must be kept; 75.0 (>= 60.0) must be skipped
+    assert len(added_embs) == 1
+    np.testing.assert_array_equal(added_embs[0], face_keep_emb)
+
+
+def test_clear_target_faces_and_reaging_guards(qapp, monkeypatch):
+    from app.ui.widgets.actions import (
+        card_actions,
+        common_actions,
+        control_actions,
+        video_control_actions,
+    )
+
+    monkeypatch.setattr(
+        common_actions,
+        "set_widgets_values_using_face_id_parameters",
+        lambda *_a, **_k: None,
+    )
+    monkeypatch.setattr(common_actions, "refresh_frame", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        video_control_actions,
+        "update_scan_review_button_states",
+        lambda *_a, **_k: None,
+    )
+    monkeypatch.setattr(
+        video_control_actions, "block_if_issue_scan_active", lambda *_a, **_k: False
+    )
+
+    mw = SimpleNamespace(
+        target_faces={},
+        parameters={},
+        targetFacesList=MagicMock(),
+        cur_selected_target_face_button=MagicMock(),
+        current_kv_tensors_map={"k": "v"},
+        selected_target_face_id="f1",
+        video_processor=SimpleNamespace(ui_state_is_dirty=False, processing=False),
+        swapfacesButton=MagicMock(isChecked=MagicMock(return_value=True)),
+    )
+    card_actions.clear_target_faces(mw, refresh_frame=False)
+    assert mw.cur_selected_target_face_button is None
+    assert mw.current_kv_tensors_map is None
+
+    mw.cur_selected_target_face_button = None
+    control_actions.apply_face_reaging(mw)
+    control_actions.handle_face_reaging_toggle_change(mw, False)
+
+    mw.cur_selected_target_face_button = False
+    control_actions.apply_face_reaging(mw)
+    control_actions.handle_face_reaging_toggle_change(mw, False)

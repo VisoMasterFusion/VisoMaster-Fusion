@@ -79,7 +79,14 @@ class PerformRecast:
         session = self.models_processor.models.get(model_name)
         if session is None:
             session = self.models_processor.load_model(model_name)
-            self.models_processor.models[model_name] = session
+            if session is not None and model_name not in self.models_processor.models:
+                lock = getattr(self.models_processor, "model_lock", None)
+                if lock is not None:
+                    with lock:
+                        if model_name not in self.models_processor.models:
+                            self.models_processor.models[model_name] = session
+                else:
+                    self.models_processor.models[model_name] = session
         if session is None:
             raise RuntimeError(f"Model {model_name} could not be loaded")
         return session
@@ -218,9 +225,16 @@ class PerformRecast:
             self._session(model_name)
 
     def unload_models(self) -> None:
-        """Release all four PerformRecast models from VRAM."""
+        """Release all four PerformRecast models and static VRAM caches."""
         for model_name in self.model_group:
             self.models_processor.unload_model(model_name)
+        self.clear_caches()
+
+    @classmethod
+    def clear_caches(cls) -> None:
+        """Clears cached device tensors held by PerformRecast."""
+        with cls._cache_lock:
+            cls._headpose_idx_cache.clear()
 
     # ------------------------------------------------------------------ #
     # Model-level API (mirrors scripts/onnx_inference.py)
@@ -243,8 +257,13 @@ class PerformRecast:
     @torch.no_grad()
     def _to_input_t(self, img: torch.Tensor) -> torch.Tensor:
         """(C,H,W) uint8/float [0,255] -> (1,3,H,W) float32 [0,1] on device."""
-        # OPTIMIZED: Use non_blocking transfer and in-place math to prevent intermediate allocations.
-        x = img.to(self.models_processor.device, dtype=torch.float32, non_blocking=True)
+        # OPTIMIZED: Force a copy so in-place normalization never mutates the caller's float32 tensor.
+        x = img.to(
+            self.models_processor.device,
+            dtype=torch.float32,
+            copy=True,
+            non_blocking=True,
+        )
         x.mul_(1.0 / 255.0).clamp_(0.0, 1.0)
 
         if x.dim() == 3:
@@ -324,15 +343,15 @@ class PerformRecast:
         """(bs,66) pose logits -> (bs,) degrees. PerformRecast uses *3 - 99."""
         device = pred.device
 
-        # Thread-safe dictionary access
+        # Thread-safe dictionary access (capture reference under lock to avoid KeyError on clear_caches)
         with cls._cache_lock:
-            if device not in cls._headpose_idx_cache:
-                cls._headpose_idx_cache[device] = torch.arange(
-                    66, dtype=torch.float32, device=device
-                )
+            idx = cls._headpose_idx_cache.get(device)
+            if idx is None:
+                idx = torch.arange(66, dtype=torch.float32, device=device)
+                cls._headpose_idx_cache[device] = idx
 
         pred = F.softmax(pred, dim=1)
-        return torch.sum(pred * cls._headpose_idx_cache[device], dim=1) * 3 - 99
+        return torch.sum(pred * idx, dim=1) * 3 - 99
 
     @staticmethod
     @torch.no_grad()
@@ -463,15 +482,23 @@ class PerformRecast:
                 the full transfer; values >1 exaggerate it.
             region: ``"all"`` | ``"eyes"`` | ``"lips"`` — restrict where the
                 driving expression is applied (source expression kept elsewhere).
-            eye_driving_weight: in Replacement mode, how strongly the driver
+            eye_driving_weight: in Advanced mode, how strongly the driver
                 overrides the source eye-channel identity (0 keeps source eyes,
-                1 fully follows the driver). Upstream default 0.7.
-            lip_driving_weight: same, for the lip/jaw channels. Upstream
-                default 0.8.
+                1 fully follows the driver).
+            lip_driving_weight: in Advanced mode, how strongly the driver
+                overrides the source lip channels.
+            brows_driving_weight: in Advanced mode, brow driving weight.
+            cheeks_driving_weight: in Advanced mode, cheek driving weight.
+            jaw_driving_weight: in Advanced mode, jaw driving weight.
+            structural_blend: in Advanced mode, relative structural blend weight.
         Mode semantics:
-          * Replacement — ``factor=1`` yields the driver's expression with the
-            swapped face's eye/lip identity blended back (``eye/lip_driving_weight``).
+          * Replacement — upstream PerformRecast mode: ``factor=1`` yields the
+            driver's expression with fixed upstream cheek (0.7) and jaw (0.8)
+            blending weights and source-preserved jaw X/Z and cheek Z channels;
             ``factor`` interpolates source -> that target.
+          * Advanced — per-region configurable driving weights using the
+            ``eye/lip/brows/cheeks/jaw_driving_weight`` and ``structural_blend``
+            arguments.
           * Enhancement — adds the driver's expression on top of the swapped
             face's own expression (``exp_s + factor*exp_d``); ``factor=0`` keeps
             the source, higher values stack/boost the driver's expression.

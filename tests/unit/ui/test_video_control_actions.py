@@ -17,13 +17,14 @@ def _stub(name: str) -> MagicMock:
     return m
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="function")
 def video_actions_env():
     stubbed_modules = {
         "PySide6": _stub("PySide6"),
         "PySide6.QtWidgets": _stub("PySide6.QtWidgets"),
         "PySide6.QtCore": _stub("PySide6.QtCore"),
         "PySide6.QtGui": _stub("PySide6.QtGui"),
+        "shiboken6": _stub("shiboken6"),
         "cv2": _stub("cv2"),
         "numpy": _stub("numpy"),
         "PIL": _stub("PIL"),
@@ -76,6 +77,7 @@ def video_actions_env():
         stubbed_modules["PySide6"].QtWidgets = stubbed_modules["PySide6.QtWidgets"]
         stubbed_modules["PySide6"].QtCore = stubbed_modules["PySide6.QtCore"]
         stubbed_modules["PySide6"].QtGui = stubbed_modules["PySide6.QtGui"]
+        stubbed_modules["shiboken6"].isValid = lambda obj: obj is not None
         stubbed_modules["PIL"].Image = stubbed_modules["PIL.Image"]
         stubbed_modules["app.helpers"].typing_helper = stubbed_modules[
             "app.helpers.typing_helper"
@@ -1308,7 +1310,7 @@ def _make_batch_main_window(*widgets):
         processing=False,
         is_processing_segments=False,
         process_current_frame=MagicMock(side_effect=lambda synchronous=True: None),
-        stop_processing=MagicMock(side_effect=lambda: None),
+        stop_processing=MagicMock(side_effect=lambda *_args, **_kwargs: None),
     )
     return SimpleNamespace(
         outputFolderLineEdit=_FakeOutputLineEdit("E:/output"),
@@ -1504,7 +1506,7 @@ def test_process_batch_images_cancelled_video_is_not_counted_completed(
         _FakeBatchMediaWidget("video", "E:/media/video_1.mp4")
     )
 
-    def _stop_processing():
+    def _stop_processing(*_args, **_kwargs):
         main_window.video_processor.processing = False
 
     main_window.video_processor.stop_processing = MagicMock(
@@ -1588,3 +1590,123 @@ def test_process_batch_images_cancelled_video_is_not_counted_completed(
     )
     assert "Batch processing cancelled." in message
     assert "Processed: 0" in message
+
+
+# ---------------------------------------------------------------------------
+# Marker merging, loopback guard, parameter updates & timeline height
+# ---------------------------------------------------------------------------
+
+
+def test_merge_marker_state_unscales_callable_defaults_and_preserves_protected():
+    from app.ui.widgets.actions import video_control_actions
+
+    dec_widget = SimpleNamespace(default_value=150, scale_factor=100)
+    callable_widget = SimpleNamespace(default_value=lambda: "auto_val")
+    int_widget = SimpleNamespace(default_value=42)
+
+    base_ctrl = {
+        "DecSlider": 2.5,
+        "DynChoice": "old",
+        "IntSlider": 99,
+        "DetectorScoreSlider": 50,
+        "OutputMediaFolder": "C:/exports",
+        "TrackMarkersToggle": True,
+    }
+    marker_data = {
+        "control": {
+            "DetectorScoreSlider": 80,
+            "OutputMediaFolder": "D:/malicious_overwrite",
+            "TrackMarkersToggle": False,
+        },
+        "parameters": {"1": {"StrengthAmountSlider": 75}},
+    }
+
+    merged_params, merged_ctrl = video_control_actions.merge_marker_state(
+        {"1": {"StrengthAmountSlider": 100}},
+        base_ctrl,
+        marker_data,
+        parameter_widgets={
+            "DecSlider": dec_widget,
+            "DynChoice": callable_widget,
+            "IntSlider": int_widget,
+        },
+        default_params={"StrengthAmountSlider": 100},
+        active_face_ids=["1"],
+    )
+    assert merged_ctrl["DecSlider"] == pytest.approx(1.5)
+    assert merged_ctrl["DynChoice"] == "auto_val"
+    assert merged_ctrl["IntSlider"] == 42
+    assert merged_ctrl["DetectorScoreSlider"] == 80
+    assert merged_ctrl["OutputMediaFolder"] == "C:/exports"
+    assert merged_ctrl["TrackMarkersToggle"] is True
+    assert merged_params["1"]["StrengthAmountSlider"] == 75
+
+
+def test_marker_sync_flag_blocks_loopback_and_mutates_control_in_place():
+    from app.ui.widgets.actions import common_actions, video_control_actions
+
+    ctrl = {"KeepKey": 1, "OldKey": 2}
+    ctrl_id = id(ctrl)
+    mw = SimpleNamespace(
+        control=ctrl,
+        parameters={"f1": {"ParamA": 10}},
+        target_faces={"f1": SimpleNamespace()},
+        current_widget_parameters={"ParamA": 10},
+        default_parameters=SimpleNamespace(data={"ParamA": 10}),
+        selected_target_face_id="f1",
+        parameter_widgets={},
+        markers={5: {"control": {"KeepKey": 99}, "parameters": {"f1": {"ParamA": 20}}}},
+        _syncing_marker_widgets=True,
+        video_processor=SimpleNamespace(ui_state_is_dirty=False),
+    )
+
+    common_actions.update_control(mw, "KeepKey", 777, enable_refresh_frame=False)
+    common_actions.update_parameter(mw, "ParamA", 888, enable_refresh_frame=False)
+    assert mw.control["KeepKey"] == 1
+    assert mw.parameters["f1"]["ParamA"] == 10
+
+    mw._syncing_marker_widgets = False
+    video_control_actions.update_parameters_and_control_from_marker(mw, 5)
+    assert id(mw.control) == ctrl_id
+    assert mw.control["KeepKey"] == 99
+
+
+def test_update_parameter_creates_missing_marker_face_entry():
+    from app.ui.widgets.actions import common_actions
+
+    mw = SimpleNamespace(
+        videoSeekSlider=SimpleNamespace(value=lambda: 10),
+        selected_target_face_id="face_new",
+        target_faces={"face_new": object()},
+        parameters={"face_new": {"StrengthAmountSlider": 100}},
+        current_widget_parameters={"StrengthAmountSlider": 100},
+        markers={10: {"parameters": {}}},
+        video_processor=None,
+    )
+    common_actions.update_parameter(
+        mw, "StrengthAmountSlider", 60, enable_refresh_frame=False
+    )
+    assert mw.markers[10]["parameters"]["face_new"]["StrengthAmountSlider"] == 60
+
+
+def test_timeline_scroll_area_height_restored_to_85(qapp):
+    from PySide6 import QtWidgets
+    from app.ui.widgets.actions import control_actions
+
+    scroll = QtWidgets.QScrollArea()
+    scroll.setMinimumHeight(85)
+    scroll.setMaximumHeight(85)
+    thumb = MagicMock(thumbnail_cache={}, expected_intervals=set(), worker=None)
+    composite = QtWidgets.QWidget()
+    composite.setFixedHeight(24)
+    composite.thumbnail_track = thumb
+    mw = SimpleNamespace(
+        compositeTimeline=composite,
+        timelineScrollArea=scroll,
+        videoSeekSlider=composite,
+    )
+    control_actions.handle_seek_bar_thumbnails_toggle(mw, False)
+    assert scroll.maximumHeight() == 24
+    control_actions.handle_seek_bar_thumbnails_toggle(mw, True)
+    assert scroll.minimumHeight() == 85
+    assert scroll.maximumHeight() == 85

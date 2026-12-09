@@ -44,6 +44,8 @@ def clear_target_faces(main_window: "MainWindow", refresh_frame=True):
             target_face.assigned_merged_embeddings.clear()
         if hasattr(target_face, "aged_input_embedding"):
             target_face.aged_input_embedding.clear()
+        if hasattr(target_face, "assigned_kv_map"):
+            target_face.assigned_kv_map = None
         if hasattr(target_face, "aged_kv_map"):
             target_face.aged_kv_map = None
         target_face.deleteLater()
@@ -59,6 +61,8 @@ def clear_target_faces(main_window: "MainWindow", refresh_frame=True):
         main_window.videoSeekSlider.update()
 
     main_window.selected_target_face_id = None
+    main_window.cur_selected_target_face_button = None
+    main_window.current_kv_tensors_map = None
     # Set Parameter widget values to default
     common_widget_actions.set_widgets_values_using_face_id_parameters(
         main_window=main_window, face_id=None
@@ -66,7 +70,8 @@ def clear_target_faces(main_window: "MainWindow", refresh_frame=True):
     video_control_actions.update_scan_review_button_states(main_window)
 
     # Force VRAM cleanup
-    if torch.cuda.is_available():
+    gc.collect()
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
         torch.cuda.empty_cache()
 
     # --- DIRTY FLAG : CLEAR TARGETS ---
@@ -92,6 +97,8 @@ def clear_input_faces(main_window: "MainWindow"):
             input_face.embedding_store.clear()
         if hasattr(input_face, "cropped_face"):
             input_face.cropped_face = None
+        if hasattr(input_face, "kv_map"):
+            input_face.kv_map = None
         input_face.deleteLater()
 
     main_window.input_faces.clear()
@@ -101,7 +108,8 @@ def clear_input_faces(main_window: "MainWindow"):
         target_face.calculate_assigned_input_embedding()
 
     # Force VRAM cleanup
-    if torch.cuda.is_available():
+    gc.collect()
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
         torch.cuda.empty_cache()
 
     # --- DIRTY FLAG : CLEAR INPUTS ---
@@ -125,8 +133,10 @@ def clear_merged_embeddings(main_window: "MainWindow"):
     for embed_button in list(main_window.merged_embeddings.values()):
         if hasattr(embed_button, "embedding_store"):
             embed_button.embedding_store.clear()
-        if hasattr(embed_button, "kv_map"):
-            embed_button.kv_map = None
+        if hasattr(embed_button, "_kv_map"):
+            embed_button._kv_map = None
+        if hasattr(embed_button, "_kv_map_list"):
+            embed_button._kv_map_list = None
         embed_button.deleteLater()
 
     removed_ids = set(main_window.merged_embeddings)
@@ -148,7 +158,8 @@ def clear_merged_embeddings(main_window: "MainWindow"):
             states[idx]["list_widget"] = main_window.inputEmbeddingsList
 
     # Force VRAM cleanup
-    if torch.cuda.is_available():
+    gc.collect()
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
         torch.cuda.empty_cache()
 
     # --- DIRTY FLAG : CLEAR MERGED EMBEDDINGS ---
@@ -166,7 +177,7 @@ def uncheck_all_input_faces(main_window: "MainWindow"):
     # Force Garbage Collection for dangling merged tensors
     gc.collect()
     # Force PyTorch to release cached VRAM back to the OS
-    if torch.cuda.is_available():
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
         torch.cuda.empty_cache()
 
 
@@ -179,7 +190,7 @@ def uncheck_all_merged_embeddings(main_window: "MainWindow"):
     # Force Garbage Collection for dangling merged tensors
     gc.collect()
     # Force PyTorch to release cached VRAM back to the OS
-    if torch.cuda.is_available():
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
         torch.cuda.empty_cache()
 
 
@@ -202,14 +213,20 @@ def find_target_faces(main_window: "MainWindow", clear_removed_faces: bool = Fal
         if video_processor.file_type == "image":
             frame = misc_helpers.read_image_file(video_processor.media_path)
         elif video_processor.file_type == "video" and media_capture:
-            # Position frame before read
-            media_capture.set(
-                cv2.CAP_PROP_POS_FRAMES, video_processor.current_frame_number
-            )
-            # Pass rotation
-            ret, frame = misc_helpers.read_frame(
-                media_capture, video_processor.media_rotation
-            )
+            # Stop active playback before reading from media_capture to avoid
+            # racing the background decode loop on the same VideoCapture handle.
+            if getattr(video_processor, "processing", False):
+                video_processor.stop_processing(refresh_current_frame=False)
+                media_capture = video_processor.media_capture
+            if media_capture:
+                # Position frame before read
+                media_capture.set(
+                    cv2.CAP_PROP_POS_FRAMES, video_processor.current_frame_number
+                )
+                # Pass rotation
+                ret, frame = misc_helpers.read_frame(
+                    media_capture, video_processor.media_rotation
+                )
         elif video_processor.file_type == "webcam" and media_capture:
             # --- WEBCAM GUARD & THREAD SAFETY ---
             if video_processor.processing:
@@ -242,7 +259,9 @@ def find_target_faces(main_window: "MainWindow", clear_removed_faces: bool = Fal
                 main_window.models_processor.device
             )
             img = img.permute(2, 0, 1)
-            if control.get("ManualRotationEnableToggle", False):
+            if not control.get("VR180ModeEnableToggle", False) and control.get(
+                "ManualRotationEnableToggle", False
+            ):
                 img = v2.functional.rotate(
                     img,
                     angle=control.get("ManualRotationAngleSlider", 0),
@@ -250,39 +269,78 @@ def find_target_faces(main_window: "MainWindow", clear_removed_faces: bool = Fal
                     expand=True,
                 )
 
-            _, kpss_5, _ = main_window.function_worker.run_detect(
-                img,
-                control.get("DetectorModelSelection", "retinaface_10g"),
-                max_num=control.get("MaxFacesToDetectSlider", 1),
-                score=float(control.get("DetectorScoreSlider", 50)) / 100.0,
-                input_size=(512, 512),
-                use_landmark_detection=control.get("LandmarkDetectToggle", False),
-                landmark_detect_mode=control.get(
-                    "LandmarkDetectModelSelection", "2D106Det"
-                ),
-                landmark_score=float(control.get("LandmarkDetectScoreSlider", 50))
-                / 100.0,
-                from_points=control.get("DetectFromPointsToggle", False),
-                rotation_angles=[0]
-                if not control.get("AutoRotationToggle", False)
-                else [0, 90, 180, 270],
-            )
-
             faces_list: list = []
             similarity_type = str("Auto")
             recognition_model = str(
                 control.get("RecognitionModelSelection", "arcface_128")
             )
-            for face_kps in kpss_5:
-                face_emb, cropped_img = (
-                    main_window.function_worker.run_recognize_direct(
-                        img,
-                        face_kps,
-                        similarity_type,
-                        recognition_model,
-                    )
+
+            if control.get("VR180ModeEnableToggle", False):
+                from app.processors.video_utils.vr_detection import (
+                    detect_and_embed_vr_faces,
                 )
-                faces_list.append([face_kps, face_emb, cropped_img, img])
+                from app.processors.utils import platform_support
+
+                try:
+                    vr_detections = detect_and_embed_vr_faces(
+                        main_window.function_worker,
+                        img,
+                        control,
+                        extract_embeddings=True,
+                        recognition_models=[recognition_model],
+                        deduplicate_stereo=True,
+                        similarity_type=similarity_type,
+                    )
+                finally:
+                    platform_support.clear_all_vram_caches(
+                        getattr(main_window.models_processor, "device_type", "")
+                    )
+                for vr_det in vr_detections:
+                    face_emb = vr_det.embeddings.get(recognition_model)
+                    if face_emb is None:
+                        continue
+                    cropped_img = vr_det.cropped_thumbnail_hwc
+                    if cropped_img is None:
+                        cropped_img = vr_det.cropped_face_rgb_chw.permute(
+                            1, 2, 0
+                        ).contiguous()
+                    faces_list.append(
+                        [
+                            vr_det.kps_5,
+                            face_emb,
+                            cropped_img,
+                            vr_det.cropped_face_rgb_chw,
+                        ]
+                    )
+            else:
+                _, kpss_5, _ = main_window.function_worker.run_detect(
+                    img,
+                    control.get("DetectorModelSelection", "retinaface_10g"),
+                    max_num=control.get("MaxFacesToDetectSlider", 1),
+                    score=float(control.get("DetectorScoreSlider", 50)) / 100.0,
+                    input_size=(512, 512),
+                    use_landmark_detection=control.get("LandmarkDetectToggle", False),
+                    landmark_detect_mode=control.get(
+                        "LandmarkDetectModelSelection", "2D106Det"
+                    ),
+                    landmark_score=float(control.get("LandmarkDetectScoreSlider", 50))
+                    / 100.0,
+                    from_points=control.get("DetectFromPointsToggle", False),
+                    rotation_angles=[0]
+                    if not control.get("AutoRotationToggle", False)
+                    else [0, 90, 180, 270],
+                )
+
+                for face_kps in kpss_5:
+                    face_emb, cropped_img = (
+                        main_window.function_worker.run_recognize_direct(
+                            img,
+                            face_kps,
+                            similarity_type,
+                            recognition_model,
+                        )
+                    )
+                    faces_list.append([face_kps, face_emb, cropped_img, img])
 
             if faces_list:
                 removed_embeddings = (
@@ -295,7 +353,7 @@ def find_target_faces(main_window: "MainWindow", clear_removed_faces: bool = Fal
                     # Check if this face has already been found
                     for face_id, target_face in main_window.target_faces.items():
                         parameters = main_window.parameters[target_face.face_id]
-                        threshhold = parameters.get("SimilarityThresholdSlider", 0.6)
+                        threshhold = parameters.get("SimilarityThresholdSlider", 60.0)
                         if main_window.function_worker.findCosineDistance(
                             target_face.get_embedding(recognition_model),
                             face[1],
@@ -310,7 +368,7 @@ def find_target_faces(main_window: "MainWindow", clear_removed_faces: bool = Fal
                                 main_window.function_worker.findCosineDistance(
                                     removed_emb, face[1]
                                 )
-                                >= 0.6
+                                >= 60.0
                             ):
                                 found = True
                                 break
@@ -368,7 +426,9 @@ def find_target_faces(main_window: "MainWindow", clear_removed_faces: bool = Fal
                                 for (
                                     embed_id,
                                     embed_button,
-                                ) in main_window.merged_embeddings.items():
+                                ) in list_view_actions.get_all_merged_embeddings(
+                                    main_window
+                                ).items():
                                     if embed_button.isChecked():
                                         new_target_face.assigned_merged_embeddings[
                                             embed_id

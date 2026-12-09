@@ -21,17 +21,30 @@ def download_multipart_zip_model(
     target_path = Path(model_data["local_path"])
     target_hash = model_data["hash"]
 
+    def _cleanup_parts(paths: list[Path]) -> None:
+        for p in paths:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    configured_part_paths = [
+        Path(p["local_path"]) for p in multipart_zip.get("parts", [])
+    ]
+
     if target_path.is_file():
         if skip_hash_check:
             print(
                 f"\n[INFO] Skipping '{model_data['model_name']}': file exists "
                 "(hash check skipped - optimized models mode)."
             )
+            _cleanup_parts(configured_part_paths)
             return True
         if check_file_integrity(str(target_path), target_hash):
             print(
                 f"\n[INFO] Skipping '{model_data['model_name']}': file already exists and is valid."
             )
+            _cleanup_parts(configured_part_paths)
             return True
         print(f"\n[WARN] File '{target_path}' exists but is corrupt. Rebuilding...")
         target_path.unlink()
@@ -45,7 +58,7 @@ def download_multipart_zip_model(
             part["local_path"],
             part["hash"],
             part["url"],
-            skip_hash_check=skip_hash_check,
+            skip_hash_check=False,
         )
         if not ok:
             return False
@@ -79,6 +92,7 @@ def download_multipart_zip_model(
             raise RuntimeError(f"Extracted model hash mismatch for {target_path}")
 
         os.replace(extracted_tmp_path, target_path)
+        _cleanup_parts(part_paths)
         print(f"\n[INFO] Extracted '{model_data['model_name']}' to: {target_path}")
         return True
     except (BadZipFile, OSError, RuntimeError) as exc:

@@ -64,10 +64,12 @@ class FileLoader(QObject):
     def __init__(self, file_paths):
         super().__init__()
         self.file_paths = file_paths
+        self.embedding_metadata: dict[str, dict] = {}
 
     def run(self):
         # MARKER: Use OrderedDict to guarantee preservation of file order.
         embedding_data = OrderedDict()
+        embedding_metadata: dict[str, dict] = {}
         file_type = ""
         for file_path in self.file_paths:
             try:
@@ -76,8 +78,20 @@ class FileLoader(QObject):
                     with open(file_path, "r", encoding="utf-8") as file:
                         content = json.load(file)
                         for item in content:
-                            if "name" in item and "embedding_store" in item:
-                                embedding_data[item["name"]] = item["embedding_store"]
+                            if (
+                                isinstance(item, dict)
+                                and "name" in item
+                                and "embedding_store" in item
+                            ):
+                                name = item["name"]
+                                embedding_data[name] = item["embedding_store"]
+                                extra = {
+                                    k: copy.deepcopy(v)
+                                    for k, v in item.items()
+                                    if k not in ("name", "embedding_store")
+                                }
+                                if extra:
+                                    embedding_metadata[name] = extra
                 else:
                     file_type = "txt"
                     with open(file_path, "r", encoding="utf-8") as file:
@@ -92,6 +106,7 @@ class FileLoader(QObject):
                                 embedding_data[current_name].append(line.strip())
             except Exception as e:
                 print(f"[ERROR] Error loading file {file_path}: {e}")
+        self.embedding_metadata = embedding_metadata
         self.finished.emit(embedding_data, file_type)
 
 
@@ -250,14 +265,19 @@ class EntryWidget(QFrame):
             selected_items = [self]
 
         data_to_copy = []
+        metadata_map = getattr(main_window, "embedding_metadata", None) or {}
         for item in selected_items:
             if item.name in main_window.embedding_data:
-                data_to_copy.append(
-                    {
-                        "name": item.name,
-                        "embedding_store": main_window.embedding_data[item.name],
-                    }
-                )
+                entry = {
+                    "name": item.name,
+                    "embedding_store": main_window.embedding_data[item.name],
+                }
+                extra = metadata_map.get(item.name)
+                if isinstance(extra, dict):
+                    for k, v in extra.items():
+                        if k not in ("name", "embedding_store"):
+                            entry[k] = copy.deepcopy(v)
+                data_to_copy.append(entry)
 
         if data_to_copy:
             QApplication.clipboard().setText(json.dumps(data_to_copy, indent=4))
@@ -437,6 +457,8 @@ class EmbeddingGUI(QWidget):
         # MARKER: Initialize with OrderedDict
         self.embedding_data = OrderedDict()
         self.original_embedding_data = OrderedDict()
+        self.embedding_metadata = {}
+        self.current_file_type = "json"
         self.last_clicked_widget = None
         self.undo_stack = []
         self.redo_stack = []
@@ -695,6 +717,11 @@ class EmbeddingGUI(QWidget):
             event.ignore()
 
     def dropEvent(self, event):
+        thread = getattr(self, "_loading_thread", None)
+        if isinstance(thread, QThread) and thread.isRunning():
+            event.ignore()
+            return
+
         urls = event.mimeData().urls()
         file_paths = [url.toLocalFile() for url in urls if url.isLocalFile()]
         valid_paths = [path for path in file_paths if path.endswith((".json", ".txt"))]
@@ -739,23 +766,75 @@ class EmbeddingGUI(QWidget):
         if file_paths:
             self.start_file_loading_thread(file_paths, "additive")
 
+    def _stop_loading_thread(self):
+        thread = getattr(self, "_loading_thread", None)
+        worker = getattr(self, "worker", None)
+        if isinstance(thread, QThread):
+            try:
+                if thread.isRunning():
+                    thread.quit()
+                    finished = thread.wait(5000)
+                    if not finished and thread.isRunning():
+                        print(
+                            "[WARN] EmbeddingEditor: file loader thread did not stop within 5s; deferring cleanup."
+                        )
+                        if worker is not None:
+                            try:
+                                worker.finished.disconnect(self.on_loading_finished)
+                            except Exception:
+                                pass
+                        retiring = getattr(self, "_retiring_threads", None)
+                        if retiring is None:
+                            retiring = []
+                            self._retiring_threads = retiring
+                        entry = (thread, worker)
+                        retiring.append(entry)
+                        try:
+                            thread.finished.connect(
+                                lambda _e=entry: (
+                                    retiring.remove(_e) if _e in retiring else None,
+                                    _e[1].deleteLater() if _e[1] is not None else None,
+                                    _e[0].deleteLater(),
+                                )
+                            )
+                        except Exception:
+                            pass
+                        self._loading_thread = None
+                        self.worker = None
+                        return
+            except RuntimeError:
+                pass
+            self._loading_thread = None
+
     def start_file_loading_thread(self, file_paths, mode):
+        self._stop_loading_thread()
         self.current_load_mode = mode
-        self.thread = QThread()
+        self._loading_thread = QThread()
         self.worker = FileLoader(file_paths)
-        self.worker.moveToThread(self.thread)
-        self.thread.started.connect(self.worker.run)
+        self.worker.moveToThread(self._loading_thread)
+        self._loading_thread.started.connect(self.worker.run)
         self.worker.finished.connect(self.on_loading_finished)
-        self.thread.start()
+        self._loading_thread.start()
         self.load_button.setEnabled(False)
         self.additive_load_button.setEnabled(False)
         self.load_button.setText("Loading...")
 
     def on_loading_finished(self, new_data, file_type):
+        loaded_metadata = getattr(
+            getattr(self, "worker", None), "embedding_metadata", None
+        )
+        if not isinstance(loaded_metadata, dict):
+            loaded_metadata = {}
+        if not hasattr(self, "embedding_metadata"):
+            self.embedding_metadata = {}
+
         if self.current_load_mode == "replace":
             self.embedding_data = new_data
-            # MARKER: The loaded file's order is now the new "Original" order.
-            self.original_embedding_data = copy.deepcopy(new_data)
+            self.embedding_metadata = copy.deepcopy(loaded_metadata)
+            # MARKER: The loaded file's order is now the new "Original" order (keys-only to avoid doubling RAM — MEM-09).
+            self.original_embedding_data = OrderedDict(
+                (k, None) for k in new_data.keys()
+            )
             self.undo_stack.clear()
             self.redo_stack.clear()
 
@@ -764,7 +843,11 @@ class EmbeddingGUI(QWidget):
             for name, data in new_data.items():
                 if name not in self.embedding_data:
                     self.embedding_data[name] = data
-                    self.original_embedding_data[name] = copy.deepcopy(data)
+                    self.original_embedding_data[name] = None
+                    if name in loaded_metadata:
+                        self.embedding_metadata[name] = copy.deepcopy(
+                            loaded_metadata[name]
+                        )
 
         self.current_file_type = file_type
         # Block signals to prevent apply_sorting from firing accidentally
@@ -774,8 +857,7 @@ class EmbeddingGUI(QWidget):
 
         self.populate_entries()
         self.update_button_visibility(True)
-        self.thread.quit()
-        self.thread.wait()
+        self._stop_loading_thread()
         self.load_button.setEnabled(True)
         self.additive_load_button.setEnabled(True)
         self.load_button.setText("Load File(s)")
@@ -806,6 +888,9 @@ class EmbeddingGUI(QWidget):
                     spacer.setFixedSize(ENTRY_WIDTH, ENTRY_HEIGHT)
                     stack_layout.addWidget(spacer)
 
+        if getattr(self, "search_input", None) is not None and self.search_input.text():
+            self.filter_entries()
+
     def filter_entries(self):
         search_text = self.search_input.text().lower()
         for widget in self.entries_widget.get_all_widgets():
@@ -822,6 +907,21 @@ class EmbeddingGUI(QWidget):
                 else:
                     new_embedding_data[name] = data
             self.embedding_data = new_embedding_data
+            if old_name in self.original_embedding_data:
+                new_original = OrderedDict()
+                for name, data in self.original_embedding_data.items():
+                    if name == old_name:
+                        new_original[new_name] = data
+                    else:
+                        new_original[name] = data
+                self.original_embedding_data = new_original
+            if (
+                hasattr(self, "embedding_metadata")
+                and old_name in self.embedding_metadata
+            ):
+                self.embedding_metadata[new_name] = self.embedding_metadata.pop(
+                    old_name
+                )
             self.populate_entries()
             self.sorting_combo.setCurrentText("Manual")
 
@@ -935,10 +1035,16 @@ class EmbeddingGUI(QWidget):
     def _write_to_file(self, file_path, data_to_save):
         try:
             if file_path.endswith(".json"):
-                json_data = [
-                    {"name": name, "embedding_store": values}
-                    for name, values in data_to_save.items()
-                ]
+                metadata_map = getattr(self, "embedding_metadata", None) or {}
+                json_data = []
+                for name, values in data_to_save.items():
+                    entry = {"name": name, "embedding_store": values}
+                    extra = metadata_map.get(name)
+                    if isinstance(extra, dict):
+                        for k, v in extra.items():
+                            if k not in ("name", "embedding_store"):
+                                entry[k] = copy.deepcopy(v)
+                    json_data.append(entry)
                 with open(file_path, "w", encoding="utf-8") as file:
                     json.dump(json_data, file, indent=4)
             else:
@@ -969,6 +1075,8 @@ class EmbeddingGUI(QWidget):
             for widget in selected_widgets:
                 if widget.name in self.embedding_data:
                     del self.embedding_data[widget.name]
+                if hasattr(self, "embedding_metadata"):
+                    self.embedding_metadata.pop(widget.name, None)
             self.populate_entries()
             self.last_clicked_widget = None
             self.sorting_combo.setCurrentText("Manual")
@@ -1037,10 +1145,21 @@ class EmbeddingGUI(QWidget):
                             i += 1
 
                     self.embedding_data[name] = item["embedding_store"]
+                    self.original_embedding_data[name] = None
+                    extra = {
+                        k: copy.deepcopy(v)
+                        for k, v in item.items()
+                        if k not in ("name", "embedding_store")
+                    }
+                    if extra:
+                        if not hasattr(self, "embedding_metadata"):
+                            self.embedding_metadata = {}
+                        self.embedding_metadata[name] = extra
                     added_count += 1
 
             if added_count > 0:
                 self.populate_entries()
+                self.update_button_visibility(True)
                 self.sorting_combo.setCurrentText("Manual")
                 QMessageBox.information(
                     self,
@@ -1167,14 +1286,41 @@ class EmbeddingGUI(QWidget):
                 widget.checkbox.setChecked(True)
         self.sorting_combo.setCurrentText("Manual")
 
+    def _snapshot_state(self):
+        # Shallow container snapshot: entry payloads are replaced rather than mutated in place,
+        # avoiding 50x deepcopies of every embedding array (MEM-09), while preserving
+        # keys-only original_embedding_data order and current_file_type across Undo/Redo (M-27).
+        return (
+            OrderedDict(self.embedding_data.items()),
+            dict(getattr(self, "embedding_metadata", {})),
+            OrderedDict(getattr(self, "original_embedding_data", {}).items()),
+            getattr(self, "current_file_type", None),
+        )
+
     def _save_state_for_undo(self):
-        self.undo_stack.append(copy.deepcopy(self.embedding_data))
+        self.undo_stack.append(self._snapshot_state())
         self.redo_stack.clear()
         if len(self.undo_stack) > 50:
             self.undo_stack.pop(0)
 
-    def _restore_state(self, data_to_restore):
-        self.embedding_data = data_to_restore
+    def _restore_state(self, state_to_restore):
+        if isinstance(state_to_restore, tuple) and len(state_to_restore) == 4:
+            (
+                self.embedding_data,
+                self.embedding_metadata,
+                self.original_embedding_data,
+                self.current_file_type,
+            ) = state_to_restore
+        elif isinstance(state_to_restore, tuple) and len(state_to_restore) == 3:
+            (
+                self.embedding_data,
+                self.embedding_metadata,
+                self.original_embedding_data,
+            ) = state_to_restore
+        elif isinstance(state_to_restore, tuple) and len(state_to_restore) == 2:
+            self.embedding_data, self.embedding_metadata = state_to_restore
+        else:
+            self.embedding_data = state_to_restore
         self.populate_entries()
         self.update_button_visibility(True)
         self.sorting_combo.setCurrentText("Manual")
@@ -1182,14 +1328,18 @@ class EmbeddingGUI(QWidget):
     def undo(self):
         if not self.undo_stack:
             return
-        self.redo_stack.append(copy.deepcopy(self.embedding_data))
+        self.redo_stack.append(self._snapshot_state())
+        if len(self.redo_stack) > 50:
+            self.redo_stack.pop(0)
         last_state = self.undo_stack.pop()
         self._restore_state(last_state)
 
     def redo(self):
         if not self.redo_stack:
             return
-        self.undo_stack.append(copy.deepcopy(self.embedding_data))
+        self.undo_stack.append(self._snapshot_state())
+        if len(self.undo_stack) > 50:
+            self.undo_stack.pop(0)
         next_state = self.redo_stack.pop()
         self._restore_state(next_state)
 
@@ -1214,6 +1364,30 @@ class EmbeddingGUI(QWidget):
         <p><b>Right-Click</b>: Open context menu (Rename, Copy, Paste, Delete).</p>
         """
         QMessageBox.information(self, "About Shortcuts", shortcuts_text)
+
+    def closeEvent(self, event):
+        self._stop_loading_thread()
+        retiring = getattr(self, "_retiring_threads", None)
+        if isinstance(retiring, list):
+            for entry in list(retiring):
+                if entry is None:
+                    continue
+                t = entry[0] if isinstance(entry, tuple) else entry
+                if t is None:
+                    continue
+                try:
+                    if hasattr(t, "requestInterruption"):
+                        t.requestInterruption()
+                    if hasattr(t, "quit"):
+                        t.quit()
+                    if hasattr(t, "isRunning") and t.isRunning():
+                        t.wait(5000)
+                except Exception:
+                    pass
+            retiring.clear()
+        self.undo_stack.clear()
+        self.redo_stack.clear()
+        super().closeEvent(event)
 
 
 if __name__ == "__main__":

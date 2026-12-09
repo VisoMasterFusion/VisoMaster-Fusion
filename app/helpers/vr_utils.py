@@ -7,6 +7,7 @@ import torch.nn.functional as F
 from torchvision import transforms
 
 from app.helpers.vr_geometry import VRGeometry
+from app.processors.utils import faceutil
 
 # Assuming Equirec2Perspec_vr and Perspec2Equirec_vr are in app.processors.external
 from app.processors.external.Equirec2Perspec_vr import (
@@ -26,7 +27,15 @@ from app.processors.external.Perspec2Equirec_vr import Perspective as P2E_Perspe
 # slow GPU→CPU copy (~30 MB per entry) which would block all 8 pool workers.
 _FEATHERED_MASK_CACHE: OrderedDict = OrderedDict()
 _FEATHERED_MASK_CACHE_MAX = 8
+_FEATHERED_MASK_CACHE_MAX_BYTES = 384 * 1024 * 1024  # 384 MiB soft VRAM budget (MEM-03)
 _FEATHERED_MASK_CACHE_LOCK = threading.Lock()
+
+
+def _feathered_entry_nbytes(entry) -> int:
+    tensor = entry[0] if entry else None
+    if isinstance(tensor, torch.Tensor):
+        return tensor.element_size() * tensor.nelement()
+    return 0
 
 
 def clear_feathered_mask_cache() -> None:
@@ -59,6 +68,7 @@ class EquirectangularConverter:
         equirect_image_data_rgb_uint8: np.ndarray | torch.Tensor,
         device: torch.device,
         geometry: VRGeometry | None = None,
+        copy_tensor: bool = True,
     ):
         """
         Initializes with equirectangular image data.
@@ -67,12 +77,15 @@ class EquirectangularConverter:
         :param geometry: how the frame's pixels map to directions.  Defaults to the
             historical VR180 side-by-side assumption (each eye 180°, whole frame a
             360°×180° equirect).
+        :param copy_tensor: when False and input is already a Torch tensor on ``device``,
+            avoids cloning the full 8K equirect tensor (~100 MB VRAM).
         """
 
         self.device = device
         if isinstance(equirect_image_data_rgb_uint8, torch.Tensor):
+            base_t = equirect_image_data_rgb_uint8.to(self.device).contiguous()
             self.equirect_tensor_cxhxw_rgb_uint8 = (
-                equirect_image_data_rgb_uint8.to(self.device).contiguous().clone()
+                base_t.clone() if copy_tensor else base_t
             )
         else:
             # Convert NumPy HWC RGB to Torch CHW RGB tensor on GPU
@@ -90,10 +103,26 @@ class EquirectangularConverter:
         )
         self.e2p_instance = E2P_Equirectangular(self.equirect_tensor_cxhxw_rgb_uint8)
 
+    def update_frame(self, equirect_tensor_cxhxw_rgb_uint8: torch.Tensor) -> None:
+        """Zero-copy frame reference update for cached worker converters."""
+        if equirect_tensor_cxhxw_rgb_uint8.shape != (
+            self.channels,
+            self.height,
+            self.width,
+        ):
+            raise ValueError(
+                f"update_frame shape mismatch: expected {(self.channels, self.height, self.width)}, "
+                f"got {tuple(equirect_tensor_cxhxw_rgb_uint8.shape)}"
+            )
+        t = equirect_tensor_cxhxw_rgb_uint8.to(self.device).contiguous()
+        self.equirect_tensor_cxhxw_rgb_uint8 = t
+        self.e2p_instance._img_tensor_cxhxw_rgb_uint8 = t
+        self.e2p_instance._img_float = None
+
     def calculate_theta_phi_from_bbox(self, bbox_np: np.ndarray):
         # Truncating to int matches the detector's pixel-grid resolution and keeps
         # the angles stable frame to frame for a stationary face.
-        x1, y1, x2, y2 = map(int, bbox_np)
+        x1, y1, x2, y2 = map(int, bbox_np[:4])
         return self.geometry.bbox_to_theta_phi((x1, y1, x2, y2))
 
     def get_perspective_crop(
@@ -154,7 +183,6 @@ class PerspectiveConverter:
         self.orig_width: int = w
         self.orig_channels: int = c
         self.geometry = geometry or VRGeometry(frame_height=h, frame_width=w)
-        self.sobel_x_kernel, self.sobel_y_kernel = _get_sobel_kernels(self.device)
         # Bounded LRU cache for GaussianBlur instances (keyed by kernel_size, sigma).
         # A plain dict would grow unbounded across frames with varying face sizes.
         self._blur_cache: OrderedDict[tuple, torch.nn.Module] = OrderedDict()
@@ -201,7 +229,7 @@ class PerspectiveConverter:
             )
             eroded_mask = 1.0 - dilated_inverted.squeeze(0)
 
-        # --- BLUR STEP for feathering ---
+        # --- BLUR STEP for feathering (separable 1D GPU-cached Gaussian blur) ---
         kernel_size_blur = max(3, 2 * feather_radius + 1)
         sigma = max(1.0, float(feather_radius) * blur_sigma_factor)
 
@@ -209,15 +237,14 @@ class PerspectiveConverter:
         if blur_key not in self._blur_cache:
             if len(self._blur_cache) >= self._blur_cache_max:
                 self._blur_cache.popitem(last=False)  # evict oldest
-            self._blur_cache[blur_key] = transforms.GaussianBlur(
-                kernel_size_blur, sigma
-            )
+            self._blur_cache[blur_key] = (kernel_size_blur, sigma)
         else:
             # Move to end (most-recently-used) for LRU eviction ordering
             self._blur_cache.move_to_end(blur_key)
 
-        gauss = self._blur_cache[blur_key]
-        feathered_mask = gauss(eroded_mask)
+        feathered_mask = faceutil.gaussian_blur_fast(
+            eroded_mask, kernel_size_blur, sigma
+        )
 
         feathered_mask = torch.clamp(feathered_mask, 0.0, 1.0)
 
@@ -230,11 +257,17 @@ class PerspectiveConverter:
         theta: float,
         phi: float,
         fov: float,
-        is_left_eye: bool | None,  # None = single-eye (full-frame) mode
+        is_left_eye: bool | None = None,  # None = single-eye (full-frame) mode
+        persp_alpha_mask: torch.Tensor | None = None,
     ):
         """
         Stitches a single processed perspective crop back into the target equirectangular image.
         Modifies target_equirect_torch_cxhxw_rgb_uint8 in place.
+
+        When ``persp_alpha_mask`` is supplied (VR-Q1/VR-Q2), projects RGB+alpha
+        strictly over the tight equirectangular ROI slice(s) via ``GetEquirecROI``
+        and alpha-blends in-place on the ROI with zero full-frame allocation and
+        zero feathering halo.
         """
         if (
             processed_crop_torch_cxhxw_rgb_uint8 is None
@@ -253,116 +286,70 @@ class PerspectiveConverter:
             geometry=self.geometry,
             is_left_eye=is_left_eye,
         )
-        equirect_component_torch, mask_torch_original_shape = p2e_instance.GetEquirec(
-            self.orig_height, self.orig_width
-        )
 
-        # P2E-CACHE-02: feathered-mask cache (module-level) — depends only on geometry
-        # (theta/phi/fov/eye/size), not on image content.  Module-level so both pool workers
-        # (recording) and single-frame workers (scrubbing) share the same cached masks.
-        # Cache hit skips eye-mask derivation, feather-radius estimation, max_pool2d erosion,
-        # and Gaussian blur — all of which operate on the full H×W equirect frame.
-        _mask_device = mask_torch_original_shape.device
-        # Cache key now includes the device; the cache stores GPU tensors so a
-        # cache hit returns the resident tensor without a host→device upload.
-        # The previous CPU-storage variant was uploading the ~30 MiB feathered
-        # mask 4× per frame × 8 workers — a third of a gigabyte of PCIe traffic
-        # per frame, with each upload's sync spin-waiting on CUDA 13/Windows
-        # and saturating CPU cores instead of waking them.
-        # The mask is derived from the projected component, so it also depends on the
-        # projection and coverage — those are part of the key so that changing the
-        # coverage slider mid-session cannot reuse the previous geometry's mask.
-        _fmask_key = (
-            round(theta, 3),
-            round(phi, 3),
-            round(fov, 3),
-            is_left_eye,
+        # VR-Q1 + VR-Q2 fast path: ROI-only 4-channel RGBA bicubic P2E blending.
+        if persp_alpha_mask is not None:
+            roi_results = p2e_instance.GetEquirecROI(
+                self.orig_height,
+                self.orig_width,
+                geometry=self.geometry,
+                persp_alpha_mask=persp_alpha_mask,
+            )
+            for y0, y1, x0, x1, rgb_float_roi, alpha_float_roi in roi_results:
+                target_roi = target_equirect_torch_cxhxw_rgb_uint8[:, y0:y1, x0:x1]
+                target_roi_float = target_roi.float()
+                # target = target + (component - target) * alpha  (in-place)
+                rgb_float_roi.sub_(target_roi_float).mul_(alpha_float_roi)
+                target_roi_float.add_(rgb_float_roi)
+                target_roi.copy_(target_roi_float.clamp_(0.0, 255.0).round_().byte())
+            del p2e_instance, roi_results
+            return
+
+        # Phase 5: ROI-only fallback when persp_alpha_mask is None (e.g., VR Face Detailer,
+        # Makeup, overlays, or direct callers). Avoids allocating full-frame 8K float grids
+        # and full-frame feathering (~1.5 GB -> ~25 MB VRAM) while preserving exact erosion
+        # and blur behavior across both frame borders and interior eye seams.
+        feather_radius_val = 12
+        erosion_k = 2 * feather_radius_val + 1  # = 25
+        roi_results = p2e_instance.GetEquirecROI(
             self.orig_height,
             self.orig_width,
-            self.geometry,
-            str(_mask_device),
+            geometry=self.geometry,
+            persp_alpha_mask=None,
+            margin_px=2 * feather_radius_val + 4,
         )
-        # Thread-safe cache lookup: hold the lock only for the dict read so concurrent
-        # pool workers cannot race between `key in cache` and `move_to_end(key)`.
-        with _FEATHERED_MASK_CACHE_LOCK:
-            feathered_mask_torch_float_1hw = _FEATHERED_MASK_CACHE.get(_fmask_key)
-            if feathered_mask_torch_float_1hw is not None:
-                _FEATHERED_MASK_CACHE.move_to_end(_fmask_key)
-
-        if feathered_mask_torch_float_1hw is None:
-            eye_region_mask = torch.zeros_like(
-                mask_torch_original_shape, dtype=torch.bool
-            )
-            if is_left_eye is None:
-                # Single-eye mode: stitch covers the full frame
-                eye_region_mask[:] = True
+        pad_guard = 2 * feather_radius_val  # exact erosion radius + blur radius margin
+        for y0, y1, x0, x1, rgb_float_roi, mask_float_roi in roi_results:
+            roi_h = y1 - y0
+            roi_w = x1 - x0
+            # Pad interior-clipped edges with 0.0 so erosion (max_pool2d on 1-mask)
+            # treats pixels outside the ROI / across an eye seam identically to full-frame zeros.
+            pad_l = pad_guard if x0 > 0 else 0
+            pad_r = pad_guard if x1 < self.orig_width else 0
+            pad_t = pad_guard if y0 > 0 else 0
+            pad_b = pad_guard if y1 < self.orig_height else 0
+            if pad_l or pad_r or pad_t or pad_b:
+                mask_work = F.pad(
+                    mask_float_roi, (pad_l, pad_r, pad_t, pad_b), mode="constant", value=0.0
+                )
             else:
-                half_width = self.orig_width // 2
-                if is_left_eye:
-                    eye_region_mask[:, :, :half_width] = True
-                else:
-                    eye_region_mask[:, :, half_width:] = True
+                mask_work = mask_float_roi
 
-            eye_specific_mask_torch_original_shape = (
-                mask_torch_original_shape & eye_region_mask
-            )
-
-            # Fixed feather parameters — small kernels keep max_pool2d + GaussianBlur fast
-            # even on 4K equirects (1920×3840).  Dynamic scaling (VR-PERF-12) was replaced
-            # because it produced erosion_k=41 on 4K frames, which caused severe GPU stalls.
-            feather_radius_val = 12
-            feathered_mask_torch_float_1hw = self._apply_feathering(
-                eye_specific_mask_torch_original_shape,
+            feathered_work = self._apply_feathering(
+                mask_work,
                 feather_radius=feather_radius_val,
                 blur_sigma_factor=0.5,
-                erosion_kernel_size=(2 * feather_radius_val + 1),  # = 25
+                erosion_kernel_size=erosion_k,
             )
+            feathered_roi = feathered_work[
+                :, pad_t : pad_t + roi_h, pad_l : pad_l + roi_w
+            ]
 
-            # Store on GPU — re-uploading per cache hit was the dominant
-            # PCIe traffic cost on VR runs. Bounded entry count + clear on
-            # job teardown prevents unbounded GPU memory growth.
-            with _FEATHERED_MASK_CACHE_LOCK:
-                if _fmask_key not in _FEATHERED_MASK_CACHE:
-                    if len(_FEATHERED_MASK_CACHE) >= _FEATHERED_MASK_CACHE_MAX:
-                        _FEATHERED_MASK_CACHE.popitem(last=False)
-                    _FEATHERED_MASK_CACHE[_fmask_key] = feathered_mask_torch_float_1hw
+            target_roi = target_equirect_torch_cxhxw_rgb_uint8[:, y0:y1, x0:x1]
+            target_roi_float = target_roi.float()
+            rgb_float_roi.sub_(target_roi_float).mul_(feathered_roi)
+            target_roi_float.add_(rgb_float_roi)
+            target_roi.copy_(target_roi_float.clamp_(0.0, 255.0).round_().byte())
+            del mask_work, feathered_work, feathered_roi, target_roi_float
 
-            del eye_region_mask, eye_specific_mask_torch_original_shape
-
-        # VR-PERF-10b: removed the `feathered_mask.max() < 1e-4` guard (VR-14).
-        # That check called `.max()` on a (1, H, W) GPU tensor inside an `if`, which
-        # forced an implicit .item() → CUDA stream sync (waits for ALL workers' pending
-        # GPU ops on the default stream).  With 8 workers × 4 stitch calls per frame,
-        # 32 such syncs per frame-batch were causing cascading stalls.
-        # Safety: blending with a zero mask is a no-op — `target += (component - target) * 0`
-        # leaves the target unchanged, so removing the guard is correct.
-
-        # Memory-efficient blending
-        # uses in-place operations to reduce peak memory usage.
-        # The logic is equivalent to: target = target + (component - target) * mask
-
-        # 1. Convert tensors to float for calculation.
-        target_float = target_equirect_torch_cxhxw_rgb_uint8.float()
-        component_float = equirect_component_torch.float()
-
-        # 2. Calculate the difference between component and target.
-        #    This can be done in-place on component_float to save one allocation.
-        component_float.sub_(target_float)
-
-        # 3. Multiply the difference by the mask (in-place).
-        component_float.mul_(feathered_mask_torch_float_1hw)
-
-        # 4. Add the weighted difference to the target (in-place).
-        target_float.add_(component_float)
-
-        # 5. Clamp and convert back to uint8, writing back to the original tensor.
-        # Q-BUG-02: use round_() before byte() to avoid systematic truncation bias
-        # (.byte() truncates toward zero; .round_() gives nearest integer).
-        target_equirect_torch_cxhxw_rgb_uint8[:] = (
-            target_float.clamp_(0, 255).round_().byte()
-        )
-
-        del p2e_instance, equirect_component_torch, mask_torch_original_shape
-        del feathered_mask_torch_float_1hw
-        # Manually clear large temporary float tensors to help the garbage collector
-        del target_float, component_float
+        del p2e_instance, roi_results

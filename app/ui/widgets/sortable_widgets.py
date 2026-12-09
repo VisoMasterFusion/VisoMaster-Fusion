@@ -816,6 +816,28 @@ class SortableListWidget(QtWidgets.QListWidget):
         try:
             btn.list_item = None
             btn.list_widget = None
+            if hasattr(btn, "_kv_map"):
+                btn._kv_map = None
+            elif hasattr(btn, "kv_map"):
+                btn.kv_map = None
+            if hasattr(btn, "_kv_map_list"):
+                btn._kv_map_list = None
+            if hasattr(btn, "assigned_kv_map"):
+                btn.assigned_kv_map = None
+            if hasattr(btn, "aged_kv_map"):
+                btn.aged_kv_map = None
+            if hasattr(btn, "cropped_face"):
+                btn.cropped_face = None
+            if hasattr(btn, "embedding_store") and isinstance(
+                btn.embedding_store, dict
+            ):
+                btn.embedding_store.clear()
+            cap = getattr(btn, "media_capture", None)
+            if cap is not None and hasattr(cap, "release"):
+                from app.helpers import miscellaneous as misc_helpers
+
+                misc_helpers.release_capture(cap)
+                btn.media_capture = None
         except RuntimeError:
             pass
         if delete_button and not is_item_widget:
@@ -912,6 +934,12 @@ class SortableListWidget(QtWidgets.QListWidget):
         self._folder_canon_to_key.clear()
         self._known_item_keys.clear()
         super().clear()
+        delegate = self.itemDelegate()
+        if delegate is not None and hasattr(delegate, "clear_pixmap_cache"):
+            try:
+                delegate.clear_pixmap_cache()
+            except Exception:
+                pass
         self.visibleCountChanged.emit(0)
 
     @staticmethod

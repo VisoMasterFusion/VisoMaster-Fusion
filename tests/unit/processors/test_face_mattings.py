@@ -166,3 +166,31 @@ def test_clear_reload_tracking():
     assert not fm.active_models
     fm.run_modnet(torch.zeros(3, 512, 512))
     assert fm.active_models == {"MODNet"}
+
+
+# --- Integer label isfinite fast-path regression test ---
+import threading
+from types import SimpleNamespace
+import torch
+
+
+def test_face_mattings_integer_labels_succeeds_without_float_isfinite():
+    from app.processors.face_mattings import FaceMattings
+
+    mp = SimpleNamespace(
+        device="cpu",
+        device_type="cpu",
+        binding_device_id=0,
+        models={},
+        model_lock=threading.Lock(),
+    )
+    fm = FaceMattings(mp, SimpleNamespace())
+    mask = torch.ones((1, 64, 64), dtype=torch.float32)
+    crop = torch.zeros((3, 64, 64), dtype=torch.uint8)
+    fm.run_modnet = lambda _c: torch.ones((1, 64, 64), dtype=torch.float32)
+    labels = torch.full((64, 64), 17, dtype=torch.long)  # hair class
+    out = fm.apply_hair_matting(
+        mask, crop, {"HairMattingStrengthSlider": 100}, labels_orig=labels
+    )
+    assert out.shape == (1, 64, 64)
+    assert torch.isfinite(out).all()

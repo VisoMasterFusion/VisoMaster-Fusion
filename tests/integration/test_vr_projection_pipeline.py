@@ -322,3 +322,51 @@ def test_projection_changes_where_a_pixel_points():
     assert equirect.pixel_to_theta_phi(x, y) != pytest.approx(
         fisheye.pixel_to_theta_phi(x, y)
     )
+
+
+def test_theta_phi_round_trip_consistency(small_equirect_np):
+    ec = EquirectangularConverter(small_equirect_np, CPU)
+    bbox = np.array([40.0, 30.0, 60.0, 50.0])
+    theta1, phi1 = ec.calculate_theta_phi_from_bbox(bbox)
+    theta2, phi2 = ec.calculate_theta_phi_from_bbox(bbox)
+    assert theta1 == theta2
+    assert phi1 == phi2
+
+
+def test_mode_switch_between_both_eyes_and_single_eye_preserves_target(
+    small_equirect_np,
+):
+    h, w, _ = small_equirect_np.shape
+    pc = PerspectiveConverter(small_equirect_np, CPU)
+    target = torch.zeros(3, h, w, dtype=torch.uint8)
+    crop1 = torch.full((3, 32, 32), 128, dtype=torch.uint8)
+    crop2 = torch.full((3, 32, 32), 64, dtype=torch.uint8)
+
+    pc.stitch_single_perspective(
+        target_equirect_torch_cxhxw_rgb_uint8=target,
+        processed_crop_torch_cxhxw_rgb_uint8=crop1,
+        theta=-90.0,
+        phi=0.0,
+        fov=60.0,
+        is_left_eye=True,
+    )
+    pc.stitch_single_perspective(
+        target_equirect_torch_cxhxw_rgb_uint8=target,
+        processed_crop_torch_cxhxw_rgb_uint8=crop2,
+        theta=90.0,
+        phi=0.0,
+        fov=60.0,
+        is_left_eye=None,
+    )
+    assert target.dtype == torch.uint8
+    assert target.shape == (3, h, w)
+    assert int(target[:, :, w // 2 :].sum().item()) > 0
+
+
+@pytest.mark.parametrize("h,w", [(90, 180), (180, 360), (360, 720)])
+def test_converters_store_equirect_dimensions(h, w):
+    img = np.zeros((h, w, 3), dtype=np.uint8)
+    ec = EquirectangularConverter(img, CPU)
+    assert (ec.height, ec.width, ec.channels) == (h, w, 3)
+    pc = PerspectiveConverter(img, CPU)
+    assert (pc.orig_height, pc.orig_width, pc.orig_channels) == (h, w, 3)

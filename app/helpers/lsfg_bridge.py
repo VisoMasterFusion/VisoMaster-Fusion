@@ -133,9 +133,24 @@ class LosslessScalingBridge:
             import ctypes
             from ctypes import wintypes
 
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateToolhelp32Snapshot.argtypes = [
+                wintypes.DWORD,
+                wintypes.DWORD,
+            ]
+            kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+            kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+            kernel32.Process32FirstW.restype = wintypes.BOOL
+            kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+            kernel32.Process32NextW.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            invalid_handle = ctypes.c_void_p(-1).value
+
             # TH32CS_SNAPPROCESS
-            snapshot = ctypes.windll.kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
-            if snapshot in (0, -1):
+            snapshot = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+            if not snapshot or snapshot in (-1, invalid_handle):
                 return False
 
             class PROCESSENTRY32W(ctypes.Structure):
@@ -154,22 +169,18 @@ class LosslessScalingBridge:
 
             entry = PROCESSENTRY32W()
             entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
-            first = ctypes.windll.kernel32.Process32FirstW(
-                snapshot, ctypes.byref(entry)
-            )
+            first = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
             if not first:
-                ctypes.windll.kernel32.CloseHandle(snapshot)
+                kernel32.CloseHandle(snapshot)
                 return False
             try:
                 while True:
                     if entry.szExeFile.lower() == LOSSLESS_SCALING_EXE.lower():
                         return True
-                    if not ctypes.windll.kernel32.Process32NextW(
-                        snapshot, ctypes.byref(entry)
-                    ):
+                    if not kernel32.Process32NextW(snapshot, ctypes.byref(entry)):
                         break
             finally:
-                ctypes.windll.kernel32.CloseHandle(snapshot)
+                kernel32.CloseHandle(snapshot)
         except Exception:
             return False
         return False
@@ -183,27 +194,67 @@ class LosslessScalingBridge:
             import ctypes
             from ctypes import wintypes
 
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            enum_proc_type = ctypes.WINFUNCTYPE(
+                wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
+            )
+            user32.IsWindowVisible.argtypes = [wintypes.HWND]
+            user32.IsWindowVisible.restype = wintypes.BOOL
+            user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+            user32.GetWindowTextLengthW.restype = ctypes.c_int
+            user32.GetWindowTextW.argtypes = [
+                wintypes.HWND,
+                wintypes.LPWSTR,
+                ctypes.c_int,
+            ]
+            user32.GetWindowTextW.restype = ctypes.c_int
+            user32.EnumWindows.argtypes = [enum_proc_type, wintypes.LPARAM]
+            user32.EnumWindows.restype = wintypes.BOOL
+
             found = False
 
-            @ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
-            def enum_proc(hwnd: int, _lparam: int) -> bool:
+            @enum_proc_type
+            def enum_proc(hwnd: int, _lparam: int) -> int:
                 nonlocal found
-                if not ctypes.windll.user32.IsWindowVisible(hwnd):
-                    return True
-                length = ctypes.windll.user32.GetWindowTextLengthW(hwnd)
+                if not user32.IsWindowVisible(hwnd):
+                    return 1
+                length = user32.GetWindowTextLengthW(hwnd)
                 if length <= 0:
-                    return True
+                    return 1
                 buffer = ctypes.create_unicode_buffer(length + 1)
-                ctypes.windll.user32.GetWindowTextW(hwnd, buffer, length + 1)
+                user32.GetWindowTextW(hwnd, buffer, length + 1)
                 if "visomaster" in buffer.value.lower():
                     found = True
-                    return False
-                return True
+                    return 0
+                return 1
 
-            ctypes.windll.user32.EnumWindows(enum_proc, 0)
+            user32.EnumWindows(enum_proc, 0)
             return found
         except Exception:
             return False
+
+    def stop(self, timeout: float = 3.0) -> None:
+        """Terminate and reap any Lossless Scaling process spawned by this bridge."""
+        proc = self._process
+        self._process = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=timeout)
+            else:
+                proc.wait(timeout=0.5)
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        """Alias for stop() to satisfy resource-cleanup callers."""
+        self.stop()
 
     def launch(self) -> Path | None:
         """Start Lossless Scaling if it can be found; return its executable path."""

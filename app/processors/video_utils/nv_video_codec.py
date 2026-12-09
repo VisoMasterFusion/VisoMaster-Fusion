@@ -33,6 +33,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from app.processors.utils import platform_support
+
 _PYNV_CHECK_LOCK = threading.Lock()
 _PYNV_AVAILABLE: Optional[bool] = None
 _PYNV_MODULE: Any = None
@@ -68,7 +70,10 @@ def is_pynv_available() -> bool:
         if _PYNV_AVAILABLE is not None:
             return _PYNV_AVAILABLE
 
-        if not torch.cuda.is_available():
+        if (
+            not torch.cuda.is_available()
+            or getattr(torch.version, "hip", None) is not None
+        ):
             _PYNV_AVAILABLE = False
             return False
 
@@ -140,28 +145,61 @@ def bt709_vui_bsf_for_codec(codec: str) -> Optional[str]:
     return None
 
 
+@torch.no_grad()
 def _rgb_chw_to_nv12_bt709(src_rgb_chw: torch.Tensor, nv12_buf: torch.Tensor) -> None:
-    """Converts ``[3, H, W]`` uint8 RGB to BT.709 limited-range NV12 directly in VRAM."""
+    """Converts ``[3, H, W]`` uint8 RGB to BT.709 limited-range NV12 directly in VRAM.
+
+    Processes even-height horizontal strips with in-place arithmetic so peak temporary
+    VRAM stays bounded (~40-80 MB even for 8K frames) rather than allocating ~1.2 GB+
+    of full-frame FP32 intermediates inside the encoder stream pool.
+    """
     height = int(src_rgb_chw.shape[1])
-    src_f = src_rgb_chw.float()
-    r, g, b = src_f[0], src_f[1], src_f[2]
-
-    # BT.709 limited range (TV): Y in [16, 235], Cb/Cr in [16, 240]
-    y = (16.0 + (0.2126 * r + 0.7152 * g + 0.0722 * b) * (219.0 / 255.0)).round_()
-    y.clamp_(16.0, 235.0)
-    nv12_buf[:height, :].copy_(y.to(torch.uint8))
-
-    chroma_rgb = F.avg_pool2d(src_f.unsqueeze(0), kernel_size=2, stride=2).squeeze(0)
-    rc, gc, bc = chroma_rgb[0], chroma_rgb[1], chroma_rgb[2]
-    cb = (
-        128.0 + (-0.114572 * rc - 0.385428 * gc + 0.5 * bc) * (224.0 / 255.0)
-    ).round_()
-    cr = (128.0 + (0.5 * rc - 0.454153 * gc - 0.045847 * bc) * (224.0 / 255.0)).round_()
-    cb.clamp_(16.0, 240.0)
-    cr.clamp_(16.0, 240.0)
+    y_scale = 219.0 / 255.0
+    c_scale = 224.0 / 255.0
+    y_plane = nv12_buf[:height, :]
     uv_plane = nv12_buf[height:, :]
-    uv_plane[:, 0::2].copy_(cb.to(torch.uint8))
-    uv_plane[:, 1::2].copy_(cr.to(torch.uint8))
+
+    # Even strip height guarantees exact 2x2 chroma alignment across strip boundaries.
+    strip_h = 512
+    for y0 in range(0, height, strip_h):
+        y1 = min(y0 + strip_h, height)
+        # Ensure strip height is even unless height itself is odd (NV12 requires even height).
+        if (y1 - y0) % 2 != 0 and y1 < height:
+            y1 -= 1
+
+        strip_f = src_rgb_chw[:, y0:y1, :].float()
+        r, g, b = strip_f[0], strip_f[1], strip_f[2]
+
+        # BT.709 limited range (TV): Y in [16, 235]
+        y = r.mul(0.2126 * y_scale)
+        y.add_(g, alpha=0.7152 * y_scale)
+        y.add_(b, alpha=0.0722 * y_scale)
+        y.add_(16.0).round_().clamp_(16.0, 235.0)
+        y_plane[y0:y1, :].copy_(y.to(torch.uint8))
+        del y
+
+        # BT.709 limited range (TV): Cb/Cr in [16, 240]
+        chroma_rgb = F.avg_pool2d(
+            strip_f.unsqueeze(0), kernel_size=2, stride=2
+        ).squeeze(0)
+        del strip_f
+        rc, gc, bc = chroma_rgb[0], chroma_rgb[1], chroma_rgb[2]
+
+        cb = rc.mul(-0.114572 * c_scale)
+        cb.add_(gc, alpha=-0.385428 * c_scale)
+        cb.add_(bc, alpha=0.5 * c_scale)
+        cb.add_(128.0).round_().clamp_(16.0, 240.0)
+
+        cr = rc.mul(0.5 * c_scale)
+        cr.add_(gc, alpha=-0.454153 * c_scale)
+        cr.add_(bc, alpha=-0.045847 * c_scale)
+        cr.add_(128.0).round_().clamp_(16.0, 240.0)
+        del chroma_rgb
+
+        uv_strip = uv_plane[y0 // 2 : y1 // 2, :]
+        uv_strip[:, 0::2].copy_(cb.to(torch.uint8))
+        uv_strip[:, 1::2].copy_(cr.to(torch.uint8))
+        del cb, cr
 
 
 class _Nv12CudaFrame:
@@ -267,6 +305,7 @@ def probe_video_rotation_ffprobe(media_path: str) -> int:
     return rotation
 
 
+@torch.no_grad()
 def apply_gpu_rotation(tensor_chw: torch.Tensor, rotation: int) -> torch.Tensor:
     """Applies clockwise video rotation (90, 180, 270) to a ``[C, H, W]`` tensor."""
     angle = int(rotation) % 360
@@ -282,6 +321,7 @@ def apply_gpu_rotation(tensor_chw: torch.Tensor, rotation: int) -> torch.Tensor:
     return tensor_chw
 
 
+@torch.no_grad()
 def resize_gpu_chw(
     tensor_chw: torch.Tensor,
     target_height: int,
@@ -340,7 +380,14 @@ class NvVideoCapture:
     is_gpu_backed: bool = True
 
     def __init__(self, media_path: str, gpu_id: Optional[int] = None) -> None:
+        self._lock = threading.RLock()
+        self._closed = False
+        self._decoder: Any = None
+        self._stream: Optional[torch.cuda.Stream] = None
+        self._orientation_auto = hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO")
+
         if not media_path or not os.path.isfile(media_path):
+            self._closed = True
             raise FileNotFoundError(f"Video file not found: {media_path}")
 
         nvc = _get_nvc()
@@ -348,53 +395,49 @@ class NvVideoCapture:
 
         self.media_path = str(media_path)
         self.gpu_id = get_default_cuda_gpu_id() if gpu_id is None else int(gpu_id)
-        self._lock = threading.RLock()
-        self._closed = False
-        self._orientation_auto = hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO")
 
-        # Dedicated CUDA stream for decode + dlpack clone + optional GPU rotate/resize
-        self._stream = torch.cuda.Stream(device=self.gpu_id)
+        try:
+            # Dedicated CUDA stream for decode + dlpack clone + optional GPU rotate/resize
+            self._stream = torch.cuda.Stream(device=self.gpu_id)
 
-        # Open NVDEC SimpleDecoder directly into VRAM as planar RGB (CHW uint8)
-        self._decoder = nvc.SimpleDecoder(
-            self.media_path,
-            gpu_id=self.gpu_id,
-            cuda_stream=self._stream.cuda_stream,
-            use_device_memory=True,
-            output_color_type=nvc.OutputColorType.RGBP,
-        )
-
-        meta = self._decoder.get_stream_metadata()
-        self._stored_width = int(getattr(meta, "width", 0) or 0)
-        self._stored_height = int(getattr(meta, "height", 0) or 0)
-        self._num_frames = int(getattr(meta, "num_frames", 0) or 0)
-        self._fps = float(getattr(meta, "average_fps", 0.0) or 0.0)
-        self._bitrate_bps = float(getattr(meta, "bitrate", 0.0) or 0.0)
-        self._codec_name = str(getattr(meta, "codec_name", "") or "")
-
-        if (
-            self._stored_width <= 0
-            or self._stored_height <= 0
-            or self._num_frames <= 0
-            or self._fps <= 0.0
-        ):
-            self.release()
-            raise RuntimeError(
-                f"Invalid stream metadata from PyNvVideoCodec "
-                f"({self._stored_width}x{self._stored_height}, "
-                f"frames={self._num_frames}, fps={self._fps})"
+            # Open NVDEC SimpleDecoder directly into VRAM as planar RGB (CHW uint8)
+            self._decoder = nvc.SimpleDecoder(
+                self.media_path,
+                gpu_id=self.gpu_id,
+                cuda_stream=self._stream.cuda_stream,
+                use_device_memory=True,
+                output_color_type=nvc.OutputColorType.RGBP,
             )
 
-        # Probe container rotation so CAP_PROP_ORIENTATION_AUTO matches OpenCV behavior.
-        self._container_rotation = probe_video_rotation_ffprobe(self.media_path)
+            meta = self._decoder.get_stream_metadata()
+            self._stored_width = int(getattr(meta, "width", 0) or 0)
+            self._stored_height = int(getattr(meta, "height", 0) or 0)
+            self._num_frames = int(getattr(meta, "num_frames", 0) or 0)
+            self._fps = float(getattr(meta, "average_fps", 0.0) or 0.0)
+            self._bitrate_bps = float(getattr(meta, "bitrate", 0.0) or 0.0)
+            self._codec_name = str(getattr(meta, "codec_name", "") or "")
 
-        self._pos: int = 0
-        self._needs_seek: bool = False
-        self._seek_past_eof: bool = False
+            if (
+                self._stored_width <= 0
+                or self._stored_height <= 0
+                or self._num_frames <= 0
+                or self._fps <= 0.0
+            ):
+                raise RuntimeError(
+                    f"Invalid stream metadata from PyNvVideoCodec "
+                    f"({self._stored_width}x{self._stored_height}, "
+                    f"frames={self._num_frames}, fps={self._fps})"
+                )
 
-        # Sanity-verify that NVDEC actually decodes frame 0 cleanly (catches unsupported
-        # pixel formats/profiles such as 4:2:2/10-bit/12-bit/ProRes immediately on open).
-        try:
+            # Probe container rotation so CAP_PROP_ORIENTATION_AUTO matches OpenCV behavior.
+            self._container_rotation = probe_video_rotation_ffprobe(self.media_path)
+
+            self._pos: int = 0
+            self._needs_seek: bool = False
+            self._seek_past_eof: bool = False
+
+            # Sanity-verify that NVDEC actually decodes frame 0 cleanly (catches unsupported
+            # pixel formats/profiles such as 4:2:2/10-bit/12-bit/ProRes immediately on open).
             with torch.cuda.stream(self._stream):
                 test_batch = self._decoder.get_batch_frames(1)
                 if not test_batch:
@@ -482,6 +525,7 @@ class NvVideoCapture:
                     return False
             return False
 
+    @torch.no_grad()
     def read_gpu(
         self,
         rotation: int = 0,
@@ -502,6 +546,12 @@ class NvVideoCapture:
                 return False, None
 
             try:
+                if (
+                    torch.cuda.is_available()
+                    and torch.cuda.current_device() != self.gpu_id
+                ):
+                    torch.cuda.set_device(self.gpu_id)
+
                 if self._needs_seek:
                     self._decoder.seek_to_index(self._pos)
                     self._needs_seek = False
@@ -534,8 +584,9 @@ class NvVideoCapture:
                         tensor_chw = resize_gpu_chw(tensor_chw, int(target_height))
 
                 # Ensure all decode/clone/rotate/resize ops finish before handing
-                # the tensor across threads/CUDA streams.
-                self._stream.synchronize()
+                # the tensor across threads/CUDA streams without CPU spin-wait.
+                if self._stream is not None:
+                    platform_support.blocking_stream_sync(stream=self._stream)
                 self._pos += 1
                 if self._pos > self._num_frames:
                     self._num_frames = self._pos
@@ -546,6 +597,7 @@ class NvVideoCapture:
                 )
                 return False, None
 
+    @torch.no_grad()
     def read(self) -> Tuple[bool, Optional[np.ndarray]]:
         """``cv2.VideoCapture.read()`` compatibility returning CPU BGR uint8."""
         with self._lock:
@@ -556,23 +608,30 @@ class NvVideoCapture:
             with torch.cuda.stream(self._stream):
                 bgr_hwc = tensor_chw[[2, 1, 0]].permute(1, 2, 0).contiguous()
                 frame_bgr = bgr_hwc.cpu().numpy()
-            self._stream.synchronize()
+            if self._stream is not None:
+                platform_support.blocking_stream_sync(stream=self._stream)
             del tensor_chw, bgr_hwc
             return True, frame_bgr
 
     def release(self) -> None:
-        with self._lock:
-            if self._closed:
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            return
+        with lock:
+            if getattr(self, "_closed", True):
                 return
             self._closed = True
-            dec = self._decoder
+            stream = getattr(self, "_stream", None)
+            dec = getattr(self, "_decoder", None)
             self._decoder = None
-            if dec is not None:
+            if stream is not None and hasattr(stream, "synchronize"):
                 try:
-                    self._stream.synchronize()
+                    platform_support.blocking_stream_sync(stream=stream)
                 except Exception:
                     pass
+            if dec is not None:
                 del dec
+            self._stream = None
 
     def __del__(self) -> None:
         try:
@@ -676,6 +735,7 @@ class NvVideoEncoder:
         self._num_b_frames: int = 0
         self._out_packet_idx: int = 0
         self.frames_written: int = 0
+        self.last_audio_mux_warning: Optional[str] = None
 
     @property
     def codec(self) -> str:
@@ -722,6 +782,10 @@ class NvVideoEncoder:
 
         with self._lock:
             self.close(abort=True)
+            self._mux_target_path = ""
+            self.last_audio_mux_warning = None
+            encoder = None
+            muxer = None
 
             try:
                 nvc = _get_nvc()
@@ -804,6 +868,7 @@ class NvVideoEncoder:
                     False,
                     **enc_kwargs,
                 )
+                self._encoder = encoder
 
                 num_b_frames = (
                     int(encoder.GetNumBFrames())
@@ -823,6 +888,7 @@ class NvVideoEncoder:
                     mux_target = f"{output_filename}.nvenc_video_only.mp4"
                 else:
                     mux_target = output_filename
+                self._mux_target_path = mux_target
 
                 if os.path.exists(mux_target):
                     try:
@@ -842,6 +908,7 @@ class NvVideoEncoder:
                     tb_den,
                     seq_bytes,
                 )
+                self._muxer = muxer
 
                 # Preallocate reusable contiguous VRAM NV12 staging buffer (Y + interleaved UV).
                 with torch.cuda.stream(self._stream):
@@ -851,16 +918,12 @@ class NvVideoEncoder:
                         device=f"cuda:{resolved_gpu_id}",
                     )
                 self._stream.synchronize()
+                self._nv12_buf = nv12_buf
                 nv12_frame = _Nv12CudaFrame(
                     nvc, nv12_buf, int(out_width), int(out_height)
                 )
-
-                self._encoder = encoder
-                self._muxer = muxer
-                self._nv12_buf = nv12_buf
                 self._nv12_frame = nv12_frame
                 self._output_filename = output_filename
-                self._mux_target_path = mux_target
                 self._is_segment = bool(is_segment)
                 self._media_path = media_path
                 self._start_time_sec = float(start_time_sec)
@@ -886,7 +949,25 @@ class NvVideoEncoder:
                     f"[INFO] PyNvVideoCodec NVENC initialization failed ({e}); "
                     "falling back to FFmpeg subprocess encoder."
                 )
+                if self._encoder is not None and hasattr(self._encoder, "EndEncode"):
+                    try:
+                        self._encoder.EndEncode()
+                    except Exception:
+                        pass
+                if self._muxer is not None and hasattr(self._muxer, "Finalize"):
+                    try:
+                        self._muxer.Finalize()
+                    except Exception:
+                        pass
+                partial_target = self._mux_target_path
+                encoder = None
+                muxer = None
                 self._cleanup_handles()
+                if partial_target and os.path.exists(partial_target):
+                    try:
+                        os.remove(partial_target)
+                    except OSError:
+                        pass
                 return False
 
     def _mux_packets(self, packets: list[dict[str, Any]]) -> None:
@@ -913,6 +994,7 @@ class NvVideoEncoder:
             )
             self._out_packet_idx += 1
 
+    @torch.no_grad()
     def write_frame_gpu(self, frame_chw_rgb: torch.Tensor) -> bool:
         """Encodes a ``[3, H, W]`` RGB ``uint8`` CUDA tensor directly from VRAM."""
         with self._lock:
@@ -962,6 +1044,7 @@ class NvVideoEncoder:
                 print(f"[WARN] NvVideoEncoder.write_frame_gpu failed: {e}")
                 return False
 
+    @torch.no_grad()
     def write_frame_cpu_bgr(self, frame_bgr: np.ndarray) -> bool:
         """Uploads a CPU BGR ``[H, W, 3]`` uint8 array to VRAM and encodes via NVENC."""
         with self._lock:
@@ -978,6 +1061,16 @@ class NvVideoEncoder:
             except Exception as e:
                 print(f"[WARN] NvVideoEncoder.write_frame_cpu_bgr failed: {e}")
                 return False
+
+    @staticmethod
+    def _remux_timeout_for_file(file_path: str) -> int:
+        """Scale FFmpeg stream-copy remux timeout by file size for large 4K/8K exports (N-H36)."""
+        try:
+            size_bytes = os.path.getsize(file_path)
+            size_gb = size_bytes / float(1024**3)
+            return max(300, int(size_gb * 120.0) + 180)
+        except OSError:
+            return 300
 
     def _tag_standalone_output(self) -> None:
         """Applies fast stream-copy BT.709 VUI + hvc1 metadata to standalone MP4 outputs."""
@@ -1007,9 +1100,10 @@ class NvVideoEncoder:
         if self._codec == "hevc":
             args.extend(["-tag:v", "hvc1"])
         args.append(tmp_tagged)
+        remux_timeout = self._remux_timeout_for_file(self._output_filename)
         try:
             subprocess.run(
-                args, check=True, capture_output=True, text=True, timeout=120
+                args, check=True, capture_output=True, text=True, timeout=remux_timeout
             )
             os.replace(tmp_tagged, self._output_filename)
         except Exception as e:
@@ -1022,13 +1116,16 @@ class NvVideoEncoder:
             except OSError:
                 pass
 
-    def _mux_segment_audio(self) -> None:
+    def _mux_segment_audio(self, mux_target_path: str | None = None) -> None:
         """Stream-copies NVENC video + original segment audio into final segment MP4."""
-        if not self._mux_target_path or not os.path.exists(self._mux_target_path):
+        mux_path = (
+            mux_target_path if mux_target_path is not None else self._mux_target_path
+        )
+        if not mux_path or not os.path.exists(mux_path):
             return
 
         if not self._media_path or not os.path.exists(self._media_path):
-            os.replace(self._mux_target_path, self._output_filename)
+            os.replace(mux_path, self._output_filename)
             self._tag_standalone_output()
             return
 
@@ -1039,7 +1136,7 @@ class NvVideoEncoder:
             "error",
             "-y",
             "-i",
-            self._mux_target_path,
+            mux_path,
             "-ss",
             str(self._start_time_sec),
             "-to",
@@ -1066,36 +1163,49 @@ class NvVideoEncoder:
                 self._output_filename,
             ]
         )
+        remux_timeout = self._remux_timeout_for_file(mux_path)
         try:
             subprocess.run(
-                args, check=True, capture_output=True, text=True, timeout=120
+                args, check=True, capture_output=True, text=True, timeout=remux_timeout
             )
             try:
-                os.remove(self._mux_target_path)
+                os.remove(mux_path)
             except OSError:
                 pass
         except Exception as e:
+            self.last_audio_mux_warning = (
+                f"Audio muxing failed ({e}); manual audio remux may be required."
+            )
             print(
                 f"[WARN] NVENC segment audio mux failed ({e}); keeping video-only segment."
             )
             try:
-                os.replace(self._mux_target_path, self._output_filename)
+                os.replace(mux_path, self._output_filename)
                 self._tag_standalone_output()
             except OSError:
                 pass
 
     def _cleanup_handles(self) -> None:
         self._active = False
-        if self._stream is not None:
+        stream = getattr(self, "_stream", None)
+        if stream is not None and hasattr(stream, "synchronize"):
             try:
-                self._stream.synchronize()
+                stream.synchronize()
             except Exception:
                 pass
+        # Release views before encoder/muxer, and encoder before backing VRAM buffer/stream.
         self._nv12_frame = None
-        self._nv12_buf = None
-        self._muxer = None
         self._encoder = None
+        self._muxer = None
+        self._nv12_buf = None
         self._stream = None
+        self._mux_target_path = ""
+
+    def __del__(self) -> None:
+        try:
+            self.close(abort=True)
+        except Exception:
+            pass
 
     def close(self, *, abort: bool = False, skip_vui_remux: bool = False) -> None:
         """Flushes NVENC B-frames, finalizes MP4 container, and releases GPU handles."""
@@ -1139,7 +1249,7 @@ class NvVideoEncoder:
 
             # Segment mode: mux audio + BT.709 VUI/hvc1 tags after muxer file handle is closed.
             if is_segment and mux_target != out_file:
-                self._mux_segment_audio()
+                self._mux_segment_audio(mux_target)
             elif not skip_vui_remux:
                 # Standalone / non-remuxed MP4: tag BT.709 VUI + hvc1 in-place.
                 self._tag_standalone_output()

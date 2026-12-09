@@ -1,3 +1,4 @@
+import os
 import torch
 import threading
 import weakref
@@ -86,6 +87,7 @@ class FaceSwappers:
     def unload_models(self) -> None:
         with self.models_processor.model_lock:
             self._active_swapper_models.clear()
+            self.current_arcface_model = None
             for model_name in self.swapper_models:
                 self.models_processor.unload_model(model_name)
             for model_name in self.arcface_models:
@@ -102,7 +104,16 @@ class FaceSwappers:
             while len(self._active_swapper_models) >= self._MAX_ACTIVE_SWAPPERS:
                 oldest_model, _ = self._active_swapper_models.popitem(last=False)
                 if oldest_model != new_model_name:
-                    self.models_processor.unload_model(oldest_model)
+                    if oldest_model == "DeepFaceLive (DFM)":
+                        for dfm_name in list(
+                            getattr(self.models_processor, "dfm_models", {}).keys()
+                        ):
+                            if not self.models_processor.is_model_active_in_ui(
+                                dfm_name
+                            ):
+                                self.models_processor.unload_dfm_model(dfm_name)
+                    else:
+                        self.models_processor.unload_model(oldest_model)
 
     def _load_swapper_model(self, model_name: str) -> Any:
         """Handles loading and swapping of swapper models."""
@@ -110,15 +121,29 @@ class FaceSwappers:
         model = self.models_processor.models.get(model_name)
         if not model:
             model = self.models_processor.load_model(model_name)
-        # FS-BUG-07: only commit state after load is confirmed non-None
+        # FS-BUG-07 / N-M10: commit state and enforce _MAX_ACTIVE_SWAPPERS atomically
+        # after concurrent loads so two threads can't exceed the cap together.
         if model is not None:
             with self.models_processor.model_lock:
                 self._active_swapper_models[model_name] = True
                 self._active_swapper_models.move_to_end(model_name)
+                while len(self._active_swapper_models) > self._MAX_ACTIVE_SWAPPERS:
+                    oldest_model, _ = self._active_swapper_models.popitem(last=False)
+                    if oldest_model != model_name:
+                        if oldest_model == "DeepFaceLive (DFM)":
+                            for dfm_name in list(
+                                getattr(self.models_processor, "dfm_models", {}).keys()
+                            ):
+                                if not self.models_processor.is_model_active_in_ui(
+                                    dfm_name
+                                ):
+                                    self.models_processor.unload_dfm_model(dfm_name)
+                        else:
+                            self.models_processor.unload_model(oldest_model)
         return model
 
     def _run_model_with_lazy_build_check(
-        self, model_name: str, ort_session, io_binding
+        self, model_name: str, ort_session, io_binding, *, sync_outputs: bool = False
     ):
         """
         Runs the ONNX session with IOBinding, handling TensorRT lazy build dialogs.
@@ -129,6 +154,9 @@ class FaceSwappers:
             model_name (str): The name of the model being run.
             ort_session: The ONNX Runtime session instance.
             io_binding: The pre-configured IOBinding object.
+            sync_outputs: If True, synchronize the session's async CUDA stream before
+                returning (required whenever the caller immediately invokes
+                ``io_binding.copy_outputs_to_cpu()``).
         """
         is_lazy_build = self.models_processor.check_and_clear_pending_build(model_name)
         if is_lazy_build:
@@ -138,7 +166,15 @@ class FaceSwappers:
             )
 
         try:
-            self.function_worker.run_ort_with_iobinding(ort_session, io_binding)
+            if sync_outputs:
+                try:
+                    self.function_worker.run_ort_with_iobinding(
+                        ort_session, io_binding, sync_outputs=True
+                    )
+                except TypeError:
+                    self.function_worker.run_ort_with_iobinding(ort_session, io_binding)
+            else:
+                self.function_worker.run_ort_with_iobinding(ort_session, io_binding)
         finally:
             if is_lazy_build:
                 self.models_processor.hide_build_dialog.emit()
@@ -153,7 +189,10 @@ class FaceSwappers:
                 self.current_arcface_model
                 and self.current_arcface_model != arcface_model
             ):
-                self.models_processor.unload_model(self.current_arcface_model)
+                prev_arcface = self.current_arcface_model
+                self.models_processor.unload_model(prev_arcface)
+                if prev_arcface == "CSCSArcFace":
+                    self.models_processor.unload_model("CSCSIDArcFace")
             self.current_arcface_model = arcface_model
 
         ort_session = self.models_processor.models.get(arcface_model)
@@ -167,10 +206,16 @@ class FaceSwappers:
             return None, None
 
         if arcface_model == "CSCSArcFace":
-            embedding, cropped_image = self.recognize_cscs(img, kps)
+            embedding, cropped_image = self.recognize_cscs(
+                img, kps, ort_session=ort_session
+            )
         else:
             embedding, cropped_image = self.recognize(
-                arcface_model, img, kps, similarity_type=similarity_type
+                arcface_model,
+                img,
+                kps,
+                similarity_type=similarity_type,
+                ort_session=ort_session,
             )
 
         return embedding, cropped_image
@@ -183,12 +228,15 @@ class FaceSwappers:
         return self.run_recognize_direct(img, kps, similarity_type, arcface_model)
 
     @torch.no_grad()
-    def recognize(self, arcface_model, img, face_kps, similarity_type=None):
+    def recognize(
+        self, arcface_model, img, face_kps, similarity_type=None, ort_session=None
+    ):
         """
         Generates the face embedding using the specified ArcFace model and alignment strategy.
         Automatically handles pose-awareness, ignoring user UI choice to prevent corrupted embeddings.
         """
-        ort_session = self.models_processor.models.get(arcface_model)
+        if ort_session is None:
+            ort_session = self.models_processor.models.get(arcface_model)
         if not ort_session:
             return None, None
 
@@ -224,7 +272,8 @@ class FaceSwappers:
         # --- NORMALIZATION & PRE-PROCESSING ---
         cropped_image = img.permute(1, 2, 0).clone()  # Store for display/debug (H,W,3)
 
-        if img.dtype == torch.uint8:
+        was_uint8 = img.dtype == torch.uint8
+        if was_uint8:
             img = img.float()
 
         # CLONE: Prevent race conditions if Kornia passed a reference
@@ -232,8 +281,8 @@ class FaceSwappers:
 
         # OPTIMIZED: In-Place math operations (.sub_ and .div_)
         if arcface_model == "Inswapper128ArcFace":
-            if img.max() <= 1.0:
-                img = img * 255.0
+            if not was_uint8 and img.max() <= 1.0:
+                img.mul_(255.0)
             img.sub_(127.5).div_(127.5)
 
         elif arcface_model == "SimSwapArcFace":
@@ -273,7 +322,9 @@ class FaceSwappers:
                 self.models_processor.binding_device_id,
             )
 
-        self._run_model_with_lazy_build_check(arcface_model, ort_session, io_binding)
+        self._run_model_with_lazy_build_check(
+            arcface_model, ort_session, io_binding, sync_outputs=True
+        )
 
         return np.array(io_binding.copy_outputs_to_cpu()).flatten(), cropped_image
 
@@ -320,11 +371,15 @@ class FaceSwappers:
         return torch.unsqueeze(image, 0).contiguous(), cropped_image
 
     @torch.no_grad()
-    def recognize_cscs(self, img, face_kps):
+    def recognize_cscs(self, img, face_kps, ort_session=None):
         img, cropped_image = self.preprocess_image_cscs(img, face_kps)
 
         model_name = "CSCSArcFace"
-        model = self.models_processor.models.get(model_name)
+        model = (
+            ort_session
+            if ort_session is not None
+            else self.models_processor.models.get(model_name)
+        )
         if not model:
             print("[ERROR] CSCSArcFace model not loaded in recognize_cscs.")
             return None, None
@@ -349,7 +404,9 @@ class FaceSwappers:
             device_id=self.models_processor.binding_device_id,
         )
 
-        self._run_model_with_lazy_build_check(model_name, model, io_binding)
+        self._run_model_with_lazy_build_check(
+            model_name, model, io_binding, sync_outputs=True
+        )
 
         output = io_binding.copy_outputs_to_cpu()[0]
 
@@ -399,7 +456,9 @@ class FaceSwappers:
             device_id=self.models_processor.binding_device_id,
         )
 
-        self._run_model_with_lazy_build_check(model_name, model, io_binding)
+        self._run_model_with_lazy_build_check(
+            model_name, model, io_binding, sync_outputs=True
+        )
 
         output = io_binding.copy_outputs_to_cpu()[0]
 
@@ -421,6 +480,7 @@ class FaceSwappers:
         model = self._load_swapper_model(model_name)
         if not model:
             print("[ERROR] CSCS model not loaded.")
+            output.zero_()
             return
 
         # SAFETY: Contiguous memory blocks required by TensorRT
@@ -428,8 +488,8 @@ class FaceSwappers:
             image = image.contiguous()
         if not embedding.is_contiguous():
             embedding = embedding.contiguous()
-        if not output.is_contiguous():
-            output = output.contiguous()
+        caller_output = output
+        out_buf = output if output.is_contiguous() else output.contiguous()
 
         io_binding = model.io_binding()
 
@@ -460,28 +520,73 @@ class FaceSwappers:
             device_id=self.models_processor.binding_device_id,
             element_type=np.float32,
             shape=(1, 3, 256, 256),
-            buffer_ptr=output.data_ptr(),
+            buffer_ptr=out_buf.data_ptr(),
         )
 
         self._run_model_with_lazy_build_check(model_name, model, io_binding)
+        if out_buf is not caller_output:
+            caller_output.copy_(out_buf)
 
     def _calc_emap_latent(self, source_embedding: np.ndarray) -> np.ndarray:
         """FS-PERF-05: shared emap-based latent computation extracted from
         calc_inswapper_latent and calc_swapper_latent_iss."""
-        n_e = source_embedding / l2norm(source_embedding)
+        src = np.asarray(source_embedding, dtype=np.float32)
+        src_norm = float(l2norm(src))
+        emap = self.models_processor.emap
+        emap_arr = emap if isinstance(emap, np.ndarray) else np.asarray(emap)
+        if not np.isfinite(src_norm) or src_norm <= 1e-12:
+            return np.zeros((1, emap_arr.shape[-1]), dtype=np.float32)
+        n_e = src / src_norm
         latent = n_e.reshape((1, -1))
-        latent = np.dot(latent, self.models_processor.emap)
-        latent /= np.linalg.norm(latent)
+        latent = np.dot(latent, emap_arr)
+        lat_norm = float(np.linalg.norm(latent))
+        if np.isfinite(lat_norm) and lat_norm > 1e-12:
+            latent /= lat_norm
         return latent
 
     def _ensure_emap(self) -> bool:
-        """Ensures emap is loaded; returns True if available, False otherwise."""
+        """Ensures emap is loaded without pinning an unused Inswapper128 GPU session."""
         if (
             not hasattr(self.models_processor, "emap")
             or not isinstance(self.models_processor.emap, np.ndarray)
             or self.models_processor.emap.size == 0
         ):
-            self.models_processor.load_model("Inswapper128")
+            # Fast CPU-only metadata extraction from the ONNX file avoids loading a
+            # ~1-2 GB Inswapper128 GPU session solely to read its static emap matrix.
+            onnx_path = (
+                getattr(self.models_processor, "models_path", {}).get("Inswapper128")
+                if hasattr(self.models_processor, "models_path")
+                else None
+            )
+            extracted = False
+            if onnx_path and os.path.exists(onnx_path):
+                try:
+                    import onnx
+                    from onnx import numpy_helper
+
+                    graph = onnx.load(onnx_path).graph
+                    emap_init = None
+                    for init in graph.initializer:
+                        if init.name == "emap":
+                            emap_init = init
+                            break
+                    if emap_init is None and graph.initializer:
+                        emap_init = graph.initializer[-1]
+                    if emap_init is not None:
+                        self.models_processor.emap = numpy_helper.to_array(emap_init)
+                        extracted = True
+                except Exception as e:
+                    print(
+                        f"[WARN] Direct emap extraction failed ({e}); falling back to load_model."
+                    )
+            if not extracted:
+                was_loaded = bool(
+                    getattr(self.models_processor, "models", {}).get("Inswapper128")
+                )
+                self.models_processor.load_model("Inswapper128")
+                if not was_loaded and "Inswapper128" not in self._active_swapper_models:
+                    if hasattr(self.models_processor, "unload_model"):
+                        self.models_processor.unload_model("Inswapper128")
 
         return (
             hasattr(self.models_processor, "emap")
@@ -551,7 +656,8 @@ class FaceSwappers:
 
         image = image.contiguous()
         embedding = embedding.contiguous()
-        output = output.contiguous()
+        caller_output = output
+        out_buf = output if output.is_contiguous() else output.contiguous()
 
         io_binding = model.io_binding()
         io_binding.clear_binding_inputs()
@@ -578,10 +684,12 @@ class FaceSwappers:
             device_id=self.models_processor.binding_device_id,
             element_type=np.float32,
             shape=(1, 3, 256, 256),
-            buffer_ptr=output.data_ptr(),
+            buffer_ptr=out_buf.data_ptr(),
         )
 
         self._run_model_with_lazy_build_check(model_name, model, io_binding)
+        if out_buf is not caller_output:
+            caller_output.copy_(out_buf)
 
     @torch.no_grad()
     def run_swapper_alphaface_batched(
@@ -603,22 +711,30 @@ class FaceSwappers:
             images = images.contiguous()
         if not embedding.is_contiguous():
             embedding = embedding.contiguous()
-        if not output.is_contiguous():
-            output = output.contiguous()
+        caller_output = output
+        out_buf = output if output.is_contiguous() else output.contiguous()
 
         batch_size: int = images.shape[0]
         device_type: str = self.models_processor.device_type
         device_id: int = self.models_processor.binding_device_id
 
         io_binding = model.io_binding()
+        io_binding.clear_binding_inputs()
+        io_binding.clear_binding_outputs()
 
-        for idx in range(batch_size):
+        # Bind static source_embedding once outside the tile loop
+        io_binding.bind_input(
+            name="source_embedding",
+            device_type=device_type,
+            device_id=device_id,
+            element_type=np.float32,
+            shape=(1, 512),
+            buffer_ptr=embedding.data_ptr(),
+        )
+
+        def _bind_tile(idx: int) -> None:
             img_tile: torch.Tensor = images[idx : idx + 1]
-            out_tile: torch.Tensor = output[idx : idx + 1]
-
-            io_binding.clear_binding_inputs()
-            io_binding.clear_binding_outputs()
-
+            out_tile: torch.Tensor = out_buf[idx : idx + 1]
             io_binding.bind_input(
                 name="target",
                 device_type=device_type,
@@ -626,14 +742,6 @@ class FaceSwappers:
                 element_type=np.float32,
                 shape=(1, 3, 256, 256),
                 buffer_ptr=img_tile.data_ptr(),
-            )
-            io_binding.bind_input(
-                name="source_embedding",
-                device_type=device_type,
-                device_id=device_id,
-                element_type=np.float32,
-                shape=(1, 512),
-                buffer_ptr=embedding.data_ptr(),
             )
             io_binding.bind_output(
                 name="output",
@@ -644,7 +752,28 @@ class FaceSwappers:
                 buffer_ptr=out_tile.data_ptr(),
             )
 
-            self._run_model_with_lazy_build_check(model_name, model, io_binding)
+        run_batch = getattr(self.function_worker, "run_ort_with_iobinding_batch", None)
+        if callable(run_batch):
+            is_lazy_build = self.models_processor.check_and_clear_pending_build(
+                model_name
+            )
+            if is_lazy_build:
+                self.models_processor.show_build_dialog.emit(
+                    "Finalizing TensorRT Build",
+                    f"Performing first-run inference for:\n{model_name}\n\nThis may take several minutes.",
+                )
+            try:
+                run_batch(model, io_binding, _bind_tile, batch_size)
+            finally:
+                if is_lazy_build:
+                    self.models_processor.hide_build_dialog.emit()
+        else:
+            for idx in range(batch_size):
+                _bind_tile(idx)
+                self._run_model_with_lazy_build_check(model_name, model, io_binding)
+
+        if out_buf is not caller_output:
+            caller_output.copy_(out_buf)
 
     @torch.no_grad()
     def run_inswapper(
@@ -656,6 +785,7 @@ class FaceSwappers:
         model = self._load_swapper_model(model_name)
         if not model:
             print("[ERROR] Inswapper128 model not loaded.")
+            output.zero_()
             return
 
         # FORCE CONTIGUOUS: Essential safety check.
@@ -664,8 +794,8 @@ class FaceSwappers:
             image = image.contiguous()
         if not embedding.is_contiguous():
             embedding = embedding.contiguous()
-        if not output.is_contiguous():
-            output = output.contiguous()
+        caller_output = output
+        out_buf = output if output.is_contiguous() else output.contiguous()
 
         io_binding = model.io_binding()
 
@@ -695,11 +825,13 @@ class FaceSwappers:
             device_id=self.models_processor.binding_device_id,
             element_type=np.float32,
             shape=(1, 3, 128, 128),
-            buffer_ptr=output.data_ptr(),
+            buffer_ptr=out_buf.data_ptr(),
         )
 
         # Run the model with lazy build handling
         self._run_model_with_lazy_build_check(model_name, model, io_binding)
+        if out_buf is not caller_output:
+            caller_output.copy_(out_buf)
 
     @torch.no_grad()
     def run_inswapper_batched(
@@ -714,6 +846,7 @@ class FaceSwappers:
         model = self._load_swapper_model(model_name)
         if not model:
             print("[ERROR] Inswapper128 model not loaded.")
+            output.zero_()
             return
 
         # Ensure memory contiguity once outside the tile loop
@@ -721,23 +854,29 @@ class FaceSwappers:
             images = images.contiguous()
         if not embedding.is_contiguous():
             embedding = embedding.contiguous()
-        if not output.is_contiguous():
-            output = output.contiguous()
+        caller_output = output
+        out_buf = output if output.is_contiguous() else output.contiguous()
 
         batch_size: int = images.shape[0]
         device_type: str = self.models_processor.device_type
         device_id: int = self.models_processor.binding_device_id
 
-        # Reuse a single IOBinding instance across tiles
+        # Reuse a single IOBinding instance across tiles; bind static source once
         io_binding = model.io_binding()
+        io_binding.clear_binding_inputs()
+        io_binding.clear_binding_outputs()
+        io_binding.bind_input(
+            name="source",
+            device_type=device_type,
+            device_id=device_id,
+            element_type=np.float32,
+            shape=(1, 512),
+            buffer_ptr=embedding.data_ptr(),
+        )
 
-        for idx in range(batch_size):
+        def _bind_tile(idx: int) -> None:
             img_tile: torch.Tensor = images[idx : idx + 1]
-            out_tile: torch.Tensor = output[idx : idx + 1]
-
-            io_binding.clear_binding_inputs()
-            io_binding.clear_binding_outputs()
-
+            out_tile: torch.Tensor = out_buf[idx : idx + 1]
             io_binding.bind_input(
                 name="target",
                 device_type=device_type,
@@ -745,14 +884,6 @@ class FaceSwappers:
                 element_type=np.float32,
                 shape=(1, 3, 128, 128),
                 buffer_ptr=img_tile.data_ptr(),
-            )
-            io_binding.bind_input(
-                name="source",
-                device_type=device_type,
-                device_id=device_id,
-                element_type=np.float32,
-                shape=(1, 512),
-                buffer_ptr=embedding.data_ptr(),
             )
             io_binding.bind_output(
                 name="output",
@@ -763,7 +894,28 @@ class FaceSwappers:
                 buffer_ptr=out_tile.data_ptr(),
             )
 
-            self._run_model_with_lazy_build_check(model_name, model, io_binding)
+        run_batch = getattr(self.function_worker, "run_ort_with_iobinding_batch", None)
+        if callable(run_batch):
+            is_lazy_build = self.models_processor.check_and_clear_pending_build(
+                model_name
+            )
+            if is_lazy_build:
+                self.models_processor.show_build_dialog.emit(
+                    "Finalizing TensorRT Build",
+                    f"Performing first-run inference for:\n{model_name}\n\nThis may take several minutes.",
+                )
+            try:
+                run_batch(model, io_binding, _bind_tile, batch_size)
+            finally:
+                if is_lazy_build:
+                    self.models_processor.hide_build_dialog.emit()
+        else:
+            for idx in range(batch_size):
+                _bind_tile(idx)
+                self._run_model_with_lazy_build_check(model_name, model, io_binding)
+
+        if out_buf is not caller_output:
+            caller_output.copy_(out_buf)
 
     def calc_swapper_latent_ghost(self, source_embedding: np.ndarray) -> np.ndarray:
         latent = source_embedding.reshape((1, -1))
@@ -776,7 +928,13 @@ class FaceSwappers:
         # FS-PERF-05: reuse shared _ensure_emap / _calc_emap_latent helpers
         if not self._ensure_emap():
             print("[ERROR] Emap could not be loaded for latent calculation.")
-            n_e = source_embedding / l2norm(source_embedding)
+            src = np.asarray(source_embedding, dtype=np.float32)
+            src_norm = float(l2norm(src))
+            n_e = (
+                src / src_norm
+                if (np.isfinite(src_norm) and src_norm > 1e-12)
+                else np.zeros_like(src)
+            )
             return n_e.reshape((1, -1))
 
         return self._calc_emap_latent(source_embedding)
@@ -793,9 +951,19 @@ class FaceSwappers:
         model = self._load_swapper_model(model_name)
         if not model:
             print(f"[ERROR] {model_name} model not loaded.")
+            output.zero_()
             return
 
+        if not image.is_contiguous():
+            image = image.contiguous()
+        if not embedding.is_contiguous():
+            embedding = embedding.contiguous()
+        caller_output = output
+        out_buf = output if output.is_contiguous() else output.contiguous()
+
         io_binding = model.io_binding()
+        io_binding.clear_binding_inputs()
+        io_binding.clear_binding_outputs()
         io_binding.bind_input(
             name="target",
             device_type=self.models_processor.device_type,
@@ -818,19 +986,24 @@ class FaceSwappers:
             device_id=self.models_processor.binding_device_id,
             element_type=np.float32,
             shape=(1, 3, 256, 256),
-            buffer_ptr=output.data_ptr(),
+            buffer_ptr=out_buf.data_ptr(),
         )
 
         # Run the model with lazy build handling
         self._run_model_with_lazy_build_check(model_name, model, io_binding)
+        if out_buf is not caller_output:
+            caller_output.copy_(out_buf)
 
     def calc_swapper_latent_simswap512(
         self, source_embedding: np.ndarray
     ) -> np.ndarray:
-        latent = source_embedding.reshape(1, -1)
-        # latent /= np.linalg.norm(latent)
-        latent = latent / np.linalg.norm(latent, axis=1, keepdims=True)
-        return latent
+        latent = np.asarray(source_embedding, dtype=np.float32).reshape(1, -1)
+        lat_norm = np.linalg.norm(latent, axis=1, keepdims=True)
+        valid = np.isfinite(lat_norm) & (lat_norm > 1e-12)
+        safe_norm = np.where(valid, lat_norm, np.float32(1.0))
+        return np.where(valid, latent / safe_norm, np.float32(0.0)).astype(
+            np.float32, copy=False
+        )
 
     @torch.no_grad()
     def run_swapper_simswap512(
@@ -840,9 +1013,19 @@ class FaceSwappers:
         model = self._load_swapper_model(model_name)
         if not model:
             print("[ERROR] SimSwap512 model not loaded.")
+            output.zero_()
             return
 
+        if not image.is_contiguous():
+            image = image.contiguous()
+        if not embedding.is_contiguous():
+            embedding = embedding.contiguous()
+        caller_output = output
+        out_buf = output if output.is_contiguous() else output.contiguous()
+
         io_binding = model.io_binding()
+        io_binding.clear_binding_inputs()
+        io_binding.clear_binding_outputs()
         io_binding.bind_input(
             name="input",
             device_type=self.models_processor.device_type,
@@ -865,11 +1048,13 @@ class FaceSwappers:
             device_id=self.models_processor.binding_device_id,
             element_type=np.float32,
             shape=(1, 3, 512, 512),
-            buffer_ptr=output.data_ptr(),
+            buffer_ptr=out_buf.data_ptr(),
         )
 
         # Run the model with lazy build handling
         self._run_model_with_lazy_build_check(model_name, model, io_binding)
+        if out_buf is not caller_output:
+            caller_output.copy_(out_buf)
 
     @torch.no_grad()
     def run_swapper_ghostface(
@@ -889,12 +1074,21 @@ class FaceSwappers:
 
         if not model_name:
             print(f"[ERROR] Unknown GhostFace model version: {swapper_model}")
+            output.zero_()
             return
 
         ghostfaceswap_model = self._load_swapper_model(model_name)
         if not ghostfaceswap_model:
             print(f"[ERROR] {model_name} model not loaded.")
+            output.zero_()
             return
+
+        if not image.is_contiguous():
+            image = image.contiguous()
+        if not embedding.is_contiguous():
+            embedding = embedding.contiguous()
+        caller_output = output
+        out_buf = output if output.is_contiguous() else output.contiguous()
 
         # FS-ROBUST-02: introspect output name dynamically instead of hardcoding node IDs
         with self._io_cache_lock:
@@ -906,6 +1100,8 @@ class FaceSwappers:
             output_name = self._session_io_name_cache[ghostfaceswap_model]["outputs"][0]
 
         io_binding = ghostfaceswap_model.io_binding()
+        io_binding.clear_binding_inputs()
+        io_binding.clear_binding_outputs()
         io_binding.bind_input(
             name="target",
             device_type=self.models_processor.device_type,
@@ -928,10 +1124,12 @@ class FaceSwappers:
             device_id=self.models_processor.binding_device_id,
             element_type=np.float32,
             shape=(1, 3, 256, 256),
-            buffer_ptr=output.data_ptr(),
+            buffer_ptr=out_buf.data_ptr(),
         )
 
         # Run the model with lazy build handling
         self._run_model_with_lazy_build_check(
             model_name, ghostfaceswap_model, io_binding
         )
+        if out_buf is not caller_output:
+            caller_output.copy_(out_buf)

@@ -106,7 +106,7 @@ class CacheKVModule:
         self.k.clear()
         self.v.clear()
         gc.collect()
-        if torch.cuda.is_available():
+        if torch.cuda.is_available() and torch.cuda.is_initialized():
             torch.cuda.empty_cache()
 
 
@@ -687,22 +687,29 @@ class VQModelInterface(nn.Module):
         monitor=None,
         remap=None,
         sane_index_shape=False,
+        encoder_only=False,
     ):
         super().__init__()
 
         self.embed_dim = embed_dim
         self.n_embed = n_embed
+        self.encoder_only = bool(encoder_only)
         self.encoder = VAE_Encoder(**ddconfig)
-        self.decoder = VAE_Decoder(**ddconfig)
-        self.quantize = VectorQuantizer2(
-            n_embed,
-            embed_dim,
-            beta=0.25,
-            remap=remap,
-            sane_index_shape=sane_index_shape,
-        )
         self.quant_conv = torch.nn.Conv2d(ddconfig["z_channels"], embed_dim, 1)
-        self.post_quant_conv = torch.nn.Conv2d(embed_dim, ddconfig["z_channels"], 1)
+        if self.encoder_only:
+            self.decoder = None
+            self.quantize = None
+            self.post_quant_conv = None
+        else:
+            self.decoder = VAE_Decoder(**ddconfig)
+            self.quantize = VectorQuantizer2(
+                n_embed,
+                embed_dim,
+                beta=0.25,
+                remap=remap,
+                sane_index_shape=sane_index_shape,
+            )
+            self.post_quant_conv = torch.nn.Conv2d(embed_dim, ddconfig["z_channels"], 1)
 
         if ckpt_path is not None:
             self.init_from_ckpt(ckpt_path, ignore_keys=ignore_keys or [])
@@ -1337,6 +1344,9 @@ class KVExtractor:
         # The VQModelInterface (first_stage_model) doesn't accept a 'lossconfig' parameter,
         # which is present in some VQGAN model configs. We pop it here to avoid an error.
         model_config_full.model.params.first_stage_config.params.pop("lossconfig", None)
+        # MEM-01: KVExtractor only calls encode_first_stage(); skip instantiating
+        # ~200+ MB of unused VQGAN decoder + codebook weights on GPU.
+        model_config_full.model.params.first_stage_config.params["encoder_only"] = True
 
         print("[INFO] Instantiating full ReF-LDM model (PyTorch)...")
         self.model: LatentDiffusion = instantiate_from_config(model_config_full.model)
@@ -1386,25 +1396,29 @@ class KVExtractor:
             image_rgb = image.convert("RGB")
             # OPTIMIZED: Avoid allocating slow float32 numpy arrays on CPU.
             img_tensor = torch.from_numpy(np.array(image_rgb)).permute(2, 0, 1).float()
+            img_tensor.div_(127.5).sub_(1.0)
         elif isinstance(image, torch.Tensor):
             if image.shape[1:] != (512, 512):
                 # OPTIMIZED: Functional resize avoids object instantiation
-                img_tensor = v2.functional.resize(
-                    image, [512, 512], antialias=True
-                ).float()
+                img_tensor = v2.functional.resize(image, [512, 512], antialias=True)
             else:
-                img_tensor = image.float()
-            # R-02: tensor inputs must be in [0, 1]; values in [0, 255] will produce
-            # wildly out-of-range latents. Assert here to catch callers that forget to normalize.
-            assert img_tensor.max() <= 1.0 + 1e-5, (
-                f"_normalize_image expects [0,1] input for Tensor, got max={img_tensor.max().item():.4f}. "
-                "Divide by 255.0 before passing a float tensor."
-            )
+                img_tensor = image.clone()
+
+            if img_tensor.dtype == torch.uint8:
+                img_tensor = img_tensor.float().div_(255.0)
+            else:
+                img_tensor = img_tensor.float()
+                # R-02: float tensor inputs must be in [0, 1]; values in [0, 255] will produce
+                # wildly out-of-range latents. Assert here to catch callers that forget to normalize.
+                assert img_tensor.max() <= 1.0 + 1e-5, (
+                    f"_normalize_image expects [0,1] input for Tensor, got max={img_tensor.max().item():.4f}. "
+                    "Divide by 255.0 before passing a float tensor."
+                )
+
+            img_tensor.mul_(2.0).sub_(1.0)
         else:
             raise TypeError(f"Unsupported image type: {type(image)}")
 
-        # OPTIMIZED: In-place mathematical operations to save VRAM and CPU overhead
-        img_tensor.div_(127.5).sub_(1.0)
         return img_tensor.unsqueeze(0)
 
     @torch.no_grad()
@@ -1430,13 +1444,27 @@ class KVExtractor:
                 "[INFO] Applying color matching to reference image for K/V extraction."
             )
             if isinstance(image, Image.Image):
-                image_tensor = torch.from_numpy(np.array(image)).permute(2, 0, 1)
+                image_tensor = torch.from_numpy(np.array(image.convert("RGB"))).permute(
+                    2, 0, 1
+                )
             else:
                 image_tensor = image.clone()
 
             if image_tensor.dtype != torch.uint8:
+                if (
+                    image_tensor.is_floating_point()
+                    and image_tensor.numel() > 0
+                    and float(image_tensor.max().item()) <= 1.0 + 1e-3
+                ):
+                    image_tensor = image_tensor * 255.0
                 image_tensor = image_tensor.clamp(0, 255).byte()
             if color_match_image.dtype != torch.uint8:
+                if (
+                    color_match_image.is_floating_point()
+                    and color_match_image.numel() > 0
+                    and float(color_match_image.max().item()) <= 1.0 + 1e-3
+                ):
+                    color_match_image = color_match_image * 255.0
                 color_match_image = color_match_image.clamp(0, 255).byte()
 
             if color_match_image.shape[1:] != (512, 512):
@@ -1446,6 +1474,7 @@ class KVExtractor:
 
             # Match color of 'image' to 'color_match_image'
             image = faceutil.histogram_matching(color_match_image, image_tensor, 100)
+            image = image.float().div_(255.0)
 
         ref_tensor: torch.Tensor = self._normalize_image(image).to(self.device)
         extracted_kv_map: Dict[str, Dict[str, torch.Tensor]] = {}
@@ -1487,21 +1516,18 @@ class KVExtractor:
                     v_list: list[torch.Tensor] = cache_kv_module.v.get(id(module), [])
 
                     if k_list and v_list:
-                        # KEEP K/V ON GPU. The earlier R-05 "save VRAM by storing on CPU"
-                        # variant forced apply_denoiser_unet to re-upload all 32 K/V
-                        # tensors host→device on EVERY UNet call. With DDIM (~20-50
-                        # steps) × per-frame inference × 8 worker threads, that became
-                        # thousands of cudaMemcpyHostToDevice calls per second; each
-                        # one synchronizes the calling thread, and on CUDA 13/Windows
-                        # the sync spin-waits, pegging every CPU core at 100%.
-                        # Total cost of keeping the cache on GPU is ~30-150MB —
-                        # negligible against a modern GPU's VRAM.
+                        # Two-tier KV residency (MEM-02):
+                        # Keep extracted source K/V tensors on CPU RAM so dozens of
+                        # InputFaceCardButton / EmbeddingCardButton cards pin 0 MB VRAM
+                        # and SHA-256 disk deduplication hashes remain device-independent.
+                        # Active target faces promote ONLY their merged assigned_kv_map
+                        # to GPU VRAM when Denoiser is ON (zero per-DDIM-step H2D copies).
                         final_k: torch.Tensor = (
-                            k_list[0].clone().detach() * scale_factor
-                        ).contiguous()
+                            (k_list[0].detach() * scale_factor).cpu().contiguous()
+                        )
                         final_v: torch.Tensor = (
-                            v_list[0].clone().detach() * scale_factor
-                        ).contiguous()
+                            (v_list[0].detach() * scale_factor).cpu().contiguous()
+                        )
 
                         extracted_kv_map[name] = {"k": final_k, "v": final_v}
 

@@ -107,13 +107,8 @@ class CLIPDenseBase(nn.Module):
 
         self.prompt_list = get_prompt_list(prompt)
 
-        # precomputed prompts
-        import pickle
-        if isfile('precomputed_prompt_vectors.pickle'):
-            precomp = pickle.load(open('precomputed_prompt_vectors.pickle', 'rb'))
-            self.precomputed_prompts = {k: torch.from_numpy(v) for k, v in precomp.items()}
-        else:
-            self.precomputed_prompts = dict()
+        # Precomputed prompts disabled for security (avoid CWD-relative pickle.load)
+        self.precomputed_prompts = dict()
 
     def rescaled_pos_emb(self, new_size):
         assert len(new_size) == 2
@@ -122,7 +117,9 @@ class CLIPDenseBase(nn.Module):
         b = nnf.interpolate(a, new_size, mode='bicubic', align_corners=False).squeeze(0).view(768, new_size[0]*new_size[1]).T
         return torch.cat([self.model.positional_embedding[:1], b])
 
-    def visual_forward(self, x_inp, extract_layers=(), skip=False, mask=None):
+    def visual_forward(
+        self, x_inp, extract_layers=(), skip=False, mask=None, with_aff=False
+    ):
 
 
         with torch.no_grad():
@@ -154,12 +151,13 @@ class CLIPDenseBase(nn.Module):
             x = x.permute(1, 0, 2)  # NLD -> LND
 
             activations, affinities = [], []
+            skipped_early = False
+            max_extract_layer = max(extract_layers) if len(extract_layers) > 0 else -1
             for i, res_block in enumerate(self.model.transformer.resblocks):
 
                 if mask is not None:
                     mask_layer, mask_type, mask_tensor = mask
                     if mask_layer == i or mask_layer == 'all':
-                        # import ipdb; ipdb.set_trace()
                         size = int(math.sqrt(x.shape[0] - 1))
 
                         attn_mask = (mask_type, nnf.interpolate(mask_tensor.unsqueeze(1).float(), (size, size)).view(mask_tensor.shape[0], size * size))
@@ -169,19 +167,23 @@ class CLIPDenseBase(nn.Module):
                 else:
                     attn_mask = None
 
-                x, aff_per_head = forward_multihead_attention(x, res_block, with_aff=True, attn_mask=attn_mask)
+                if with_aff:
+                    x, aff_per_head = forward_multihead_attention(x, res_block, with_aff=True, attn_mask=attn_mask)
+                else:
+                    x = forward_multihead_attention(x, res_block, with_aff=False, attn_mask=attn_mask)
+                    aff_per_head = None
 
                 if i in extract_layers:
-                    affinities += [aff_per_head]
-
-                    #if self.n_tokens is not None:
-                    #    activations += [nnf.interpolate(x, inp_size, mode='bilinear', align_corners=True)]
-                    #else:
+                    if with_aff:
+                        affinities += [aff_per_head]
                     activations += [x]
 
-                if len(extract_layers) > 0 and i == max(extract_layers) and skip:
-                    print('early skip')
+                if skip and max_extract_layer >= 0 and i == max_extract_layer:
+                    skipped_early = True
                     break
+
+            if skipped_early:
+                return None, activations, affinities
 
             x = x.permute(1, 0, 2)  # LND -> NLD
             x = self.model.ln_post(x[:, 0, :])
@@ -228,13 +230,13 @@ class CLIPDenseBase(nn.Module):
         dev = next(self.parameters()).device
 
         if type(conditional) in {list, tuple}:
-            text_tokens = clip.tokenize(conditional).to(dev)
+            text_tokens = clip.tokenize(conditional, truncate=True).to(dev)
             cond = self.clip_model.encode_text(text_tokens)
         else:
             if conditional in self.precomputed_prompts:
                 cond = self.precomputed_prompts[conditional].float().to(dev)
             else:
-                text_tokens = clip.tokenize([conditional]).to(dev)
+                text_tokens = clip.tokenize([conditional], truncate=True).to(dev)
                 cond = self.clip_model.encode_text(text_tokens)[0]
 
         if self.shift_vector is not None:
@@ -357,9 +359,36 @@ class CLIPDensePredT(CLIPDenseBase):
 
         bs, dev = inp_image.shape[0], x_inp.device
 
-        cond = self.get_cond_vec(conditional, bs)
+        # Support batch-1 image broadcast across P prompts so callers don't repeat
+        # the full ViT visual encoder P times for the same face crop (MEM-07).
+        if (
+            conditional is not None
+            and type(conditional) in {list, tuple}
+            and len(conditional) > 0
+            and type(conditional[0]) == str
+        ):
+            out_bs = len(conditional)
+        elif (
+            conditional is not None
+            and isinstance(conditional, torch.Tensor)
+            and conditional.ndim == 2
+        ):
+            out_bs = int(conditional.shape[0])
+        else:
+            out_bs = bs
 
-        visual_q, activations, _ = self.visual_forward(x_inp, extract_layers=[0] + list(self.extract_layers))
+        if return_features and bs == 1 and out_bs > 1:
+            x_inp = x_inp.expand(out_bs, -1, -1, -1)
+            bs = out_bs
+
+        cond = self.get_cond_vec(conditional, out_bs)
+
+        visual_q, activations, _ = self.visual_forward(
+            x_inp,
+            extract_layers=[0] + list(self.extract_layers),
+            skip=not return_features,
+            with_aff=False,
+        )
 
         activation1 = activations[0]
         activations = activations[1:]
@@ -385,11 +414,14 @@ class CLIPDensePredT(CLIPDenseBase):
         for block in self.extra_blocks:
             a = a + block(a)
 
+        if a.shape[1] != out_bs:
+            a = a.expand(-1, out_bs, -1)
+
         a = a[1:].permute(1, 2, 0) # rm cls token and -> BS, Feats, Tokens
 
         size = int(math.sqrt(a.shape[2]))
 
-        a = a.view(bs, a.shape[1], size, size)
+        a = a.view(out_bs, a.shape[1], size, size)
 
         a = self.trans_conv(a)
 

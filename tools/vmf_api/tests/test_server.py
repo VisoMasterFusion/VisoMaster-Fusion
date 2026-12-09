@@ -28,6 +28,32 @@ class ExclusivePortTests(unittest.TestCase):
         finally:
             first.server_close()
 
+    def test_dispatcher_serializes_reentrant_jobs(self):
+        import concurrent.futures
+
+        disp = server._Dispatcher.__new__(server._Dispatcher)
+        disp._busy = False
+        disp._pending = server.deque()
+
+        order: list[str] = []
+        f1: concurrent.futures.Future = concurrent.futures.Future()
+        f2: concurrent.futures.Future = concurrent.futures.Future()
+
+        def job2():
+            order.append("job2")
+            return "r2"
+
+        def job1():
+            order.append("job1_start")
+            disp._run((job2, f2))
+            order.append("job1_end")
+            return "r1"
+
+        disp._run((job1, f1))
+        self.assertEqual(order, ["job1_start", "job1_end", "job2"])
+        self.assertEqual(f1.result(), "r1")
+        self.assertEqual(f2.result(), "r2")
+
 
 if __name__ == "__main__":
     unittest.main()

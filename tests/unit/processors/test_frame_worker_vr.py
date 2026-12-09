@@ -1,388 +1,208 @@
-"""
-FW-VR-* tests for the VR180 control-flow logic inside FrameWorker.
-
-Strategy: mock everything external to FrameWorker so we can test the
-decision logic without loading any ML models or requiring a GPU.
-"""
+"""Unit tests for VR frame processing (VRProcessor, FrameWorker VR dispatch, and vr_detection)."""
 
 from __future__ import annotations
 
-import importlib
-import sys
-import threading
-from unittest.mock import MagicMock, patch
 from collections import OrderedDict
+import threading
+from types import SimpleNamespace
+from typing import Any, cast
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
 import torch
 
-# ---------------------------------------------------------------------------
-# Stub heavyweight imports that FrameWorker pulls at module level
-# ---------------------------------------------------------------------------
-
-# Pre-import real PySide6 before the stub loop so the "if not in sys.modules"
-# guard below skips PySide6 entirely.  Without this, PySide6 would be stubbed
-# as a MagicMock for the rest of the test session; any later test file that
-# imports a class inheriting from QObject or QThread (e.g. VideoProcessor,
-# IssueScanWorker) would receive a MagicMock instance instead of a real class,
-# causing AttributeError and TypeError failures in those test files.
-# frame_worker.py itself never imports PySide6 directly — it only imports
-# widget_components (stubbed below), so real PySide6 does not affect these
-# VR tests.
-for _pyside_mod in ("PySide6", "PySide6.QtCore", "PySide6.QtWidgets", "PySide6.QtGui"):
-    try:
-        __import__(_pyside_mod)
-    except ImportError:
-        pass  # Not installed — will be stubbed below
-
-
-def _stub(name: str) -> MagicMock:
-    # Do NOT use spec= — a spec-limited mock restricts attribute access, which breaks
-    # sibling test files that import real modules needing arbitrary attributes from
-    # the same stub (e.g. PySide6.QtCore.Slot, PySide6.QtCore.QThread, etc.).
-    m = MagicMock()
-    m.__name__ = name
-    m.__spec__ = None
-    return m
-
-
-_STUBS = [
-    "PySide6",
-    "PySide6.QtWidgets",
-    "PySide6.QtCore",
-    "PySide6.QtGui",
-    "kornia",
-    "kornia.enhance",
-    "kornia.color",
-    # frame_worker.py imports kornia.geometry.transform at module level (c6b67d0);
-    # all three levels must be stubbed so the dotted import resolves.
-    "kornia.geometry",
-    "kornia.geometry.transform",
-    "skimage",
-    "skimage.transform",
-    "app.ui.widgets.widget_components",
-    # Do NOT stub the parent package — it's a namespace package and stubbing it
-    # prevents sibling test files from importing real submodules in the same session.
-    "app.ui.widgets.actions.common_actions",
-    "app.processors.frame_enhancers",
-    "app.processors.frame_edits",
-    "app.processors.utils",
-    "app.processors.utils.faceutil",
-    # Do NOT stub app.helpers.miscellaneous — it is a pure-Python module with no
-    # heavy dependencies and later test files (test_save_load_actions, etc.) need
-    # the real ParametersDict class from it.  The VR tests only exercise early-return
-    # paths (empty detections) that never call get_scaling_transforms etc., so no
-    # module-level patches to that module are required.
-]
-
-
-def _load_frame_worker_module():
-    saved_modules = {name: sys.modules.get(name) for name in _STUBS}
-    saved_modules["app.processors.workers.frame_worker"] = sys.modules.pop(
-        "app.processors.workers.frame_worker", None
-    )
-    saved_package_attrs: dict[tuple[str, str], tuple[bool, object | None]] = {}
-
-    for module_name in [*_STUBS, "app.processors.workers.frame_worker"]:
-        parent_name, _, attr_name = module_name.rpartition(".")
-        if not parent_name:
-            continue
-        parent_module = sys.modules.get(parent_name)
-        had_attr = parent_module is not None and hasattr(parent_module, attr_name)
-        saved_package_attrs[(parent_name, attr_name)] = (
-            had_attr,
-            getattr(parent_module, attr_name) if had_attr else None,
-        )
-
-    try:
-        for stub_name in _STUBS:
-            sys.modules[stub_name] = _stub(stub_name)
-
-        for module_name in _STUBS:
-            parent_name, _, attr_name = module_name.rpartition(".")
-            parent_module = sys.modules.get(parent_name)
-            if parent_module is not None and attr_name:
-                setattr(parent_module, attr_name, sys.modules[module_name])
-
-        # Stub FrameEnhancers / FrameEdits constructors before importing the worker.
-        sys.modules["app.processors.frame_enhancers"].FrameEnhancers = MagicMock()  # type: ignore[attr-defined]
-        sys.modules["app.processors.frame_edits"].FrameEdits = MagicMock()  # type: ignore[attr-defined]
-
-        module = importlib.import_module("app.processors.workers.frame_worker")
-    finally:
-        for name, original_module in saved_modules.items():
-            if original_module is None:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = original_module
-
-        for (parent_name, attr_name), (
-            had_attr,
-            original_value,
-        ) in saved_package_attrs.items():
-            parent_module = sys.modules.get(parent_name)
-            if parent_module is None:
-                continue
-            if had_attr:
-                setattr(parent_module, attr_name, original_value)
-            elif hasattr(parent_module, attr_name):
-                delattr(parent_module, attr_name)
-
-    return module
-
-
-frame_worker_module = _load_frame_worker_module()
-FrameWorker = frame_worker_module.FrameWorker
-
-# The VR pipeline was split out of FrameWorker into its own module, so the
-# converters are patched there rather than on frame_worker.
-vr_module = importlib.import_module("app.processors.workers.frame_worker_vr")
-
-# ---------------------------------------------------------------------------
-# Fixtures
-# ---------------------------------------------------------------------------
+from app.helpers.miscellaneous import ParametersDict
+from app.helpers.vr_geometry import VRGeometry
+from app.helpers.vr_utils import PerspectiveConverter
+from app.processors.video_utils.vr_detection import (
+    VRFaceDetection,
+    _deduplicate_stereo_detections,
+    _project_crop_bbox_to_frame,
+    _resolve_crop_resolution,
+    detect_and_embed_vr_faces,
+)
+from app.processors.workers import frame_worker_vr as vr_module
+from app.processors.workers.frame_worker import FrameWorker
+from app.processors.workers.frame_worker_vr import VRProcessor
 
 CPU = torch.device("cpu")
 
 
-@pytest.fixture
-def mock_models_processor():
-    mp = MagicMock()
-    mp.device = CPU
-    mp.model_lock = threading.Lock()
-    # run_detect returns empty → no faces → early-return path
-    mp.run_detect.return_value = (np.empty((0, 5), dtype=np.float32), None, None)
-    return mp
-
-
-@pytest.fixture
-def mock_main_window(mock_models_processor):
-    mw = MagicMock()
-    mw.models_processor = mock_models_processor
-    mw.video_processor = MagicMock()
-    mw.control = {}
-    mw.parameters = {}
-    return mw
-
-
-@pytest.fixture
-def small_equirect() -> np.ndarray:
-    img = np.zeros((90, 180, 3), dtype=np.uint8)
-    img[:, :, 0] = np.tile(np.linspace(0, 255, 180, dtype=np.uint8), (90, 1))
-    return img
-
-
 # ---------------------------------------------------------------------------
-# Helpers to build a FrameWorker instance without starting the thread
+# Shared helpers & fixtures
 # ---------------------------------------------------------------------------
 
 
-def _make_worker(main_window):
-    """Import and instantiate FrameWorker without calling .start()."""
-    # Patch vr_utils so we don't need the full external converters
-    with (
-        patch("app.helpers.vr_utils.E2P_Equirectangular", MagicMock()),
-        patch("app.helpers.vr_utils.P2E_Perspective", MagicMock()),
-    ):
-        worker = FrameWorker.__new__(FrameWorker)
-        # Must call Thread.__init__ so the .name property setter works
-        threading.Thread.__init__(worker)
-        # Manually init the attributes FrameWorker.__init__ would set
-        worker.stop_event = threading.Event()
-        worker.main_window = main_window
-        worker.models_processor = main_window.models_processor
-        worker.video_processor = main_window.video_processor
-        worker.frame_enhancers = MagicMock()
-        worker.frame_edits = MagicMock()
-        # The VR path calls the detector through function_worker, which __init__
-        # would have wired up.
-        worker.function_worker = main_window.function_worker
-        worker.set_scaling_transforms = MagicMock()
-        worker.frame_queue = None
-        worker.worker_id = -1
-        worker.frame = None
-        worker.frame_number = -1
-        worker.is_single_frame = True
-        worker.is_pool_worker = False
-        worker.name = "FrameWorker-Test"
-        worker.parameters = {}
-        worker.last_processed_frame_number = -1
-        worker.last_detected_faces = []
-        worker.last_detected_faces_vr = []
-        worker.last_processed_frame_number_vr = -1
-        worker.VR_PERSPECTIVE_RENDER_SIZE = 512
-        worker.VR_FOV_SCALE_FACTOR = 1.5
-        worker.is_view_face_compare = False
-        worker.is_view_face_mask = False
-        worker.lock = threading.Lock()
-        worker._tracker_lock = threading.Lock()
-        worker.local_control_state_from_feeder = {}
-        # Convolution kernels added in c6b67d0 (use current attribute names)
-        worker.kernel_lap = None
-        worker.kernel_sobel_x = None
-        worker.kernel_sobel_y = None
-        worker._last_scaling_control = None
-        worker._resize_cache = {}
-        worker._gabor_kernels_cache = OrderedDict()
-        # Q-QUAL-01 / Q-QUAL-03: EMA state dicts
-        worker._smoothed_kps = {}
-        worker._color_stats_ema = {}
-        worker.t512 = MagicMock()
-        worker.t384 = MagicMock()
-        worker.t256 = MagicMock()
-        worker.t128 = MagicMock()
-        worker.interpolation_get_cropped_face_kps = None
-        worker.interpolation_original_face_128_384 = None
-        worker.interpolation_original_face_512 = None
-        worker.interpolation_Untransform = None
-        worker.interpolation_scaleback = None
-        worker.t256_face = MagicMock()
-        worker.interpolation_expression_faceeditor_back = None
-        worker.interpolation_block_shift = None
-        worker.t512_mask = MagicMock()
-        worker.t128_mask = MagicMock()
-        worker.t256_near = MagicMock()
-        # The VR pipeline lives on a VRProcessor that delegates back to the worker;
-        # it owns the converter caches that used to hang off FrameWorker directly.
-        worker.vr_processor = vr_module.VRProcessor(worker)
-        return worker
-
-
-# ---------------------------------------------------------------------------
-# FW-VR-04: missing VR180EyeModeSelection defaults to "Both Eyes"
-# ---------------------------------------------------------------------------
-
-
-def test_vr180_eye_mode_defaults_to_both_eyes(mock_main_window, small_equirect):
-    """control dict without VR180EyeModeSelection should behave like "Both Eyes"."""
-    control = {
-        "VR180EyeModeSelection": "Both Eyes",  # default path
+def _base_control(**overrides) -> dict:
+    ctrl = {
+        "DetectorModelSelection": "RetinaFace",
+        "MaxFacesToDetectSlider": 10,
+        "DetectorScoreSlider": 50,
+        "LandmarkDetectModelSelection": "68",
+        "LandmarkDetectScoreSlider": 50,
+        "LandmarkMeanEyesToggle": False,
+        "LandmarkDetectToggle": True,
+        "RecognitionModelSelection": "Inswapper128ArcFace",
+        "VR180ModeEnableToggle": True,
+        "VR180EyeModeSelection": "Both Eyes",
+        "VRProjectionSelection": "Equirectangular",
+        "VRCoverageSlider": 180,
+        "VR180TileDetectionToggle": False,
+        "VR180CropResolutionSelection": "512",
+        "VR180MaxFOVSlider": 120,
+        "ForceSwapToggle": True,
+        "SwapOnlyBestMatchEnableToggle": False,
+        "ShowAllDetectedFacesBBoxToggle": False,
+        "ShowByteTrackBBoxToggle": False,
+        "ShowLandmarksEnableToggle": False,
+        "YawNetEnableToggle": False,
+        "ShowYawNetRingToggle": False,
+        "FaceDetailerEnableToggle": False,
+        "KPSSmoothingEnableToggle": False,
+        "swap_enabled": True,
+        "edit_enabled": False,
     }
-    # The key formula: control.get("VR180EyeModeSelection", "Both Eyes") == "Single Eye"
-    assert (control.get("VR180EyeModeSelection", "Both Eyes") == "Single Eye") is False
+    ctrl.update(overrides)
+    return ctrl
 
 
-def test_missing_key_defaults_to_both_eyes():
-    control = {}
-    assert (control.get("VR180EyeModeSelection", "Both Eyes") == "Single Eye") is False
+def _base_params(**overrides) -> ParametersDict:
+    d = {
+        "SwapModelSelection": "Inswapper128",
+        "DFMModelSelection": "",
+        "FaceAdjEnableToggle": False,
+        "FaceScaleAmountSlider": 0,
+        "BordermaskEnableToggle": False,
+        "FaceExpressionEnableBothToggle": False,
+        "AutoMouthExpressionEnableToggle": False,
+        "FaceEditorEnableToggle": False,
+        "FaceMakeupEnableToggle": False,
+        "HairMakeupEnableToggle": False,
+        "EyeBrowsMakeupEnableToggle": False,
+        "LipsMakeupEnableToggle": False,
+        "LandmarksPositionAdjEnableToggle": False,
+        "FaceReagingEnableToggle": False,
+        "SimilarityThresholdSlider": 50,
+    }
+    d.update(overrides)
+    return ParametersDict(d, d)
 
 
-# ---------------------------------------------------------------------------
-# FW-VR-02 / FW-VR-03: vr_single_eye_mode flag evaluation
-# ---------------------------------------------------------------------------
+def _make_target_button(face_id: int = 1, has_input: bool = True) -> MagicMock:
+    tb = MagicMock()
+    tb.face_id = face_id
+    emb = np.ones(512, dtype=np.float32) * float(face_id)
+    tb.assigned_input_embedding = {"Inswapper128ArcFace": emb} if has_input else {}
+    tb.aged_input_embedding = {}
+    tb.assigned_input_faces = (
+        {1: {"kps_5": np.zeros((5, 2), dtype=np.float32)}} if has_input else {}
+    )
+    tb.assigned_merged_embeddings = {}
+    tb.assigned_kv_map = None
+    tb.aged_kv_map = None
+    tb.get_embedding.return_value = emb
+    return tb
 
 
-@pytest.mark.parametrize(
-    "selection,expected_single",
-    [
-        ("Both Eyes", False),
-        ("Single Eye", True),
-        ("Both Eyes", False),  # duplicate to ensure no state leak
-    ],
-)
-def test_vr_single_eye_mode_flag(selection, expected_single):
-    control = {"VR180EyeModeSelection": selection}
-    result = control.get("VR180EyeModeSelection", "Both Eyes") == "Single Eye"
-    assert result is expected_single
-
-
-# ---------------------------------------------------------------------------
-# FW-VR-02: is_left_eye is bool (not None) when "Both Eyes"
-# ---------------------------------------------------------------------------
-
-
-def test_is_left_eye_is_bool_for_both_eyes():
-    vr_single_eye_mode = False
-    _eye_side = "L"
-    is_left_eye = None if vr_single_eye_mode else ("L" in _eye_side)
-    assert isinstance(is_left_eye, bool)
-    assert is_left_eye is True
-
-
-def test_is_left_eye_is_bool_false_for_right_eye():
-    vr_single_eye_mode = False
-    _eye_side = "R"
-    is_left_eye = None if vr_single_eye_mode else ("L" in _eye_side)
-    assert isinstance(is_left_eye, bool)
-    assert is_left_eye is False
-
-
-# ---------------------------------------------------------------------------
-# FW-VR-03: is_left_eye is None when "Single Eye"
-# ---------------------------------------------------------------------------
-
-
-def test_is_left_eye_is_none_for_single_eye():
-    vr_single_eye_mode = True
-    _eye_side = "L"  # doesn't matter
-    is_left_eye = None if vr_single_eye_mode else ("L" in _eye_side)
-    assert is_left_eye is None
-
-
-def test_is_left_eye_is_none_for_single_eye_right():
-    vr_single_eye_mode = True
-    _eye_side = "R"
-    is_left_eye = None if vr_single_eye_mode else ("L" in _eye_side)
-    assert is_left_eye is None
-
-
-# ---------------------------------------------------------------------------
-# FW-VR-05: empty bboxes_eq_np → return original equirect unchanged
-# ---------------------------------------------------------------------------
-
-
-def test_empty_bboxes_returns_original(mock_main_window, small_equirect):
-    """When no faces are detected, process_frame_vr180 returns the input tensor."""
-    # mock run_detect to return empty
-    mock_main_window.function_worker.run_detect.return_value = (
-        np.empty((0, 5), dtype=np.float32),
-        None,
+def _make_vr_worker() -> MagicMock:
+    worker = MagicMock()
+    worker.lock = threading.Lock()
+    worker._MIN_FACE_PIXELS = 20
+    worker.is_view_face_compare = False
+    worker.is_view_face_mask = False
+    worker.is_single_frame = False
+    worker.frame_number = 0
+    worker.models_processor = MagicMock()
+    worker.models_processor.device = CPU
+    worker.models_processor.model_lock = threading.Lock()
+    worker.models_processor.face_detailer = None
+    worker.video_processor = MagicMock()
+    worker.video_processor.state_lock = threading.Lock()
+    worker.video_processor.sequential_detector = None
+    worker.main_window = MagicMock()
+    worker.main_window.target_faces = {1: _make_target_button(1)}
+    worker.main_window.default_parameters = _base_params()
+    worker.function_worker = MagicMock()
+    worker.function_worker.get_arcface_model.return_value = "Inswapper128ArcFace"
+    worker.function_worker.run_recognize_direct.return_value = (
+        np.ones(512, dtype=np.float32),
         None,
     )
-    original_tensor = torch.from_numpy(small_equirect).permute(2, 0, 1).to(CPU)
+    worker.function_worker.run_detect_head_bboxes.return_value = []
+    worker.function_worker.estimate_head_yaw.return_value = None
+    worker.t512 = MagicMock(side_effect=lambda x: x)
+    worker.t512_mask = MagicMock(side_effect=lambda x: x)
+    worker.get_border_mask.return_value = (torch.ones((1, 512, 512)), None)
+    worker._apply_auto_mouth.side_effect = lambda params, *a, **kw: params
 
-    with (
-        patch("app.helpers.vr_utils.E2P_Equirectangular", MagicMock()),
-        patch("app.helpers.vr_utils.P2E_Perspective", MagicMock()),
-    ):
-        worker = _make_worker(mock_main_window)
+    class _IdentityTform:
+        params = np.eye(3, dtype=np.float32)
 
-        # Minimal control dict
-        control = {
-            "DetectorModelSelection": "RetinaFace",
-            "MaxFacesToDetectSlider": 10,
-            "DetectorScoreSlider": 50,
-            "LandmarkDetectModelSelection": "2dfan4",
-            "LandmarkDetectScoreSlider": 50,
-            "LandmarkMeanEyesToggle": False,
-            "VR180EyeModeSelection": "Both Eyes",
-        }
-        stop_event = threading.Event()
-
-        # Patch EquirectangularConverter to return a minimal mock
-        mock_ec = MagicMock()
-        mock_ec.height = small_equirect.shape[0]
-        mock_ec.width = small_equirect.shape[1]
-
-        with patch.object(
-            vr_module,
-            "EquirectangularConverter",
-            return_value=mock_ec,
-        ):
-            result = worker.vr_processor.process_frame_vr180(
-                img_numpy_rgb_uint8=small_equirect,
-                original_equirect_tensor_for_vr=original_tensor,
-                control=control,
-                stop_event=stop_event,
-            )
-
-    assert result is original_tensor
+    worker.get_face_similarity_tform.return_value = _IdentityTform()
+    worker.swap_core.return_value = (
+        torch.full((3, 512, 512), 200.0, dtype=torch.float32),
+        torch.ones((1, 512, 512), dtype=torch.float32),
+        None,
+    )
+    return worker
 
 
-# ---------------------------------------------------------------------------
-# FW-VR-07: the cached converter is keyed on the VR geometry
-# ---------------------------------------------------------------------------
+def _make_bare_frame_worker(main_window) -> FrameWorker:
+    worker = FrameWorker.__new__(FrameWorker)
+    threading.Thread.__init__(worker)
+    worker.stop_event = threading.Event()
+    worker.main_window = main_window
+    worker.models_processor = main_window.models_processor
+    worker.video_processor = main_window.video_processor
+    worker_any: Any = worker
+    worker_any.frame_enhancers = MagicMock()
+    worker_any.frame_edits = MagicMock()
+    worker.function_worker = main_window.function_worker
+    worker_any.set_scaling_transforms = MagicMock()
+    worker.frame_queue = None
+    worker.worker_id = -1
+    worker.frame = None
+    worker.frame_number = -1
+    worker.is_single_frame = True
+    worker.is_pool_worker = False
+    worker.name = "FrameWorker-Test"
+    worker.parameters = {}
+    worker.last_processed_frame_number = -1
+    worker.last_detected_faces = []
+    worker_any.VR_PERSPECTIVE_RENDER_SIZE = 512
+    worker_any.VR_FOV_SCALE_FACTOR = 1.5
+    worker.is_view_face_compare = False
+    worker.is_view_face_mask = False
+    worker.lock = threading.Lock()
+    worker._tracker_lock = threading.Lock()
+    worker.local_control_state_from_feeder = {}
+    worker_any.kernel_lap = None
+    worker_any.kernel_sobel_x = None
+    worker_any.kernel_sobel_y = None
+    worker._last_scaling_control = None
+    worker._resize_cache = OrderedDict()
+    worker_any._gabor_kernels_cache = OrderedDict()
+    worker._smoothed_kps = {}
+    worker_any._color_stats_ema = {}
+    worker.t512 = MagicMock()
+    worker.t384 = MagicMock()
+    worker.t256 = MagicMock()
+    worker.t128 = MagicMock()
+    worker.interpolation_get_cropped_face_kps = None
+    worker.interpolation_original_face_128_384 = None
+    worker.interpolation_original_face_512 = None
+    worker.interpolation_Untransform = None
+    worker.interpolation_scaleback = None
+    worker.t256_face = MagicMock()
+    worker.interpolation_expression_faceeditor_back = None
+    worker.interpolation_block_shift = None
+    worker.t512_mask = MagicMock()
+    worker.t128_mask = MagicMock()
+    worker.t256_near = MagicMock()
+    worker.vr_processor = VRProcessor(worker)
+    worker.standard_processor = MagicMock()
+    return worker
 
 
 def _run_vr_frame(worker, small_equirect, control, converter_cls):
@@ -405,6 +225,108 @@ def _run_vr_frame(worker, small_equirect, control, converter_cls):
         )
 
 
+# ---------------------------------------------------------------------------
+# FrameWorker VR dispatch & converter caching
+# ---------------------------------------------------------------------------
+
+
+def test_frame_worker_process_and_emit_task_triggers_on_vr180_mode_enable_toggle():
+    """VR180ModeEnableToggle=True must trigger processing even when swap/edit toggles are off."""
+    emitted: list[tuple] = []
+    frame = np.zeros((32, 64, 3), dtype=np.uint8)
+
+    def _run_with(vr_enabled: bool):
+        mw = MagicMock()
+        mw.models_processor = SimpleNamespace(device=CPU)
+        mw.video_processor = MagicMock()
+        mw.video_processor.is_single_frame = True
+        mw.function_worker = MagicMock()
+        mw.control = {
+            "VR180ModeEnableToggle": vr_enabled,
+            "FrameEnhancerEnableToggle": False,
+            "ShowAllDetectedFacesBBoxToggle": False,
+            "ShowByteTrackBBoxToggle": False,
+            "ShowLandmarksEnableToggle": False,
+            "ShowYawNetRingToggle": False,
+        }
+        mw.parameters = {}
+        mw.swapfacesButton.isChecked.return_value = False
+        mw.editFacesButton.isChecked.return_value = False
+        mw.faceCompareCheckBox.isChecked.return_value = False
+        mw.faceMaskCheckBox.isChecked.return_value = False
+
+        worker = _make_bare_frame_worker(mw)
+        worker.frame = frame.copy()
+        worker.frame_number = 0
+        worker.worker_stream = None
+        worker.is_single_frame = True
+        worker.local_control_state_from_feeder = dict(mw.control)
+        worker.main_window.video_processor.store_frame_to_display = lambda *a, **k: (
+            emitted.append(a)
+        )
+        mock_process_frame = MagicMock(return_value=frame.copy())
+        cast(Any, worker).process_frame = mock_process_frame
+        worker.process_and_emit_task()
+        return mock_process_frame.call_count
+
+    assert _run_with(True) == 1
+    assert _run_with(False) == 0
+
+
+def test_frame_worker_process_frame_routes_vr_vs_standard():
+    frame = np.zeros((64, 128, 3), dtype=np.uint8)
+    expected_out = torch.full((3, 64, 128), 7, dtype=torch.uint8)
+
+    mw = MagicMock()
+    mw.models_processor = SimpleNamespace(device=CPU)
+    mw.video_processor = MagicMock()
+    mw.function_worker = MagicMock()
+    worker = _make_bare_frame_worker(mw)
+    worker.frame = frame
+    worker.vr_processor = MagicMock()
+    worker.vr_processor.process_frame_vr180.return_value = expected_out
+    worker.standard_processor = MagicMock()
+    worker.standard_processor.process_standard_frame.return_value = expected_out
+
+    worker.process_frame(
+        {"VR180ModeEnableToggle": True, "FrameEnhancerEnableToggle": False},
+        threading.Event(),
+    )
+    worker.vr_processor.process_frame_vr180.assert_called_once()
+    worker.standard_processor.process_standard_frame.assert_not_called()
+
+    worker.vr_processor.reset_mock()
+    worker.process_frame(
+        {"VR180ModeEnableToggle": False, "FrameEnhancerEnableToggle": False},
+        threading.Event(),
+    )
+    worker.standard_processor.process_standard_frame.assert_called_once()
+    worker.vr_processor.process_frame_vr180.assert_not_called()
+
+
+def test_empty_bboxes_returns_original(mock_main_window, small_equirect_np):
+    mock_main_window.function_worker.run_detect.return_value = (
+        np.empty((0, 5), dtype=np.float32),
+        None,
+        None,
+    )
+    original_tensor = torch.from_numpy(small_equirect_np).permute(2, 0, 1).to(CPU)
+    worker = _make_bare_frame_worker(mock_main_window)
+    mock_ec = MagicMock(
+        height=small_equirect_np.shape[0], width=small_equirect_np.shape[1]
+    )
+
+    with patch.object(vr_module, "EquirectangularConverter", return_value=mock_ec):
+        result = worker.vr_processor.process_frame_vr180(
+            img_numpy_rgb_uint8=small_equirect_np,
+            original_equirect_tensor_for_vr=original_tensor,
+            control=_base_control(),
+            stop_event=threading.Event(),
+        )
+
+    assert result is original_tensor
+
+
 @pytest.mark.parametrize(
     "changed_control",
     [
@@ -415,219 +337,1301 @@ def _run_vr_frame(worker, small_equirect, control, converter_cls):
     ids=["coverage", "projection", "eye_mode"],
 )
 def test_converter_is_rebuilt_when_the_geometry_changes(
-    mock_main_window, small_equirect, changed_control
+    mock_main_window, small_equirect_np, changed_control
 ):
-    """Changing coverage/projection/eye mode must invalidate the cached converter.
-
-    The converter bakes in the pixel→direction mapping, so reusing one built for a
-    different geometry would silently keep rendering with the old settings.
-    """
     mock_main_window.function_worker.run_detect.return_value = (
         np.empty((0, 5), dtype=np.float32),
         None,
         None,
     )
-    mock_ec = MagicMock()
-    mock_ec.height = small_equirect.shape[0]
-    mock_ec.width = small_equirect.shape[1]
+    mock_ec = MagicMock(
+        height=small_equirect_np.shape[0], width=small_equirect_np.shape[1]
+    )
+    worker = _make_bare_frame_worker(mock_main_window)
+    converter_cls = MagicMock(return_value=mock_ec)
 
-    with (
-        patch("app.helpers.vr_utils.E2P_Equirectangular", MagicMock()),
-        patch("app.helpers.vr_utils.P2E_Perspective", MagicMock()),
-    ):
-        worker = _make_worker(mock_main_window)
-        converter_cls = MagicMock(return_value=mock_ec)
+    _run_vr_frame(worker, small_equirect_np, {}, converter_cls)
+    assert converter_cls.call_count == 1
 
-        _run_vr_frame(worker, small_equirect, {}, converter_cls)
-        assert converter_cls.call_count == 1
+    _run_vr_frame(worker, small_equirect_np, {}, converter_cls)
+    assert converter_cls.call_count == 1
 
-        # Same settings again → the cached instance is reused.
-        _run_vr_frame(worker, small_equirect, {}, converter_cls)
-        assert converter_cls.call_count == 1, "converter rebuilt despite no change"
-
-        _run_vr_frame(worker, small_equirect, changed_control, converter_cls)
-        assert converter_cls.call_count == 2, (
-            f"converter not rebuilt after {changed_control}"
-        )
+    _run_vr_frame(worker, small_equirect_np, changed_control, converter_cls)
+    assert converter_cls.call_count == 2
 
 
 def test_converter_receives_the_geometry_from_the_control_dict(
-    mock_main_window, small_equirect
+    mock_main_window, small_equirect_np
 ):
     mock_main_window.function_worker.run_detect.return_value = (
         np.empty((0, 5), dtype=np.float32),
         None,
         None,
     )
-    mock_ec = MagicMock()
-    mock_ec.height = small_equirect.shape[0]
-    mock_ec.width = small_equirect.shape[1]
-
-    with (
-        patch("app.helpers.vr_utils.E2P_Equirectangular", MagicMock()),
-        patch("app.helpers.vr_utils.P2E_Perspective", MagicMock()),
-    ):
-        worker = _make_worker(mock_main_window)
-        converter_cls = MagicMock(return_value=mock_ec)
-        _run_vr_frame(
-            worker,
-            small_equirect,
-            {
-                "VRCoverageSlider": 200,
-                "VRProjectionSelection": "Fisheye (equidistant)",
-            },
-            converter_cls,
-        )
+    mock_ec = MagicMock(
+        height=small_equirect_np.shape[0], width=small_equirect_np.shape[1]
+    )
+    worker = _make_bare_frame_worker(mock_main_window)
+    converter_cls = MagicMock(return_value=mock_ec)
+    _run_vr_frame(
+        worker,
+        small_equirect_np,
+        {"VRCoverageSlider": 200, "VRProjectionSelection": "Fisheye (equidistant)"},
+        converter_cls,
+    )
 
     geometry = converter_cls.call_args.kwargs["geometry"]
     assert geometry.coverage_deg == 200.0
     assert geometry.is_fisheye is True
     assert geometry.both_eyes is True
-    assert geometry.frame_height == small_equirect.shape[0]
-    assert geometry.frame_width == small_equirect.shape[1]
+    assert geometry.frame_height == small_equirect_np.shape[0]
+    assert geometry.frame_width == small_equirect_np.shape[1]
 
 
-# ---------------------------------------------------------------------------
-# FW-VR-06: no crops → PerspectiveConverter NOT instantiated
-# ---------------------------------------------------------------------------
-
-
-def test_no_crops_skips_perspective_converter(mock_main_window, small_equirect):
-    """If processed_perspective_crops_details is empty, PerspectiveConverter must not be created."""
-    original_tensor = torch.from_numpy(small_equirect).permute(2, 0, 1).to(CPU)
-
+def test_no_crops_skips_perspective_converter(mock_main_window, small_equirect_np):
+    original_tensor = torch.from_numpy(small_equirect_np).permute(2, 0, 1).to(CPU)
     mock_main_window.function_worker.run_detect.return_value = (
         np.empty((0, 5), dtype=np.float32),
         None,
         None,
     )
-
-    control = {
-        "DetectorModelSelection": "RetinaFace",
-        "MaxFacesToDetectSlider": 10,
-        "DetectorScoreSlider": 50,
-        "LandmarkDetectModelSelection": "2dfan4",
-        "LandmarkDetectScoreSlider": 50,
-        "LandmarkMeanEyesToggle": False,
-        "VR180EyeModeSelection": "Both Eyes",
-    }
-    stop_event = threading.Event()
-    mock_ec = MagicMock()
-    mock_ec.height = small_equirect.shape[0]
-    mock_ec.width = small_equirect.shape[1]
+    mock_ec = MagicMock(
+        height=small_equirect_np.shape[0], width=small_equirect_np.shape[1]
+    )
+    worker = _make_bare_frame_worker(mock_main_window)
 
     with (
-        patch("app.helpers.vr_utils.E2P_Equirectangular", MagicMock()),
-        patch("app.helpers.vr_utils.P2E_Perspective", MagicMock()),
+        patch.object(vr_module, "EquirectangularConverter", return_value=mock_ec),
+        patch.object(vr_module, "PerspectiveConverter") as mock_pc_cls,
     ):
-        worker = _make_worker(mock_main_window)
-
-        with (
-            patch.object(
-                vr_module,
-                "EquirectangularConverter",
-                return_value=mock_ec,
-            ),
-            patch.object(vr_module, "PerspectiveConverter") as mock_pc_cls,
-        ):
-            worker.vr_processor.process_frame_vr180(
-                img_numpy_rgb_uint8=small_equirect,
-                original_equirect_tensor_for_vr=original_tensor,
-                control=control,
-                stop_event=stop_event,
-            )
-            # PerspectiveConverter should NOT have been called
-            mock_pc_cls.assert_not_called()
-
-
-# ---------------------------------------------------------------------------
-# FW-VR-01: stop_event exits stitch loop early
-# ---------------------------------------------------------------------------
-
-
-def test_stop_event_in_stitch_loop():
-    """stop_event.is_set() == True before the loop body → stitch is skipped."""
-    stop_event = threading.Event()
-    stop_event.set()
-
-    stitch_calls = []
-
-    class FakePConverter:
-        def stitch_single_perspective(self, **kwargs):
-            stitch_calls.append(kwargs)
-
-    crops = [("L", torch.zeros(3, 32, 32, dtype=torch.uint8), 0.0, 0.0, 60.0)]
-    target = torch.zeros(3, 90, 180, dtype=torch.uint8)
-    pc = FakePConverter()
-
-    for _eye_side, _crop_tensor, _theta, _phi, _fov in crops:
-        if stop_event is not None and stop_event.is_set():
-            break
-        pc.stitch_single_perspective(
-            target_equirect_torch_cxhxw_rgb_uint8=target,
-            processed_crop_torch_cxhxw_rgb_uint8=_crop_tensor,
-            theta=_theta,
-            phi=_phi,
-            fov=_fov,
-            is_left_eye=("L" in _eye_side),
+        worker.vr_processor.process_frame_vr180(
+            img_numpy_rgb_uint8=small_equirect_np,
+            original_equirect_tensor_for_vr=original_tensor,
+            control=_base_control(),
+            stop_event=threading.Event(),
         )
-
-    assert len(stitch_calls) == 0, "stitch should not be called when stop_event is set"
-
-
-# ---------------------------------------------------------------------------
-# FW-CACHE-01/02: _resize_cache reuse
-# ---------------------------------------------------------------------------
-
-
-def test_resize_cache_reuses_object():
-    """Same (h, w, interp, antialias) key returns the same Resize object."""
-    from torchvision.transforms import v2
-
-    cache: dict = {}
-    key = (256, 256, v2.InterpolationMode.BILINEAR, False)
-    if key not in cache:
-        cache[key] = v2.Resize(
-            (256, 256), interpolation=v2.InterpolationMode.BILINEAR, antialias=False
-        )
-    obj1 = cache[key]
-
-    if key not in cache:
-        cache[key] = v2.Resize(
-            (256, 256), interpolation=v2.InterpolationMode.BILINEAR, antialias=False
-        )
-    obj2 = cache[key]
-
-    assert obj1 is obj2
-
-
-def test_resize_cache_different_size_different_object():
-    from torchvision.transforms import v2
-
-    cache: dict = {}
-    key1 = (256, 256, v2.InterpolationMode.BILINEAR, False)
-    key2 = (128, 128, v2.InterpolationMode.BILINEAR, False)
-    cache[key1] = v2.Resize((256, 256))
-    cache[key2] = v2.Resize((128, 128))
-    assert cache[key1] is not cache[key2]
-
-
-# ---------------------------------------------------------------------------
-# FW-GHOSTFACE: GHOSTFACE_MODELS frozenset completeness
-# ---------------------------------------------------------------------------
+        mock_pc_cls.assert_not_called()
 
 
 def test_ghostface_models_frozenset():
-    with (
-        patch("app.helpers.vr_utils.E2P_Equirectangular", MagicMock()),
-        patch("app.helpers.vr_utils.P2E_Perspective", MagicMock()),
-    ):
-        expected = {"GhostFace-v1", "GhostFace-v2", "GhostFace-v3"}
-        assert FrameWorker.GHOSTFACE_MODELS == expected
-        assert isinstance(FrameWorker.GHOSTFACE_MODELS, frozenset)
+    assert FrameWorker.GHOSTFACE_MODELS == {
+        "GhostFace-v1",
+        "GhostFace-v2",
+        "GhostFace-v3",
+    }
+    assert isinstance(FrameWorker.GHOSTFACE_MODELS, frozenset)
 
 
-def test_frame_worker_import_restores_stubbed_sys_modules():
-    assert not isinstance(
-        sys.modules.get("app.ui.widgets.actions.common_actions"), MagicMock
+# ---------------------------------------------------------------------------
+# VRProcessor pipeline parity, stereo pairing, masking & TB stereo
+# ---------------------------------------------------------------------------
+
+
+def test_vr_extracts_kps_203_when_expression_restorer_active():
+    worker = _make_vr_worker()
+    vr = VRProcessor(worker)
+    kps_203 = np.ones((203, 2), dtype=np.float32) * 256.0
+    worker.function_worker.run_detect_landmark.return_value = (
+        np.ones((5, 2), dtype=np.float32) * 256.0,
+        kps_203,
+        None,
     )
+    crop = torch.full((3, 512, 512), 100, dtype=torch.uint8)
+    kps_5 = np.ones((5, 2), dtype=np.float32) * 256.0
+    kps_68 = np.ones((68, 2), dtype=np.float32) * 256.0
+
+    vr._process_single_vr_perspective_crop_multi(
+        crop,
+        _make_target_button(1),
+        _base_params(FaceExpressionEnableBothToggle=True),
+        _base_control(),
+        kps_5_on_crop_param=kps_5,
+        kps_all_on_crop_param=kps_68,
+        swap_button_is_checked_global=True,
+        edit_button_is_checked_global=False,
+    )
+
+    worker.function_worker.run_detect_landmark.assert_called_once()
+    assert (
+        worker.function_worker.run_detect_landmark.call_args.kwargs["detect_mode"]
+        == "203"
+    )
+    assert worker.swap_core.call_args.kwargs["kps_203"] is kps_203
+
+
+def test_force_swap_does_not_swap_unmatched_bystander():
+    worker = _make_vr_worker()
+    vr = VRProcessor(worker)
+    worker.function_worker.run_detect.return_value = (
+        np.array([[100.0, 100.0, 200.0, 200.0, 0.95]], dtype=np.float32),
+        None,
+        None,
+    )
+    worker.function_worker.run_detect_landmark.return_value = (
+        np.ones((5, 2), dtype=np.float32) * 256.0,
+        np.ones((68, 2), dtype=np.float32) * 256.0,
+        None,
+    )
+    worker._find_best_target_match.return_value = (None, None, 0.0)
+
+    mock_ec = MagicMock()
+    mock_ec.calculate_theta_phi_from_bbox.return_value = (0.0, 0.0)
+    mock_ec.get_perspective_crop.return_value = torch.zeros(
+        (3, 512, 512), dtype=torch.uint8
+    )
+    mock_ec.e2p_instance = MagicMock(_img_float=torch.zeros(1))
+
+    equirect = torch.zeros((3, 360, 720), dtype=torch.uint8)
+    ctrl = _base_control(VR180EyeModeSelection="Single Eye", ForceSwapToggle=True)
+
+    with (
+        patch.object(vr_module, "EquirectangularConverter", return_value=mock_ec),
+        patch.object(vr_module, "PerspectiveConverter") as mock_pc_cls,
+    ):
+        vr.process_frame_vr180(equirect, None, ctrl, threading.Event())
+
+    worker.swap_core.assert_not_called()
+    mock_pc_cls.assert_not_called()
+
+
+def test_alphaface_scale_matrix_applied_before_pasting():
+    worker = _make_vr_worker()
+    vr = VRProcessor(worker)
+    crop = torch.full((3, 512, 512), 100, dtype=torch.uint8)
+    kps_5 = np.ones((5, 2), dtype=np.float32) * 256.0
+
+    captured_tforms = []
+    real_get_grid = vr_module.get_grid_for_pasting
+
+    def _spy_get_grid(tform, *args, **kwargs):
+        captured_tforms.append(tform.params.copy())
+        return real_get_grid(tform, *args, **kwargs)
+
+    with patch.object(vr_module, "get_grid_for_pasting", side_effect=_spy_get_grid):
+        vr._process_single_vr_perspective_crop_multi(
+            crop,
+            _make_target_button(1),
+            _base_params(
+                SwapModelSelection="AlphaFace",
+                FaceAdjEnableToggle=True,
+                FaceScaleAmountSlider=50,
+            ),
+            _base_control(),
+            kps_5_on_crop_param=kps_5,
+            kps_all_on_crop_param=None,
+            swap_button_is_checked_global=True,
+            edit_button_is_checked_global=False,
+        )
+
+    assert len(captured_tforms) == 1
+    M = captured_tforms[0]
+    expected_inv = 1.0 / 1.5
+    assert np.isclose(M[0, 0], expected_inv, atol=1e-5)
+    assert np.isclose(M[1, 1], expected_inv, atol=1e-5)
+    assert np.isclose(M[0, 2], 256.0 * (1.0 - expected_inv), atol=1e-4)
+    assert np.isclose(M[1, 2], 256.0 * (1.0 - expected_inv), atol=1e-4)
+
+
+def test_no_duplicate_border_mask_multiplication():
+    worker = _make_vr_worker()
+    vr = VRProcessor(worker)
+    crop = torch.full((3, 512, 512), 100, dtype=torch.uint8)
+    kps_5 = np.ones((5, 2), dtype=np.float32) * 256.0
+
+    vr._process_single_vr_perspective_crop_multi(
+        crop,
+        _make_target_button(1),
+        _base_params(BordermaskEnableToggle=True),
+        _base_control(),
+        kps_5_on_crop_param=kps_5,
+        kps_all_on_crop_param=None,
+        swap_button_is_checked_global=True,
+        edit_button_is_checked_global=False,
+    )
+    worker.get_border_mask.assert_not_called()
+
+
+def test_single_eye_bypass_bytetrack_min_face_gate_and_no_dead_state():
+    worker = _make_vr_worker()
+    vr = VRProcessor(worker)
+    assert not hasattr(vr, "last_detected_faces_vr")
+    assert not hasattr(vr, "last_processed_frame_number_vr")
+
+    lock_entered = {"count": 0}
+
+    class _CountingLock:
+        def __enter__(self):
+            lock_entered["count"] += 1
+
+        def __exit__(self, *args):
+            pass
+
+    worker.video_processor.state_lock = _CountingLock()
+    worker.function_worker.run_detect.return_value = (
+        np.array([[100.0, 100.0, 110.0, 110.0, 0.9]], dtype=np.float32),
+        None,
+        None,
+    )
+    worker.function_worker.run_detect_landmark.return_value = (
+        np.ones((5, 2), dtype=np.float32) * 256.0,
+        np.ones((68, 2), dtype=np.float32) * 256.0,
+        None,
+    )
+
+    mock_ec = MagicMock()
+    mock_ec.calculate_theta_phi_from_bbox.return_value = (0.0, 0.0)
+    mock_ec.get_perspective_crop.return_value = torch.zeros(
+        (3, 512, 512), dtype=torch.uint8
+    )
+    mock_ec.e2p_instance = MagicMock(_img_float=torch.zeros(1))
+
+    equirect = torch.zeros((3, 360, 720), dtype=torch.uint8)
+    ctrl = _base_control(VR180EyeModeSelection="Single Eye")
+
+    with patch.object(vr_module, "EquirectangularConverter", return_value=mock_ec):
+        vr.process_frame_vr180(equirect, None, ctrl, threading.Event())
+
+    assert lock_entered["count"] == 1
+    assert (
+        worker.function_worker.run_detect.call_args.kwargs["bypass_bytetrack"] is True
+    )
+    worker.function_worker.run_recognize_direct.assert_not_called()
+
+
+def test_vr_processor_project_crop_bbox_clips_to_eye_bounds():
+    geom = VRGeometry(
+        frame_height=360, frame_width=720, both_eyes=True, coverage_deg=180.0
+    )
+    bbox = VRProcessor._project_crop_bbox_to_frame(
+        np.array([100.0, 100.0, 500.0, 400.0], dtype=np.float32),
+        theta=-5.0,
+        phi=0.0,
+        fov=90.0,
+        crop_size=512,
+        geometry=geom,
+        is_left_eye=True,
+    )
+    assert bbox is not None
+    x_lo, x_hi = geom.eye_x_bounds(True)
+    assert bbox[0] >= x_lo and bbox[2] <= x_hi
+
+
+def test_vr_processor_project_crop_bbox_handles_360_wrap_around():
+    geom = VRGeometry(
+        frame_height=360, frame_width=720, both_eyes=False, coverage_deg=360.0
+    )
+    bbox = VRProcessor._project_crop_bbox_to_frame(
+        np.array([200.0, 200.0, 312.0, 312.0], dtype=np.float32),
+        theta=178.0,
+        phi=0.0,
+        fov=60.0,
+        crop_size=512,
+        geometry=geom,
+        is_left_eye=None,
+    )
+    assert bbox is not None
+    assert (bbox[2] - bbox[0]) < (geom.frame_width * 0.25)
+
+
+def test_persp_alpha_mask_round_and_img_float_clear():
+    worker = _make_vr_worker()
+    vr = VRProcessor(worker)
+
+    mock_ec = MagicMock()
+    mock_ec.calculate_theta_phi_from_bbox.return_value = (0.0, 0.0)
+    mock_ec.get_perspective_crop.return_value = torch.zeros(
+        (3, 512, 512), dtype=torch.uint8
+    )
+    mock_ec.e2p_instance = MagicMock(_img_float=torch.ones((3, 10, 10)))
+
+    img_float_during_swap = {}
+
+    def _spy_swap_core(*args, **kwargs):
+        img_float_during_swap["val"] = mock_ec.e2p_instance._img_float
+        return (
+            torch.full((3, 512, 512), 127.6, dtype=torch.float32),
+            torch.ones((1, 512, 512), dtype=torch.float32),
+            None,
+        )
+
+    worker.swap_core.side_effect = _spy_swap_core
+    worker.function_worker.run_detect.return_value = (
+        np.array([[100.0, 100.0, 200.0, 200.0, 0.95]], dtype=np.float32),
+        None,
+        None,
+    )
+    worker.function_worker.run_detect_landmark.return_value = (
+        np.ones((5, 2), dtype=np.float32) * 256.0,
+        np.ones((68, 2), dtype=np.float32) * 256.0,
+        None,
+    )
+    worker._find_best_target_match.return_value = (
+        _make_target_button(1),
+        _base_params(),
+        0.9,
+    )
+
+    mock_pc = MagicMock()
+    equirect = torch.zeros((3, 360, 720), dtype=torch.uint8)
+    ctrl = _base_control(VR180EyeModeSelection="Single Eye")
+
+    with (
+        patch.object(vr_module, "EquirectangularConverter", return_value=mock_ec),
+        patch.object(vr_module, "PerspectiveConverter", return_value=mock_pc),
+    ):
+        vr.process_frame_vr180(equirect, None, ctrl, threading.Event())
+
+    assert img_float_during_swap["val"] is None
+    mock_pc.stitch_single_perspective.assert_called_once()
+    stitch_kw = mock_pc.stitch_single_perspective.call_args.kwargs
+    assert stitch_kw["persp_alpha_mask"].shape == (1, 512, 512)
+    assert (
+        int(stitch_kw["processed_crop_torch_cxhxw_rgb_uint8"][0, 256, 256].item())
+        == 128
+    )
+
+
+def test_auto_crop_resolution_computes_per_face_size():
+    worker = _make_vr_worker()
+    vr = VRProcessor(worker)
+    worker.function_worker.run_detect.return_value = (
+        np.array([[1000.0, 1000.0, 1600.0, 1600.0, 0.95]], dtype=np.float32),
+        None,
+        None,
+    )
+    worker.function_worker.run_detect_landmark.return_value = (
+        np.ones((5, 2), dtype=np.float32) * 256.0,
+        [],
+        None,
+    )
+    worker._find_best_target_match.return_value = (None, None, 0.0)
+
+    requested_sizes = []
+    mock_ec = MagicMock()
+    mock_ec.calculate_theta_phi_from_bbox.return_value = (0.0, 0.0)
+    mock_ec.get_perspective_crop.side_effect = (
+        lambda fov, theta, phi, h, w, is_left_eye=None: (
+            requested_sizes.append((h, w)) or torch.zeros((3, h, w), dtype=torch.uint8)
+        )
+    )
+    mock_ec.e2p_instance = MagicMock(_img_float=None)
+
+    equirect = torch.zeros((3, 3840, 7680), dtype=torch.uint8)
+    ctrl = _base_control(
+        VR180EyeModeSelection="Single Eye", VR180CropResolutionSelection="Auto"
+    )
+
+    with patch.object(vr_module, "EquirectangularConverter", return_value=mock_ec):
+        vr.process_frame_vr180(equirect, None, ctrl, threading.Event())
+
+    assert len(requested_sizes) == 1
+    h, w = requested_sizes[0]
+    assert h == w and 512 <= h <= 1024 and h % 64 == 0
+
+
+def test_high_latitude_tiles_use_multi_angle_when_auto_rotation_enabled():
+    worker = _make_vr_worker()
+    vr = VRProcessor(worker)
+    seen_calls = []
+
+    def _fake_run_detect(tile_crop, *args, **kwargs):
+        seen_calls.append(kwargs.get("rotation_angles"))
+        return np.empty((0, 5), dtype=np.float32), None, None
+
+    worker.function_worker.run_detect.side_effect = _fake_run_detect
+    mock_ec = MagicMock()
+    mock_ec.get_perspective_crop.return_value = torch.zeros(
+        (3, 512, 512), dtype=torch.uint8
+    )
+    geom = MagicMock(spec=VRGeometry)
+    geom.tile_grid.return_value = [(0.0, 0.0), (0.0, 75.0), (0.0, -70.0)]
+    geom.eye_of_theta.return_value = None
+
+    vr._detect_faces_vr_tiled(
+        mock_ec, _base_control(AutoRotationToggle=True), geom, 512
+    )
+    assert seen_calls == [[0], [0, 90, 180, 270], [0, 90, 180, 270]]
+
+
+def test_stereo_pairing_shares_target_and_ticks_auto_mouth_once():
+    worker = _make_vr_worker()
+    vr = VRProcessor(worker)
+
+    left_bbox = np.array([[120.0, 140.0, 200.0, 220.0, 0.95]], dtype=np.float32)
+    right_bbox = np.array([[136.0, 140.0, 216.0, 220.0, 0.95]], dtype=np.float32)
+    worker.function_worker.run_detect.side_effect = [
+        (left_bbox, None, None),
+        (right_bbox, None, None),
+    ]
+
+    kps5_left = np.ones((5, 2), dtype=np.float32) * 256.0
+    worker.function_worker.run_detect_landmark.side_effect = [
+        (kps5_left, np.ones((68, 2), dtype=np.float32) * 256.0, None),
+        ([], [], None),
+        ([], [], None),
+        (kps5_left, np.ones((203, 2), dtype=np.float32) * 256.0, None),
+        (kps5_left, np.ones((203, 2), dtype=np.float32) * 256.0, None),
+    ]
+
+    target_1 = _make_target_button(1)
+    auto_mouth_params = _base_params(AutoMouthExpressionEnableToggle=True)
+    worker._find_best_target_match.side_effect = [
+        (target_1, auto_mouth_params, 0.85),
+        (None, None, 0.20),
+    ]
+
+    worker.pipeline_processor = MagicMock()
+    worker.pipeline_processor._detect_mouth_action_score.side_effect = [0.3, 0.8]
+    auto_mouth_calls = []
+
+    def _spy_auto_mouth(params, tb, **kwargs):
+        auto_mouth_calls.append(kwargs)
+        p = dict(params)
+        p["_mouth_applied"] = True
+        return p
+
+    worker._apply_auto_mouth.side_effect = _spy_auto_mouth
+
+    mock_ec = MagicMock()
+    mock_ec.calculate_theta_phi_from_bbox.side_effect = [(-90.0, 0.0), (98.0, 0.5)]
+    mock_ec.get_perspective_crop.return_value = torch.zeros(
+        (3, 512, 512), dtype=torch.uint8
+    )
+    mock_ec.e2p_instance = MagicMock(_img_float=None)
+
+    mock_pc = MagicMock()
+    equirect = torch.zeros((3, 360, 720), dtype=torch.uint8)
+
+    with (
+        patch.object(vr_module, "EquirectangularConverter", return_value=mock_ec),
+        patch.object(vr_module, "PerspectiveConverter", return_value=mock_pc),
+    ):
+        vr.process_frame_vr180(
+            equirect,
+            None,
+            _base_control(VR180EyeModeSelection="Both Eyes"),
+            threading.Event(),
+        )
+
+    assert worker.swap_core.call_count == 2
+    assert len(auto_mouth_calls) == 1
+    assert auto_mouth_calls[0]["use_precomputed_ratio"] is True
+    assert auto_mouth_calls[0]["precomputed_ratio"] == pytest.approx(0.8)
+    p0 = worker.swap_core.call_args_list[0].kwargs["parameters"]
+    p1 = worker.swap_core.call_args_list[1].kwargs["parameters"]
+    assert p0.get("_vr_reuse_color_stats_ema", False) is False
+    assert p1.get("_vr_reuse_color_stats_ema", False) is True
+
+
+def test_detailer_yawnet_and_landmarks_on_crop():
+    worker = _make_vr_worker()
+    vr = VRProcessor(worker)
+    worker.models_processor.face_detailer = MagicMock()
+    worker.models_processor.face_detailer.apply.return_value = torch.full(
+        (3, 512, 512), 77, dtype=torch.uint8
+    )
+    worker.function_worker.estimate_head_yaw.return_value = (45.0, 0.9)
+    worker.function_worker.run_detect.return_value = (
+        np.array([[100.0, 100.0, 200.0, 200.0, 0.95]], dtype=np.float32),
+        None,
+        None,
+    )
+    worker.function_worker.run_detect_landmark.return_value = (
+        np.array(
+            [[200, 200], [300, 200], [250, 250], [210, 310], [290, 310]],
+            dtype=np.float32,
+        ),
+        [],
+        None,
+    )
+    worker._find_best_target_match.return_value = (
+        _make_target_button(1),
+        _base_params(),
+        0.9,
+    )
+
+    mock_ec = MagicMock()
+    mock_ec.calculate_theta_phi_from_bbox.return_value = (0.0, 0.0)
+    mock_ec.get_perspective_crop.return_value = torch.zeros(
+        (3, 512, 512), dtype=torch.uint8
+    )
+    mock_ec.e2p_instance = MagicMock(_img_float=None)
+
+    equirect = torch.zeros((3, 360, 720), dtype=torch.uint8)
+    ctrl = _base_control(
+        VR180EyeModeSelection="Single Eye",
+        FaceDetailerEnableToggle=True,
+        YawNetEnableToggle=True,
+        ShowYawNetRingToggle=True,
+        ShowLandmarksEnableToggle=True,
+    )
+
+    with (
+        patch.object(vr_module, "EquirectangularConverter", return_value=mock_ec),
+        patch.object(vr_module, "PerspectiveConverter", return_value=MagicMock()),
+        patch.object(
+            vr_module, "paint_landmarks_on_image", side_effect=lambda img, lm: img
+        ) as mock_paint_lm,
+        patch.object(
+            vr_module, "draw_head_yaw_ring_on_faces", side_effect=lambda img, d: img
+        ) as mock_draw_yaw,
+    ):
+        vr.process_frame_vr180(equirect, None, ctrl, threading.Event())
+
+    worker.models_processor.face_detailer.apply.assert_called_once()
+    assert worker.swap_core.call_args.kwargs["yawnet_deg"] == pytest.approx(45.0)
+    mock_draw_yaw.assert_called_once()
+    mock_paint_lm.assert_called_once()
+
+
+def test_swap_only_best_match_keeps_single_best_pair():
+    worker = _make_vr_worker()
+    vr = VRProcessor(worker)
+    worker.function_worker.run_detect.return_value = (
+        np.array(
+            [[50.0, 100.0, 150.0, 200.0, 0.95], [400.0, 100.0, 500.0, 200.0, 0.95]],
+            dtype=np.float32,
+        ),
+        None,
+        None,
+    )
+    worker.function_worker.run_detect_landmark.return_value = (
+        np.ones((5, 2), dtype=np.float32) * 256.0,
+        [],
+        None,
+    )
+    t1 = _make_target_button(1)
+    worker._find_best_target_match.side_effect = [
+        (t1, _base_params(), 0.65),
+        (t1, _base_params(), 0.92),
+    ]
+
+    mock_ec = MagicMock()
+    mock_ec.calculate_theta_phi_from_bbox.side_effect = [(-60.0, 0.0), (60.0, 0.0)]
+    mock_ec.get_perspective_crop.return_value = torch.zeros(
+        (3, 512, 512), dtype=torch.uint8
+    )
+    mock_ec.e2p_instance = MagicMock(_img_float=None)
+    mock_pc = MagicMock()
+
+    equirect = torch.zeros((3, 360, 720), dtype=torch.uint8)
+    ctrl = _base_control(
+        VR180EyeModeSelection="Single Eye", SwapOnlyBestMatchEnableToggle=True
+    )
+
+    with (
+        patch.object(vr_module, "EquirectangularConverter", return_value=mock_ec),
+        patch.object(vr_module, "PerspectiveConverter", return_value=mock_pc),
+    ):
+        vr.process_frame_vr180(equirect, None, ctrl, threading.Event())
+
+    assert worker.swap_core.call_count == 1
+    assert mock_pc.stitch_single_perspective.call_count == 1
+    assert mock_pc.stitch_single_perspective.call_args.kwargs["theta"] == pytest.approx(
+        60.0
+    )
+
+
+def test_compare_view_renders_unmatched_crops_when_zero_matched():
+    worker = _make_vr_worker()
+    worker.is_view_face_compare = True
+    vr = VRProcessor(worker)
+    worker.function_worker.run_detect.return_value = (
+        np.array([[100.0, 100.0, 200.0, 200.0, 0.95]], dtype=np.float32),
+        None,
+        None,
+    )
+    worker.function_worker.run_detect_landmark.return_value = (
+        np.ones((5, 2), dtype=np.float32) * 256.0,
+        [],
+        None,
+    )
+    worker._find_best_target_match.return_value = (None, None, 0.0)
+
+    mock_ec = MagicMock()
+    mock_ec.calculate_theta_phi_from_bbox.return_value = (0.0, 0.0)
+    mock_ec.get_perspective_crop.return_value = torch.full(
+        (3, 512, 512), 55, dtype=torch.uint8
+    )
+    mock_ec.e2p_instance = MagicMock(_img_float=None)
+
+    equirect = torch.zeros((3, 360, 720), dtype=torch.uint8)
+    with patch.object(vr_module, "EquirectangularConverter", return_value=mock_ec):
+        out = vr.process_frame_vr180(
+            equirect,
+            None,
+            _base_control(VR180EyeModeSelection="Single Eye"),
+            threading.Event(),
+        )
+    assert out.shape == (3, 512, 1024)
+
+
+def test_optional_kps_ema_smoothing_called_when_available():
+    worker = _make_vr_worker()
+    vr = VRProcessor(worker)
+    smoothed_kps = np.ones((5, 2), dtype=np.float32) * 200.0
+    seq_det = MagicMock()
+    seq_det.smooth_vr_crop_landmarks.return_value = smoothed_kps
+    worker.video_processor.sequential_detector = seq_det
+
+    worker.function_worker.run_detect.return_value = (
+        np.array([[100.0, 100.0, 200.0, 200.0, 0.95]], dtype=np.float32),
+        None,
+        None,
+    )
+    worker.function_worker.run_detect_landmark.return_value = (
+        np.ones((5, 2), dtype=np.float32) * 256.0,
+        [],
+        None,
+    )
+    worker._find_best_target_match.return_value = (None, None, 0.0)
+
+    mock_ec = MagicMock()
+    mock_ec.calculate_theta_phi_from_bbox.return_value = (0.0, 0.0)
+    mock_ec.get_perspective_crop.return_value = torch.zeros(
+        (3, 512, 512), dtype=torch.uint8
+    )
+    mock_ec.e2p_instance = MagicMock(_img_float=None)
+
+    equirect = torch.zeros((3, 360, 720), dtype=torch.uint8)
+    ctrl = _base_control(
+        VR180EyeModeSelection="Single Eye", KPSSmoothingEnableToggle=True
+    )
+
+    with patch.object(vr_module, "EquirectangularConverter", return_value=mock_ec):
+        vr.process_frame_vr180(equirect, None, ctrl, threading.Event())
+
+    seq_det.smooth_vr_crop_landmarks.assert_called_once()
+    rec_kps = worker.function_worker.run_recognize_direct.call_args.args[1]
+    assert np.allclose(rec_kps, smoothed_kps)
+
+
+def test_feathered_mask_not_double_blended_in_p2e_stitch():
+    worker = _make_vr_worker()
+    vr = VRProcessor(worker)
+
+    yy, xx = torch.meshgrid(
+        torch.linspace(-1.0, 1.0, 512),
+        torch.linspace(-1.0, 1.0, 512),
+        indexing="ij",
+    )
+    rr = torch.sqrt(xx**2 + yy**2)
+    feathered_mask = torch.where(
+        rr <= 0.15,
+        torch.ones_like(rr),
+        torch.where(rr <= 0.30, torch.full_like(rr, 0.5), torch.zeros_like(rr)),
+    ).unsqueeze(0)
+
+    worker.swap_core.return_value = (
+        torch.full((3, 512, 512), 200.0, dtype=torch.float32),
+        feathered_mask,
+        None,
+    )
+
+    crop = torch.full((3, 512, 512), 40, dtype=torch.uint8)
+    kps_5 = np.ones((5, 2), dtype=np.float32) * 256.0
+    processed_crop, _, stitch_alpha = vr._process_single_vr_perspective_crop_multi(
+        crop,
+        _make_target_button(1),
+        _base_params(),
+        _base_control(),
+        kps_5_on_crop_param=kps_5,
+        kps_all_on_crop_param=kps_5,
+        swap_button_is_checked_global=True,
+        edit_button_is_checked_global=False,
+    )
+
+    assert stitch_alpha is not None and stitch_alpha.shape == (1, 512, 512)
+    assert int(processed_crop[0, 256, 256].item()) == 200
+    assert 118 <= int(processed_crop[0, 256, 312].item()) <= 122
+    assert float(stitch_alpha[0, 256, 256].item()) == pytest.approx(1.0)
+    assert float(stitch_alpha[0, 256, 312].item()) == pytest.approx(1.0)
+    assert float(stitch_alpha[0, 10, 10].item()) == pytest.approx(0.0)
+
+    h, w = 360, 720
+    geom = VRGeometry(frame_height=h, frame_width=w)
+    target = torch.full((3, h, w), 40, dtype=torch.uint8)
+    gy, gx = torch.meshgrid(torch.arange(h), torch.arange(w), indexing="ij")
+    checker = (((gy + gx) % 2) * 200 + 20).to(torch.uint8)
+    target[:, :80, :80] = checker[:80, :80].unsqueeze(0).repeat(3, 1, 1)
+    target[:, :, 360:] = checker[:, 360:].unsqueeze(0).repeat(3, 1, 1)
+    original = target.clone()
+
+    pc = PerspectiveConverter(target, CPU, geometry=geom)
+    pc.stitch_single_perspective(
+        target,
+        processed_crop,
+        theta=-90.0,
+        phi=0.0,
+        fov=60.0,
+        is_left_eye=True,
+        persp_alpha_mask=stitch_alpha,
+    )
+
+    assert int(target[0, 180, 180].item()) >= 195
+    feather_val = int(target[0, 180, 195].item())
+    assert 114 <= feather_val <= 126
+    assert torch.equal(target[:, :80, :80], original[:, :80, :80])
+    assert torch.equal(target[:, :, 360:], original[:, :, 360:])
+
+
+def test_diagnostic_mask_does_not_corrupt_paste_back():
+    worker = _make_vr_worker()
+    worker.is_view_face_mask = True
+    vr = VRProcessor(worker)
+
+    real_swap_mask = torch.zeros((1, 512, 512), dtype=torch.float32)
+    real_swap_mask[:, 192:320, 192:320] = 1.0
+    texture_diag_mask = torch.full((1, 512, 512), 0.25, dtype=torch.float32)
+
+    worker.swap_core.return_value = (
+        torch.full((3, 512, 512), 200.0, dtype=torch.float32),
+        real_swap_mask,
+        texture_diag_mask,
+    )
+
+    crop = torch.full((3, 512, 512), 40, dtype=torch.uint8)
+    kps_5 = np.ones((5, 2), dtype=np.float32) * 256.0
+    processed_crop, vr_mask_for_compare, _ = (
+        vr._process_single_vr_perspective_crop_multi(
+            crop,
+            _make_target_button(1),
+            _base_params(MaskShowSelection="texture"),
+            _base_control(),
+            kps_5_on_crop_param=kps_5,
+            kps_all_on_crop_param=kps_5,
+            swap_button_is_checked_global=True,
+            edit_button_is_checked_global=False,
+        )
+    )
+
+    assert int(processed_crop[0, 256, 256].item()) == 200
+    assert int(processed_crop[0, 10, 10].item()) == 40
+    assert vr_mask_for_compare is texture_diag_mask
+
+
+def test_fallback_makeup_clears_stitch_alpha_mask_to_prevent_clipping():
+    worker = _make_vr_worker()
+    vr = VRProcessor(worker)
+    kps_203 = np.ones((203, 2), dtype=np.float32) * 256.0
+    worker.function_worker.run_detect.return_value = (
+        np.array([[100.0, 100.0, 400.0, 400.0, 0.95]], dtype=np.float32),
+        None,
+        [kps_203],
+    )
+    edited_crop = torch.full((3, 512, 512), 150, dtype=torch.uint8)
+    worker.function_worker.swap_edit_face_core_makeup.return_value = edited_crop
+
+    crop = torch.full((3, 512, 512), 40, dtype=torch.uint8)
+    kps_5 = np.ones((5, 2), dtype=np.float32) * 256.0
+    processed_crop, _, stitch_alpha = vr._process_single_vr_perspective_crop_multi(
+        crop,
+        _make_target_button(1),
+        _base_params(HairMakeupEnableToggle=True),
+        _base_control(edit_enabled=True),
+        kps_5_on_crop_param=kps_5,
+        kps_all_on_crop_param=kps_203,
+        swap_button_is_checked_global=True,
+        edit_button_is_checked_global=True,
+    )
+    assert processed_crop is edited_crop
+    assert stitch_alpha is None
+
+
+def test_alphaface_shrink_keeps_unscaled_mask_and_fills_void_in_vr():
+    worker = _make_vr_worker()
+    vr = VRProcessor(worker)
+
+    yy, xx = torch.meshgrid(
+        torch.linspace(-1.0, 1.0, 512),
+        torch.linspace(-1.0, 1.0, 512),
+        indexing="ij",
+    )
+    rr = torch.sqrt(xx**2 + yy**2)
+    swapped_512 = (
+        torch.where(
+            rr <= 0.30,
+            torch.full_like(rr, 200.0),
+            torch.full_like(rr, 120.0),
+        )
+        .unsqueeze(0)
+        .repeat(3, 1, 1)
+    )
+    swap_mask = (rr <= 0.30).float().unsqueeze(0)
+    worker.swap_core.return_value = (swapped_512, swap_mask, None)
+
+    crop = torch.full((3, 512, 512), 40, dtype=torch.uint8)
+    kps_5 = np.ones((5, 2), dtype=np.float32) * 256.0
+    processed_crop, _, stitch_alpha = vr._process_single_vr_perspective_crop_multi(
+        crop,
+        _make_target_button(1),
+        _base_params(
+            SwapModelSelection="AlphaFace",
+            FaceAdjEnableToggle=True,
+            FaceScaleAmountSlider=-10,
+        ),
+        _base_control(),
+        kps_5_on_crop_param=kps_5,
+        kps_all_on_crop_param=kps_5,
+        swap_button_is_checked_global=True,
+        edit_button_is_checked_global=False,
+    )
+
+    assert stitch_alpha is not None
+    assert int(processed_crop[0, 256, 256].item()) == 200
+    void_val = int(processed_crop[0, 256, 256 + 73].item())
+    assert 116 <= void_val <= 124
+    assert int(processed_crop[0, 256, 256 + 100].item()) == 40
+
+
+def test_vr_top_bottom_splits_vertically_mirrors_vertically_and_uses_y():
+    tb_frame = torch.zeros((3, 200, 400), dtype=torch.uint8)
+    detect_shapes: list[tuple[int, ...]] = []
+
+    def fake_run_detect(tensor, *_args, **_kwargs):
+        detect_shapes.append(tuple(tensor.shape))
+        if len(detect_shapes) == 1:
+            return (
+                np.array([[150.0, 20.0, 250.0, 80.0, 0.95]], dtype=np.float32),
+                None,
+                None,
+            )
+        return np.empty((0, 5), dtype=np.float32), None, None
+
+    eye_flags_seen: list[bool | None] = []
+
+    class FakeConverter:
+        equirect_tensor_cxhxw_rgb_uint8 = tb_frame.clone()
+        e2p_instance = SimpleNamespace(_img_float=None)
+
+        def calculate_theta_phi_from_bbox(self, bbox):
+            return 0.0, 0.0
+
+        def get_perspective_crop(self, fov, theta, phi, h, w, is_left_eye=None):
+            eye_flags_seen.append(is_left_eye)
+            return None
+
+    fw = SimpleNamespace(
+        models_processor=SimpleNamespace(device="cpu"),
+        function_worker=SimpleNamespace(run_detect=fake_run_detect),
+        main_window=SimpleNamespace(target_faces={"f1": object()}),
+        video_processor=SimpleNamespace(state_lock=threading.Lock()),
+        lock=threading.Lock(),
+        set_scaling_transforms=MagicMock(),
+        is_view_face_mask=False,
+        is_view_face_compare=False,
+        frame_number=0,
+    )
+    vr = VRProcessor(cast(Any, fw))
+    vr._vr_converter = FakeConverter()
+    vr._vr_geometry = VRGeometry.from_control(
+        {
+            "VR180EyeModeSelection": "Both Eyes (TB)",
+            "VRProjectionSelection": "Equirectangular",
+            "VRCoverageSlider": 180,
+        },
+        frame_height=200,
+        frame_width=400,
+    )
+
+    vr.process_frame_vr180(
+        tb_frame,
+        None,
+        _base_control(VR180EyeModeSelection="Both Eyes (TB)"),
+        threading.Event(),
+    )
+
+    assert detect_shapes == [(3, 100, 400), (3, 100, 400)]
+    assert eye_flags_seen == [True, False]
+
+
+# ---------------------------------------------------------------------------
+# VR Detection (app.processors.video_utils.vr_detection)
+# ---------------------------------------------------------------------------
+
+
+def _sample_kps_5(offset: float = 0.0) -> np.ndarray:
+    return np.array(
+        [
+            [180.0 + offset, 200.0],
+            [320.0 + offset, 200.0],
+            [250.0 + offset, 260.0],
+            [200.0 + offset, 330.0],
+            [300.0 + offset, 330.0],
+        ],
+        dtype=np.float32,
+    )
+
+
+class _FakeVRDetectionRunner:
+    def __init__(self, detect_fn, landmark_fn=None, recognize_fn=None):
+        self.device = "cpu"
+        self.detect_calls: list[dict] = []
+        self.landmark_calls: list[dict] = []
+        self.recognize_calls: list[dict] = []
+        self._detect_fn = detect_fn
+        self._landmark_fn = landmark_fn
+        self._recognize_fn = recognize_fn
+
+    def run_detect(self, img, *args, **kwargs):
+        self.detect_calls.append(
+            {
+                "shape": tuple(img.shape),
+                "bypass_bytetrack": kwargs.get("bypass_bytetrack"),
+            }
+        )
+        return self._detect_fn(img, *args, **kwargs)
+
+    def run_detect_landmark(self, img, bbox, det_kpss, *args, **kwargs):
+        self.landmark_calls.append({"shape": tuple(img.shape), "bbox": bbox.copy()})
+        if self._landmark_fn is not None:
+            return self._landmark_fn(img, bbox, det_kpss, *args, **kwargs)
+        return _sample_kps_5(), [], []
+
+    def run_recognize_direct(self, img, kps, similarity_type, arcface_model):
+        self.recognize_calls.append(
+            {
+                "shape": tuple(img.shape),
+                "model": arcface_model,
+                "similarity_type": similarity_type,
+            }
+        )
+        if self._recognize_fn is not None:
+            return self._recognize_fn(img, kps, similarity_type, arcface_model)
+        return (
+            np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+            torch.zeros((112, 112, 3), dtype=torch.uint8),
+        )
+
+
+def test_detect_and_embed_vr_faces_sbs_per_eye_and_stereo_dedup():
+    frame = torch.zeros((3, 320, 640), dtype=torch.uint8)
+
+    def fake_detect(_img, *_args, **_kwargs):
+        return (
+            np.array([[100.0, 100.0, 220.0, 220.0, 0.95]], dtype=np.float32),
+            np.empty((0, 5, 2), dtype=np.float32),
+            None,
+        )
+
+    proc = _FakeVRDetectionRunner(fake_detect)
+    ctrl = _base_control(VR180CropResolutionSelection="512")
+
+    deduped = detect_and_embed_vr_faces(
+        proc, frame, ctrl, extract_embeddings=True, deduplicate_stereo=True
+    )
+    assert len(proc.detect_calls) == 2
+    assert all(c["shape"] == (3, 320, 320) for c in proc.detect_calls)
+    assert all(c["bypass_bytetrack"] is True for c in proc.detect_calls)
+    assert len(proc.landmark_calls) == 2
+    assert all(c["shape"] == (3, 512, 512) for c in proc.landmark_calls)
+    assert len(deduped) == 1
+    assert isinstance(deduped[0], VRFaceDetection)
+    assert deduped[0].kps_5.shape == (5, 2)
+    assert "Inswapper128ArcFace" in deduped[0].embeddings
+
+    proc2 = _FakeVRDetectionRunner(fake_detect)
+    both = detect_and_embed_vr_faces(
+        proc2, frame, ctrl, extract_embeddings=True, deduplicate_stereo=False
+    )
+    assert len(both) == 2
+    assert {d.is_left_eye for d in both} == {True, False}
+
+
+def test_detect_and_embed_vr_faces_dedup_by_cosine_similarity_and_keeps_distinct_people():
+    frame = torch.zeros((3, 320, 640), dtype=torch.uint8)
+    call_idx = {"n": 0}
+
+    def fake_detect(_img, *_args, **_kwargs):
+        call_idx["n"] += 1
+        if call_idx["n"] == 1:
+            return (
+                np.array(
+                    [
+                        [40.0, 40.0, 120.0, 120.0, 0.95],
+                        [200.0, 200.0, 280.0, 280.0, 0.90],
+                    ],
+                    dtype=np.float32,
+                ),
+                np.empty((0, 5, 2), dtype=np.float32),
+                None,
+            )
+        return (
+            np.array([[100.0, 80.0, 180.0, 160.0, 0.85]], dtype=np.float32),
+            np.empty((0, 5, 2), dtype=np.float32),
+            None,
+        )
+
+    rec_idx = {"n": 0}
+    embs = [
+        np.array([1.0, 0.0, 0.0], dtype=np.float32),
+        np.array([0.0, 1.0, 0.0], dtype=np.float32),
+        np.array([0.99, 0.05, 0.0], dtype=np.float32),
+    ]
+
+    def fake_rec(_img, _kps, _sim, _model):
+        e = embs[rec_idx["n"]]
+        rec_idx["n"] += 1
+        return e, torch.zeros((112, 112, 3), dtype=torch.uint8)
+
+    proc = _FakeVRDetectionRunner(fake_detect, recognize_fn=fake_rec)
+    results = detect_and_embed_vr_faces(
+        proc, frame, _base_control(), deduplicate_stereo=True
+    )
+    assert len(results) == 2
+
+
+def test_detect_and_embed_vr_faces_top_bottom_single_eye_and_auto_crop_res():
+    tb_frame = torch.zeros((3, 640, 320), dtype=torch.uint8)
+    proc_tb = _FakeVRDetectionRunner(
+        lambda *_a, **_k: (
+            np.array([[100.0, 100.0, 200.0, 200.0, 0.9]], dtype=np.float32),
+            np.empty((0, 5, 2), dtype=np.float32),
+            None,
+        )
+    )
+    res_tb = detect_and_embed_vr_faces(
+        proc_tb,
+        tb_frame,
+        _base_control(
+            VR180EyeModeSelection="Both Eyes (TB)", VR180CropResolutionSelection="Auto"
+        ),
+        deduplicate_stereo=False,
+    )
+    assert len(proc_tb.detect_calls) == 2
+    assert all(c["shape"] == (3, 320, 320) for c in proc_tb.detect_calls)
+    assert res_tb[0].bbox[1] < 320.0 and res_tb[1].bbox[1] >= 320.0
+
+    se_frame = torch.zeros((3, 320, 320), dtype=torch.uint8)
+    proc_se = _FakeVRDetectionRunner(
+        lambda *_a, **_k: (
+            np.array([[100.0, 100.0, 200.0, 200.0, 0.9]], dtype=np.float32),
+            np.empty((0, 5, 2), dtype=np.float32),
+            None,
+        )
+    )
+    res_se = detect_and_embed_vr_faces(
+        proc_se,
+        se_frame,
+        _base_control(VR180EyeModeSelection="Single Eye"),
+        deduplicate_stereo=True,
+    )
+    assert len(proc_se.detect_calls) == 1
+    assert len(res_se) == 1 and res_se[0].is_left_eye is None
+
+    low_geom = VRGeometry(frame_height=512, frame_width=1024, both_eyes=True)
+    high_geom = VRGeometry(frame_height=2048, frame_width=4096, both_eyes=True)
+    assert (
+        _resolve_crop_resolution({"VR180CropResolutionSelection": "Auto"}, low_geom, 60)
+        == 512
+    )
+    assert (
+        _resolve_crop_resolution(
+            {"VR180CropResolutionSelection": "Auto"}, high_geom, 100
+        )
+        == 1024
+    )
+
+
+def test_detect_and_embed_vr_faces_tiled_detection_merges_novel_face():
+    frame = torch.zeros((3, 320, 640), dtype=torch.uint8)
+    call_count = {"n": 0}
+
+    def fake_detect(_img, *_args, **_kwargs):
+        call_count["n"] += 1
+        if call_count["n"] == 3:
+            return (
+                np.array([[180.0, 180.0, 320.0, 320.0, 0.92]], dtype=np.float32),
+                np.empty((0, 5, 2), dtype=np.float32),
+                None,
+            )
+        return (
+            np.empty((0, 4), dtype=np.float32),
+            np.empty((0, 5, 2), dtype=np.float32),
+            None,
+        )
+
+    proc = _FakeVRDetectionRunner(fake_detect)
+    res = detect_and_embed_vr_faces(
+        proc,
+        frame,
+        _base_control(VR180TileDetectionToggle=True),
+        deduplicate_stereo=True,
+    )
+    assert len(res) == 1 and call_count["n"] > 2
+
+
+def test_vr_detection_project_crop_bbox_clips_to_eye_bounds():
+    geom = VRGeometry(
+        frame_width=1024,
+        frame_height=512,
+        both_eyes=True,
+        projection="Equirectangular",
+        coverage_deg=180.0,
+        stereo_layout="sbs",
+    )
+    bbox = _project_crop_bbox_to_frame(
+        np.array([10.0, 10.0, 240.0, 240.0], dtype=np.float32),
+        theta=-90.0,
+        phi=0.0,
+        fov=90.0,
+        crop_size=256,
+        geometry=geom,
+        is_left_eye=True,
+    )
+    assert bbox is not None
+    x_lo, x_hi = geom.eye_x_bounds(True)
+    assert bbox[0] >= x_lo and bbox[2] <= x_hi
+
+
+def test_vr_detection_stereo_dedup_keeps_distinct_nearby_people_when_embeddings_disagree():
+    geom = VRGeometry(
+        frame_width=1024,
+        frame_height=512,
+        both_eyes=True,
+        projection="equirectangular",
+        coverage_deg=180.0,
+        stereo_layout="sbs",
+    )
+    dummy_crop = torch.zeros((3, 64, 64), dtype=torch.uint8)
+    person_a_left = VRFaceDetection(
+        bbox=np.array([100, 100, 200, 200], dtype=np.float32),
+        kps_5=np.zeros((5, 2), dtype=np.float32),
+        cropped_face_rgb_chw=dummy_crop,
+        embeddings={"m": np.array([1.0, 0.0, 0.0], dtype=np.float32)},
+        theta=-90.0,
+        phi=0.0,
+        is_left_eye=True,
+        score=0.95,
+    )
+    person_b_right = VRFaceDetection(
+        bbox=np.array([612, 100, 712, 200], dtype=np.float32),
+        kps_5=np.zeros((5, 2), dtype=np.float32),
+        cropped_face_rgb_chw=dummy_crop,
+        embeddings={"m": np.array([0.0, 1.0, 0.0], dtype=np.float32)},
+        theta=90.0,
+        phi=0.0,
+        is_left_eye=False,
+        score=0.90,
+    )
+    kept = _deduplicate_stereo_detections([person_a_left, person_b_right], geom)
+    assert len(kept) == 2
+
+
+# --- VR 4-channel packed paste-back & AlphaFace shrink 1ch mask warp tests ---
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+import numpy as np
+import torch
+import torch.nn.functional as F
+from app.helpers.miscellaneous import ParametersDict
+from app.processors.workers.frame_worker_vr import VRProcessor
+
+
+def _make_textured_frame(h: int, w: int, seed: int = 42) -> torch.Tensor:
+    rng = np.random.default_rng(seed)
+    yy, xx = np.meshgrid(
+        np.linspace(0, 255, h, dtype=np.float32),
+        np.linspace(0, 255, w, dtype=np.float32),
+        indexing="ij",
+    )
+    r = (0.5 * xx + 0.5 * yy + rng.integers(0, 16, size=(h, w))).clip(0, 255)
+    g = (
+        127.5
+        + 100.0 * np.sin(xx * 0.04) * np.cos(yy * 0.04)
+        + rng.integers(0, 12, size=(h, w))
+    ).clip(0, 255)
+    b = (255.0 - 0.7 * xx + rng.integers(0, 12, size=(h, w))).clip(0, 255)
+    arr = np.stack([r, g, b], axis=0).astype(np.uint8)
+    return torch.from_numpy(arr)
+
+
+def test_vr_crop_paste_4ch_packed_and_alphaface_shrink():
+    """Verify 4ch packed single grid_sample in normal mode and 1ch mask warp in shrink mode."""
+    worker = SimpleNamespace(
+        models_processor=SimpleNamespace(device="cpu"),
+        function_worker=MagicMock(),
+        is_view_face_mask=False,
+        is_view_face_compare=False,
+        t512_mask=lambda x: x,
+        _apply_auto_mouth=lambda p, *a, **kw: p,
+    )
+    worker.function_worker.get_arcface_model.return_value = "Inswapper128ArcFace"
+    worker.get_face_similarity_tform = MagicMock(
+        return_value=SimpleNamespace(params=np.eye(3, dtype=np.float32))
+    )
+
+    swapped_512 = _make_textured_frame(512, 512, seed=55)
+    mask_1hw = torch.zeros((1, 512, 512), dtype=torch.float32)
+    mask_1hw[:, 128:384, 128:384] = 0.8
+    worker.swap_core = MagicMock(return_value=(swapped_512, mask_1hw, mask_1hw))
+
+    vr_proc = VRProcessor(worker)  # type: ignore[arg-type]
+    persp_crop = _make_textured_frame(512, 512, seed=77)
+    kps_5 = np.array(
+        [[180, 200], [330, 200], [256, 270], [200, 350], [310, 350]], dtype=np.float32
+    )
+    target_btn = SimpleNamespace(
+        assigned_input_embedding={"Inswapper128ArcFace": np.ones(512, dtype=np.float32)},
+        assigned_input_faces={},
+        get_embedding=lambda _m: np.ones(512, dtype=np.float32),
+    )
+    control = {
+        "RecognitionModelSelection": "Inswapper128ArcFace",
+        "DetectorModelSelection": "RetinaFace",
+        "DetectorScoreSlider": 50,
+        "LandmarkDetectScoreSlider": 50,
+    }
+
+    # 1. Normal path: exactly 1 F.grid_sample call (4ch packed RGB+mask)
+    params_normal = ParametersDict(
+        {"SwapModelSelection": "Inswapper128", "DFMModelSelection": ""}, {}
+    )
+    with patch(
+        "torch.nn.functional.grid_sample", wraps=F.grid_sample
+    ) as spy_grid_sample:
+        out_crop, _, stitch_mask = vr_proc._process_single_vr_perspective_crop_multi(
+            persp_crop,
+            target_btn,  # type: ignore[arg-type]
+            params_normal,
+            control,
+            kps_5,
+            None,
+            swap_button_is_checked_global=True,
+            edit_button_is_checked_global=False,
+        )
+        assert spy_grid_sample.call_count == 1
+        assert spy_grid_sample.call_args.args[0].shape == (1, 4, 512, 512)
+        assert out_crop.shape == (3, 512, 512)
+        assert stitch_mask is not None and stitch_mask.shape == (1, 512, 512)
+
+    # 2. AlphaFace shrink path: 2 grid_sample calls, second one is 1ch mask (not 3ch!)
+    params_shrink = ParametersDict(
+        {
+            "SwapModelSelection": "AlphaFace",
+            "DFMModelSelection": "",
+            "FaceAdjEnableToggle": True,
+            "FaceScaleAmountSlider": -10,
+        },
+        {},
+    )
+    with patch(
+        "torch.nn.functional.grid_sample", wraps=F.grid_sample
+    ) as spy_grid_sample:
+        out_shrink, _, stitch_mask_shrink = (
+            vr_proc._process_single_vr_perspective_crop_multi(
+                persp_crop,
+                target_btn,  # type: ignore[arg-type]
+                params_shrink,
+                control,
+                kps_5,
+                None,
+                swap_button_is_checked_global=True,
+                edit_button_is_checked_global=False,
+            )
+        )
+        assert spy_grid_sample.call_count == 2
+        assert spy_grid_sample.call_args_list[0].args[0].shape == (1, 3, 512, 512)
+        assert spy_grid_sample.call_args_list[1].args[0].shape == (1, 1, 512, 512)
+        assert out_shrink.shape == (3, 512, 512)
+        assert stitch_mask_shrink is not None

@@ -441,3 +441,217 @@ def test_shift_points_preserves_all_zero_landmark_sentinels():
     shifted_valid = StandardProcessor._shift_points(valid, -240.0, -120.0)
     assert shifted_valid is not None
     assert np.allclose(shifted_valid, np.array([[60.0, 80.0], [110.0, 90.0]]))
+
+
+# --- ROI CPU makeup fallback & single BGR conversion regression tests ---
+import threading
+from types import SimpleNamespace
+from unittest.mock import patch
+import numpy as np
+import torch
+from app.processors.workers.frame_worker_standard import StandardProcessor
+
+
+def test_roi_cpu_preserves_swapped_face_when_makeup_fails():
+    from app.processors.workers.frame_worker_standard import StandardProcessor
+
+    sp = StandardProcessor.__new__(StandardProcessor)
+    frame_rgb = np.zeros((64, 64, 3), dtype=np.uint8)
+    kps_5 = np.array(
+        [[20.0, 20.0], [40.0, 20.0], [30.0, 30.0], [22.0, 42.0], [38.0, 42.0]],
+        dtype=np.float32,
+    )
+
+    swapped_roi = torch.full((3, 32, 32), 200, dtype=torch.uint8)
+    target_face = SimpleNamespace(
+        face_id="t1",
+        assigned_input_faces={},
+        assigned_merged_embeddings={},
+        assigned_input_embedding={"Inswapper128ArcFace": np.ones(4, dtype=np.float32)},
+        assigned_kv_map=None,
+        get_embedding=lambda _m: np.ones(4, dtype=np.float32),
+    )
+
+    def failing_makeup(*_a, **_kw):
+        raise RuntimeError("makeup OOM")
+
+    sp._compute_swap_union_roi = lambda *_a, **_kw: (16, 16, 48, 48)
+    sp._upload_cpu_roi = lambda *_a, **_kw: torch.zeros((3, 32, 32), dtype=torch.uint8)
+    sp._shift_points = (
+        lambda pts, dx, dy: None
+        if pts is None
+        else pts + np.array([dx, dy], dtype=np.float32)
+    )
+
+    params = {
+        "SwapModelSelection": "Inswapper128",
+        "DFMModelSelection": "",
+        "FaceMakeupEnableToggle": True,
+        "HairMakeupEnableToggle": False,
+        "EyeBrowsMakeupEnableToggle": False,
+        "LipsMakeupEnableToggle": False,
+        "FaceKeypointsReplaceEnableToggle": False,
+    }
+    control = {
+        "swap_enabled": True,
+        "edit_enabled": True,
+        "RecognitionModelSelection": "Inswapper128ArcFace",
+        "SwapOnlyBestMatchEnableToggle": False,
+        "ForceSwapToggle": True,
+        "ShowLandmarksEnableToggle": False,
+        "ShowAllDetectedFacesBBoxToggle": False,
+        "ShowHeadYawEnableToggle": False,
+        "FrameEnhancerEnableToggle": False,
+        "SendVirtCamFramesEnableToggle": False,
+        "is_view_face_compare": False,
+        "is_view_face_mask": False,
+    }
+    sp.worker = SimpleNamespace(
+        lock=threading.Lock(),
+        video_processor=None,
+        is_single_frame=False,
+        _MIN_FACE_PIXELS=1,
+        precomputed_bboxes=np.array([[10, 10, 50, 50]], dtype=np.float32),
+        precomputed_kpss_5=np.array([kps_5.copy()], dtype=np.float32),
+        precomputed_kpss=None,
+        precomputed_kpss_203=None,
+        precomputed_embeddings=(
+            "Inswapper128ArcFace",
+            [np.ones(4, dtype=np.float32)],
+        ),
+        main_window=SimpleNamespace(
+            target_faces={"t1": target_face},
+            swap_faces_enabled=True,
+            edit_faces_enabled=True,
+            view_face_compare_enabled=False,
+            view_face_mask_enabled=False,
+        ),
+        models_processor=SimpleNamespace(device="cpu", device_type="cpu"),
+        function_worker=SimpleNamespace(
+            get_arcface_model=lambda _m: "Inswapper128ArcFace",
+            swap_edit_face_core_makeup=failing_makeup,
+        ),
+        parameters={"t1": params},
+        control=control,
+        _find_best_target_match=lambda *_a, **_kw: (target_face, params, 99.0),
+        _apply_auto_mouth=lambda p, *_a, **_kw: p,
+        swap_core=lambda *_a, **_kw: (swapped_roi, None, None),
+        check_cancelled=lambda: False,
+    )
+
+    out_bgr = sp.process_standard_frame_roi_cpu(
+        frame_rgb,
+        control=control,
+        stop_event=threading.Event(),
+    )
+
+    assert np.all(out_bgr[16:48, 16:48] == 200)
+
+
+def test_process_standard_frame_roi_cpu_single_bgr_conversion():
+    import cv2
+
+    from app.processors.workers.frame_worker import FrameWorker
+    from app.helpers.miscellaneous import ParametersDict
+
+    h, w = 240, 320
+    frame_rgb = np.zeros((h, w, 3), dtype=np.uint8)
+    frame_rgb[:, :, 0] = 200  # R
+    frame_rgb[:, :, 1] = 100  # G
+    frame_rgb[:, :, 2] = 50   # B
+
+    # Paint a distinct swapped color inside the ROI
+    def fake_swap_core(roi_gpu, *_args, **_kwargs):
+        out = roi_gpu.clone()
+        out[0] = 10   # R
+        out[1] = 20   # G
+        out[2] = 240  # B
+        return out, None, None
+
+    default_params = {
+        "SwapModelSelection": "Inswapper128",
+        "DFMModelSelection": "",
+        "SimilarityThresholdSlider": 50,
+        "FaceAdjEnableToggle": False,
+        "FaceScaleAmountSlider": 0,
+        "FaceMakeupEnableToggle": False,
+        "HairMakeupEnableToggle": False,
+        "EyeBrowsMakeupEnableToggle": False,
+        "LipsMakeupEnableToggle": False,
+    }
+    tf = SimpleNamespace(
+        face_id="1",
+        assigned_input_embedding={"Inswapper128ArcFace": np.ones(512, dtype=np.float32)},
+        assigned_kv_map=None,
+        assigned_input_faces={},
+        get_embedding=lambda _m: np.ones(512, dtype=np.float32),
+    )
+
+    det_bboxes = np.array([[80.0, 60.0, 200.0, 180.0]], dtype=np.float32)
+    det_kpss_5 = np.array(
+        [[[115.0, 100.0], [165.0, 100.0], [140.0, 120.0], [120.0, 145.0], [160.0, 145.0]]],
+        dtype=np.float32,
+    )
+
+    worker = FrameWorker.__new__(FrameWorker)
+    worker.is_single_frame = False
+    worker.lock = threading.Lock()
+    worker._MIN_FACE_PIXELS = 10
+    worker.precomputed_bboxes = det_bboxes
+    worker.precomputed_kpss_5 = det_kpss_5
+    worker.precomputed_kpss = None
+    worker.precomputed_kpss_203 = None
+    worker.parameters = {"1": ParametersDict(default_params, default_params)}
+    worker.models_processor = SimpleNamespace(
+        device=torch.device("cpu"), device_type="cpu", model_lock=threading.RLock()
+    )
+    worker.video_processor = SimpleNamespace(state_lock=threading.Lock(), max_threads=1)
+    worker.main_window = SimpleNamespace(
+        target_faces={"1": tf},
+        default_parameters=SimpleNamespace(data=default_params),
+        editFacesButton=SimpleNamespace(isChecked=lambda: False),
+        swapfacesButton=SimpleNamespace(isChecked=lambda: True),
+        control={},
+    )
+    worker.function_worker = SimpleNamespace(
+        run_detect=lambda *_a, **_kw: (det_bboxes, det_kpss_5, None),
+        run_recognize_direct=lambda *_a, **_kw: (np.ones(512, dtype=np.float32), None),
+        get_arcface_model=lambda _m: "Inswapper128ArcFace",
+    )
+    worker._apply_auto_mouth = lambda p, *_a, **_kw: p
+    worker.swap_core = fake_swap_core
+    worker._find_best_target_match = lambda *_a, **_kw: (
+        tf,
+        ParametersDict(default_params, default_params),
+        0.99,
+    )
+
+    proc = StandardProcessor(worker)
+    control = {
+        "SwapOnlyBestMatchEnableToggle": False,
+        "RecognitionModelSelection": "Inswapper128ArcFace",
+        "LandmarkDetectToggle": False,
+        "ForceSwapToggle": True,
+        "DetectorModelSelection": "RetinaFace",
+        "DetectorScoreSlider": 50,
+        "MaxFacesToDetectSlider": 5,
+    }
+
+    orig_cvt = cv2.cvtColor
+    cvt_calls = []
+
+    def spy_cvt(src, code, *args, **kwargs):
+        cvt_calls.append((src.shape, code))
+        return orig_cvt(src, code, *args, **kwargs)
+
+    with patch.object(cv2, "cvtColor", side_effect=spy_cvt):
+        out_bgr = proc.process_standard_frame_roi_cpu(frame_rgb, control, threading.Event())
+
+    assert out_bgr.shape == (h, w, 3) and out_bgr.dtype == np.uint8
+    # Exactly one full-frame RGB->BGR conversion (lazy single-pass)
+    full_frame_cvts = [c for c in cvt_calls if c[0] == (h, w, 3)]
+    assert len(full_frame_cvts) == 1
+    # Corner outside ROI: RGB (200, 100, 50) -> BGR (50, 100, 200)
+    assert tuple(int(v) for v in out_bgr[0, 0]) == (50, 100, 200)
+    # Center inside ROI: RGB (10, 20, 240) -> BGR (240, 20, 10)
+    assert tuple(int(v) for v in out_bgr[120, 140]) == (240, 20, 10)

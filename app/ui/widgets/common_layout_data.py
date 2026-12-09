@@ -328,6 +328,8 @@ COMMON_LAYOUT_DATA: Any = {
             "requiredToggleValue": True,
             "help": "Choose 'Advanced' for fine-tuning and retargeting options. "
             "'Recast' uses the PerformRecast model for expression-only transfer.",
+            "exec_function": control_actions.handle_face_expression_mode_change,
+            "exec_function_args": ["FaceExpressionModeSelection"],
         },
         "FaceExpressionCropScaleBothDecimalSlider": {
             "level": 2,
@@ -560,7 +562,7 @@ COMMON_LAYOUT_DATA: Any = {
         "FaceExpressionNormalizeLipsThresholdDecimalSlider": {
             "level": 4,
             "label": "Normalize Lips Threshold",
-            "min_value": "0.10",
+            "min_value": "0.01",
             "max_value": "1.00",
             "default": "0.03",
             "decimals": 2,
@@ -711,6 +713,20 @@ COMMON_LAYOUT_DATA: Any = {
             "parentSelection": "FaceExpressionModeSelection",
             "requiredSelectionValue": "Advanced",
             "help": "Multiplier value for Retargeting Eyes.",
+        },
+        "FaceExpressionRetargetingEyesBiasBothDecimalSlider": {
+            "level": 5,
+            "label": "Eyes Openness Bias",
+            "min_value": "-0.30",
+            "max_value": "0.30",
+            "default": "0.00",
+            "decimals": 2,
+            "step": 0.01,
+            "parentToggle": "FaceExpressionRetargetingEyesBothEnableToggle & FaceExpressionEnableBothToggle & FaceExpressionEyesToggle",
+            "requiredToggleValue": True,
+            "parentSelection": "FaceExpressionModeSelection",
+            "requiredSelectionValue": "Advanced",
+            "help": "Additive openness offset for Retargeting Eyes. Negative values help fully close eyes on heavy-makeup or stylized faces.",
         },
         "FaceExpressionNormalizeEyesBothEnableToggle": {
             "level": 5,

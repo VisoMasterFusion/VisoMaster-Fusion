@@ -109,7 +109,7 @@ class BootstrapDetectionTests(unittest.TestCase):
         self.assertIsNone(
             self.run_py([str(self.tmp / "other" / "main.py")], vmf_api="1")[0]
         )
-        self.assertIsNone(self.run_py(["-m", "pip", "--version"])[0])
+        self.assertIsNone(self.run_py(["-m", "platform"])[0])
 
     def test_launcher_module(self):
         kind, out = self.run_py(["-X", "utf8", "-m", "app.ui.launcher"], cwd=self.repo)

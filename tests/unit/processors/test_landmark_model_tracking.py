@@ -83,3 +83,73 @@ def test_overlapping_unloads_preserve_new_registrations(keep_essential):
     assert "YawNet" not in detector.active_landmark_models
     assert "DEIMv2Wholebody49Head" in detector.active_landmark_models
     assert ("FaceLandmark203" in detector.active_landmark_models) == keep_essential
+
+
+def test_landmark5_flips_rgb_to_bgr_before_mean_subtraction():
+    mp = MagicMock()
+    mp.device = "cpu"
+    mp.device_type = "cpu"
+    mp.binding_device_id = 0
+    mp.models = {"FaceLandmark5": MagicMock()}
+    mp.check_and_clear_pending_build.return_value = False
+    fld = FaceLandmarkDetectors(mp, MagicMock())
+
+    captured_center: list[list[float]] = []
+
+    def fake_binding(_model_name, inputs, _output_names):
+        captured_center.append(inputs["input"][0, :, 256, 256].tolist())
+        return None
+
+    fld._run_onnx_binding = fake_binding  # type: ignore[method-assign]
+    rgb = torch.zeros((3, 512, 512), dtype=torch.uint8)
+    rgb[0] = 200
+    rgb[1] = 100
+    rgb[2] = 10
+    fld.detect_face_landmark_5(
+        rgb, np.array([0, 0, 512, 512]), [], from_points=False, score=0.5
+    )
+    assert len(captured_center) == 1
+    np.testing.assert_allclose(
+        captured_center[0], [10.0 - 104.0, 100.0 - 117.0, 200.0 - 123.0], atol=1.0
+    )
+
+
+def test_landmark5_anchors_and_scale_cache_cleared_on_unload():
+    mp = MagicMock()
+    mp.device = "cpu"
+    mp.device_type = "cpu"
+    fld = FaceLandmarkDetectors(mp, MagicMock())
+    fld._ensure_landmark_5_anchors()
+    assert fld.landmark_5_priors is not None
+    assert fld.landmark_5_priors.device == torch.device("cpu")
+    fld.landmark_5_scale1_cache[(512, 512, "cpu")] = torch.ones(10)
+    fld.unload_models(keep_essential=False)
+    assert fld.landmark_5_priors is None
+    assert fld.landmark_5_scale1_cache == {}
+
+
+def test_run_detect_landmark_forces_from_points_false_when_det_kpss_none():
+    mp = MagicMock()
+    mp.models = {"FaceLandmark203": MagicMock()}
+    fld = FaceLandmarkDetectors(mp, MagicMock())
+
+    observed: dict[str, bool] = {}
+
+    def fake_detect(_img, bbox=None, det_kpss=None, from_points=False, **_kwargs):
+        observed["from_points"] = from_points
+        return (
+            np.zeros((5, 2), dtype=np.float32),
+            np.zeros((203, 2), dtype=np.float32),
+            [],
+        )
+
+    fld.detector_map["203"]["function"] = fake_detect
+    fld.run_detect_landmark(
+        torch.zeros((3, 64, 64), dtype=torch.uint8),
+        bbox=np.array([0, 0, 64, 64], dtype=np.float32),
+        det_kpss=None,
+        detect_mode="203",
+        from_points=True,
+    )
+    assert observed["from_points"] is False
+    assert "FaceLandmark203" in fld.active_landmark_models

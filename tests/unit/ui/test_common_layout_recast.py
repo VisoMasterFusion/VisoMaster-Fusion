@@ -103,3 +103,12 @@ def test_recast_region_weights_are_gated_on_advanced_mode():
 def test_recast_paste_back_feather_defaults_off():
     entry = FACE_EXPR["RecastPasteBackFeatherDecimalSlider"]
     assert float(entry["default"]) == 0.0
+
+
+def test_eye_retargeting_bias_and_normalize_lips_threshold_bounds():
+    bias_spec = FACE_EXPR["FaceExpressionRetargetingEyesBiasBothDecimalSlider"]
+    assert float(bias_spec["default"]) == 0.0
+    assert float(bias_spec["min_value"]) < 0.0 < float(bias_spec["max_value"])
+
+    lips_spec = FACE_EXPR["FaceExpressionNormalizeLipsThresholdDecimalSlider"]
+    assert lips_spec["min_value"] == "0.01"

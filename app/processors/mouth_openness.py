@@ -25,10 +25,15 @@ def compute_lip_open_ratio_203(kps: np.ndarray | None) -> float | None:
     """
     if kps is None or len(kps) < 203:
         return None
+    pts = (kps[48], kps[66], kps[90], kps[102])
+    if not all(np.all(np.isfinite(p)) for p in pts):
+        return None
     span = float(np.linalg.norm(kps[48] - kps[66]))
-    if span < MIN_MOUTH_SPAN_PX:
+    if not np.isfinite(span) or span < MIN_MOUTH_SPAN_PX:
         return None
     vert = float(np.linalg.norm(kps[90] - kps[102]))
+    if not np.isfinite(vert):
+        return None
     return vert / (span + 1e-6)
 
 
@@ -42,10 +47,15 @@ def compute_lip_open_ratio_68(kps: np.ndarray | None) -> float | None:
     """
     if kps is None or len(kps) < 68:
         return None
+    pts = (kps[48], kps[54], kps[62], kps[66])
+    if not all(np.all(np.isfinite(p)) for p in pts):
+        return None
     span = float(np.linalg.norm(kps[48] - kps[54]))
-    if span < MIN_MOUTH_SPAN_PX:
+    if not np.isfinite(span) or span < MIN_MOUTH_SPAN_PX:
         return None
     vert = float(np.linalg.norm(kps[62] - kps[66]))
+    if not np.isfinite(vert):
+        return None
     return vert / (span + 1e-6)
 
 
@@ -97,6 +107,12 @@ class MouthOpennessState:
             (active, ema) — current activation flag and smoothed EMA value.
             The EMA value is used by the caller for proportional strength scaling.
         """
+        if ratio is not None and not np.isfinite(ratio):
+            ratio = None
+        if not np.isfinite(alpha):
+            alpha = 0.65
+        if not np.isfinite(threshold):
+            threshold = 0.50
         deactivate_threshold = threshold * 0.75
 
         with self._lock:

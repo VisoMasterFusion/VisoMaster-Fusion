@@ -330,3 +330,359 @@ class TestKeypointsAdjustmentsGuard:
         params = {"LandmarksPositionAdjEnableToggle": False}
         result = keypoints_adjustments(kps, params)
         np.testing.assert_array_equal(result, kps)
+
+
+# ---------------------------------------------------------------------------
+# Embedding merging (Mean / Median L2 pre-normalization & edge cases)
+# ---------------------------------------------------------------------------
+
+
+def _unit_vec(v: np.ndarray) -> np.ndarray:
+    arr = np.asarray(v, dtype=np.float64)
+    return arr / np.linalg.norm(arr)
+
+
+def test_merge_embeddings_pre_normalizes_mixed_scales():
+    from app.helpers.miscellaneous import merge_embeddings
+
+    a = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32) * 25.0
+    b = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32) * 1.0
+    expected = _unit_vec(np.array([1.0, 1.0, 0.0, 0.0]))
+    for mode in ("Mean", "Median"):
+        res = merge_embeddings([a, b], merge_type=mode)
+        assert res.dtype == np.float32
+        assert np.isclose(np.linalg.norm(res), 1.0, atol=1e-6)
+        assert np.allclose(res, expected, atol=1e-5)
+
+
+def test_merge_embeddings_median_matches_unit_coordinate_median_and_differs_from_mean():
+    from app.helpers.miscellaneous import merge_embeddings
+
+    rng = np.random.default_rng(123)
+    dim = 512
+    base = _unit_vec(rng.normal(size=dim))
+    vecs = []
+    for i in range(12):
+        noise = rng.normal(size=dim)
+        noise -= np.dot(noise, base) * base
+        noise = _unit_vec(noise)
+        v = _unit_vec(0.85 * base + np.sqrt(1.0 - 0.85**2) * noise) * (12.0 + i * 1.5)
+        vecs.append(v.astype(np.float32))
+
+    mean_res = merge_embeddings(vecs, merge_type="Mean")
+    med_res = merge_embeddings(vecs, merge_type="Median")
+    unit_stack = np.stack([_unit_vec(v) for v in vecs], axis=0)
+    expected_med = _unit_vec(np.median(unit_stack, axis=0)).astype(np.float32)
+
+    assert np.allclose(med_res, expected_med, atol=1e-6)
+    assert np.isclose(np.linalg.norm(med_res), 1.0, atol=1e-6)
+    assert float(np.dot(_unit_vec(mean_res), _unit_vec(med_res))) < 0.998
+
+
+def test_merge_embeddings_median_resists_outliers():
+    from app.helpers.miscellaneous import merge_embeddings
+
+    rng = np.random.default_rng(7)
+    dim = 128
+    inlier = _unit_vec(rng.normal(size=dim))
+    outlier = _unit_vec(rng.normal(size=dim))
+    outlier -= np.dot(outlier, inlier) * inlier
+    outlier = _unit_vec(-0.5 * inlier + 0.866 * _unit_vec(outlier))
+
+    cluster = []
+    for _ in range(5):
+        n = rng.normal(size=dim)
+        n -= np.dot(n, inlier) * inlier
+        cluster.append(
+            (_unit_vec(0.98 * inlier + 0.02 * _unit_vec(n)) * 18.0).astype(np.float32)
+        )
+    cluster.append((outlier * 40.0).astype(np.float32))
+
+    mean_res = merge_embeddings(cluster, merge_type="Mean")
+    med_res = merge_embeddings(cluster, merge_type="Median")
+
+    assert np.all(np.isfinite(med_res))
+    assert np.isclose(np.linalg.norm(med_res), 1.0, atol=1e-6)
+    assert float(np.dot(_unit_vec(med_res), inlier)) > (
+        float(np.dot(_unit_vec(mean_res), inlier)) + 0.01
+    )
+
+
+def test_merge_embeddings_edge_cases():
+    from app.helpers.miscellaneous import merge_embeddings
+
+    assert merge_embeddings([], merge_type="Median").size == 0
+
+    zero = np.zeros(8, dtype=np.float32)
+    nan_vec = np.full(8, np.nan, dtype=np.float32)
+    valid = np.array([3.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+    only_invalid = merge_embeddings([zero, nan_vec], merge_type="Median")
+    assert only_invalid.shape == (8,)
+    assert np.all(only_invalid == 0.0)
+
+    mixed = merge_embeddings([zero, nan_vec, valid], merge_type="Median")
+    assert np.allclose(mixed, np.array([0.6, 0.8, 0, 0, 0, 0, 0, 0], dtype=np.float32))
+
+
+# ---------------------------------------------------------------------------
+# Transforms fallback/concurrency, path sanitization, grid cache & downloader
+# ---------------------------------------------------------------------------
+
+
+def test_get_scaling_transforms_fallback_and_thread_safety():
+    import threading
+
+    _transform_cache.clear()
+    ctrl = {
+        "get_cropped_face_kpsTypeSelection": "UNKNOWN_MODE",
+        "block_shiftTypeSelection": "UNKNOWN_MODE",
+    }
+    results = []
+    errors = []
+
+    def _worker():
+        try:
+            results.append(get_scaling_transforms(ctrl))
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    assert len(results) == 4
+    assert results[0][4] is not None
+    assert results[0][11] == "nearest"
+
+
+def test_get_output_file_path_sanitizes_traversal_and_illegal_chars(tmp_path):
+    from pathlib import Path
+    from app.helpers import miscellaneous as misc_helpers
+
+    out_dir = tmp_path / "exports"
+    out_dir.mkdir()
+
+    p1 = Path(
+        misc_helpers.get_output_file_path(
+            "clip.mp4",
+            str(out_dir),
+            output_file_name="../../evil:name*?",
+        )
+    )
+    assert p1.resolve().parent == out_dir.resolve()
+    assert ".." not in p1.name
+    assert ":" not in p1.name and "*" not in p1.name and "?" not in p1.name
+
+    p2 = Path(
+        misc_helpers.get_output_file_path(
+            "clip.mp4",
+            str(out_dir),
+            output_file_name="../../../",
+        )
+    )
+    assert p2.resolve().parent == out_dir.resolve()
+    assert p2.stem.startswith("clip_")
+
+
+def test_find_best_target_match_handles_issue_scan_snapshot_dict():
+    from types import SimpleNamespace
+
+    emb = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    snapshot = {
+        "face_1": {
+            "face_id": "face_1",
+            "embeddings_by_model": {"Inswapper128ArcFace": {"Auto": emb}},
+        }
+    }
+    fw = SimpleNamespace(findCosineDistance=lambda a, b: 95.0)
+    best_target, best_params, best_sim = find_best_target_match(
+        emb,
+        fw,
+        snapshot,
+        {"face_1": {"SimilarityThresholdSlider": 60}},
+        {"SimilarityThresholdSlider": 60},
+        "Inswapper128ArcFace",
+    )
+    assert best_target is snapshot["face_1"]
+    assert best_params is not None
+    assert best_sim == 95.0
+
+
+def test_static_grid_cache_returns_grid_and_is_bounded():
+    import skimage.transform as trans
+    import torch
+    from app.helpers import miscellaneous as misc_helpers
+
+    misc_helpers.clear_static_grid_cache()
+    tform = trans.SimilarityTransform()
+    t_none, s1 = misc_helpers.get_grid_for_pasting(
+        tform, 16, 16, 16, 16, torch.device("cpu")
+    )
+    assert t_none is None
+    assert len(misc_helpers._static_grid_cache) == 1
+    assert tuple(s1.shape) == (1, 16, 16, 2)
+
+    g1, s2 = misc_helpers.get_grid_for_pasting(
+        tform, 16, 16, 16, 16, torch.device("cpu"), return_target_grid=True
+    )
+    assert g1 is not None and tuple(g1.shape) == (1, 16, 16, 2)
+    assert torch.allclose(s1, s2)
+
+    max_entries = misc_helpers._STATIC_GRID_CACHE_MAX
+    for dim in range(10, 10 + max_entries + 4):
+        misc_helpers.get_grid_for_pasting(
+            tform, dim, dim, dim, dim, torch.device("cpu")
+        )
+    assert len(misc_helpers._static_grid_cache) <= max_entries
+
+    misc_helpers.clear_static_grid_cache()
+    assert len(misc_helpers._static_grid_cache) == 0
+
+
+def test_release_capture_guards_isopened_and_handles_none():
+    from unittest.mock import MagicMock
+    from app.helpers import miscellaneous as misc_helpers
+
+    misc_helpers.release_capture(None)
+
+    closed_cap = MagicMock()
+    closed_cap.isOpened.return_value = False
+    misc_helpers.release_capture(closed_cap)
+    closed_cap.release.assert_not_called()
+
+    open_cap = MagicMock()
+    open_cap.isOpened.return_value = True
+    misc_helpers.release_capture(open_cap)
+    open_cap.release.assert_called_once()
+
+
+def test_downloader_atomic_part_and_hash_verification(tmp_path, monkeypatch):
+    import hashlib
+    from pathlib import Path
+    from app.helpers import downloader
+
+    target = tmp_path / "model.onnx"
+    payload = b"hello model bytes"
+    good_hash = hashlib.sha256(payload).hexdigest()
+
+    class FakeResp:
+        headers = {"content-length": str(len(payload))}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def raise_for_status(self):
+            return None
+
+        def iter_content(self, chunk_size=1024):
+            yield payload
+
+    monkeypatch.setattr(downloader.requests, "get", lambda *a, **kw: FakeResp())
+
+    assert downloader.download_file("M", str(target), "", "http://example/m") is True
+    assert target.read_bytes() == payload
+    assert not Path(f"{target}.part").exists()
+
+    target2 = tmp_path / "bad.onnx"
+    assert (
+        downloader.download_file("M", str(target2), "0" * 64, "http://example/m")
+        is False
+    )
+    assert not target2.exists()
+    assert not Path(f"{target2}.part").exists()
+
+    assert (
+        downloader.download_file("M", str(target2), good_hash, "http://example/m")
+        is True
+    )
+    assert target2.read_bytes() == payload
+
+
+@pytest.mark.parametrize("raw", ["[1, 2, 3]", '{"version": 123}', '{"version": "  "}'])
+def test_app_metadata_read_version_validates_types(tmp_path, raw):
+    from app.helpers import app_metadata
+
+    (tmp_path / "version.json").write_text(raw, encoding="utf-8")
+    assert app_metadata._read_version_from_file(tmp_path) is None
+
+
+def test_main_module_defers_torch_import_until_runtime():
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; "
+        "import main; "
+        "assert 'torch' not in sys.modules, 'main.py imported torch at module level'"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+
+
+# ---------------------------------------------------------------------------
+# P0 Coverage: integrity_checker & download_models CLI exit status
+# ---------------------------------------------------------------------------
+
+
+def test_integrity_checker_hash_roundtrip_and_verification(tmp_path):
+    import hashlib
+    from app.helpers import integrity_checker
+
+    # Exceed BUF_SIZE (128 KB) to exercise multi-chunk hashing
+    payload = b"visomaster-chunk-" * 10_000
+    data_file = tmp_path / "weights.bin"
+    data_file.write_bytes(payload)
+    expected_hash = hashlib.sha256(payload).hexdigest()
+
+    assert integrity_checker.get_file_hash(str(data_file)) == expected_hash
+    assert integrity_checker.check_file_integrity(str(data_file), expected_hash) is True
+    assert integrity_checker.check_file_integrity(str(data_file), "0" * 64) is False
+
+    hash_file = tmp_path / "weights.sha256"
+    integrity_checker.write_hash_to_file(f"  {expected_hash}\n", str(hash_file))
+    assert integrity_checker.get_hash_from_hash_file(str(hash_file)) == expected_hash
+
+
+def test_download_models_main_returns_nonzero_on_failure(monkeypatch):
+    import download_models
+
+    sample_models = [
+        {
+            "model_name": "SingleModel",
+            "local_path": "model_assets/single.onnx",
+            "hash": "abc",
+            "url": "https://example.invalid/single.onnx",
+        },
+        {
+            "model_name": "ZipModel",
+            "local_path": "model_assets/zip.onnx",
+            "multipart_zip": True,
+        },
+    ]
+    monkeypatch.setattr(download_models, "models_list", sample_models)
+    monkeypatch.setattr(download_models, "download_file", lambda *_a, **_k: True)
+    monkeypatch.setattr(
+        download_models, "download_multipart_zip_model", lambda *_a, **_k: True
+    )
+    assert download_models.main() == 0
+
+    monkeypatch.setattr(download_models, "download_file", lambda *_a, **_k: False)
+    assert download_models.main() == 1
+
+    monkeypatch.setattr(download_models, "download_file", lambda *_a, **_k: True)
+    monkeypatch.setattr(
+        download_models, "download_multipart_zip_model", lambda *_a, **_k: False
+    )
+    assert download_models.main() == 1

@@ -34,19 +34,22 @@ class videoSeekSliderLineEditEventFilter(QtCore.QObject):
             if event.key() in (QtCore.Qt.Key_Enter, QtCore.Qt.Key_Return):
                 if video_control_actions.is_issue_scan_active(self.main_window):
                     return True
-                new_value = line_edit.text()
-                # Reset the line edit value to the slider value if the user input an empty text
-                if new_value == "":
-                    new_value = str(self.main_window.videoSeekSlider.value())
+                new_value = line_edit.text().strip()
+                max_frame_number = max(
+                    0, int(self.main_window.video_processor.max_frame_number)
+                )
+                # Reset the line edit value to the slider value if empty or non-numeric
+                if not new_value:
+                    parsed_value = int(self.main_window.videoSeekSlider.value())
                 else:
-                    new_value = int(new_value)
-                    max_frame_number = self.main_window.video_processor.max_frame_number
-                    # If the value entered by user if greater than the max no of frames in the video, set the new value to the max_frame_number
-                    if new_value > max_frame_number:
-                        new_value = max_frame_number
+                    try:
+                        parsed_value = int(new_value)
+                    except ValueError:
+                        parsed_value = int(self.main_window.videoSeekSlider.value())
+                parsed_value = max(0, min(parsed_value, max_frame_number))
                 # Update values of line edit and slider
-                line_edit.setText(str(new_value))
-                self.main_window.videoSeekSlider.setValue(new_value)
+                line_edit.setText(str(parsed_value))
+                self.main_window.videoSeekSlider.setValue(parsed_value)
                 self.main_window.video_processor.process_current_frame()  # Process the current frame
 
                 return True

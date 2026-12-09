@@ -41,7 +41,7 @@ MODEL_EXCEPTIONS = {
     "codeformer_fp16.onnx",
     "cscs_arcface_model.onnx",
     "cscs_id_adapter.onnx",
-    "faceparser_fp16.onnx",
+    "faceparser_resnet34.onnx",
     "det_10g.onnx",
     "inswapper_128.fp16.onnx",
     "ghost_arcface_backbone.onnx",
@@ -95,6 +95,7 @@ def run_command(command: list[str]) -> bool:
             capture_output=True,
             text=True,
             encoding="utf-8",
+            errors="replace",
         )
         if result.stdout:
             logging.info(f"STDOUT:\n{result.stdout.strip()}")
@@ -116,7 +117,7 @@ def run_command(command: list[str]) -> bool:
         return False
 
 
-def main() -> None:
+def main() -> int:
     """Orchestrate the model optimization process."""
     setup_logging()
 
@@ -126,12 +127,12 @@ def main() -> None:
             f"Model directory not found: '{MODEL_DIR}'. "
             "Please run this script from the application's main directory."
         )
-        return
+        return 1
 
     shape_infer_script = find_onnxruntime_script("symbolic_shape_infer.py")
     if not shape_infer_script:
         logging.error("Aborting: missing symbolic_shape_infer.py script.")
-        return
+        return 1
 
     # --- Setup Backup Directory ---
     backup_path = Path(MODEL_DIR) / BACKUP_DIR_NAME
@@ -147,9 +148,10 @@ def main() -> None:
 
     if not model_files:
         logging.warning(f"No .onnx models found in '{MODEL_DIR}'.")
-        return
+        return 1
 
     logging.info(f"Found {len(model_files)} ONNX model(s) to process.")
+    failed_models: list[str] = []
 
     for model_file in model_files:
         logging.info("-" * 60)
@@ -190,17 +192,28 @@ def main() -> None:
             ):
                 raise RuntimeError("Symbolic shape inference failed.")
 
-            # Step 3: Backup original and replace with optimized version
+            # Step 3: Backup original (without overwriting existing backup) and replace atomically
             logging.info("Step 3: Backing up original and replacing with optimized.")
-            shutil.move(str(original_path), str(final_backup_path))
-            logging.info(
-                f"  -> Backed up '{original_path.name}' to '{final_backup_path}'"
-            )
-            shutil.move(str(opt_sym_path), str(original_path))
+            if not final_backup_path.exists():
+                shutil.copy2(str(original_path), str(final_backup_path))
+                logging.info(
+                    f"  -> Backed up '{original_path.name}' to '{final_backup_path}'"
+                )
+            else:
+                logging.info(
+                    f"  -> Preserving existing backup at '{final_backup_path}'"
+                )
+            try:
+                os.replace(str(opt_sym_path), str(original_path))
+            except Exception:
+                if not original_path.exists() and final_backup_path.exists():
+                    shutil.copy2(str(final_backup_path), str(original_path))
+                raise
             logging.info(f"  -> Placed optimized model at '{original_path.name}'")
             logging.info(f"Successfully optimized: {model_file}")
 
         except Exception as e:
+            failed_models.append(model_file)
             logging.error(f"Failed to process {model_file}: {e}")
             logging.error("Original model left in place.")
 
@@ -216,8 +229,15 @@ def main() -> None:
                         )
 
     logging.info("-" * 60)
+    if failed_models:
+        logging.error(
+            f"Optimization finished with {len(failed_models)} failure(s): "
+            f"{', '.join(failed_models)}"
+        )
+        return 1
     logging.info("Optimization process finished.")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -85,7 +85,7 @@ def run_python(script_path: Path, args: list | None = None):
     package regardless of where the caller's cwd is.
     """
     cmd = [str(PATHS["PYTHON_EXE"]), str(script_path)] + (args or [])
-    subprocess.run(cmd, cwd=str(PATHS["APP_DIR"]), shell=False)
+    return subprocess.run(cmd, cwd=str(PATHS["APP_DIR"]), shell=False)
 
 
 # UV network tuning defaults.
