@@ -329,6 +329,21 @@ fp16_safe_models_list = [
     "LivePortraitAppearanceFeatureExtractor",
     "LivePortraitWarpingSpade",
     "PerformRecastAppearanceFeatureExtractor",
+    # --- Detectors & Pose ---
+    "SCRFD2.5g",
+    "YoloFace8n",
+    "YoloFace11nVR180",
+    "YoloFace12nVR180",
+    "YawNet",
+    # --- Landmarks (FP16-verified; TUFA98/314 & DEIMv2 excluded due to FP16 corruption/NaN) ---
+    "FaceLandmark68",
+    "FaceLandmark106",
+    "FaceLandmark478",
+    "FaceLandmarkHRFFA",
+    # --- ArcFace Recognizers (FP16-verified >=60 dB, cos >=0.99998) ---
+    "Inswapper128ArcFace",
+    "GhostArcFace",
+    "CSCSIDArcFace",
     # --- Masking & Matting ---
     "FaceParser",
     "Occluder",
@@ -347,13 +362,11 @@ fp16_safe_models_list = [
     "DeoldifyVideo",
     "DDColorArt",
     "DDcolor",
-    # --- Restorers ---
-    "GPENBFR256",
+    # --- Restorers (GFPGAN*, GPENBFR256/1024/2048 & OSDFacePromptEncoder excluded due to FP16 degradation/NaN) ---
     "GPENBFR512",
     "CodeFormer",
     "VQFRv2",
     "RestoreFormerPlusPlus",
-    "OSDFacePromptEncoder",
     "OSDFaceVAEEncoder",
     "OSDFaceUNet",
     "OSDFaceVAEDecoder",
@@ -369,9 +382,11 @@ fp16_safe_models_list = [
     "InStyleSwapper256 Version A",
     "InStyleSwapper256 Version B",
     "InStyleSwapper256 Version C",
+    "SimSwap512",
     "GhostFacev1",
     "GhostFacev2",
     "GhostFacev3",
+    "CSCS",
 ]
 
 # Heavy activation models that share a single TensorRT execution context buffer
