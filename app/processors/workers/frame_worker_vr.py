@@ -17,7 +17,7 @@ from app.helpers.miscellaneous import (
 )
 from app.helpers.vr_geometry import VRGeometry, rays_to_frame_pixels
 from app.helpers.vr_utils import EquirectangularConverter, PerspectiveConverter
-from app.processors.utils import platform_support
+from app.processors.utils import faceutil, platform_support
 
 if TYPE_CHECKING:
     from app.ui.widgets import widget_components
@@ -1062,12 +1062,20 @@ class VRProcessor:
             dynamic_fov_for_crop = _fd["fov_used_for_crop"]
             similarity_type = "Auto"
 
-            face_emb_crop, _ = self.worker.function_worker.run_recognize_direct(
-                face_crop_tensor,
-                kps_on_crop,
-                similarity_type,
-                control["RecognitionModelSelection"],
-            )
+            try:
+                face_emb_crop, _ = self.worker.function_worker.run_recognize_direct(
+                    face_crop_tensor,
+                    kps_on_crop,
+                    similarity_type,
+                    control["RecognitionModelSelection"],
+                )
+            except faceutil.FaceAlignmentError as error:
+                print(
+                    f"[WARN] Frame {self.worker.frame_number}: skipping VR face: {error}"
+                )
+                del _fd["face_crop_tensor"]
+                del face_crop_tensor
+                continue
 
             best_target_button_vr, best_params_for_target_vr, _ = (
                 self.worker._find_best_target_match(face_emb_crop, control)

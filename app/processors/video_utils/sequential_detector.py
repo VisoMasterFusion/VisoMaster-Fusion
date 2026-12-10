@@ -318,6 +318,7 @@ class SequentialDetector:
                 current_kps5 = kpss_5[i]
 
                 # 1. Strict Identity Anchor Pass
+                recognition_image, recognition_kps = frame_tensor, current_kps5
                 if use_cpu_roi_detection and frame_rgb is not None:
                     rx1, ry1, rx2, ry2 = faceutil.compute_face_box_roi(
                         int(frame_rgb.shape[0]),
@@ -327,18 +328,22 @@ class SequentialDetector:
                         scale=2.5,
                         min_side=128,
                     )
-                    rec_roi = _upload_face_roi(rx1, ry1, rx2, ry2)
-                    local_kps5 = current_kps5.astype(numpy.float32, copy=True)
-                    local_kps5[:, 0] -= rx1
-                    local_kps5[:, 1] -= ry1
+                    recognition_image = _upload_face_roi(rx1, ry1, rx2, ry2)
+                    recognition_kps = current_kps5.astype(numpy.float32, copy=True)
+                    recognition_kps[:, 0] -= rx1
+                    recognition_kps[:, 1] -= ry1
+                try:
                     face_emb, _ = self.main_window.function_worker.run_recognize_direct(
-                        rec_roi, local_kps5, "Auto", rec_model
+                        recognition_image, recognition_kps, "Auto", rec_model
                     )
-                    del rec_roi
-                else:
-                    face_emb, _ = self.main_window.function_worker.run_recognize_direct(
-                        frame_tensor, current_kps5, "Auto", rec_model
+                except faceutil.FaceAlignmentError as error:
+                    print(
+                        f"[WARN] Frame {frame_number}: "
+                        f"skipping face {i + 1} during detection: {error}"
                     )
+                    continue
+                finally:
+                    del recognition_image
 
                 match, _, _ = find_best_target_match(
                     face_emb,

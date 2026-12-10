@@ -954,6 +954,9 @@ class FaceDetectors:
                         angle_deg_to_front = faceutil.get_face_orientation(
                             face_size, pos_kpss[i]
                         )
+                        if angle_deg_to_front is None:
+                            pos_scores[i] = -np.inf
+                            continue
                         # Discard faces that are not facing front
                         if abs(angle_deg_to_front) > 50.00:
                             pos_scores[i] = 0.0
@@ -1138,6 +1141,9 @@ class FaceDetectors:
                         angle_deg_to_front = faceutil.get_face_orientation(
                             face_size, pos_kpss[i]
                         )
+                        if angle_deg_to_front is None:
+                            pos_scores[i] = -np.inf
+                            continue
                         # Discard faces that are not facing front
                         if abs(angle_deg_to_front) > 50.00:
                             pos_scores[i] = 0.0
@@ -1302,6 +1308,9 @@ class FaceDetectors:
                         angle_deg_to_front = faceutil.get_face_orientation(
                             face_size, kpss_raw[i]
                         )
+                        if angle_deg_to_front is None:
+                            score_raw_flat_filtered[i] = -np.inf
+                            continue
                         if abs(angle_deg_to_front) > 50.00:
                             score_raw_flat_filtered[i] = (
                                 0.0  # Modify the flattened copy
@@ -1838,6 +1847,9 @@ class FaceDetectors:
                         angle_deg_to_front = faceutil.get_face_orientation(
                             face_size, pos_kpss[i]
                         )
+                        if angle_deg_to_front is None:
+                            pos_scores_flat_filtered[i] = -np.inf
+                            continue
                         if abs(angle_deg_to_front) > 50.00:
                             pos_scores_flat_filtered[i] = (
                                 0.0  # Modify the flattened copy

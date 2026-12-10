@@ -374,12 +374,19 @@ class StandardProcessor:
                     continue
 
                 similarity_type = str("Auto")
-                face_emb, _ = self.worker.function_worker.run_recognize_direct(
-                    img,
-                    kpss_5[i],
-                    similarity_type,
-                    control["RecognitionModelSelection"],
-                )
+                try:
+                    face_emb, _ = self.worker.function_worker.run_recognize_direct(
+                        img,
+                        kpss_5[i],
+                        similarity_type,
+                        control["RecognitionModelSelection"],
+                    )
+                except faceutil.FaceAlignmentError as error:
+                    print(
+                        f"[WARN] Frame {self.worker.frame_number}: "
+                        f"skipping face {i + 1}: {error}"
+                    )
+                    continue
 
                 kps_all_i = _kpss_list[i] if i < len(_kpss_list) else None
                 # Extract the 203 points specifically
@@ -1547,13 +1554,21 @@ class StandardProcessor:
                     frame_rgb, rx1, ry1, rx2, ry2, device
                 )
                 local_kps5_rec = self._shift_points(kpss_5[i], -rx1, -ry1)
-                face_emb, _ = self.worker.function_worker.run_recognize_direct(
-                    rec_roi_gpu,
-                    local_kps5_rec,
-                    "Auto",
-                    control["RecognitionModelSelection"],
-                )
-                del rec_roi_gpu
+                try:
+                    face_emb, _ = self.worker.function_worker.run_recognize_direct(
+                        rec_roi_gpu,
+                        local_kps5_rec,
+                        "Auto",
+                        control["RecognitionModelSelection"],
+                    )
+                except faceutil.FaceAlignmentError as error:
+                    print(
+                        f"[WARN] Frame {self.worker.frame_number}: "
+                        f"skipping face {i + 1}: {error}"
+                    )
+                    continue
+                finally:
+                    del rec_roi_gpu
 
                 kps_all_i = _kpss_list[i] if i < len(_kpss_list) else None
                 kps_203_i = _kpss_203_list[i] if i < len(_kpss_203_list) else None
