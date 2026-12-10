@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeGuard
 import os
 from pathlib import Path
 import traceback
@@ -13,6 +13,7 @@ import qdarktheme
 
 if TYPE_CHECKING:
     from app.ui.main_ui import MainWindow
+    from app.ui.widgets.widget_components import TargetFaceCardButton
 from app.processors.utils import platform_support
 from app.ui.widgets.actions import common_actions as common_widget_actions
 
@@ -34,15 +35,66 @@ def handle_face_detector_tracking_reset(main_window: "MainWindow", value: bool) 
             widget.blockSignals(True)
             widget.setChecked(False)
             widget.blockSignals(False)
-    common_widget_actions.refresh_frame(main_window)
+
+
+def handle_vr_mode_toggle_change(main_window: "MainWindow", enabled: bool) -> None:
+    """Reset sequential detector / ByteTrack state and refresh scan button states when VR mode toggles."""
+    main_window.control["VR180ModeEnableToggle"] = bool(enabled)
+
+    video_processor = getattr(main_window, "video_processor", None)
+    sequential_detector = (
+        getattr(video_processor, "sequential_detector", None)
+        if video_processor is not None
+        else None
+    )
+    if sequential_detector is not None and hasattr(sequential_detector, "reset_state"):
+        sequential_detector.reset_state()
+
+    function_worker = getattr(main_window, "function_worker", None)
+    if function_worker is not None and hasattr(function_worker, "reset_face_tracker"):
+        function_worker.reset_face_tracker()
+
+    if not enabled:
+        import gc
+
+        try:
+            from app.processors.external.Equirec2Perspec_vr import clear_persp_cache
+
+            clear_persp_cache()
+        except Exception:
+            pass
+        try:
+            from app.processors.external.Perspec2Equirec_vr import clear_p2e_caches
+
+            clear_p2e_caches()
+        except Exception:
+            pass
+        try:
+            from app.helpers.vr_utils import clear_feathered_mask_cache
+
+            clear_feathered_mask_cache()
+        except Exception:
+            pass
+        try:
+            from app.helpers.miscellaneous import clear_static_grid_cache
+
+            clear_static_grid_cache()
+        except Exception:
+            pass
+        gc.collect()
+        platform_support.empty_cache()
+
+    from app.ui.widgets.actions import video_control_actions
+
+    video_control_actions.update_scan_review_button_states(main_window)
 
 
 def clear_gpu_memory(main_window: "MainWindow"):
     """
     Centralized VRAM management. Stops processing, unloads all backend models,
-    resets UI toggles, and safely reconstructs Denoiser KV maps if required.
+    resets UI toggles, and clears GPU KV maps (promoted lazily on next swap/edit).
     """
-    main_window.video_processor.stop_processing()
+    main_window.video_processor.stop_processing(refresh_current_frame=False)
     main_window.function_worker.clear_gpu_memory()
     main_window.swapfacesButton.setChecked(False)
     main_window.editFacesButton.setChecked(False)
@@ -55,38 +107,12 @@ def clear_gpu_memory(main_window: "MainWindow"):
 
     MouthActionDetector.unload()
 
-    # --- FW-VRAM-RECOVERY: Automatically restore KV maps safely ---
-    # Centralized recovery: restores KV maps if Denoiser is active so the
-    # next frame swap doesn't fail due to missing PyTorch tensor references.
-    denoiser_on = (
-        main_window.control.get("DenoiserUNetEnableBeforeRestorersToggle", False)
-        or main_window.control.get("DenoiserAfterFirstRestorerToggle", False)
-        or main_window.control.get("DenoiserAfterRestorersToggle", False)
-    )
-
-    if (
-        denoiser_on
-        and hasattr(main_window, "target_faces")
-        and main_window.target_faces
-    ):
-        print("[INFO] Denoiser is active. Restoring KV maps after VRAM clear...")
-        for target_face in main_window.target_faces.values():
-            if hasattr(target_face, "calculate_assigned_input_embedding"):
-                target_face.calculate_assigned_input_embedding()
-
-        # Refresh context pointers for the active face so the UI tracks the newly allocated tensors
-        selected_id = getattr(main_window, "selected_target_face_id", None)
-        if selected_id:
-            active_face = main_window.target_faces.get(selected_id)
-            if active_face and hasattr(active_face, "assigned_kv_map"):
-                main_window.current_kv_tensors_map = active_face.assigned_kv_map
-
     common_widget_actions.update_gpu_memory_progressbar(main_window)
 
     # main_window.videoSeekSlider.markers = set() # Comment this to keep markers visible after vram clear
     main_window.videoSeekSlider.update()
 
-    # Push a fresh frame to ensure the UI updates and models are JIT-loaded securely
+    # Push a fresh frame to ensure the UI updates without re-allocating GPU swap/denoiser state
     common_widget_actions.refresh_frame(main_window)
 
 
@@ -121,9 +147,23 @@ def change_execution_provider(
             "ProvidersPrioritySelection"
         )
         if provider_widget and hasattr(provider_widget, "setCurrentText"):
-            provider_widget.setCurrentText(new_provider)
+            prev_blk = provider_widget.blockSignals(True)
+            try:
+                provider_widget.setCurrentText(new_provider)
+            finally:
+                provider_widget.blockSignals(prev_blk)
 
-    main_window.video_processor.stop_processing()
+    mp = getattr(main_window, "models_processor", None)
+    if getattr(main_window, "_batch_update_in_progress", False):
+        if mp is not None and getattr(mp, "provider_name", None) == new_provider:
+            return
+        if (
+            mp is None
+            and getattr(main_window, "_batch_prev_provider", None) == new_provider
+        ):
+            return
+
+    main_window.video_processor.stop_processing(refresh_current_frame=False)
     main_window.function_worker.switch_providers_priority(new_provider)
 
     # Route directly through the centralized UI memory cleaner
@@ -270,9 +310,17 @@ def handle_input_faces_recursive_toggle(
 
 def set_video_playback_fps(main_window: "MainWindow", set_video_fps=False):
     # print("Called set_video_playback_fps()")
+    if getattr(main_window, "_batch_update_in_progress", False):
+        return
     if set_video_fps and main_window.video_processor.media_capture:
-        main_window.parameter_widgets["VideoPlaybackCustomFpsSlider"].set_value(
-            main_window.video_processor.fps
+        fps_val = int(round(main_window.video_processor.fps))
+        slider = main_window.parameter_widgets["VideoPlaybackCustomFpsSlider"]
+        slider.set_value(fps_val)
+        common_widget_actions.update_control(
+            main_window,
+            "VideoPlaybackCustomFpsSlider",
+            fps_val,
+            enable_refresh_frame=False,
         )
 
 
@@ -324,6 +372,9 @@ def handle_pynv_decode_toggle(main_window: "MainWindow", enabled: bool) -> None:
 
 
 def toggle_virtualcam(main_window: "MainWindow", toggle_value=False):
+    ctrl = getattr(main_window, "control", None)
+    if isinstance(ctrl, dict):
+        ctrl["SendVirtCamFramesEnableToggle"] = bool(toggle_value)
     video_processor = main_window.video_processor
     if toggle_value:
         video_processor.enable_virtualcam()
@@ -391,25 +442,87 @@ def handle_denoiser_state_change(
     )
 
     # 4. Handle Unloads based on the correct final state.
-    if any_denoiser_will_be_active:
-        print(
-            "[INFO] At least one denoiser pass is active. Models will be lazy-loaded on demand."
+    batch_active = bool(getattr(main_window, "_batch_update_in_progress", False))
+    if not batch_active:
+        main_window.control[control_name_that_changed] = (
+            new_value_of_toggle_that_just_changed
         )
-        # We do NOT eagerly load the UNet/VAEs here.
-        # FaceDenoiser.apply_denoiser_unet() handles JIT loading securely.
-
-        if not is_now_exclusive_path_enabled:
+    already_synced_in_batch = batch_active and bool(
+        getattr(main_window, "_batch_denoiser_state_synced", False)
+    )
+    if not already_synced_in_batch:
+        if batch_active:
+            main_window._batch_denoiser_state_synced = True
+        if any_denoiser_will_be_active:
+            if batch_active:
+                main_window._batch_kv_recalc_needed = True
             print(
-                "[INFO] Exclusive path is inactive. Ensuring KV Extractor is unloaded."
+                "[INFO] At least one denoiser pass is active. Models will be lazy-loaded on demand."
             )
+            # We do NOT eagerly load the UNet/VAEs here.
+            # FaceDenoiser.apply_denoiser_unet() handles JIT loading securely.
+
+            if not is_now_exclusive_path_enabled:
+                print(
+                    "[INFO] Exclusive path is inactive. Ensuring KV Extractor is unloaded."
+                )
+                main_window.function_worker.unload_denoiser_kv_extractor()
+
+            # Promote target-face K/V maps immediately before update_control's
+            # refresh_frame() runs so the first frame after toggling ON has valid K/V.
+            if not batch_active:
+                target_faces = getattr(main_window, "target_faces", None) or {}
+                kv_lock = getattr(
+                    getattr(main_window, "function_worker", None),
+                    "denoiser_kv_extraction_lock",
+                    None,
+                )
+                for target_face in target_faces.values():
+                    if getattr(target_face, "assigned_kv_map", None) is not None:
+                        continue
+                    if not (
+                        getattr(target_face, "assigned_input_faces", None)
+                        or getattr(target_face, "assigned_merged_embeddings", None)
+                    ):
+                        continue
+                    calc_fn = getattr(
+                        target_face, "calculate_assigned_input_embedding", None
+                    )
+                    if not callable(calc_fn):
+                        continue
+                    if kv_lock is not None:
+                        with kv_lock:
+                            if getattr(target_face, "assigned_kv_map", None) is None:
+                                calc_fn()
+                    else:
+                        calc_fn()
+
+                selected_id = getattr(main_window, "selected_target_face_id", None)
+                if selected_id and selected_id in target_faces:
+                    active_face = target_faces.get(selected_id)
+                    if active_face is not None and hasattr(
+                        active_face, "assigned_kv_map"
+                    ):
+                        main_window.current_kv_tensors_map = active_face.assigned_kv_map
+                main_window._denoiser_kv_promoted_at_toggle = True
+        else:
+            # If NO denoiser pass will be active, aggressively free VRAM.
+            print(
+                "[INFO] All denoiser passes are inactive. Unloading all denoiser-related models."
+            )
+            main_window.function_worker.unload_denoiser_models()
             main_window.function_worker.unload_denoiser_kv_extractor()
-    else:
-        # If NO denoiser pass will be active, aggressively free VRAM.
-        print(
-            "[INFO] All denoiser passes are inactive. Unloading all denoiser-related models."
-        )
-        main_window.function_worker.unload_denoiser_models()
-        main_window.function_worker.unload_denoiser_kv_extractor()
+            # Release active target-face GPU KV maps when all denoiser passes are OFF.
+            target_faces = getattr(main_window, "target_faces", None) or {}
+            for target_face in target_faces.values():
+                if hasattr(target_face, "assigned_kv_map"):
+                    target_face.assigned_kv_map = None
+                if hasattr(target_face, "_assigned_kv_average_mode"):
+                    target_face._assigned_kv_average_mode = None
+                if hasattr(target_face, "aged_kv_map"):
+                    target_face.aged_kv_map = None
+            if hasattr(main_window, "current_kv_tensors_map"):
+                main_window.current_kv_tensors_map = None
 
     # 5. Update UI visibility for the specific pass that was just toggled.
     pass_suffix_to_update = None
@@ -429,7 +542,8 @@ def handle_denoiser_state_change(
                 pass_suffix_to_update, current_mode_text
             )
 
-    common_widget_actions.update_gpu_memory_progressbar(main_window)
+    if not already_synced_in_batch:
+        common_widget_actions.update_gpu_memory_progressbar(main_window)
     # Frame refresh is handled by common_actions.update_control after this function returns.
 
 
@@ -447,12 +561,18 @@ def handle_average_kv_toggle_change(
     # Ensure the control dictionary knows the new value before calculation methods read it.
     main_window.control[control_name] = new_value
 
+    if getattr(main_window, "_batch_update_in_progress", False):
+        main_window._batch_kv_recalc_needed = True
+        return
+
     # 2. RECALCULATE TENSOR MERGING FOR ALL TARGET FACES
     if hasattr(main_window, "target_faces") and main_window.target_faces:
         for target_face in main_window.target_faces.values():
             # Clear the downstream combined VRAM maps
             if hasattr(target_face, "assigned_kv_map"):
                 target_face.assigned_kv_map = None
+            if hasattr(target_face, "_assigned_kv_average_mode"):
+                target_face._assigned_kv_average_mode = None
             if hasattr(target_face, "aged_kv_map"):
                 target_face.aged_kv_map = None
 
@@ -471,6 +591,50 @@ def handle_average_kv_toggle_change(
     common_widget_actions.refresh_frame(main_window)
 
 
+def handle_emb_merge_method_change(
+    main_window: "MainWindow",
+    new_value: str,
+    control_name: str = "EmbMergeMethodSelection",
+) -> None:
+    """Recalculate target face embeddings immediately when Mean/Median changes in Settings."""
+    ctrl = getattr(main_window, "control", None)
+    if isinstance(ctrl, dict):
+        ctrl[control_name] = new_value
+
+    if getattr(main_window, "_batch_update_in_progress", False):
+        main_window._batch_kv_recalc_needed = True
+        return
+
+    target_faces = getattr(main_window, "target_faces", None)
+    if not isinstance(target_faces, dict) or not target_faces:
+        return
+
+    fw = getattr(main_window, "function_worker", None)
+    kv_lock = getattr(fw, "denoiser_kv_extraction_lock", None)
+
+    for target_face in target_faces.values():
+        if not (
+            getattr(target_face, "assigned_input_faces", None)
+            or getattr(target_face, "assigned_merged_embeddings", None)
+        ):
+            continue
+        calc_fn = getattr(target_face, "calculate_assigned_input_embedding", None)
+        if not callable(calc_fn):
+            continue
+        if kv_lock is not None:
+            with kv_lock:
+                calc_fn()
+        else:
+            calc_fn()
+
+    selected_id = getattr(main_window, "selected_target_face_id", None)
+    if selected_id and selected_id in target_faces:
+        active_face = target_faces.get(selected_id)
+        if active_face is not None and hasattr(active_face, "assigned_kv_map"):
+            main_window.current_kv_tensors_map = active_face.assigned_kv_map
+    # Frame refresh is handled by common_actions.update_control after this function returns.
+
+
 def handle_hair_matting_state_change(main_window, new_value, control_name):
     """Release only models no longer requested by any face or shared feature."""
     if not new_value:
@@ -484,6 +648,21 @@ def handle_face_mask_state_change(
     main_window: "MainWindow", new_value: bool, control_name: str
 ):
     """Loads or unloads a specific face mask model based on its toggle state."""
+    if control_name == "ClipEnableToggle":
+        # CLIPSeg (RD64ClipText) is a PyTorch .pth model lazily loaded in
+        # FaceMasks.run_CLIPs — never pass it to ONNX load_model().
+        if not new_value:
+            if not main_window.models_processor.is_model_active_in_ui("RD64ClipText"):
+                unload_clip = getattr(
+                    main_window.models_processor, "unload_clip_session", None
+                )
+                if callable(unload_clip):
+                    unload_clip()
+                else:
+                    main_window.models_processor.clip_session = []
+        common_widget_actions.update_gpu_memory_progressbar(main_window)
+        return
+
     model_map = {
         "OccluderEnableToggle": "Occluder",
         "DFLXSegEnableToggle": "XSeg",
@@ -502,13 +681,41 @@ def handle_face_mask_state_change(
     common_widget_actions.update_gpu_memory_progressbar(main_window)
 
 
+def _other_target_faces_use_restorer(
+    main_window: "MainWindow", model_name: str, model_map: dict
+) -> bool:
+    """Return True if any non-selected target face actively uses ``model_name`` (N-M19)."""
+    all_params = getattr(main_window, "parameters", None) or {}
+    selected_id = getattr(main_window, "selected_target_face_id", None)
+    selected_key = str(selected_id) if selected_id is not None else None
+    for fid, fp in all_params.items():
+        if selected_key is not None and str(fid) == selected_key:
+            continue
+        if not hasattr(fp, "get"):
+            continue
+        if (
+            fp.get("FaceRestorerEnableToggle", False)
+            and model_map.get(fp.get("FaceRestorerTypeSelection")) == model_name
+        ) or (
+            fp.get("FaceRestorerEnable2Toggle", False)
+            and model_map.get(fp.get("FaceRestorerType2Selection")) == model_name
+        ):
+            return True
+    return False
+
+
 def handle_restorer_state_change(
     main_window: "MainWindow", new_value: bool, control_name: str
 ) -> None:
     """Loads or unloads a specific face restorer model based on its toggle state."""
+    import contextlib
+
     params = main_window.current_widget_parameters
     model_map = main_window.function_worker.face_restorers.model_map
     face_restorers_manager = main_window.function_worker.face_restorers
+    slot_lock = (
+        getattr(face_restorers_manager, "_slot_lock", None) or contextlib.nullcontext()
+    )
 
     model_type_key = None
     active_model_attr = None
@@ -531,11 +738,12 @@ def handle_restorer_state_change(
 
     if model_to_change:
         if new_value:
-            other_model = (
-                getattr(face_restorers_manager, other_active_model_attr, None)
-                if other_active_model_attr
-                else None
-            )
+            with slot_lock:
+                other_model = (
+                    getattr(face_restorers_manager, other_active_model_attr, None)
+                    if other_active_model_attr
+                    else None
+                )
             if model_to_change == other_model:
                 print(
                     f"[WARN] Model '{model_to_change}' is already loaded by the other restorer slot. Skipping redundant load."
@@ -544,19 +752,25 @@ def handle_restorer_state_change(
                 main_window.models_processor.load_model(model_to_change)
 
             if active_model_attr:
-                setattr(
-                    face_restorers_manager,
-                    active_model_attr,
-                    model_to_change,
-                )
+                with slot_lock:
+                    setattr(
+                        face_restorers_manager,
+                        active_model_attr,
+                        model_to_change,
+                    )
         else:
-            other_model = (
-                getattr(face_restorers_manager, other_active_model_attr, None)
-                if other_active_model_attr
-                else None
+            with slot_lock:
+                other_model = (
+                    getattr(face_restorers_manager, other_active_model_attr, None)
+                    if other_active_model_attr
+                    else None
+                )
+            used_by_other_face = _other_target_faces_use_restorer(
+                main_window, model_to_change, model_map
             )
             if (
                 model_to_change != other_model
+                and not used_by_other_face
                 and not face_restorers_manager.is_model_used_by_extra_slots(
                     model_to_change
                 )
@@ -564,10 +778,11 @@ def handle_restorer_state_change(
                 main_window.models_processor.unload_model(model_to_change)
             else:
                 print(
-                    f"[WARN] Model '{model_to_change}' is still in use by the other restorer slot. Skipping unload."
+                    f"[WARN] Model '{model_to_change}' is still in use by another slot/face. Skipping unload."
                 )
-            if active_model_attr:
-                setattr(face_restorers_manager, active_model_attr, None)
+            if active_model_attr and not used_by_other_face:
+                with slot_lock:
+                    setattr(face_restorers_manager, active_model_attr, None)
 
     common_widget_actions.update_gpu_memory_progressbar(main_window)
 
@@ -576,38 +791,45 @@ def handle_model_selection_change(
     main_window: "MainWindow", new_model_type: str, control_name: str
 ) -> None:
     """Unloads the old model and loads the new one when a selection dropdown changes."""
+    import contextlib
+
     params = main_window.current_widget_parameters
     model_map = main_window.function_worker.face_restorers.model_map
     face_restorers_manager = main_window.function_worker.face_restorers
+    slot_lock = (
+        getattr(face_restorers_manager, "_slot_lock", None) or contextlib.nullcontext()
+    )
 
     is_enabled = False
     active_model_attr = None
     old_model_name = None
     other_active_model_attr = None
 
-    if control_name == "FaceRestorerTypeSelection":
-        is_enabled = params.get("FaceRestorerEnableToggle", False)
-        active_model_attr = "active_model_slot1"
-        old_model_name = face_restorers_manager.active_model_slot1
-        other_active_model_attr = "active_model_slot2"
-    elif control_name == "FaceRestorerType2Selection":
-        is_enabled = params.get("FaceRestorerEnable2Toggle", False)
-        active_model_attr = "active_model_slot2"
-        old_model_name = face_restorers_manager.active_model_slot2
-        other_active_model_attr = "active_model_slot1"
+    with slot_lock:
+        if control_name == "FaceRestorerTypeSelection":
+            is_enabled = params.get("FaceRestorerEnableToggle", False)
+            active_model_attr = "active_model_slot1"
+            old_model_name = face_restorers_manager.active_model_slot1
+            other_active_model_attr = "active_model_slot2"
+        elif control_name == "FaceRestorerType2Selection":
+            is_enabled = params.get("FaceRestorerEnable2Toggle", False)
+            active_model_attr = "active_model_slot2"
+            old_model_name = face_restorers_manager.active_model_slot2
+            other_active_model_attr = "active_model_slot1"
 
-    new_model_name = model_map.get(new_model_type)
+        new_model_name = model_map.get(new_model_type)
 
-    other_model = (
-        getattr(face_restorers_manager, other_active_model_attr, None)
-        if other_active_model_attr
-        else None
-    )
+        other_model = (
+            getattr(face_restorers_manager, other_active_model_attr, None)
+            if other_active_model_attr
+            else None
+        )
 
     if (
         old_model_name
         and old_model_name != new_model_name
         and old_model_name != other_model
+        and not _other_target_faces_use_restorer(main_window, old_model_name, model_map)
         and not face_restorers_manager.is_model_used_by_extra_slots(old_model_name)
     ):
         main_window.models_processor.unload_model(old_model_name)
@@ -621,13 +843,15 @@ def handle_model_selection_change(
             )
 
         if active_model_attr:
-            setattr(
-                face_restorers_manager,
-                active_model_attr,
-                new_model_name,
-            )
+            with slot_lock:
+                setattr(
+                    face_restorers_manager,
+                    active_model_attr,
+                    new_model_name,
+                )
     elif active_model_attr:
-        setattr(face_restorers_manager, active_model_attr, None)
+        with slot_lock:
+            setattr(face_restorers_manager, active_model_attr, None)
 
     common_widget_actions.update_gpu_memory_progressbar(main_window)
 
@@ -716,14 +940,34 @@ def handle_landmark_model_selection_change(
     ):
         print(f"[INFO] Unloading previously selected landmark model: {old_model_name}")
         models_processor.unload_model(old_model_name)
-        # We also need to remove it from the active_landmark_models set
-        with landmark_detectors._cache_lock:
-            landmark_detectors.active_landmark_models.discard(old_model_name)
+        if models_processor.models.get(old_model_name) is None:
+            with landmark_detectors._cache_lock:
+                landmark_detectors.active_landmark_models.discard(old_model_name)
 
-    # If the main toggle is enabled, load the new model
+        if old_model_name == "FaceLandmark478":
+            models_processor.unload_model("FaceBlendShapes")
+            if models_processor.models.get("FaceBlendShapes") is None:
+                with landmark_detectors._cache_lock:
+                    landmark_detectors.active_landmark_models.discard("FaceBlendShapes")
+        elif old_model_name == "FaceLandmarkHRFFA" and not main_window.control.get(
+            "YawNetEnableToggle", False
+        ):
+            models_processor.unload_model("DEIMv2Wholebody49Head")
+            if models_processor.models.get("DEIMv2Wholebody49Head") is None:
+                with landmark_detectors._cache_lock:
+                    landmark_detectors.active_landmark_models.discard(
+                        "DEIMv2Wholebody49Head"
+                    )
+
+    # If the main toggle is enabled, load the new model (skip if already loaded)
     if is_enabled:
-        print(f"[INFO] Loading selected landmark model: {new_model_name}")
-        models_processor.load_model(new_model_name)
+        already_loaded = (
+            old_model_name == new_model_name
+            and models_processor.models.get(new_model_name) is not None
+        )
+        if not already_loaded:
+            print(f"[INFO] Loading selected landmark model: {new_model_name}")
+            models_processor.load_model(new_model_name)
         with landmark_detectors._cache_lock:
             landmark_detectors.active_landmark_models.add(new_model_name)
 
@@ -789,21 +1033,29 @@ def _check_and_manage_face_editor_models(main_window: "MainWindow") -> None:
     # 1. Check if the main 'Edit Face' button (outside the tab) is checked
     is_edit_face_active = main_window.editFacesButton.isChecked()
 
-    # 2. Check if the 'Enable Face Pose/Expression Editor' parameter toggle (inside the tab) is active
-    # We read from 'current_widget_parameters' to get the most up-to-date UI state
-    is_face_editor_param_active = main_window.current_widget_parameters.get(
-        "FaceEditorEnableToggle", False
-    )
+    # 2. Check current_widget_parameters AND all other target faces' parameters (N-M19)
+    param_sources = [main_window.current_widget_parameters]
+    selected_id = getattr(main_window, "selected_target_face_id", None)
+    selected_key = str(selected_id) if selected_id is not None else None
+    for fid, fp in (getattr(main_window, "parameters", None) or {}).items():
+        if selected_key is not None and str(fid) == selected_key:
+            continue
+        if hasattr(fp, "get"):
+            param_sources.append(fp)
 
-    # 3. Check if the 'Enable Face Expression Restorer' parameter toggle is active
-    is_expr_restore_active = main_window.current_widget_parameters.get(
-        "FaceExpressionEnableBothToggle", False
+    is_face_editor_param_active = any(
+        p.get("FaceEditorEnableToggle", False) for p in param_sources
     )
-
+    is_expr_restore_active = any(
+        p.get("FaceExpressionEnableBothToggle", False)
+        or p.get("AutoMouthExpressionEnableToggle", False)
+        for p in param_sources
+    )
     # The 'Edit Face' feature is only *truly* active if BOTH its buttons are on.
     true_edit_active = is_edit_face_active and is_face_editor_param_active
 
-    # Any LivePortrait feature is active if (Edit Face is fully on) OR (Expression Restore is on)
+    # Any LivePortrait/Recast feature is active if Edit or Expression Restore/AutoMouth is on
+    # (Makeup uses FaceParser only, not LivePortrait).
     any_editor_feature_active = true_edit_active or is_expr_restore_active
 
     # Check the *actual* loaded state from the face_editors module. The
@@ -921,6 +1173,24 @@ def handle_face_expression_eye_blend_toggle(
         common_widget_actions.refresh_frame(main_window)
 
 
+def _is_valid_target_face_button(
+    target_face: Any,
+) -> TypeGuard["TargetFaceCardButton"]:
+    """Return True if target_face is a live TargetFaceCardButton (or compatible test mock)."""
+    if not target_face:
+        return False
+    from PySide6 import QtCore
+
+    if isinstance(target_face, QtCore.QObject):
+        from shiboken6 import isValid
+        from app.ui.widgets import widget_components
+
+        return isinstance(
+            target_face, widget_components.TargetFaceCardButton
+        ) and isValid(target_face)
+    return hasattr(target_face, "face_id")
+
+
 def apply_face_reaging(main_window: "MainWindow", *_args) -> None:
     """Apply age transformation to the assigned input face for the selected target face.
 
@@ -933,7 +1203,7 @@ def apply_face_reaging(main_window: "MainWindow", *_args) -> None:
         return
 
     target_face = main_window.cur_selected_target_face_button
-    if target_face is None:
+    if target_face is None or not _is_valid_target_face_button(target_face):
         return
 
     face_id = target_face.face_id
@@ -1042,7 +1312,22 @@ def apply_face_reaging(main_window: "MainWindow", *_args) -> None:
                 pil_img = Image.fromarray(aged_hwc)
                 with function_worker.denoiser_kv_extraction_lock:
                     kv_map = function_worker.get_kv_map_for_face(pil_img)
-                target_face.aged_kv_map = kv_map
+                if kv_map:
+                    target_device = main_window.models_processor.device
+                    target_face.aged_kv_map = {
+                        layer_key: {
+                            k: (
+                                v.to(target_device)
+                                if isinstance(v, torch.Tensor)
+                                else v
+                            )
+                            for k, v in layer_dict.items()
+                        }
+                        for layer_key, layer_dict in kv_map.items()
+                        if isinstance(layer_dict, dict)
+                    }
+                else:
+                    target_face.aged_kv_map = None
             except Exception as e_kv:
                 print(f"[ERROR] apply_face_reaging: KV map extraction failed: {e_kv}")
                 target_face.aged_kv_map = None
@@ -1072,20 +1357,17 @@ def update_video_slider_step(main_window: "MainWindow", new_step) -> None:
 def handle_face_reaging_toggle_change(
     main_window: "MainWindow", new_value: bool
 ) -> None:
-    """Clear aged embedding/KV map when Face Re-Aging toggle is disabled.
-
-    When the toggle is turned off the original (non-aged) embedding and KV map
-    should be used immediately, so we wipe the cached aged data and refresh.
-    """
+    """Clear aged embedding/KV map and unload FaceReaging when disabled."""
     if new_value:
         # Toggle just enabled — user still needs to press Apply, nothing to clear.
         return
     target_face = main_window.cur_selected_target_face_button
-    if target_face is None:
-        return
-    target_face.aged_input_embedding = {}
-    target_face.aged_kv_map = None
-    common_widget_actions.refresh_frame(main_window)
+    if _is_valid_target_face_button(target_face):
+        target_face.aged_input_embedding = {}
+        target_face.aged_kv_map = None
+    mp = getattr(main_window, "models_processor", None)
+    if mp is not None and not mp.is_model_active_in_ui("FaceReaging"):
+        mp.unload_model("FaceReaging")
 
 
 def handle_auto_mouth_toggle(main_window: "MainWindow", new_value: bool) -> None:
@@ -1094,17 +1376,27 @@ def handle_auto_mouth_toggle(main_window: "MainWindow", new_value: bool) -> None
     When enabled, prints a one-time status message.  The actual detection model
     is loaded lazily on the first processed frame.  When disabled, the detector
     (and its VRAM/RAM footprint) is released immediately rather than waiting for
-    a full VRAM clear.
+    a full VRAM clear (unless another target face still has AutoMouth enabled).
     """
     from app.processors.mouth_action_detector import MouthActionDetector
 
     if not new_value:
-        MouthActionDetector.unload()
-        print("[INFO] Auto Mouth Expression disabled. Mouth action detector unloaded.")
+        mp = getattr(main_window, "models_processor", None)
+        if mp is None or not mp.is_model_active_in_ui("MouthActionDetector"):
+            MouthActionDetector.unload()
+            print(
+                "[INFO] Auto Mouth Expression disabled. Mouth action detector unloaded."
+            )
+        _check_and_manage_face_editor_models(main_window)
         common_widget_actions.update_gpu_memory_progressbar(main_window)
         return
 
-    detector = MouthActionDetector.get()
+    try:
+        detector = MouthActionDetector.get(
+            models_processor=getattr(main_window, "models_processor", None)
+        )
+    except TypeError:
+        detector = MouthActionDetector.get()
     if not detector.available:
         err = detector.load_error or "unknown error"
         print(f"[WARN] Auto Mouth Expression: detector unavailable — {err}")
@@ -1137,6 +1429,9 @@ def handle_ff_auto_quality_toggle(main_window: "MainWindow", new_value: bool) ->
 def handle_sort_embeddings_az_toggle(
     main_window: "MainWindow", new_value: bool, *args
 ) -> None:
+    ctrl = getattr(main_window, "control", None)
+    if isinstance(ctrl, dict):
+        ctrl["SortEmbeddingsAZToggle"] = bool(new_value)
     if not new_value:
         return
     try:
@@ -1150,7 +1445,21 @@ def handle_sort_embeddings_az_toggle(
         traceback.print_exc()
 
 
+def handle_makeup_toggle_change(
+    main_window: "MainWindow", new_value: bool, control_name: str = ""
+) -> None:
+    """Unload FaceParser when a makeup toggle is disabled and no UI feature needs it."""
+    if new_value:
+        return
+    mp = getattr(main_window, "models_processor", None)
+    if mp is not None and not mp.is_model_active_in_ui("FaceParser"):
+        mp.unload_model("FaceParser")
+
+
 def handle_seek_bar_thumbnails_toggle(main_window: "MainWindow", enabled: bool):
+    ctrl = getattr(main_window, "control", None)
+    if isinstance(ctrl, dict):
+        ctrl["ShowSeekBarThumbnailsToggle"] = bool(enabled)
     thumb = None
     composite = None
 
@@ -1188,14 +1497,28 @@ def handle_seek_bar_thumbnails_toggle(main_window: "MainWindow", enabled: bool):
             composite.setMinimumHeight(0)
             composite.setMaximumHeight(16777215)
         if scroll_area is not None:
-            scroll_area.setMinimumHeight(0)
-            scroll_area.setMaximumHeight(16777215)
+            restored_h = getattr(
+                main_window, "_timeline_scroll_area_expanded_height", 85
+            )
+            scroll_area.setMinimumHeight(restored_h)
+            scroll_area.setMaximumHeight(restored_h)
+            if hasattr(scroll_area, "adjustSize"):
+                scroll_area.adjustSize()
+            if hasattr(scroll_area, "updateGeometry"):
+                scroll_area.updateGeometry()
         thumb.request_thumbnails()
     else:
-        if getattr(thumb, "worker", None) and thumb.worker.isRunning():
+        if hasattr(thumb, "stop_workers"):
+            thumb.stop_workers()
+        elif getattr(thumb, "worker", None) and thumb.worker.isRunning():
             thumb.worker.cancel()
             thumb.worker.wait()
-        thumb.thumbnail_cache.clear()
+        if hasattr(thumb, "_clear_thumbnail_cache"):
+            thumb._clear_thumbnail_cache()
+        else:
+            thumb.thumbnail_cache.clear()
+            if hasattr(thumb, "_cached_frames_sorted"):
+                thumb._cached_frames_sorted.clear()
         thumb.expected_intervals.clear()
         thumb.setVisible(False)
         thumb.setFixedHeight(0)
@@ -1214,6 +1537,15 @@ def handle_seek_bar_thumbnails_toggle(main_window: "MainWindow", enabled: bool):
             composite.adjustSize()
             composite.updateGeometry()
         if scroll_area is not None:
+            if not hasattr(main_window, "_timeline_scroll_area_expanded_height"):
+                max_h = (
+                    scroll_area.maximumHeight()
+                    if hasattr(scroll_area, "maximumHeight")
+                    else 85
+                )
+                main_window._timeline_scroll_area_expanded_height = (
+                    max_h if isinstance(max_h, int) and 40 <= max_h < 1000 else 85
+                )
             h = composite.height() if composite is not None else 24
             scroll_area.setFixedHeight(h)
             scroll_area.setMaximumHeight(h)
@@ -1254,18 +1586,129 @@ def reset_face_editor_expression_params(main_window: "MainWindow"):
             )
             widget = main_window.parameter_widgets.get(name)
             if widget:
+                prev_refresh = getattr(widget, "enable_refresh_frame", True)
                 widget.enable_refresh_frame = False
-                common_widget_actions._set_single_widget_value(widget, value)
-                widget.enable_refresh_frame = True
+                try:
+                    common_widget_actions._set_single_widget_value(widget, value)
+                finally:
+                    widget.enable_refresh_frame = prev_refresh
     finally:
         main_window._batch_update_in_progress = previous_batch
         if not previous_batch:
             common_widget_actions.refresh_frame(main_window)
 
 
+def handle_vgg_mask_toggle_change(
+    main_window: "MainWindow", new_value: bool, control_name: str
+) -> None:
+    """Unload VGG perceptual diff / FaceParser models when no face uses them."""
+    if new_value:
+        return
+    mp = getattr(main_window, "models_processor", None)
+    if mp is None:
+        return
+    unloaded = False
+    if not mp.is_model_active_in_ui("combo_relu3_3_relu3_1"):
+        mp.unload_model("combo_relu3_3_relu3_1")
+        unloaded = True
+    if not mp.is_model_active_in_ui("FaceParser"):
+        mp.unload_model("FaceParser")
+        unloaded = True
+    if unloaded:
+        common_widget_actions.update_gpu_memory_progressbar(main_window)
+
+
+def handle_face_expression_mode_change(
+    main_window: "MainWindow", new_mode: str, control_name: str
+) -> None:
+    """Unload unused LivePortrait or PerformRecast models when expression mode switches."""
+    mp = getattr(main_window, "models_processor", None)
+    fw = getattr(main_window, "function_worker", None)
+    if mp is None or fw is None:
+        return
+
+    param_sources = []
+    cur = getattr(main_window, "current_widget_parameters", None)
+    if cur is not None and hasattr(cur, "get"):
+        param_sources.append(cur)
+    selected_id = getattr(main_window, "selected_target_face_id", None)
+    selected_key = str(selected_id) if selected_id is not None else None
+    for fid, fp in (getattr(main_window, "parameters", None) or {}).items():
+        if selected_key is not None and str(fid) == selected_key:
+            continue
+        if hasattr(fp, "get"):
+            param_sources.append(fp)
+
+    edit_btn = getattr(main_window, "editFacesButton", None)
+    is_edit_btn_on = bool(edit_btn.isChecked()) if edit_btn is not None else False
+
+    recast_active = any(
+        p.get("FaceExpressionEnableBothToggle", False)
+        and p.get("FaceExpressionModeSelection", "Simple") == "Recast"
+        for p in param_sources
+    )
+    lp_active = any(
+        (is_edit_btn_on and p.get("FaceEditorEnableToggle", False))
+        or p.get("AutoMouthExpressionEnableToggle", False)
+        or (
+            p.get("FaceExpressionEnableBothToggle", False)
+            and p.get("FaceExpressionModeSelection", "Simple") != "Recast"
+        )
+        for p in param_sources
+    )
+
+    unloaded = False
+    if not recast_active and any(
+        mp.models.get(m) is not None for m in fw.perform_recast.model_group
+    ):
+        fw.unload_perform_recast_models()
+        unloaded = True
+    if not lp_active and fw.face_editors.current_face_editor_type is not None:
+        fw.unload_face_editor_models()
+        unloaded = True
+    if unloaded:
+        common_widget_actions.update_gpu_memory_progressbar(main_window)
+
+
+def handle_yawnet_toggle_change(
+    main_window: "MainWindow", new_value: bool, control_name: str
+) -> None:
+    """Unload YawNet (and DEIMv2Wholebody49Head if not used by hrffa) when disabled."""
+    if new_value:
+        return
+    mp = getattr(main_window, "models_processor", None)
+    fw = getattr(main_window, "function_worker", None)
+    if mp is None:
+        return
+    landmark_detectors = (
+        getattr(fw, "face_landmark_detectors", None) if fw is not None else None
+    )
+    mp.unload_model("YawNet")
+    if landmark_detectors is not None and mp.models.get("YawNet") is None:
+        with landmark_detectors._cache_lock:
+            landmark_detectors.active_landmark_models.discard("YawNet")
+
+    hrffa_active = bool(main_window.control.get("LandmarkDetectToggle", False)) and (
+        str(main_window.control.get("LandmarkDetectModelSelection", "")) == "hrffa"
+    )
+    if not hrffa_active:
+        mp.unload_model("DEIMv2Wholebody49Head")
+        if (
+            landmark_detectors is not None
+            and mp.models.get("DEIMv2Wholebody49Head") is None
+        ):
+            with landmark_detectors._cache_lock:
+                landmark_detectors.active_landmark_models.discard(
+                    "DEIMv2Wholebody49Head"
+                )
+    common_widget_actions.update_gpu_memory_progressbar(main_window)
+
+
 def handle_auto_load_target_folder_toggle(
     main_window: "MainWindow", enabled: bool | None = None
 ):
+    if getattr(main_window, "_batch_update_in_progress", False):
+        return
     from app.ui.widgets.actions import list_view_actions
 
     # Widgets already hold the new UI value; control is updated after this handler.

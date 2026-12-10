@@ -7,65 +7,18 @@ Targets:
   - _validate_job_files_exist()        — pre-flight file-existence check
   - _validate_job_data_for_loading()   — wrapper around the above
   - list_jobs()                        — directory scanning
-
-All PySide6, Qt, send2trash, and UI imports are stubbed.
+  - JobProcessor, serialization & workspace snapshot spill
 """
 
 from __future__ import annotations
 
-import sys
 import copy
-from unittest.mock import MagicMock
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
-# ---------------------------------------------------------------------------
-# Stub heavy imports
-# ---------------------------------------------------------------------------
-
-
-def _stub(name: str) -> MagicMock:
-    m = MagicMock()
-    m.__name__ = name
-    m.__spec__ = None
-    return m
-
-
-_STUBS = [
-    "PySide6",
-    "PySide6.QtWidgets",
-    "PySide6.QtCore",
-    "PySide6.QtGui",
-    "PySide6.QtWidgets.QMessageBox",
-    "send2trash",
-    "qdarktheme",
-    "shiboken6",
-    "app.ui.widgets.widget_components",
-    # Stub only the leaf action modules that job_manager_actions.py actually imports.
-    # Do NOT stub the parent package ("app.ui.widgets.actions") — it's a namespace
-    # package and stubbing it prevents sibling test files from resolving real submodules.
-    # Do NOT stub save_load_actions or filter_actions — job_manager_actions.py doesn't
-    # import them, and stubbing them here corrupts later test files that DO need them.
-    "app.ui.widgets.actions.common_actions",
-    "app.ui.widgets.actions.card_actions",
-    "app.ui.widgets.actions.list_view_actions",
-    "app.ui.widgets.actions.video_control_actions",
-    "app.ui.widgets.actions.layout_actions",
-    "app.ui.widgets.ui_workers",
-    "app.helpers.typing_helper",
-]
-for _s in _STUBS:
-    if _s not in sys.modules:
-        sys.modules[_s] = _stub(_s)
-_qt_core = sys.modules.get("PySide6.QtCore")
-if isinstance(_qt_core, MagicMock):
-    _qt_core.Slot = lambda *a, **kw: lambda fn: fn
-
-from app.helpers.miscellaneous import ParametersDict  # noqa: E402
-
-# Import must happen AFTER stubs so the module-level `jobs_dir = ...` line
-# runs with a mocked environment.  We patch it to a temp location below.
+from app.helpers.miscellaneous import ParametersDict
 
 
 # ---------------------------------------------------------------------------
@@ -473,3 +426,291 @@ def test_load_job_settings_restores_selected_target_face_safely(monkeypatch):
     assert mw.selected_target_face_id == "face_a"
     assert mw.cur_selected_target_face_button is face_a
     face_a.setChecked.assert_called_with(True)
+
+
+def test_job_processor_always_emits_done_and_aborts_on_load_error(qapp, tmp_path):
+    from types import SimpleNamespace
+    from PySide6 import QtWidgets
+    from app.ui.widgets.actions import job_manager_actions
+
+    mw = SimpleNamespace(
+        project_root_path=tmp_path,
+        video_processor=SimpleNamespace(
+            processing_started_signal=MagicMock(),
+            processing_stopped_signal=MagicMock(),
+            processing_heartbeat_signal=MagicMock(),
+            stop_processing=MagicMock(),
+        ),
+        buttonMediaRecord=QtWidgets.QPushButton(),
+    )
+    proc = job_manager_actions.JobProcessor(mw, jobs_to_process=["job1"])
+    proc.MASTER_ASSETS_LOAD_TIMEOUT = 0.05
+    proc.JOB_START_TIMEOUT = 0.05
+
+    done_calls: list[bool] = []
+    failed_calls: list[tuple[str, str]] = []
+    stop_calls: list[bool] = []
+    proc.all_jobs_done_signal.connect(lambda: done_calls.append(True))
+    proc.job_failed_signal.connect(lambda j, m: failed_calls.append((j, m)))
+    proc.stop_processing_signal.connect(lambda untoggle: stop_calls.append(untoggle))
+
+    ok = proc._trigger_and_wait_for_processing("job1")
+    assert ok is False
+    assert stop_calls == [True]
+    mw.video_processor.stop_processing.assert_not_called()
+
+    proc._analyze_job_batch = lambda: {
+        "target_medias_data": [],
+        "input_faces_data": {},
+        "embeddings_data": {},
+    }
+    proc.job_data_list = [{"job_name_internal": "job1"}]
+
+    def fail_master_load(_data):
+        proc.master_assets_load_error = "boom"
+        proc.master_assets_loaded_event.set()
+
+    proc.load_master_assets_signal.connect(fail_master_load)
+    proc.run()
+    assert len(done_calls) == 1
+    assert any("boom" in msg for _, msg in failed_calls)
+
+
+def test_job_embeddings_preserve_kv_map_list_and_tabs(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import numpy as np
+    import torch
+    from app.ui.widgets.actions import (
+        job_manager_actions,
+        list_view_actions,
+        save_load_actions,
+    )
+
+    monkeypatch.setattr(
+        save_load_actions, "sanitize_markers_dictionary", lambda _mw, m: m
+    )
+    monkeypatch.setattr(save_load_actions, "sanitize_state_dictionary", lambda d, _s: d)
+
+    emb_tab0 = SimpleNamespace(
+        embedding_name="Emb0",
+        embedding_store={"arc": np.array([1.0, 2.0])},
+        kv_map_list=[{"layer0": torch.tensor([1.0])}],
+        kv_map=None,
+    )
+    emb_tab1 = SimpleNamespace(
+        embedding_name="Emb1",
+        embedding_store={"arc": np.array([3.0, 4.0])},
+        kv_map_list=None,
+        kv_map={"layer0": torch.tensor([2.0])},
+    )
+
+    mw = SimpleNamespace(
+        project_root_path=tmp_path,
+        input_faces={},
+        target_faces={},
+        target_videos={},
+        merged_embeddings={"e0": emb_tab0},
+        embedding_tab_states=[
+            {"filename": "tab0.json", "embeddings": {"e0": emb_tab0}},
+            {"filename": "tab1.json", "embeddings": {"e1": emb_tab1}},
+        ],
+        embeddingTabs=None,
+        selected_video_button=None,
+        selected_target_face_id=None,
+        markers={},
+        control={},
+        issue_frames_by_face={},
+        dropped_frames=set(),
+        parameter_section_states={},
+        job_marker_pairs=[],
+        swapfacesButton=MagicMock(isChecked=MagicMock(return_value=False)),
+        editFacesButton=MagicMock(isChecked=MagicMock(return_value=False)),
+        last_target_media_folder_path="",
+        last_input_media_folder_path="",
+        loaded_embedding_filename="",
+    )
+
+    data = job_manager_actions._serialize_job_data(mw)
+    assert set(data["embeddings_data"].keys()) == {"e0", "e1"}
+    assert "embedding_tabs_state" in data
+    assert len(data["embedding_tabs_state"]["tabs"]) == 2
+
+    restored_buttons: dict = {}
+
+    def fake_add_embed(win, name, store, embedding_id=None):
+        btn = SimpleNamespace(
+            embedding_name=name, embedding_store=store, kv_map=None, kv_map_list=None
+        )
+        win.merged_embeddings[embedding_id] = btn
+        restored_buttons[embedding_id] = btn
+
+    monkeypatch.setattr(
+        list_view_actions, "create_and_add_embed_button_to_list", fake_add_embed
+    )
+    monkeypatch.setattr(
+        list_view_actions, "restore_embedding_tabs_state", lambda *_a, **_k: None
+    )
+
+    mw2 = SimpleNamespace(merged_embeddings={}, embedding_tab_states=[])
+    job_manager_actions._load_job_embeddings(mw2, data)
+    assert restored_buttons["e0"].kv_map_list is not None
+    assert restored_buttons["e1"].kv_map is not None
+
+
+def test_prompt_job_name_guards_missing_media_path_and_snapshot_spill_cleanup(
+    tmp_path, monkeypatch
+):
+    import json
+    from types import SimpleNamespace
+    from typing import Any, cast
+    from unittest.mock import patch
+    from app.ui.widgets.actions import job_manager_actions
+
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        job_manager_actions.QMessageBox,
+        "warning",
+        lambda *a, **_k: warnings.append(a[1]),
+    )
+    tf = SimpleNamespace(assigned_input_faces={"i1": {}}, assigned_merged_embeddings={})
+    mw_warn = SimpleNamespace(
+        target_faces={"f1": tf},
+        control={"OutputMediaFolder": "/tmp/out"},
+        video_processor=SimpleNamespace(media_path=None),
+    )
+    job_manager_actions.prompt_job_name(mw_warn)
+    assert warnings == ["Workspace Not Ready"]
+
+    snap_file = tmp_path / "snap.json"
+    snap_file.write_text(json.dumps({"control": {"k": 1}}), encoding="utf-8")
+    restored: list[dict] = []
+    mw_batch = SimpleNamespace(
+        workspace_snapshot_before_batch=str(snap_file),
+        job_processor=SimpleNamespace(
+            batch_succeeded=True,
+            batch_cancelled=False,
+            skipped_jobs=[],
+            handle_processing_started=lambda: None,
+            handle_processing_stopped=lambda: None,
+            handle_processing_heartbeat=lambda: None,
+        ),
+        video_processor=SimpleNamespace(
+            processing_started_signal=SimpleNamespace(disconnect=lambda _f: None),
+            processing_stopped_signal=SimpleNamespace(disconnect=lambda _f: None),
+            processing_heartbeat_signal=SimpleNamespace(disconnect=lambda _f: None),
+        ),
+    )
+
+    with (
+        patch.object(
+            job_manager_actions,
+            "_restore_workspace_from_snapshot",
+            side_effect=lambda _mw, data: restored.append(data),
+        ),
+        patch.object(job_manager_actions, "QMessageBox"),
+        patch.object(job_manager_actions, "update_job_manager_buttons"),
+    ):
+        job_manager_actions.handle_batch_completion(cast(Any, mw_batch))
+
+    assert restored == [{"control": {"k": 1}}]
+    assert mw_batch.workspace_snapshot_before_batch is None
+    assert not snap_file.exists()
+
+
+# --- Job manager lifecycle & cancellation regression tests ---
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+
+def test_unload_unused_models_between_jobs_and_keep_alive():
+    from app.ui.widgets.actions import job_manager_actions as jma
+
+    unloaded_onnx: list[str] = []
+    unloaded_dfm: list[str] = []
+    unloaded_clip: list[bool] = []
+    safe_empty_calls: list[bool] = []
+
+    active_set = {"RetinaFace", "active.dfm"}
+    mp = SimpleNamespace(
+        models={"RetinaFace": object(), "GFPGANv1.4": object(), "Empty": None},
+        dfm_models={"active.dfm": object(), "stale.dfm": object()},
+        clip_session=["clip_model"],
+        execute_all_deferred_unloads=MagicMock(),
+        is_model_active_in_ui=lambda name: name in active_set,
+        unload_model=lambda name, force_immediate=False: unloaded_onnx.append(
+            f"{name}:{force_immediate}"
+        ),
+        unload_dfm_model=lambda name, force_immediate=False: unloaded_dfm.append(
+            f"{name}:{force_immediate}"
+        ),
+        unload_clip_session=lambda force_immediate=False: unloaded_clip.append(
+            force_immediate
+        ),
+    )
+    mw = SimpleNamespace(
+        models_processor=mp,
+        control={"KeepModelsAliveToggle": False},
+        function_worker=SimpleNamespace(
+            safe_empty_cuda_cache=lambda run_gc=False: safe_empty_calls.append(run_gc)
+        ),
+    )
+
+    count = jma._unload_unused_models_between_jobs(mw)
+    assert count == 3
+    assert unloaded_onnx == ["GFPGANv1.4:True"]
+    assert unloaded_dfm == ["stale.dfm:True"]
+    assert unloaded_clip == [True]
+    assert safe_empty_calls == [True]
+
+    # When KeepModelsAliveToggle is True, nothing is unloaded
+    mw.control["KeepModelsAliveToggle"] = True
+    assert jma._unload_unused_models_between_jobs(mw) == 0
+
+
+def test_stop_processing_on_main_thread_sets_job_manager_flag_before_uncheck(qapp):
+    from PySide6 import QtWidgets
+    from app.ui.widgets.actions import job_manager_actions as jma
+
+    btn = QtWidgets.QPushButton()
+    btn.setCheckable(True)
+    btn.setChecked(True)
+
+    observed_flag_on_toggle: list[bool] = []
+    mw = SimpleNamespace(
+        buttonMediaRecord=btn,
+        job_manager_initiated_record=False,
+        video_processor=SimpleNamespace(stop_processing=MagicMock()),
+    )
+    btn.toggled.connect(
+        lambda checked: observed_flag_on_toggle.append(
+            (checked, mw.job_manager_initiated_record)
+        )
+    )
+
+    jma._stop_processing_on_main_thread(mw, untoggle_record_button=True)
+
+    assert btn.isChecked() is False
+    assert observed_flag_on_toggle == [(False, True)]
+    mw.video_processor.stop_processing.assert_called_once()
+
+
+def test_handle_batch_completion_defers_while_loading_master_assets(monkeypatch):
+    from app.ui.widgets.actions import job_manager_actions as jma
+
+    scheduled: list[object] = []
+    monkeypatch.setattr(
+        jma.QTimer, "singleShot", lambda _ms, cb: scheduled.append(cb)
+    )
+
+    mw = SimpleNamespace(
+        _loading_master_assets=True,
+        job_processor=SimpleNamespace(
+            batch_succeeded=False, batch_cancelled=True, skipped_jobs=[]
+        ),
+    )
+
+    jma.handle_batch_completion(mw)
+
+    assert getattr(mw, "_pending_batch_completion", False) is True
+    assert len(scheduled) == 0
+    assert mw.job_processor is not None

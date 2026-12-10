@@ -184,17 +184,23 @@ def spin_sync_enabled() -> bool:
     return _SPIN_SYNC
 
 
-def blocking_stream_sync(stream: "torch.cuda.Stream | None" = None) -> None:
+def blocking_stream_sync(
+    stream: "torch.cuda.Stream | None" = None,
+    device: "int | str | torch.device | None" = None,
+) -> None:
     """Host-wait for a CUDA stream without spinning a core.
 
     Equivalent to ``stream.synchronize()`` — or
-    ``torch.cuda.current_stream().synchronize()`` when *stream* is ``None`` —
+    ``torch.cuda.current_stream(device).synchronize()`` when *stream* is ``None`` —
     except that the calling thread sleeps instead of polling.
 
     No-op when CUDA is unavailable, so call sites do not need to guard.
     """
-    if not _cuda_ok():
+    if not _cuda_ok() or not torch.cuda.is_initialized():
         return
+
+    if stream is None and device is not None:
+        stream = torch.cuda.current_stream(device)
 
     if _SPIN_SYNC:
         if stream is None:
@@ -203,32 +209,57 @@ def blocking_stream_sync(stream: "torch.cuda.Stream | None" = None) -> None:
             stream.synchronize()
         return
 
-    # The event is cached per thread: re-recording resets it, so one object per
-    # worker serves every sync that worker performs and we avoid allocating a
-    # CUDA event on the hot path.
-    ev = getattr(_TLS, "sync_event", None)
+    if stream is not None:
+        dev_idx = (
+            stream.device.index
+            if getattr(stream, "device", None) is not None
+            and stream.device.index is not None
+            else torch.cuda.current_device()
+        )
+    else:
+        dev_idx = torch.cuda.current_device()
+
+    # Cache one blocking event per CUDA device per thread so multi-GPU threads
+    # never record an event created on device 0 onto a stream on device 1.
+    events_by_dev = getattr(_TLS, "sync_events", None)
+    if events_by_dev is None:
+        events_by_dev = {}
+        _TLS.sync_events = events_by_dev
+
+    ev = events_by_dev.get(dev_idx)
     if ev is None:
-        ev = torch.cuda.Event(blocking=True)
-        _TLS.sync_event = ev
-    ev.record(stream)
+        if dev_idx != torch.cuda.current_device():
+            with torch.cuda.device(dev_idx):
+                ev = torch.cuda.Event(blocking=True)
+        else:
+            ev = torch.cuda.Event(blocking=True)
+        events_by_dev[dev_idx] = ev
+
+    if dev_idx != torch.cuda.current_device():
+        with torch.cuda.device(dev_idx):
+            ev.record(stream)
+    else:
+        ev.record(stream)
     ev.synchronize()
 
 
-def sync_device(device_type: str) -> None:
+def sync_device(
+    device_type: str, device: "int | str | torch.device | None" = None
+) -> None:
     """Block until queued work on ``device_type`` has completed.
 
     Replaces bare ``torch.cuda.current_stream().synchronize()`` calls, which
     raise on machines without CUDA. Uses the non-spinning wait above on CUDA.
     """
     if device_type == "cuda" and has_cuda():
-        blocking_stream_sync()
+        blocking_stream_sync(device=device)
     elif device_type == "mps" and has_mps():
         torch.mps.synchronize()
 
 
 def empty_cache(device_type: str = "") -> None:
     """Release cached allocator memory on whichever backend is active."""
-    if has_cuda():
+    if has_cuda() and torch.cuda.is_initialized():
         torch.cuda.empty_cache()
     elif has_mps():
         torch.mps.empty_cache()
@@ -237,14 +268,49 @@ def empty_cache(device_type: str = "") -> None:
 def clear_all_vram_caches(device_type: str = "") -> None:
     """Release all module-level GPU tensor caches across the pipeline and free allocator memory.
 
-    Pushes all resident LRU tensor caches (static grids, faded masks, VR feathered masks)
-    to empty and triggers the device caching allocator cleanup.
+    Pushes all resident LRU tensor caches (static grids, faceutil caches, VR
+    perspective/equirect/feathered masks, and PerformRecast caches) to empty
+    and triggers the device caching allocator cleanup.
     """
-    from app.helpers.miscellaneous import clear_static_grid_cache
-    from app.processors.utils.faceutil import clear_faded_mask_cache
-    from app.helpers.vr_utils import clear_feathered_mask_cache
+    try:
+        from app.helpers.miscellaneous import clear_static_grid_cache
 
-    clear_static_grid_cache()
-    clear_faded_mask_cache()
-    clear_feathered_mask_cache()
+        clear_static_grid_cache()
+    except Exception:
+        pass
+    try:
+        from app.processors.utils.faceutil import clear_faceutil_caches
+
+        clear_faceutil_caches()
+    except Exception:
+        try:
+            from app.processors.utils.faceutil import clear_faded_mask_cache
+
+            clear_faded_mask_cache()
+        except Exception:
+            pass
+    try:
+        from app.helpers.vr_utils import clear_feathered_mask_cache
+
+        clear_feathered_mask_cache()
+    except Exception:
+        pass
+    try:
+        from app.processors.external.Equirec2Perspec_vr import clear_persp_cache
+
+        clear_persp_cache()
+    except Exception:
+        pass
+    try:
+        from app.processors.external.Perspec2Equirec_vr import clear_p2e_caches
+
+        clear_p2e_caches()
+    except Exception:
+        pass
+    try:
+        from app.processors.perform_recast import PerformRecast
+
+        PerformRecast.clear_caches()
+    except Exception:
+        pass
     empty_cache(device_type)

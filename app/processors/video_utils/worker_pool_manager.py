@@ -50,6 +50,7 @@ class WorkerPoolManager(QObject):
         # --- VRAM OPTIMIZATION: Shared Stream Pool ---
         # Caps PyTorch memory allocations by sharing streams across workers.
         self.worker_streams: List[torch.cuda.Stream] = []
+        self._worker_streams_gpu_id: Optional[int] = None
 
         # --- Single-Frame State (Scrubbing / Image processing) ---
         self.current_single_frame_worker: Optional[FrameWorker] = None
@@ -92,11 +93,31 @@ class WorkerPoolManager(QObject):
         print(
             f"[INFO] WorkerPoolManager: Starting {num_threads} persistent worker thread(s)..."
         )
+        # N-H33: Preserve any still-alive workers from a previous join timeout in
+        # _retiring_worker_threads instead of overwriting worker_threads and orphaning them.
+        retiring = getattr(self, "_retiring_worker_threads", None)
+        if retiring is None:
+            retiring = []
+            self._retiring_worker_threads = retiring
+        for old_t in list(getattr(self, "worker_threads", []) or []):
+            if old_t.is_alive() and old_t not in retiring:
+                retiring.append(old_t)
+        self._retiring_worker_threads = [t for t in retiring if t.is_alive()]
         self.worker_threads = []
         streamcount: int = int(self.main_window.control.get("nStreamSlider", 1))
 
         # --- Stream Pool Initialization (Reuse persistent streams to avoid allocator fragmentation) ---
-        if torch.cuda.is_available():
+        mp = getattr(self.main_window, "models_processor", None)
+        device_type = getattr(mp, "device_type", "cuda")
+        gpu_id = getattr(mp, "gpu_id", 0)
+        if device_type == "cuda" and torch.cuda.is_available():
+            # Recreate streams if the target GPU device changed (M-17).
+            if self.worker_streams and getattr(
+                self, "_worker_streams_gpu_id", None
+            ) not in (None, gpu_id):
+                self.worker_streams.clear()
+            self._worker_streams_gpu_id = gpu_id
+
             # Streams are shared round-robin across workers. Fewer streams means less
             # VRAM (each stream carries its own allocator pool) but more cross-worker
             # waiting, because a stream sync waits on every worker sharing that stream.
@@ -113,7 +134,7 @@ class WorkerPoolManager(QObject):
             num_streams = max(1, min(num_threads, streamcount))
             if len(self.worker_streams) < num_streams:
                 self.worker_streams.extend(
-                    torch.cuda.Stream()
+                    torch.cuda.Stream(device=gpu_id)
                     for _ in range(num_streams - len(self.worker_streams))
                 )
             elif len(self.worker_streams) > num_streams:
@@ -122,6 +143,10 @@ class WorkerPoolManager(QObject):
                 f"[INFO] WorkerPoolManager: Using {num_streams} shared CUDA stream(s) "
                 f"across {num_threads} worker(s)."
             )
+        else:
+            if self.worker_streams:
+                self.worker_streams.clear()
+            self._worker_streams_gpu_id = None
 
         for i in range(num_threads):
             # Distribute the streams evenly across the threads using modulo math.
@@ -139,6 +164,29 @@ class WorkerPoolManager(QObject):
             worker.start()
             self.worker_threads.append(worker)
 
+    def has_live_workers(self) -> bool:
+        """Return True if any active OR retiring pool worker thread is still alive."""
+        active = getattr(self, "worker_threads", None) or []
+        retiring = getattr(self, "_retiring_worker_threads", None) or []
+        return any(getattr(t, "is_alive", lambda: False)() for t in active) or any(
+            getattr(t, "is_alive", lambda: False)() for t in retiring
+        )
+
+    def _join_retiring_workers(self, timeout_each: float = 0.5) -> None:
+        retiring = getattr(self, "_retiring_worker_threads", None)
+        if not retiring:
+            return
+        remaining_retiring = []
+        for rt in retiring:
+            if rt.is_alive():
+                try:
+                    rt.join(timeout=timeout_each)
+                except Exception:
+                    pass
+            if rt.is_alive():
+                remaining_retiring.append(rt)
+        self._retiring_worker_threads = remaining_retiring
+
     def join_and_clear_threads(self, clear_module_caches: bool = True) -> None:
         """
         Stops and waits for all pool worker threads to finish.
@@ -149,10 +197,14 @@ class WorkerPoolManager(QObject):
                                  False during mid-job pool restarts to keep caches warm.
         """
         active_threads: List[FrameWorker] = list(self.worker_threads)
+        self._join_retiring_workers(timeout_each=0.5)
 
         if not active_threads:
-            if clear_module_caches:
+            if clear_module_caches and not self.has_live_workers():
                 self._clear_module_vram_caches()
+                fw = getattr(self.main_window, "function_worker", None)
+                if fw is not None and hasattr(fw, "request_ort_arena_shrink"):
+                    fw.request_ort_arena_shrink()
                 gc.collect()
                 if torch.cuda.is_available() and torch.cuda.is_initialized():
                     torch.cuda.empty_cache()
@@ -173,17 +225,36 @@ class WorkerPoolManager(QObject):
                     )
 
         # 2. Wake up any workers blocked on queue.get() by sending a "poison pill" (None).
-        # Clear the queue first so pills are never lost when the queue is full.
-        with self.frame_queue.mutex:
-            self.frame_queue.queue.clear()
+        # Clear the queue first so pills are never lost when the queue is full, and reset
+        # unfinished_tasks + notify producers cleanly (N-H32).
+        if hasattr(self.frame_queue, "mutex"):
+            with self.frame_queue.mutex:
+                if hasattr(self.frame_queue, "queue"):
+                    self.frame_queue.queue.clear()
+                if hasattr(self.frame_queue, "unfinished_tasks"):
+                    self.frame_queue.unfinished_tasks = 0
+                if hasattr(self.frame_queue, "not_full"):
+                    self.frame_queue.not_full.notify_all()
+                if hasattr(self.frame_queue, "all_tasks_done"):
+                    self.frame_queue.all_tasks_done.notify_all()
 
+        pills_deadline = time.monotonic() + 2.0
         for _ in active_threads:
-            try:
-                self.frame_queue.put(None, block=False)
-            except queue.Full:
-                pass
-            except Exception as e:
-                print(f"[WARN] Error putting poison pill in queue: {e}")
+            if time.monotonic() >= pills_deadline:
+                break
+            while True:
+                if not any(t.is_alive() for t in active_threads):
+                    break
+                try:
+                    self.frame_queue.put(None, timeout=0.1)
+                    break
+                except queue.Full:
+                    if time.monotonic() >= pills_deadline:
+                        break
+                    continue
+                except Exception as e:
+                    print(f"[WARN] Error putting poison pill in queue: {e}")
+                    break
 
         # 3. Join all threads safely using a shared deadline so heavy frames can finish
         # cleanly without being orphaned, while still bounding shutdown wait time.
@@ -200,21 +271,28 @@ class WorkerPoolManager(QObject):
             except Exception as e:
                 print(f"[WARN] Error joining thread {thread.name}: {e}")
 
-        # 4. Keep any unjoined workers tracked so a subsequent join can still wait on them,
-        # and keep worker_streams persistent across runs to avoid PyTorch stream-pool fragmentation.
+        # 4. Keep any unjoined workers tracked (including previously retiring ones)
+        # so subsequent joins can still wait on them, and keep worker_streams persistent.
+        self._join_retiring_workers(timeout_each=0.5)
         self.worker_threads = still_alive
+        any_live = self.has_live_workers()
 
         # 5. Release module-level VR and pipeline tensor caches BEFORE running allocator cleanup
-        if clear_module_caches:
+        if clear_module_caches and not any_live:
             self._clear_module_vram_caches()
             # The ORT arenas keep what these workers used: release it on the next runs.
-            self.main_window.function_worker.request_ort_arena_shrink()
+            fw = getattr(self.main_window, "function_worker", None)
+            if fw is not None and hasattr(fw, "request_ort_arena_shrink"):
+                fw.request_ort_arena_shrink()
 
         # 6. Strict VRAM Garbage Collection
-        # Synchronize streams only when all workers exited cleanly so completed GPU blocks
-        # are actually returned to CUDA when empty_cache() runs.
+        # Synchronize streams only when all workers (active + retiring) exited cleanly
+        # so completed GPU blocks are actually returned to CUDA when empty_cache() runs.
+        mp = getattr(self.main_window, "models_processor", None)
+        gpu_id = getattr(mp, "gpu_id", 0)
         if (
-            not still_alive
+            not any_live
+            and getattr(mp, "device_type", "cuda") == "cuda"
             and torch.cuda.is_available()
             and torch.cuda.is_initialized()
         ):
@@ -223,7 +301,7 @@ class WorkerPoolManager(QObject):
                     stream.synchronize()
                 except Exception:
                     pass
-            torch.cuda.synchronize()
+            torch.cuda.synchronize(gpu_id)
 
         gc.collect()
         # PROTECTED: Only empty cache if CUDA is already awake.
@@ -301,6 +379,17 @@ class WorkerPoolManager(QObject):
 
     def _try_start_pending_single_frame_worker(self) -> None:
         """Timer callback: Launches the pending frame if the previous worker has finished."""
+        vp = getattr(self.main_window, "video_processor", None)
+        if vp is not None and (
+            getattr(vp, "processing", False)
+            or getattr(vp, "recording", False)
+            or getattr(vp, "is_processing_segments", False)
+            or getattr(vp, "_finalizing_depth", 0) > 0
+        ):
+            self.pending_single_frame_request = None
+            self.single_frame_handoff_timer.stop()
+            return
+
         if self.pending_single_frame_request is None:
             self.single_frame_handoff_timer.stop()
             return
@@ -351,7 +440,6 @@ class WorkerPoolManager(QObject):
                 worker.join(timeout=2.0)
                 if worker.is_alive():
                     print("[WARN] Single-frame preview worker did not join gracefully.")
-                    self.current_single_frame_worker = None
                     return
             # Explicitly wipe heavy references to allow fast Python ref-count deletion
             worker.frame = None
@@ -381,9 +469,18 @@ class WorkerPoolManager(QObject):
         if synchronous:
             self.pending_single_frame_request = None
             self.single_frame_handoff_timer.stop()
+            # N-H33: Bound GUI-thread join and advance generation so stale async signals
+            # from `prev` can never overwrite the synchronous frame result.
+            self.single_frame_request_generation += 1
+            sync_gen = self.single_frame_request_generation
+            self.active_single_frame_request_generation = sync_gen
             if prev is not None and prev.is_alive():
                 prev.stop_event.set()
-                prev.join()
+                prev.join(timeout=2.0)
+                if prev.is_alive():
+                    print(
+                        "[WARN] Previous single-frame preview worker did not exit within 2.0s before sync frame."
+                    )
             self.current_single_frame_worker = None
 
             worker = FrameWorker(
@@ -395,8 +492,10 @@ class WorkerPoolManager(QObject):
                 worker_id=-1,
             )
 
-            self.fit_on_single_frame_request_generation = 0 if fit_on_complete else None
-            worker.preview_generation = 0
+            self.fit_on_single_frame_request_generation = (
+                sync_gen if fit_on_complete else None
+            )
+            worker.preview_generation = sync_gen
             worker.run()  # Blocking execution
             return worker
 

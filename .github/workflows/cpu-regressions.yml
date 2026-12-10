@@ -45,34 +45,7 @@ jobs:
           target = pathlib.Path(tempfile.gettempdir()) / 'visomaster-cpu-ci.txt'
           target.write_text('\n'.join(requirements))
           subprocess.run([sys.executable, '-m', 'pip', 'install', '-r', str(target)], check=True)
-      - name: Run processing, workspace and real Qt regressions together
-        shell: python
-        run: |
-          import pathlib, subprocess, sys
-          files = [
-              'helpers/test_build_progress.py',
-              'processors/test_face_detailer.py',
-              'processors/test_landmark_model_tracking.py',
-              'processors/test_yawnet_logic.py',
-              'processors/test_landmark_hrffa.py',
-              'processors/test_landmark_tufa_orformer.py',
-              'processors/test_face_masks_logic.py',
-              'processors/test_frame_worker_quality.py',
-              'processors/test_frame_worker_vr.py',
-              'processors/test_osdface_models.py',
-              'processors/test_perform_recast.py',
-              'ui/test_save_load_actions.py',
-              'ui/test_embedding_tabs_stability.py',
-              'ui/test_workspace_filter_lifecycle.py',
-              'ui/test_settings_layout_data.py',
-              'ui/test_common_layout_recast.py',
-              'ui/test_list_view_actions.py',
-              'ui/test_video_control_actions.py',
-              'ui/test_face_editor_profiles.py',
-          ]
-          # Include PR 361's regressions as soon as that feature lands.
-          if pathlib.Path('tests/unit/processors/test_face_mattings.py').exists():
-              files.append('processors/test_face_mattings.py')
-          subprocess.run([sys.executable, '-m', 'pytest', *[
-              'tests/unit/' + file for file in files
-          ], '-q', '-p', 'no:cacheprovider', '--import-mode=importlib'], check=True)
+      - name: Run full CPU test suite
+        run: python -m pytest tests/ -m "not gpu" -q -p no:cacheprovider --import-mode=importlib
+      - name: Run vmf_api test suite
+        run: python -m pytest tools/vmf_api/tests/ -q -p no:cacheprovider

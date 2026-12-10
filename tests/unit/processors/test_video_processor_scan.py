@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
+import torch
 
 from app.processors.video_processor import VideoProcessor
 from app.processors.video_utils.issue_scanner import IssueScanner
@@ -178,7 +179,7 @@ def test_filter_scan_face_params_keeps_only_threshold_for_target_faces():
     }
 
 
-def test_get_issue_scan_unavailable_reason_rejects_marker_enabled_vr180_within_range():
+def test_get_issue_scan_unavailable_reason_allows_marker_enabled_vr180_within_range():
     reason = _make_scanner().get_issue_scan_unavailable_reason(
         {"VR180ModeEnableToggle": False},
         scan_ranges=[(10, 20)],
@@ -191,7 +192,7 @@ def test_get_issue_scan_unavailable_reason_rejects_marker_enabled_vr180_within_r
         },
     )
 
-    assert reason == "Issue scans are not supported while VR180 mode is enabled."
+    assert reason is None
 
 
 def test_get_issue_scan_unavailable_reason_allows_marker_enabled_vr180_outside_range():
@@ -210,7 +211,7 @@ def test_get_issue_scan_unavailable_reason_allows_marker_enabled_vr180_outside_r
     assert reason is None
 
 
-def test_get_issue_scan_unavailable_reason_rejects_mixed_ranges_when_one_uses_vr180():
+def test_get_issue_scan_unavailable_reason_allows_mixed_ranges_when_one_uses_vr180():
     reason = _make_scanner().get_issue_scan_unavailable_reason(
         {"VR180ModeEnableToggle": False},
         scan_ranges=[(0, 5), (10, 20)],
@@ -223,7 +224,7 @@ def test_get_issue_scan_unavailable_reason_rejects_mixed_ranges_when_one_uses_vr
         },
     )
 
-    assert reason == "Issue scans are not supported while VR180 mode is enabled."
+    assert reason is None
 
 
 def test_get_issue_scan_unavailable_reason_allows_range_when_start_marker_turns_vr180_off():
@@ -248,7 +249,7 @@ def test_get_issue_scan_unavailable_reason_allows_range_when_start_marker_turns_
     assert reason is None
 
 
-def test_get_issue_scan_unavailable_reason_rejects_live_vr180_when_no_start_marker_override():
+def test_get_issue_scan_unavailable_reason_allows_live_vr180_when_no_start_marker_override():
     reason = _make_scanner().get_issue_scan_unavailable_reason(
         {"VR180ModeEnableToggle": True},
         scan_ranges=[(10, 20)],
@@ -262,7 +263,7 @@ def test_get_issue_scan_unavailable_reason_rejects_live_vr180_when_no_start_mark
         fallback_control={"VR180ModeEnableToggle": True},
     )
 
-    assert reason == "Issue scans are not supported while VR180 mode is enabled."
+    assert reason is None
 
 
 def test_scan_issue_frames_restores_the_live_sequential_detector_state():
@@ -303,19 +304,51 @@ def test_scan_issue_frames_restores_the_live_sequential_detector_state():
     assert detector.last_detected_faces == [{"id": 1}]
 
 
-def test_scan_issue_frames_rejects_when_marker_enables_vr180():
+def test_scan_issue_frames_allows_when_marker_enables_vr180():
     scanner = _make_scanner(
         control={"VR180ModeEnableToggle": False},
         markers={10: {"control": {"VR180ModeEnableToggle": True}}},
     )
+    frame_rgb = np.zeros((64, 128, 3), dtype=np.uint8)
+    vr_calls: list[dict] = []
 
-    with pytest.raises(RuntimeError, match="Issue scans are not supported"):
-        scanner.scan_issue_frames(
-            scan_ranges=[(0, 15)],
-            base_control={},
+    def _fake_vr_detect(_mp, _img, ctrl, **_kwargs):
+        vr_calls.append(dict(ctrl))
+        return []
+
+    with (
+        patch(VIDEO_CAPTURE_PATH, return_value=_DummyCapture()),
+        patch(SEEK_FRAME_PATH, return_value=True),
+        patch(READ_FRAME_PATH, return_value=(True, frame_rgb)),
+        patch(RELEASE_CAPTURE_PATH),
+        patch.object(
+            scanner.sequential_detector,
+            "run",
+            return_value=_empty_scan_detection_result(),
+        ),
+        patch(
+            "app.processors.video_utils.vr_detection.detect_and_embed_vr_faces",
+            side_effect=_fake_vr_detect,
+        ),
+    ):
+        result = scanner.scan_issue_frames(
+            scan_ranges=[(9, 11)],
+            base_control={"VR180ModeEnableToggle": False},
             base_params={},
-            target_faces_snapshot={},
+            target_faces_snapshot={
+                "1": {
+                    "face_id": "1",
+                    "embeddings_by_model": {
+                        "Inswapper128ArcFace": {"Auto": np.ones(512, dtype=np.float32)}
+                    },
+                }
+            },
         )
+
+    assert result["cancelled"] is False
+    assert result["frames_scanned"] == 3
+    assert len(vr_calls) == 2
+    assert all(call.get("VR180ModeEnableToggle") is True for call in vr_calls)
 
 
 def test_video_processor_restores_the_playback_frame_after_a_scan():
@@ -1152,3 +1185,335 @@ def test_scan_issue_frames_clears_sequential_state_when_tracking_re_enters():
         np.array([[5.0, 6.0]], dtype=np.float32),
     )
     assert detector.last_detected_faces == [{"persisted": True}]
+
+
+# ---------------------------------------------------------------------------
+# VR Issue Scanner, allowlist completeness, and target embedding extraction
+# ---------------------------------------------------------------------------
+
+
+def test_issue_scanner_allowlist_and_vr_scan_execution():
+    import torch
+    from app.processors.video_utils.issue_scanner import (
+        SCAN_CONTROL_ALLOWLIST,
+        IssueScanner,
+    )
+    from app.processors.video_utils.sequential_detector import SequentialDetector
+    from app.processors.video_utils.vr_detection import VRFaceDetection
+
+    expected_keys = {
+        "VR180ModeEnableToggle",
+        "VR180EyeModeSelection",
+        "VRProjectionSelection",
+        "VRCoverageSlider",
+        "VR180TileDetectionToggle",
+        "VR180MaxFOVSlider",
+        "VR180CropResolutionSelection",
+        "ManualRotationEnableToggle",
+        "ManualRotationAngleSlider",
+        "PyNvVideoCodecDecodeToggle",
+    }
+    assert expected_keys.issubset(SCAN_CONTROL_ALLOWLIST)
+
+    vr_ctrl = {
+        "VR180ModeEnableToggle": True,
+        "VR180EyeModeSelection": "Both Eyes",
+        "VRProjectionSelection": "Equirectangular",
+        "VRCoverageSlider": 180,
+        "VR180TileDetectionToggle": False,
+        "VR180MaxFOVSlider": 120,
+        "VR180CropResolutionSelection": "512",
+        "DetectorModelSelection": "RetinaFace",
+        "MaxFacesToDetectSlider": 10,
+        "DetectorScoreSlider": 50,
+        "LandmarkDetectModelSelection": "203",
+        "LandmarkDetectScoreSlider": 50,
+        "LandmarkMeanEyesToggle": False,
+        "RecognitionModelSelection": "Inswapper128ArcFace",
+    }
+
+    target_emb = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    other_emb = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+
+    function_worker = SimpleNamespace(
+        reset_face_tracker=lambda: None,
+        findCosineDistance=lambda a, b: float(
+            50.0
+            + 50.0
+            * np.dot(a, b)
+            / max(float(np.linalg.norm(a) * np.linalg.norm(b)), 1e-9)
+        ),
+    )
+    main_window = SimpleNamespace(
+        control=vr_ctrl,
+        parameters={"face_1": {"SimilarityThresholdSlider": 70}},
+        target_faces={},
+        dropped_frames=set(),
+        markers={},
+        job_marker_pairs=[],
+        videoSeekSlider=SimpleNamespace(value=lambda: 0),
+        editFacesButton=SimpleNamespace(isChecked=lambda: False),
+        default_parameters=SimpleNamespace(data={"SimilarityThresholdSlider": 70}),
+        models_processor=SimpleNamespace(device="cpu"),
+        function_worker=function_worker,
+    )
+    scanner = IssueScanner(
+        main_window=main_window,
+        sequential_detector=SequentialDetector(main_window),
+        media_path="vr_clip.mp4",
+        max_frame_number=10,
+    )
+    assert scanner.get_issue_scan_unavailable_reason(vr_ctrl) is None
+
+    kps = np.array(
+        [[180, 200], [320, 200], [250, 260], [200, 330], [300, 330]], dtype=np.float32
+    )
+    det_match = VRFaceDetection(
+        bbox=np.array([10.0, 10.0, 80.0, 80.0], dtype=np.float32),
+        kps_5=kps,
+        cropped_face_rgb_chw=torch.zeros((3, 64, 64), dtype=torch.uint8),
+        embeddings={"Inswapper128ArcFace": target_emb},
+    )
+    det_miss = VRFaceDetection(
+        bbox=np.array([10.0, 10.0, 80.0, 80.0], dtype=np.float32),
+        kps_5=kps,
+        cropped_face_rgb_chw=torch.zeros((3, 64, 64), dtype=torch.uint8),
+        embeddings={"Inswapper128ArcFace": other_emb},
+    )
+
+    dummy_capture = SimpleNamespace(isOpened=lambda: True, set=lambda *_a, **_k: True)
+    with (
+        patch(
+            "app.processors.video_utils.issue_scanner.misc_helpers.open_video_capture",
+            return_value=dummy_capture,
+        ),
+        patch(
+            "app.processors.video_utils.issue_scanner.misc_helpers.read_frame_gpu",
+            return_value=(True, np.zeros((32, 64, 3), dtype=np.uint8)),
+        ),
+        patch("app.processors.video_utils.issue_scanner.misc_helpers.seek_frame"),
+        patch("app.processors.video_utils.issue_scanner.misc_helpers.release_capture"),
+        patch(
+            "app.processors.video_utils.vr_detection.detect_and_embed_vr_faces",
+            side_effect=[[det_match], [det_miss]],
+        ) as mock_vr_detect,
+    ):
+        result = scanner.scan_issue_frames(
+            scan_ranges=[(0, 1)],
+            base_control=vr_ctrl,
+            base_params={"face_1": {"SimilarityThresholdSlider": 70}},
+            target_faces_snapshot={
+                "face_1": {
+                    "face_id": "face_1",
+                    "embeddings_by_model": {
+                        "Inswapper128ArcFace": {"Auto": target_emb}
+                    },
+                }
+            },
+        )
+
+    assert mock_vr_detect.call_count == 2
+    assert all(
+        call.kwargs["deduplicate_stereo"] is False
+        for call in mock_vr_detect.call_args_list
+    )
+    assert result["frames_scanned"] == 2
+    assert result["issue_frames_by_face"] == {"face_1": [1]}
+
+
+def test_issue_scanner_prefers_embedding_store_and_converts_bgr_to_rgb():
+    from app.processors.video_utils.issue_scanner import IssueScanner
+    from app.processors.video_utils.sequential_detector import SequentialDetector
+
+    seen_tensors: list[torch.Tensor] = []
+
+    def fake_rec(img_tensor, _kps, _sim, _model):
+        seen_tensors.append(img_tensor.clone())
+        return np.array([1.0, 2.0], dtype=np.float32), None
+
+    mw = SimpleNamespace(
+        models_processor=SimpleNamespace(device="cpu"),
+        function_worker=SimpleNamespace(run_recognize_direct=fake_rec),
+    )
+    scanner = IssueScanner(
+        main_window=mw,
+        sequential_detector=SequentialDetector(mw),
+        media_path="a.mp4",
+        max_frame_number=10,
+    )
+
+    stored = np.array([7.0, 8.0], dtype=np.float32)
+    tf_stored = SimpleNamespace(
+        embedding_store={"Inswapper128ArcFace": stored},
+        cropped_face=np.zeros((8, 8, 3), dtype=np.uint8),
+    )
+    out_stored = scanner._build_issue_scan_target_embedding(
+        tf_stored, "Inswapper128ArcFace", "Auto"
+    )
+    np.testing.assert_array_equal(out_stored, stored)
+    assert seen_tensors == []
+
+    bgr_crop = np.zeros((8, 8, 3), dtype=np.uint8)
+    bgr_crop[:, :, 0] = 10  # B
+    bgr_crop[:, :, 1] = 20  # G
+    bgr_crop[:, :, 2] = 30  # R
+    tf_fallback = SimpleNamespace(cropped_face=bgr_crop)
+    scanner._build_issue_scan_target_embedding(
+        tf_fallback, "Inswapper128ArcFace", "Auto"
+    )
+    assert len(seen_tensors) == 1
+    assert int(seen_tensors[0][0, 0, 0]) == 30  # R
+    assert int(seen_tensors[0][1, 0, 0]) == 20  # G
+    assert int(seen_tensors[0][2, 0, 0]) == 10  # B
+
+
+# --- Contiguous decode, deferred embeddings, and VR early tile skip tests ---
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+import numpy as np
+import torch
+from app.processors.video_utils.issue_scanner import IssueScanner
+from app.processors.video_utils import vr_detection
+
+
+def test_issue_scanner_contiguous_decode_deferred_embeddings_and_vr_early_tile_skip():
+    # 1. Deferred embeddings: snapshot does NOT invoke run_recognize_direct; worker resolves it
+    crop = np.full((64, 64, 3), 128, dtype=np.uint8)
+    target_face = SimpleNamespace(face_id="1", embedding_store={}, cropped_face=crop)
+    fw = MagicMock()
+    fw.run_recognize_direct.return_value = (np.ones(512, dtype=np.float32), None)
+    mw = SimpleNamespace(
+        target_faces={"1": target_face},
+        markers={},
+        control={"RecognitionModelSelection": "Inswapper128ArcFace"},
+        parameters={"1": {}},
+        default_parameters=SimpleNamespace(data={"SimilarityThresholdSlider": 50}),
+        models_processor=SimpleNamespace(device="cpu", device_type="cpu"),
+        function_worker=fw,
+    )
+    vp = SimpleNamespace(
+        main_window=mw,
+        media_path="fake.mp4",
+        media_rotation=0,
+        max_frame_number=5,
+        sequential_detector=MagicMock(
+            last_detected_faces=[],
+            _smoothed_kps={},
+            _smoothed_dense_kps={},
+            _smoothed_dense_kps_203={},
+        ),
+    )
+    scanner = IssueScanner(
+        mw,
+        vp.sequential_detector,
+        media_path="fake.mp4",
+        max_frame_number=5,
+        media_rotation=0,
+    )
+
+    snap = scanner.prepare_issue_scan_target_faces_snapshot(
+        [(0, 5)],
+        mw.control,
+        mw.parameters,
+        defer_missing_embeddings=True,
+    )
+    assert fw.run_recognize_direct.call_count == 0
+    assert "pending_cropped_face" in snap["1"]
+
+    scanner._resolve_deferred_snapshot_embeddings(snap)
+    assert fw.run_recognize_direct.call_count == 1
+    assert "pending_cropped_face" not in snap["1"]
+    assert snap["1"]["embeddings_by_model"]["Inswapper128ArcFace"]["Auto"].shape == (512,)
+
+    # 2. Contiguous marker segments skip redundant seek_frame
+    mw.markers = {
+        3: {"control": {"RecognitionModelSelection": "Inswapper128ArcFace"}, "parameters": {"1": {}}}
+    }
+    vp.sequential_detector.run.return_value = (np.empty((0, 4)), np.empty((0, 5, 2)), None, None)
+    vp.sequential_detector._last_frame_embeddings = None
+    fake_cap = SimpleNamespace(isOpened=lambda: True)
+    frame_img = np.zeros((32, 32, 3), dtype=np.uint8)
+
+    with (
+        patch("app.processors.video_utils.issue_scanner.misc_helpers.open_video_capture", return_value=fake_cap),
+        patch("app.processors.video_utils.issue_scanner.misc_helpers.release_capture"),
+        patch("app.processors.video_utils.issue_scanner.misc_helpers.seek_frame") as mock_seek,
+        patch(
+            "app.processors.video_utils.issue_scanner.misc_helpers.read_frame_gpu",
+            return_value=(True, frame_img),
+        ),
+    ):
+        scanner.scan_issue_frames(
+            scan_ranges=[(0, 5)],
+            base_control=mw.control,
+            base_params=mw.parameters,
+            target_faces_snapshot=snap,
+            markers_snapshot=mw.markers,
+            dropped_frames_snapshot_override=set(),
+            default_params_snapshot={"SimilarityThresholdSlider": 50},
+            is_master_edit_snapshot=False,
+        )
+
+    # Segments [0..2] and [3..5] are contiguous -> seek_frame called ONCE at frame 0 only!
+    assert [c.args[1] for c in mock_seek.call_args_list] == [0]
+
+    # 3. VR early tile-skip when equirectangular pass matches all targets
+    det_calls = 0
+
+    class FakeVRRunner:
+        def run_detect(self, tensor, *_a, **_kw):
+            nonlocal det_calls
+            det_calls += 1
+            if det_calls == 1:
+                return np.array([[100.0, 80.0, 180.0, 160.0, 0.99]], dtype=np.float32), None, None
+            return np.empty((0, 4), dtype=np.float32), None, None
+
+        def run_detect_landmark(self, **_kw):
+            kps = np.array([[10, 10], [20, 10], [15, 15], [12, 20], [18, 20]], dtype=np.float32)
+            return kps, kps, None
+
+        def run_recognize_direct(self, *_a, **_kw):
+            return np.ones(512, dtype=np.float32), None
+
+    vr_img = torch.zeros((3, 256, 512), dtype=torch.uint8)
+    vr_ctrl = {
+        "VR180ModeEnableToggle": True,
+        "VR180EyeModeSelection": "Left Eye",
+        "VR180TileDetectionToggle": True,
+        "VR180CropResolutionSelection": "128",
+        "RecognitionModelSelection": "Inswapper128ArcFace",
+    }
+
+    fake_conv = MagicMock()
+    fake_conv.calculate_theta_phi_from_bbox.return_value = (0.0, 0.0)
+    fake_conv.get_perspective_crop.return_value = torch.zeros((3, 128, 128), dtype=torch.uint8)
+    fake_conv.e2p_instance = SimpleNamespace(_img_float=None)
+
+    with patch("app.processors.video_utils.vr_detection.EquirectangularConverter", return_value=fake_conv):
+        res = vr_detection.detect_and_embed_vr_faces(
+            FakeVRRunner(),
+            vr_img,
+            vr_ctrl,
+            extract_embeddings=True,
+            recognition_models=["Inswapper128ArcFace"],
+            deduplicate_stereo=False,
+            skip_tiles_if_all_matched=lambda dets: len(dets) >= 1,
+        )
+
+    assert len(res) == 1
+    # Only the 2 per-eye equirectangular detections ran; the tile loop was skipped!
+    assert det_calls == 2
+
+    # When skip_tiles_if_all_matched returns False, the tile loop MUST execute
+    det_calls = 0
+    with patch("app.processors.video_utils.vr_detection.EquirectangularConverter", return_value=fake_conv):
+        vr_detection.detect_and_embed_vr_faces(
+            FakeVRRunner(),
+            vr_img,
+            vr_ctrl,
+            extract_embeddings=True,
+            recognition_models=["Inswapper128ArcFace"],
+            deduplicate_stereo=False,
+            skip_tiles_if_all_matched=lambda _dets: False,
+        )
+    assert det_calls > 2

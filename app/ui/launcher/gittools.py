@@ -10,6 +10,7 @@
 
 import os
 import subprocess
+import threading
 import urllib.error
 import urllib.request
 from datetime import datetime
@@ -22,6 +23,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 
 RELEASE_BAT_URL = "https://github.com/VisoMasterFusion/VisoMaster-Fusion/releases/latest/download/Start_Portable.bat"
 _remote_bat_cache: Path | None = None
+_remote_bat_cache_lock = threading.Lock()
 
 
 def _get_release_bat(force: bool = False) -> Path | None:
@@ -30,17 +32,37 @@ def _get_release_bat(force: bool = False) -> Path | None:
     Returns the local path on success, or None if the download failed.
     """
     global _remote_bat_cache
-    if _remote_bat_cache and _remote_bat_cache.exists() and not force:
-        return _remote_bat_cache
+    with _remote_bat_cache_lock:
+        if _remote_bat_cache and _remote_bat_cache.exists() and not force:
+            return _remote_bat_cache
 
     target = PATHS["PORTABLE_DIR"] / "Start_Portable.bat.new"
+    tmp_target = (
+        PATHS["PORTABLE_DIR"]
+        / f"Start_Portable.bat.new.{os.getpid()}.{threading.get_ident()}.part"
+    )
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        urllib.request.urlretrieve(RELEASE_BAT_URL, str(target))
-        _remote_bat_cache = target
-        return target
-    except (urllib.error.URLError, OSError) as e:
+        ssl_context = None
+        try:
+            import ssl
+            import certifi
+
+            ssl_context = ssl.create_default_context(cafile=certifi.where())
+        except Exception:
+            ssl_context = None
+        with urllib.request.urlopen(
+            RELEASE_BAT_URL, timeout=10, context=ssl_context
+        ) as resp:
+            data = resp.read()
+        tmp_target.write_bytes(data)
+        with _remote_bat_cache_lock:
+            os.replace(tmp_target, target)
+            _remote_bat_cache = target
+            return target
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
         print(f"[Launcher] Could not download latest Start_Portable.bat: {e}")
+        tmp_target.unlink(missing_ok=True)
         return None
 
 
@@ -129,17 +151,26 @@ def get_current_short_commit() -> str | None:
 def git_changed_files(tracked_only: bool = True) -> list[str]:
     """Return a list of modified or changed tracked files."""
     try:
-        args = ["status", "--porcelain"]
+        args = ["status", "--porcelain", "-z"]
         if tracked_only:
             args.append("--untracked-files=no")
         r = run_git(args, capture=True)
         if not r or r.returncode != 0:
             return []
-        files = []
-        for line in r.stdout.splitlines():
-            parts = line.strip().split(maxsplit=1)
-            if len(parts) == 2:
-                files.append(parts[1])
+        files: list[str] = []
+        tokens = r.stdout.split("\0")
+        i = 0
+        while i < len(tokens):
+            entry = tokens[i]
+            i += 1
+            if len(entry) < 4:
+                continue
+            status = entry[:2]
+            path = entry[3:]
+            if path:
+                files.append(path)
+            if "R" in status or "C" in status:
+                i += 1
         return files
     except Exception as e:
         print(f"[Launcher] Error detecting changed files: {e}")
@@ -224,23 +255,29 @@ def trigger_self_update_if_needed(parent_widget=None):
         "The application will now close and restart itself to apply the changes.",
     )
 
-    updater_script_content = f"""
-    @echo off
-    echo Waiting for launcher to exit...
-    timeout /t 3 /nobreak >nul
-    echo Replacing Start_Portable.bat...
-    copy /y "{remote_bat.resolve()}" "{root_bat.resolve()}"
-    if %errorlevel% neq 0 (
-        echo ERROR: Failed to copy launcher script.
-        pause
-        exit /b 1
+    def _escape_bat_path(path: Path) -> str:
+        return str(path.resolve()).replace("%", "%%")
+
+    remote_bat_esc = _escape_bat_path(remote_bat)
+    root_bat_esc = _escape_bat_path(root_bat)
+    root_dir_esc = _escape_bat_path(root_bat.parent)
+
+    updater_script_content = (
+        "@echo off\n"
+        "chcp 65001 >nul\n"
+        "echo Waiting for launcher to exit...\n"
+        "ping 127.0.0.1 -n 4 >nul\n"
+        "echo Replacing Start_Portable.bat...\n"
+        f'copy /y "{remote_bat_esc}" "{root_bat_esc}"\n'
+        "if %errorlevel% neq 0 (\n"
+        "    echo ERROR: Failed to copy launcher script.\n"
+        "    exit /b 1\n"
+        ")\n"
+        f'del "{remote_bat_esc}"\n'
+        "echo Update complete. Restarting launcher...\n"
+        f'start "" /d "{root_dir_esc}" "Start_Portable.bat"\n'
+        "exit /b 0\n"
     )
-    del "{remote_bat.resolve()}"
-    echo Update complete. Restarting launcher...
-    start "" /d "{root_bat.parent.resolve()}" "Start_Portable.bat"
-    pause >nul
-    exit
-    """
 
     updater_path = PATHS["PORTABLE_DIR"] / "update_start_portable.bat"
 
@@ -258,16 +295,20 @@ def trigger_self_update_if_needed(parent_widget=None):
     # Launch updater detached from current process
     try:
         subprocess.Popen(
-            ["cmd", "/c", "start", "", "/b", "/min", str(updater_path.resolve())],
-            shell=True,
-            creationflags=subprocess.CREATE_NO_WINDOW,
+            ["cmd.exe", "/c", str(updater_path.resolve())],
+            shell=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         print(f"[Launcher] Updater launched -> {updater_path}")
     except Exception as e:
         print(f"[Launcher] ERROR launching updater -> {e}")
+        QMessageBox.critical(
+            parent_widget, "Update Error", f"Could not launch the updater script:\n{e}"
+        )
+        return
 
     print("[Launcher] Update initiated. It is safe to close this window.")
     sys.stdout.flush()
 
-    # Quit current application to allow replacement
+    # Quit current application to allow replacement (only after Popen succeeded)
     QApplication.quit()

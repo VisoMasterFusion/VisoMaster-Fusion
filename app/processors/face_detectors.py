@@ -57,9 +57,27 @@ class FaceDetectors:
         """
         Unloads the currently active face detector model from memory.
         """
-        if self.current_detector_model:
-            self.models_processor.unload_model(self.current_detector_model)
+        with self._ort_model_lock:
+            prev_model = self.current_detector_model
             self.current_detector_model = None
+        if prev_model:
+            self.models_processor.unload_model(prev_model)
+
+    @staticmethod
+    def _unrotate_bboxes(bboxes: np.ndarray, im_matrix: np.ndarray) -> np.ndarray:
+        """Transform all 4 bbox corners by inverse affine ``im_matrix`` (handles any rotation angle)."""
+        if bboxes is None or len(bboxes) == 0:
+            return bboxes
+        b = np.asarray(bboxes, dtype=np.float32)
+        c1 = faceutil.trans_points2d(b[:, [0, 1]], im_matrix)
+        c2 = faceutil.trans_points2d(b[:, [2, 1]], im_matrix)
+        c3 = faceutil.trans_points2d(b[:, [2, 3]], im_matrix)
+        c4 = faceutil.trans_points2d(b[:, [0, 3]], im_matrix)
+        xs = np.stack((c1[:, 0], c2[:, 0], c3[:, 0], c4[:, 0]), axis=1)
+        ys = np.stack((c1[:, 1], c2[:, 1], c3[:, 1], c4[:, 1]), axis=1)
+        return np.stack(
+            (xs.min(axis=1), ys.min(axis=1), xs.max(axis=1), ys.max(axis=1)), axis=1
+        ).astype(b.dtype, copy=False)
 
     def __init__(
         self,
@@ -78,6 +96,7 @@ class FaceDetectors:
         self.models_processor = models_processor
         self.function_worker = function_worker
         self.center_cache: Dict[tuple, np.ndarray] = {}
+        self._center_cache_lock = threading.Lock()
         self.current_detector_model = None
         self._ort_model_lock = (
             threading.Lock()
@@ -90,6 +109,9 @@ class FaceDetectors:
         # BT-06/BT-07: dedicated lock for BYTETracker instance and frame_id to prevent
         # concurrent workers from corrupting Kalman filter state
         self._tracker_lock = threading.Lock()
+        self._tracker_frame_seq: int = 0
+        self._low_match_streak: int = 0
+        self._scene_cut_baseline_ids: set[int] = set()
         self.lambda_s = 0.3  # Smoothing factor for cumulative scores
 
         # This map links a detector name (from the UI) to its model file and processing function.
@@ -290,18 +312,25 @@ class FaceDetectors:
         # ----------------------------------------------------------------------
         # 1. TENSOR CREATION & THREAD SAFETY
         # ----------------------------------------------------------------------
-        # Direct tensor creation with 'device' forces a strict memory copy to VRAM.
-        # This prevents Race Conditions if numpy arrays are mutated by CPU threads concurrently.
-        device = self.models_processor.device
+        # Keep small candidate sets (N <= 512) on CPU tensors to eliminate 3 H2D
+        # uploads + 5 blocking D2H CUDA syncs per frame while running exact
+        # torchvision.ops.nms.
+        bboxes_np = np.vstack(bboxes_list)
+        if bboxes_np.size == 0:
+            return None, None, None
+
+        scores_np = np.vstack(scores_list)
+        kpss_np = np.vstack(kpss_list)
+        target_device = "cpu" if bboxes_np.shape[0] <= 512 else self.models_processor.device
 
         scores_tensor = torch.tensor(
-            np.vstack(scores_list), dtype=torch.float32, device=device
+            scores_np, dtype=torch.float32, device=target_device
         ).squeeze()
         bboxes_tensor = torch.tensor(
-            np.vstack(bboxes_list), dtype=torch.float32, device=device
+            bboxes_np, dtype=torch.float32, device=target_device
         )
         kpss_tensor = torch.tensor(
-            np.vstack(kpss_list), dtype=torch.float32, device=device
+            kpss_np, dtype=torch.float32, device=target_device
         )
 
         if bboxes_tensor.numel() == 0:
@@ -401,7 +430,11 @@ class FaceDetectors:
         # ----------------------------------------------------------------------
         # 5. CPU TRANSFER & FINAL SCALING
         # ----------------------------------------------------------------------
-        det_scale_val = det_scale.cpu().item()
+        det_scale_val = (
+            float(det_scale.cpu().item())
+            if isinstance(det_scale, torch.Tensor)
+            else float(det_scale)
+        )
 
         det = det_boxes.cpu().numpy() / det_scale_val
         kpss_final = det_kpss.cpu().numpy() / det_scale_val
@@ -490,7 +523,12 @@ class FaceDetectors:
             )
 
         try:
-            self.function_worker.run_ort_with_iobinding(ort_session, io_binding)
+            try:
+                self.function_worker.run_ort_with_iobinding(
+                    ort_session, io_binding, sync_outputs=True
+                )
+            except TypeError:
+                self.function_worker.run_ort_with_iobinding(ort_session, io_binding)
 
             net_outs = io_binding.copy_outputs_to_cpu()
         finally:
@@ -540,14 +578,13 @@ class FaceDetectors:
             return np.empty((0, 4)), np.empty((0, 5, 2)), np.empty((0,), dtype=object)
 
         model_name = detector["model_name"]
-        # FD-RACE-01: serialise model switch so concurrent workers don't interleave unload/load.
+        # FD-RACE-01: serialise model switch without holding _ort_model_lock across
+        # unload_model() (which acquires mp.model_lock -> prevents AB-BA deadlock).
         with self._ort_model_lock:
-            if (
-                self.current_detector_model
-                and self.current_detector_model != model_name
-            ):
-                self.models_processor.unload_model(self.current_detector_model)
+            prev_detector_model = self.current_detector_model
             self.current_detector_model = model_name
+        if prev_detector_model and prev_detector_model != model_name:
+            self.models_processor.unload_model(prev_detector_model)
         ort_session = self.models_processor.load_model(model_name)
         if not ort_session:
             print(
@@ -572,7 +609,8 @@ class FaceDetectors:
             "img": img,
             "max_num": max_num,
             "score": effective_score,
-            "use_landmark_detection": use_landmark_detection,
+            # Landmark refinement runs strictly once after ByteTrack/NMS at the end of run_detect
+            "use_landmark_detection": False,
             "landmark_detect_mode": landmark_detect_mode,
             "landmark_score": landmark_score,
             "from_points": from_points,
@@ -609,12 +647,19 @@ class FaceDetectors:
                 # Assert to satisfy static type checkers that tracker is instantiated
                 assert self.tracker is not None
 
+                # Monotonic per-step sequence number for BT-08 track_history eviction (MEM-08)
+                self._tracker_frame_seq += 1
+                current_frame_seq = self._tracker_frame_seq
+
                 # Prepare detections for ByteTrack [x1, y1, x2, y2, score]
                 img_hw = (int(img.shape[1]), int(img.shape[2]))
-                # BT-13: measure active tracks BEFORE update so we have the correct
-                # pre-update baseline for scene-cut detection (measuring after update
-                # inflates the count by newly confirmed tracks, making cuts harder to detect)
-                active_before = len(self.tracker.tracked_stracks)
+                # BT-13: capture confirmed pre-update track IDs so newly spawned
+                # unconfirmed tracks in Scene B cannot mask a real scene cut.
+                prev_confirmed_ids = {
+                    t.track_id
+                    for t in self.tracker.tracked_stracks
+                    if getattr(t, "is_activated", True)
+                }
                 if len(det) > 0:
                     # Use actual detection scores; fall back to 0.9 if lengths mismatch
                     scores_for_tracker = (
@@ -629,30 +674,53 @@ class FaceDetectors:
                         np.empty((0, 5)), img_hw, img_hw
                     )
 
-                # BT-13: scene-cut detection — if fewer than 30% of active tracks matched,
-                # the scene has likely changed; reset the tracker to avoid stale Kalman state
-                matched_count = len(online_targets)
-                if active_before > 0 and matched_count / active_before < 0.3:
-                    # print("[ByteTrack] Scene cut detected — resetting tracker")
-                    self.tracker = (
-                        None  # will be re-created with frame_id=0 on next call
+                # BT-13 / N-H14: scene-cut detection with hysteresis.
+                # Ignore 0-detection frames so ByteTrack's track_buffer can coast brief
+                # occlusions/blinks. When faces ARE detected (len(det) > 0), compare
+                # surviving IDs against the pre-cut confirmed baseline (freezing the
+                # baseline once a low-match streak begins so newly activated Scene B
+                # tracks do not reset the streak on frame 2).
+                if not hasattr(self, "_scene_cut_baseline_ids"):
+                    self._scene_cut_baseline_ids = set()
+                if len(det) > 0:
+                    baseline_ids = (
+                        self._scene_cut_baseline_ids
+                        if self._low_match_streak > 0 and self._scene_cut_baseline_ids
+                        else prev_confirmed_ids
                     )
-                    with self._track_history_lock:
-                        self.track_history.clear()
-                    online_targets = []
+                    if baseline_ids:
+                        survived = sum(
+                            1 for t in online_targets if t.track_id in baseline_ids
+                        )
+                        if (survived / len(baseline_ids)) < 0.3:
+                            if self._low_match_streak == 0:
+                                self._scene_cut_baseline_ids = set(baseline_ids)
+                            self._low_match_streak += 1
+                            if self._low_match_streak >= 3:
+                                self.tracker = None  # will be re-created with frame_id=0 on next call
+                                self._low_match_streak = 0
+                                self._scene_cut_baseline_ids.clear()
+                                with self._track_history_lock:
+                                    self.track_history.clear()
+                                online_targets = []
+                        else:
+                            self._low_match_streak = 0
+                            self._scene_cut_baseline_ids.clear()
+                    else:
+                        self._low_match_streak = 0
+                        self._scene_cut_baseline_ids.clear()
+
+                # Snapshot mutable STrack fields while holding _tracker_lock
+                target_snapshots = [
+                    (t.tlwh.copy(), t.track_id, float(t.score)) for t in online_targets
+                ]
 
             tracked_det = []
             tracked_kpss_5 = []
             tracked_kpss_all = []
             tracked_scores = []
 
-            current_frame_num = getattr(
-                self.models_processor, "current_frame_number", 0
-            )
-
-            for t in online_targets:
-                tlwh = t.tlwh
-                tid = t.track_id
+            for tlwh, tid, t_score in target_snapshots:
                 # Convert back to [x1, y1, x2, y2]
                 t_bbox = np.array(
                     [tlwh[0], tlwh[1], tlwh[0] + tlwh[2], tlwh[1] + tlwh[3]]
@@ -673,15 +741,15 @@ class FaceDetectors:
                         if tid in self.track_history:
                             prev_score = self.track_history[tid]["cum_score"]
                             cum_score = (
-                                self.lambda_s * t.score
+                                self.lambda_s * t_score
                                 + (1 - self.lambda_s) * prev_score
                             )
                         else:
-                            cum_score = t.score
+                            cum_score = t_score
                         # BT-08: record last_seen so stale entries can be evicted
                         self.track_history[tid] = {
                             "cum_score": cum_score,
-                            "last_seen": current_frame_num,
+                            "last_seen": current_frame_seq,
                             "kps": kpss_5[match_idx],
                         }
 
@@ -708,7 +776,7 @@ class FaceDetectors:
                 stale_ids = [
                     tid
                     for tid, data in self.track_history.items()
-                    if current_frame_num - data.get("last_seen", 0) > track_buffer
+                    if current_frame_seq - data.get("last_seen", 0) > track_buffer
                 ]
                 for tid in stale_ids:
                     del self.track_history[tid]
@@ -764,15 +832,18 @@ class FaceDetectors:
         """Reset the ByteTracker and its history (call on video seek or toggle to discard stale state)."""
         with self._tracker_lock:
             self.tracker = None
+            self._low_match_streak = 0
+            if hasattr(self, "_scene_cut_baseline_ids"):
+                self._scene_cut_baseline_ids.clear()
+            # Reset the global track-ID counter inside _tracker_lock so new sessions start from ID 1
+            try:
+                from app.processors.external.yolox.tracker.basetrack import BaseTrack
+
+                BaseTrack._count = 0
+            except ImportError:
+                pass
         with self._track_history_lock:
             self.track_history.clear()
-        # Reset the global track-ID counter so new sessions start from ID 1
-        try:
-            from app.processors.external.yolox.tracker.basetrack import BaseTrack
-
-            BaseTrack._count = 0
-        except ImportError:
-            pass
 
     def _calculate_iou(self, boxA, boxB):
         """
@@ -875,9 +946,9 @@ class FaceDetectors:
 
                 # Generate anchor centers (cache them for efficiency)
                 key = (height, width, stride)
-                if key in self.center_cache:
-                    anchor_centers = self.center_cache[key]
-                else:
+                with self._center_cache_lock:
+                    anchor_centers = self.center_cache.get(key)
+                if anchor_centers is None:
                     anchor_centers = np.stack(
                         np.mgrid[:height, :width][::-1], axis=-1
                     ).astype(np.float32)
@@ -885,64 +956,44 @@ class FaceDetectors:
                     anchor_centers = np.stack([anchor_centers] * 2, axis=1).reshape(
                         (-1, 2)
                     )
-                    if len(self.center_cache) < 100:
-                        self.center_cache[key] = anchor_centers
+                    with self._center_cache_lock:
+                        if len(self.center_cache) < 100:
+                            self.center_cache[key] = anchor_centers
 
-                # Filter detections by score
+                # Filter detections by score BEFORE decoding anchors (avoids decoding ~16,800 boxes)
                 pos_inds = np.where(scores >= score)[0]
+                if pos_inds.size == 0:
+                    continue
 
-                # Calculate bounding boxes from anchor centers and predictions
-                bboxes = np.stack(
+                ac = anchor_centers[pos_inds]
+                bp = bbox_preds[pos_inds]
+                kp = kps_preds[pos_inds]
+                pos_scores = scores[pos_inds]
+
+                pos_bboxes = np.stack(
                     [
-                        anchor_centers[:, 0] - bbox_preds[:, 0],
-                        anchor_centers[:, 1] - bbox_preds[:, 1],
-                        anchor_centers[:, 0] + bbox_preds[:, 2],
-                        anchor_centers[:, 1] + bbox_preds[:, 3],
+                        ac[:, 0] - bp[:, 0],
+                        ac[:, 1] - bp[:, 1],
+                        ac[:, 0] + bp[:, 2],
+                        ac[:, 1] + bp[:, 3],
                     ],
                     axis=-1,
                 )
-                pos_scores, pos_bboxes = scores[pos_inds], bboxes[pos_inds]
 
                 # If rotated, transform bboxes back to original orientation
                 if angle != 0 and len(pos_bboxes) > 0:
-                    points1, points2 = (
-                        faceutil.trans_points2d(pos_bboxes[:, :2], IM),
-                        faceutil.trans_points2d(pos_bboxes[:, 2:], IM),
-                    )
-                    _x1, _y1, _x2, _y2 = (
-                        points1[:, 0],
-                        points1[:, 1],
-                        points2[:, 0],
-                        points2[:, 1],
-                    )
-                    if angle in (-270, 90):
-                        points1, points2 = (
-                            np.stack((_x1, _y2), axis=1),
-                            np.stack((_x2, _y1), axis=1),
-                        )
-                    elif angle in (-180, 180):
-                        points1, points2 = (
-                            np.stack((_x2, _y2), axis=1),
-                            np.stack((_x1, _y1), axis=1),
-                        )
-                    elif angle in (-90, 270):
-                        points1, points2 = (
-                            np.stack((_x2, _y1), axis=1),
-                            np.stack((_x1, _y2), axis=1),
-                        )
-                    pos_bboxes = np.hstack((points1, points2))
+                    pos_bboxes = self._unrotate_bboxes(pos_bboxes, IM)
 
-                # Calculate keypoints from anchor centers and predictions
+                # Calculate keypoints from filtered anchor centers and predictions
                 preds = [
                     item
-                    for i in range(0, kps_preds.shape[1], 2)
+                    for i in range(0, kp.shape[1], 2)
                     for item in (
-                        anchor_centers[:, i % 2] + kps_preds[:, i],
-                        anchor_centers[:, i % 2 + 1] + kps_preds[:, i + 1],
+                        ac[:, i % 2] + kp[:, i],
+                        ac[:, i % 2 + 1] + kp[:, i + 1],
                     )
                 ]
-                kpss = np.stack(preds, axis=-1).reshape((-1, 5, 2))
-                pos_kpss = kpss[pos_inds]
+                pos_kpss = np.stack(preds, axis=-1).reshape((-1, 5, 2))
 
                 # Handle multi-rotation logic (filtering by face orientation)
                 if do_rotation:
@@ -969,6 +1020,9 @@ class FaceDetectors:
                         pos_bboxes[pos_inds],
                         pos_kpss[pos_inds],
                     )
+                elif angle != 0:
+                    for i in range(len(pos_kpss)):
+                        pos_kpss[i] = faceutil.trans_points2d(pos_kpss[i], IM)
                 kpss_list.append(pos_kpss)
                 bboxes_list.append(pos_bboxes)
                 scores_list.append(pos_scores)
@@ -1062,9 +1116,9 @@ class FaceDetectors:
 
                 # Generate anchor centers (cache them for efficiency)
                 key = (height, width, stride)
-                if key in self.center_cache:
-                    anchor_centers = self.center_cache[key]
-                else:
+                with self._center_cache_lock:
+                    anchor_centers = self.center_cache.get(key)
+                if anchor_centers is None:
                     anchor_centers = np.stack(
                         np.mgrid[:height, :width][::-1], axis=-1
                     ).astype(np.float32)
@@ -1072,64 +1126,44 @@ class FaceDetectors:
                     anchor_centers = np.stack([anchor_centers] * 2, axis=1).reshape(
                         (-1, 2)
                     )
-                    if len(self.center_cache) < 100:
-                        self.center_cache[key] = anchor_centers
+                    with self._center_cache_lock:
+                        if len(self.center_cache) < 100:
+                            self.center_cache[key] = anchor_centers
 
-                # Filter detections by score
+                # Filter detections by score BEFORE decoding anchors (avoids decoding ~16,800 boxes)
                 pos_inds = np.where(scores >= score)[0]
+                if pos_inds.size == 0:
+                    continue
 
-                # Calculate bounding boxes from anchor centers and predictions
-                bboxes = np.stack(
+                ac = anchor_centers[pos_inds]
+                bp = bbox_preds[pos_inds]
+                kp = kps_preds[pos_inds]
+                pos_scores = scores[pos_inds]
+
+                pos_bboxes = np.stack(
                     [
-                        anchor_centers[:, 0] - bbox_preds[:, 0],
-                        anchor_centers[:, 1] - bbox_preds[:, 1],
-                        anchor_centers[:, 0] + bbox_preds[:, 2],
-                        anchor_centers[:, 1] + bbox_preds[:, 3],
+                        ac[:, 0] - bp[:, 0],
+                        ac[:, 1] - bp[:, 1],
+                        ac[:, 0] + bp[:, 2],
+                        ac[:, 1] + bp[:, 3],
                     ],
                     axis=-1,
                 )
-                pos_scores, pos_bboxes = scores[pos_inds], bboxes[pos_inds]
 
                 # If rotated, transform bboxes back to original orientation
                 if angle != 0 and len(pos_bboxes) > 0:
-                    points1, points2 = (
-                        faceutil.trans_points2d(pos_bboxes[:, :2], IM),
-                        faceutil.trans_points2d(pos_bboxes[:, 2:], IM),
-                    )
-                    _x1, _y1, _x2, _y2 = (
-                        points1[:, 0],
-                        points1[:, 1],
-                        points2[:, 0],
-                        points2[:, 1],
-                    )
-                    if angle in (-270, 90):
-                        points1, points2 = (
-                            np.stack((_x1, _y2), axis=1),
-                            np.stack((_x2, _y1), axis=1),
-                        )
-                    elif angle in (-180, 180):
-                        points1, points2 = (
-                            np.stack((_x2, _y2), axis=1),
-                            np.stack((_x1, _y1), axis=1),
-                        )
-                    elif angle in (-90, 270):
-                        points1, points2 = (
-                            np.stack((_x2, _y1), axis=1),
-                            np.stack((_x1, _y2), axis=1),
-                        )
-                    pos_bboxes = np.hstack((points1, points2))
+                    pos_bboxes = self._unrotate_bboxes(pos_bboxes, IM)
 
-                # Calculate keypoints from anchor centers and predictions
+                # Calculate keypoints from filtered anchor centers and predictions
                 preds = [
                     item
-                    for i in range(0, kps_preds.shape[1], 2)
+                    for i in range(0, kp.shape[1], 2)
                     for item in (
-                        anchor_centers[:, i % 2] + kps_preds[:, i],
-                        anchor_centers[:, i % 2 + 1] + kps_preds[:, i + 1],
+                        ac[:, i % 2] + kp[:, i],
+                        ac[:, i % 2 + 1] + kp[:, i + 1],
                     )
                 ]
-                kpss = np.stack(preds, axis=-1).reshape((-1, 5, 2))
-                pos_kpss = kpss[pos_inds]
+                pos_kpss = np.stack(preds, axis=-1).reshape((-1, 5, 2))
 
                 # Handle multi-rotation logic (filtering by face orientation)
                 if do_rotation:
@@ -1156,6 +1190,9 @@ class FaceDetectors:
                         pos_bboxes[pos_inds],
                         pos_kpss[pos_inds],
                     )
+                elif angle != 0:
+                    for i in range(len(pos_kpss)):
+                        pos_kpss[i] = faceutil.trans_points2d(pos_kpss[i], IM)
                 kpss_list.append(pos_kpss)
                 bboxes_list.append(pos_bboxes)
                 scores_list.append(pos_scores)
@@ -1260,32 +1297,7 @@ class FaceDetectors:
                     axis=-1,
                 )
                 if angle != 0 and len(bboxes_raw) > 0:
-                    points1, points2 = (
-                        faceutil.trans_points2d(bboxes_raw[:, :2], IM),
-                        faceutil.trans_points2d(bboxes_raw[:, 2:], IM),
-                    )
-                    _x1, _y1, _x2, _y2 = (
-                        points1[:, 0],
-                        points1[:, 1],
-                        points2[:, 0],
-                        points2[:, 1],
-                    )
-                    if angle in (-270, 90):
-                        points1, points2 = (
-                            np.stack((_x1, _y2), axis=1),
-                            np.stack((_x2, _y1), axis=1),
-                        )
-                    elif angle in (-180, 180):
-                        points1, points2 = (
-                            np.stack((_x2, _y2), axis=1),
-                            np.stack((_x1, _y1), axis=1),
-                        )
-                    elif angle in (-90, 270):
-                        points1, points2 = (
-                            np.stack((_x2, _y1), axis=1),
-                            np.stack((_x1, _y2), axis=1),
-                        )
-                    bboxes_raw = np.hstack((points1, points2))
+                    bboxes_raw = self._unrotate_bboxes(bboxes_raw, IM)
 
                 # Reshape keypoints
                 kpss_raw = np.stack(
@@ -1323,6 +1335,9 @@ class FaceDetectors:
                     score_raw = score_raw[keep_indices_rot]
                     bboxes_raw = bboxes_raw[keep_indices_rot]
                     kpss_raw = kpss_raw[keep_indices_rot]
+                elif angle != 0:
+                    for i in range(len(kpss_raw)):
+                        kpss_raw[i] = faceutil.trans_points2d(kpss_raw[i], IM)
 
                 # Ensure score_raw has the correct shape [N, 1] before appending
                 if score_raw.ndim == 1:
@@ -1470,37 +1485,13 @@ class FaceDetectors:
                     ),
                     axis=-1,
                 )
-                if angle != 0 and len(bboxes_raw) > 0:
-                    points1, points2 = (
-                        faceutil.trans_points2d(bboxes_raw[:, :2], IM),
-                        faceutil.trans_points2d(bboxes_raw[:, 2:], IM),
-                    )
-                    _x1, _y1, _x2, _y2 = (
-                        points1[:, 0],
-                        points1[:, 1],
-                        points2[:, 0],
-                        points2[:, 1],
-                    )
-                    if angle in (-270, 90):
-                        points1, points2 = (
-                            np.stack((_x1, _y2), axis=1),
-                            np.stack((_x2, _y1), axis=1),
-                        )
-                    elif angle in (-180, 180):
-                        points1, points2 = (
-                            np.stack((_x2, _y2), axis=1),
-                            np.stack((_x1, _y1), axis=1),
-                        )
-                    elif angle in (-90, 270):
-                        points1, points2 = (
-                            np.stack((_x2, _y1), axis=1),
-                            np.stack((_x1, _y2), axis=1),
-                        )
-                    bboxes_raw = np.hstack((points1, points2))
-
-                # This model has no keypoints — synthesise 5-point landmarks from
-                # each bbox so the shared filtering/refinement pipeline works.
+                # Synthesise 5-point landmarks in upright rotated space BEFORE un-rotating
+                # so rotated detections keep correctly oriented eye/nose/mouth geometry.
                 kpss_raw = self._synthesize_kps_from_bboxes(bboxes_raw)
+                if angle != 0 and len(bboxes_raw) > 0:
+                    bboxes_raw = self._unrotate_bboxes(bboxes_raw, IM)
+                    for i in range(len(kpss_raw)):
+                        kpss_raw[i] = faceutil.trans_points2d(kpss_raw[i], IM)
 
                 # Ensure score_raw has the correct shape [N, 1] before appending
                 if score_raw.ndim == 1:
@@ -1611,37 +1602,13 @@ class FaceDetectors:
                     ),
                     axis=-1,
                 )
-                if angle != 0 and len(bboxes_raw) > 0:
-                    points1, points2 = (
-                        faceutil.trans_points2d(bboxes_raw[:, :2], IM),
-                        faceutil.trans_points2d(bboxes_raw[:, 2:], IM),
-                    )
-                    _x1, _y1, _x2, _y2 = (
-                        points1[:, 0],
-                        points1[:, 1],
-                        points2[:, 0],
-                        points2[:, 1],
-                    )
-                    if angle in (-270, 90):
-                        points1, points2 = (
-                            np.stack((_x1, _y2), axis=1),
-                            np.stack((_x2, _y1), axis=1),
-                        )
-                    elif angle in (-180, 180):
-                        points1, points2 = (
-                            np.stack((_x2, _y2), axis=1),
-                            np.stack((_x1, _y1), axis=1),
-                        )
-                    elif angle in (-90, 270):
-                        points1, points2 = (
-                            np.stack((_x2, _y1), axis=1),
-                            np.stack((_x1, _y2), axis=1),
-                        )
-                    bboxes_raw = np.hstack((points1, points2))
-
-                # This model has no keypoints — synthesise 5-point landmarks from
-                # each bbox so the shared filtering/refinement pipeline works.
+                # Synthesise 5-point landmarks in upright rotated space BEFORE un-rotating
+                # so rotated detections keep correctly oriented eye/nose/mouth geometry.
                 kpss_raw = self._synthesize_kps_from_bboxes(bboxes_raw)
+                if angle != 0 and len(bboxes_raw) > 0:
+                    bboxes_raw = self._unrotate_bboxes(bboxes_raw, IM)
+                    for i in range(len(kpss_raw)):
+                        kpss_raw[i] = faceutil.trans_points2d(kpss_raw[i], IM)
 
                 # Ensure score_raw has the correct shape [N, 1] before appending
                 if score_raw.ndim == 1:
@@ -1741,11 +1708,11 @@ class FaceDetectors:
                     net_outs[idx + len(strides) * 3].reshape(-1, 5 * 2),
                 )
 
-                # Generate/retrieve anchor centers
+                # Generate/retrieve anchor centers (thread-safe under _center_cache_lock)
                 key = (tuple(final_input_size), stride)
-                if key in self.center_cache:
-                    anchor_centers = self.center_cache[key]
-                else:
+                with self._center_cache_lock:
+                    anchor_centers = self.center_cache.get(key)
+                if anchor_centers is None:
                     anchor_centers = np.stack(
                         np.mgrid[
                             : (final_input_size[1] // stride),
@@ -1756,8 +1723,9 @@ class FaceDetectors:
                     anchor_centers = (
                         (anchor_centers * stride).astype(np.float32).reshape(-1, 2)
                     )
-                    if len(self.center_cache) < 100:  # Added limit to cache size
-                        self.center_cache[key] = anchor_centers
+                    with self._center_cache_lock:
+                        if len(self.center_cache) < 100:  # Added limit to cache size
+                            self.center_cache[key] = anchor_centers
 
                 scores_val = cls_pred * obj_pred
                 # Flatten scores_val before comparison
@@ -1788,32 +1756,7 @@ class FaceDetectors:
 
                 # If rotated, transform bboxes back
                 if angle != 0 and len(pos_bboxes) > 0:
-                    points1, points2 = (
-                        faceutil.trans_points2d(pos_bboxes[:, :2], IM),
-                        faceutil.trans_points2d(pos_bboxes[:, 2:], IM),
-                    )
-                    _x1, _y1, _x2, _y2 = (
-                        points1[:, 0],
-                        points1[:, 1],
-                        points2[:, 0],
-                        points2[:, 1],
-                    )
-                    if angle in (-270, 90):
-                        points1, points2 = (
-                            np.stack((_x1, _y2), axis=1),
-                            np.stack((_x2, _y1), axis=1),
-                        )
-                    elif angle in (-180, 180):
-                        points1, points2 = (
-                            np.stack((_x2, _y2), axis=1),
-                            np.stack((_x1, _y1), axis=1),
-                        )
-                    elif angle in (-90, 270):
-                        points1, points2 = (
-                            np.stack((_x2, _y1), axis=1),
-                            np.stack((_x1, _y2), axis=1),
-                        )
-                    pos_bboxes = np.hstack((points1, points2))
+                    pos_bboxes = self._unrotate_bboxes(pos_bboxes, IM)
 
                 # Calculate keypoints for positive detections
                 kps_pred_filtered = kps_pred[pos_inds]
@@ -1862,6 +1805,9 @@ class FaceDetectors:
                     pos_scores = pos_scores[pos_inds_rot]
                     pos_bboxes = pos_bboxes[pos_inds_rot]
                     pos_kpss = pos_kpss[pos_inds_rot]
+                elif angle != 0:
+                    for i in range(len(pos_kpss)):
+                        pos_kpss[i] = faceutil.trans_points2d(pos_kpss[i], IM)
 
                 # Ensure pos_scores has the correct shape [N, 1] before appending
                 if pos_scores.ndim == 1:

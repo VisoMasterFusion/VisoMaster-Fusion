@@ -255,14 +255,31 @@ def _remove_input_face_buttons(
 
     faces_list = getattr(main_window, "inputFacesList", None)
     was_removed = False
+    failed_trash_count = 0
     if isinstance(faces_list, sortable_widgets.SortableListWidget):
         items_to_remove: list[sortable_widgets.SortableListWidgetItem] = []
         removed_face_ids: list[str] = []
         dropped_norms_to_remove: set[str] = set()
         touched_folder_keys: set[str] = set()
         for btn in list(buttons):
-            btn.remove_kv_data_file()
             media_path = getattr(btn, "media_path", None)
+            if to_trash and media_path and os.path.exists(media_path):
+                try:
+                    send2trash(media_path)
+                    print(f"[INFO] {media_path} has been sent to the trash.")
+                except Exception as exc:
+                    print(f"[ERROR] Failed to trash {media_path}: {exc}")
+                    failed_trash_count += 1
+                    continue
+            btn.remove_kv_data_file()
+            if hasattr(btn, "kv_map"):
+                btn.kv_map = None
+            if hasattr(btn, "cropped_face"):
+                btn.cropped_face = None
+            if hasattr(btn, "embedding_store") and isinstance(
+                btn.embedding_store, dict
+            ):
+                btn.embedding_store.clear()
             list_item = getattr(btn, "list_item", None)
             if (
                 isinstance(list_item, sortable_widgets.SortableListWidgetItem)
@@ -282,12 +299,6 @@ def _remove_input_face_buttons(
                 elif getattr(btn, "folder_key", ""):
                     touched_folder_keys.add(btn.folder_key)
                 was_removed = True
-            if to_trash and media_path and os.path.exists(media_path):
-                try:
-                    send2trash(media_path)
-                    print(f"[INFO] {media_path} has been sent to the trash.")
-                except Exception as exc:
-                    print(f"[ERROR] Failed to trash {media_path}: {exc}")
 
         if items_to_remove:
             faces_list.remove_media_items(items_to_remove)
@@ -325,16 +336,37 @@ def _remove_input_face_buttons(
                     target_face.calculate_assigned_input_embedding()
     else:
         for btn in list(buttons):
-            btn.remove_kv_data_file()
             media_path = getattr(btn, "media_path", None)
-            if btn._remove_face_from_lists():
-                was_removed = True
             if to_trash and media_path and os.path.exists(media_path):
                 try:
                     send2trash(media_path)
                     print(f"[INFO] {media_path} has been sent to the trash.")
                 except Exception as exc:
                     print(f"[ERROR] Failed to trash {media_path}: {exc}")
+                    failed_trash_count += 1
+                    continue
+            btn.remove_kv_data_file()
+            if hasattr(btn, "kv_map"):
+                btn.kv_map = None
+            if hasattr(btn, "cropped_face"):
+                btn.cropped_face = None
+            if hasattr(btn, "embedding_store") and isinstance(
+                btn.embedding_store, dict
+            ):
+                btn.embedding_store.clear()
+            if btn._remove_face_from_lists():
+                was_removed = True
+
+    if failed_trash_count > 0:
+        try:
+            common_widget_actions.create_and_show_toast_message(
+                main_window,
+                "Delete Incomplete",
+                f"Could not move {failed_trash_count} file(s) to recycle bin; remaining cards were kept.",
+                style_type="warning",
+            )
+        except Exception:
+            pass
 
     if was_removed:
         common_widget_actions.refresh_frame(main_window)

@@ -137,8 +137,11 @@ def add_widgets_to_tab_layout(
                     group_layout_data=widgets,
                     label_widget=label,
                     main_window=main_window,
+                    default_value=cast(bool, widget_data["default"]),
                 )
                 widget.setChecked(cast(bool, widget_data["default"]))
+                if widget_data.get("enable_refresh_frame") is False:
+                    widget.enable_refresh_frame = False
                 widget.reset_default_button = (
                     widget_components.ParameterResetDefaultButton(related_widget=widget)
                 )
@@ -200,6 +203,7 @@ def add_widgets_to_tab_layout(
                             exec_function_args=cast(
                                 list, widget_data.get("exec_function_args", [])
                             ),
+                            enable_refresh_frame=toggle_widget.enable_refresh_frame,
                         )
 
                 widget.toggled.connect(
@@ -291,6 +295,7 @@ def add_widgets_to_tab_layout(
                             exec_function_args=cast(
                                 list, widget_data.get("exec_function_args", [])
                             ),
+                            enable_refresh_frame=selection_widget.enable_refresh_frame,
                         )
 
                 widget.currentTextChanged.connect(
@@ -316,6 +321,8 @@ def add_widgets_to_tab_layout(
                     step_size=float(cast(Union[int, float, str], widget_data["step"])),
                     main_window=main_window,
                 )
+                if widget_data.get("enable_refresh_frame") is False:
+                    widget.enable_refresh_frame = False
                 widget.line_edit = widget_components.ParameterLineDecimalEdit(
                     min_value=float(
                         cast(Union[int, float, str], widget_data["min_value"])
@@ -378,10 +385,20 @@ def add_widgets_to_tab_layout(
                             exec_function_args=cast(
                                 list, widget_data.get("exec_function_args", [])
                             ),
+                            enable_refresh_frame=slider_widget.enable_refresh_frame,
                         )
-                    slider_widget.line_edit.set_value(actual_value)
+                    line_edit = slider_widget.line_edit
+                    if line_edit is not None:
+                        prev_blocked = line_edit.blockSignals(True)
+                        try:
+                            line_edit.set_value(actual_value)
+                        finally:
+                            line_edit.blockSignals(prev_blocked)
 
                 widget.debounce_timer.timeout.connect(
+                    partial(onchange_decimal_slider, widget, widget_name, widget_data)
+                )
+                widget.valueCommitted.connect(
                     partial(onchange_decimal_slider, widget, widget_name, widget_data)
                 )
 
@@ -389,8 +406,11 @@ def add_widgets_to_tab_layout(
                     slider_widget: widget_components.ParameterDecimalSlider,
                     slider_widget_name: str,
                     widget_data: dict,
-                    new_value=False,
+                    new_value=None,
                 ):
+                    line_edit = slider_widget.line_edit
+                    if new_value is None and line_edit is not None:
+                        new_value = line_edit.text()
                     if not new_value:
                         new_value = 0.0
                     try:
@@ -405,8 +425,15 @@ def add_widgets_to_tab_layout(
                         slider_widget.min_value / slider_widget.scale_factor
                     ):
                         new_value = slider_widget.min_value / slider_widget.scale_factor
-                    slider_widget.setValue(new_value)
-                    slider_widget.line_edit.set_value(new_value)
+                    if line_edit is not None:
+                        prev_blocked = line_edit.blockSignals(True)
+                        try:
+                            slider_widget.setValue(new_value)
+                            line_edit.set_value(new_value)
+                        finally:
+                            line_edit.blockSignals(prev_blocked)
+                    else:
+                        slider_widget.setValue(new_value)
                     if data_type == "parameter":
                         common_widget_actions.update_parameter(
                             main_window,
@@ -423,9 +450,10 @@ def add_widgets_to_tab_layout(
                             exec_function_args=cast(
                                 list, widget_data.get("exec_function_args", [])
                             ),
+                            enable_refresh_frame=slider_widget.enable_refresh_frame,
                         )
 
-                widget.line_edit.textChanged.connect(
+                widget.line_edit.editingFinished.connect(
                     partial(
                         onchange_decimal_line_edit, widget, widget_name, widget_data
                     )
@@ -507,26 +535,37 @@ def add_widgets_to_tab_layout(
                     widget_data: dict,
                     new_value=False,
                 ):
+                    actual_value = slider_widget.value()
                     if data_type == "parameter":
                         common_widget_actions.update_parameter(
                             main_window,
                             slider_widget_name,
-                            new_value,
+                            actual_value,
                             enable_refresh_frame=slider_widget.enable_refresh_frame,
                         )
                     elif data_type == "control":
                         common_widget_actions.update_control(
                             main_window,
                             slider_widget_name,
-                            new_value,
+                            actual_value,
                             exec_function=widget_data.get("exec_function"),
                             exec_function_args=cast(
                                 list, widget_data.get("exec_function_args", [])
                             ),
+                            enable_refresh_frame=slider_widget.enable_refresh_frame,
                         )
-                    slider_widget.line_edit.setText(str(new_value))
+                    line_edit = slider_widget.line_edit
+                    if line_edit is not None:
+                        prev_blocked = line_edit.blockSignals(True)
+                        try:
+                            line_edit.setText(str(actual_value))
+                        finally:
+                            line_edit.blockSignals(prev_blocked)
 
                 widget.debounce_timer.timeout.connect(
+                    partial(onchange_int_slider, widget, widget_name, widget_data)
+                )
+                widget.valueCommitted.connect(
                     partial(onchange_int_slider, widget, widget_name, widget_data)
                 )
 
@@ -534,8 +573,11 @@ def add_widgets_to_tab_layout(
                     slider_widget: widget_components.ParameterSlider,
                     slider_widget_name,
                     widget_data,
-                    new_value=False,
+                    new_value=None,
                 ):
+                    line_edit = slider_widget.line_edit
+                    if new_value is None and line_edit is not None:
+                        new_value = line_edit.text()
                     if not new_value:
                         new_value = 0
                     try:
@@ -546,8 +588,15 @@ def add_widgets_to_tab_layout(
                         new_value = slider_widget.max_value
                     elif new_value < slider_widget.min_value:
                         new_value = slider_widget.min_value
-                    slider_widget.line_edit.set_value(new_value)
-                    slider_widget.setValue(int(new_value))
+                    if line_edit is not None:
+                        prev_blocked = line_edit.blockSignals(True)
+                        try:
+                            line_edit.set_value(new_value)
+                            slider_widget.setValue(int(new_value))
+                        finally:
+                            line_edit.blockSignals(prev_blocked)
+                    else:
+                        slider_widget.setValue(int(new_value))
                     if data_type == "parameter":
                         common_widget_actions.update_parameter(
                             main_window,
@@ -564,9 +613,10 @@ def add_widgets_to_tab_layout(
                             exec_function_args=cast(
                                 list, widget_data.get("exec_function_args", [])
                             ),
+                            enable_refresh_frame=slider_widget.enable_refresh_frame,
                         )
 
-                widget.line_edit.textChanged.connect(
+                widget.line_edit.editingFinished.connect(
                     partial(onchange_int_line_edit, widget, widget_name, widget_data)
                 )
 
@@ -596,6 +646,7 @@ def add_widgets_to_tab_layout(
                             exec_function_args=cast(
                                 list, widget_data.get("exec_function_args", [])
                             ),
+                            enable_refresh_frame=text_widget.enable_refresh_frame,
                         )
 
                 widget = widget_components.ParameterText(
@@ -610,7 +661,12 @@ def add_widgets_to_tab_layout(
                 widget.widget_name = widget_name
                 widget.group_layout_data = widgets
                 widget.main_window = main_window
-                widget.enable_refresh_frame = True
+                widget.enable_refresh_frame = (
+                    widget_data.get("enable_refresh_frame", True) is not False
+                )
+                widget.data_type = data_type
+                widget.exec_function = widget_data.get("exec_function")
+                widget.exec_function_args = widget_data.get("exec_function_args", [])
 
                 widget.reset_default_button = (
                     widget_components.ParameterResetDefaultButton(related_widget=widget)
@@ -627,6 +683,8 @@ def add_widgets_to_tab_layout(
                     common_widget_actions.create_control(
                         main_window, widget_name, cast(str, widget_data["default"])
                     )
+            else:
+                raise ValueError(f"Unrecognized widget type for key: {widget_name}")
 
             horizontal_layout.setContentsMargins(spacing_level * 10, 0, 0, 0)
             widget.row_widget = row_widget
@@ -756,24 +814,23 @@ def show_hide_theatre_mode_panels(main_window: "MainWindow", checked):
 
 
 def fit_image_to_view_onchange(main_window: "MainWindow", *args):
-    pixmap_item = None
-    # Secure image search
-    for item in main_window.scene.items():
-        if isinstance(item, QtWidgets.QGraphicsPixmapItem):
-            pixmap_item = item
-            break
+    import shiboken6
+
+    pixmap_item = graphics_view_actions.get_display_pixmap_item(main_window)
 
     if pixmap_item:
         scene_rect = pixmap_item.boundingRect()
-        QtCore.QTimer.singleShot(
-            0,
-            partial(
-                graphics_view_actions.fit_image_to_view,
+
+        def _safe_fit():
+            if not shiboken6.isValid(main_window) or not shiboken6.isValid(pixmap_item):
+                return
+            graphics_view_actions.fit_image_to_view(
                 main_window,
                 pixmap_item,
                 scene_rect,
-            ),
-        )
+            )
+
+        QtCore.QTimer.singleShot(0, _safe_fit)
 
 
 def set_up_menu_actions(main_window: "MainWindow"):
@@ -972,8 +1029,18 @@ def set_all_parameters_and_control_widgets_enabled(
         if panel_widget is not None and hasattr(panel_widget, "setDisabled"):
             panel_widget.setDisabled(disabled)
 
+    # N-M20: Lock/unlock embeddings across ALL tabs, not only the active tab.
+    seen_embed_ids: set[int] = set()
     for _, embed_button in main_window.merged_embeddings.items():
-        embed_button.setDisabled(disabled)
+        if id(embed_button) not in seen_embed_ids:
+            seen_embed_ids.add(id(embed_button))
+            embed_button.setDisabled(disabled)
+    for tab_state in getattr(main_window, "embedding_tab_states", None) or []:
+        if isinstance(tab_state, dict):
+            for _, embed_button in (tab_state.get("embeddings") or {}).items():
+                if id(embed_button) not in seen_embed_ids:
+                    seen_embed_ids.add(id(embed_button))
+                    embed_button.setDisabled(disabled)
     for _, target_media_button in main_window.target_videos.items():
         target_media_button.setDisabled(disabled)
     for _, input_face_button in main_window.input_faces.items():

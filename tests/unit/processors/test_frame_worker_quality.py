@@ -1,375 +1,1587 @@
-"""
-Q-* quality improvement unit tests for FrameWorker logic.
-
-Tests the mathematical logic and guard conditions directly without importing
-FrameWorker (which requires heavy GPU/kornia stubs).  The formulas are taken
-verbatim from the implementation so regressions are caught immediately.
-
-Coverage:
-  Q-BUG-03  _is_kps_valid — NaN / Inf / out-of-bounds guards
-  Q-IMP-04  _MIN_FACE_PIXELS — minimum bounding-box side guard
-  Q-QUAL-01 _KPS_EMA_ALPHA  — keypoint EMA smoothing math
-  Q-QUAL-03 _COLOR_EMA_ALPHA — AutoColor reference stats EMA math
-  Q-QUAL-07 denoiser output clamped to [0, 255]
-"""
+"""Unit tests for PipelineProcessor, FrameWorker, StandardProcessor, FrameEdits, FaceEditors, and FrameEnhancers."""
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import threading
+from types import SimpleNamespace
+from typing import Any, cast
+from unittest.mock import MagicMock, patch
+
+import numpy as np
+import pytest
+from skimage import transform as trans
+import torch
+from torchvision.transforms import v2
+
+from app.helpers.miscellaneous import ParametersDict
+from app.processors.face_editors import FaceEditors
+from app.processors.frame_edits import FrameEdits
+from app.processors.frame_enhancers import FrameEnhancers
+from app.processors.utils import faceutil
+from app.processors.workers.frame_worker import FrameWorker
+from app.processors.workers.frame_worker_pipeline import PipelineProcessor
+from app.processors.workers.frame_worker_standard import StandardProcessor
+from app.ui.widgets.swapper_layout_data import SWAPPER_LAYOUT_DATA
+
+
+# ---------------------------------------------------------------------------
+# Shared PipelineProcessor helpers
+# ---------------------------------------------------------------------------
+
+
+def _default_swapper_params(**overrides: Any) -> dict[str, Any]:
+    params: dict[str, Any] = {}
+    for section in SWAPPER_LAYOUT_DATA.values():
+        if not isinstance(section, dict):
+            continue
+        for key, spec in section.items():
+            if not isinstance(spec, dict) or "default" not in spec:
+                continue
+            val = spec["default"]
+            if isinstance(val, str):
+                if "DecimalSlider" in key:
+                    try:
+                        val = float(val)
+                    except ValueError:
+                        pass
+                elif "Slider" in key:
+                    try:
+                        val = int(float(val))
+                    except ValueError:
+                        pass
+            params[key] = val
+    params.setdefault("SwapModelSelection", "Inswapper128")
+    params.setdefault("DFMModelSelection", "")
+    params.setdefault("FaceRestorerEnableToggle", False)
+    params.setdefault("FaceRestorerEnable2Toggle", False)
+    params.setdefault("FaceEditorEnableToggle", False)
+    params.setdefault("FaceExpressionEnableBothToggle", False)
+    params.setdefault("OccluderEnableToggle", False)
+    params.setdefault("DFLXSegEnableToggle", False)
+    params.setdefault("FaceParserEnableToggle", False)
+    params.setdefault("BordermaskEnableToggle", False)
+    params.setdefault("TransferTextureEnableToggle", False)
+    params.setdefault("DifferencingEnableToggle", False)
+    params.setdefault("AutoColorEnableToggle", False)
+    params.setdefault("EndingColorTransferEnableToggle", False)
+    params.setdefault("ColorEnableToggle", False)
+    params.setdefault("StrengthEnableToggle", False)
+    params.setdefault("OverallMaskBlendAmountSlider", 0)
+    params.setdefault("OccluderXSegBlurSlider", 0)
+    params.setdefault("ColorNoiseDecimalSlider", 0.0)
+    params.setdefault("FaceAdjEnableToggle", False)
+    params.setdefault("FaceScaleAmountSlider", 0)
+    params.update(overrides)
+    return params
+
+
+def _make_pipeline_and_worker(
+    orig_512: torch.Tensor,
+    swap_512: torch.Tensor | None = None,
+) -> tuple[PipelineProcessor, MagicMock]:
+    worker = MagicMock()
+    worker.is_view_face_compare = False
+    worker.is_view_face_mask = False
+    worker.local_control_state_from_feeder = {"edit_enabled": False}
+    worker.function_worker.get_mouth_overlay.return_value = None
+    worker.models_processor = MagicMock()
+    worker.models_processor.device = torch.device("cpu")
+
+    worker.t512_mask = v2.Resize(
+        (512, 512), interpolation=v2.InterpolationMode.BILINEAR, antialias=False
+    )
+    worker.t256_near = v2.Resize(
+        (256, 256), interpolation=v2.InterpolationMode.NEAREST, antialias=False
+    )
+    worker.t128_mask = v2.Resize(
+        (128, 128), interpolation=v2.InterpolationMode.BILINEAR, antialias=False
+    )
+
+    identity_tform = trans.SimilarityTransform(matrix=np.eye(3, dtype=np.float32))
+    worker.get_face_similarity_tform.return_value = identity_tform
+
+    orig_384 = v2.functional.resize(orig_512, [384, 384], antialias=True)
+    orig_256 = v2.functional.resize(orig_512, [256, 256], antialias=True)
+    orig_128 = v2.functional.resize(orig_512, [128, 128], antialias=True)
+    worker.get_transformed_and_scaled_faces.return_value = (
+        orig_512.clone(),
+        orig_384,
+        orig_256,
+        orig_128,
+    )
+    worker.get_border_mask.return_value = (
+        torch.ones((1, 512, 512), dtype=torch.float32),
+        torch.ones((1, 512, 512), dtype=torch.float32),
+    )
+
+    pipeline = PipelineProcessor(worker)
+    cast(Any, pipeline).get_dynamic_side_mask = MagicMock(
+        return_value=torch.ones((1, 512, 512), dtype=torch.float32)
+    )
+
+    if swap_512 is None:
+        swap_512 = orig_512.clone()
+
+    def _fake_swapped(input_face_affined, *_args, **_kwargs):
+        prev = input_face_affined.float() / 255.0
+        return swap_512.float().clone(), prev.permute(1, 2, 0)
+
+    cast(Any, pipeline).get_swapped_and_prev_face = MagicMock(side_effect=_fake_swapped)
+    return pipeline, worker
+
+
+def _sample_kps_5() -> np.ndarray:
+    return np.array(
+        [[200, 200], [312, 200], [256, 256], [210, 320], [302, 320]],
+        dtype=np.float32,
+    )
+
+
+# ---------------------------------------------------------------------------
+# PipelineProcessor.swap_core: FaceScale mask coverage, VR diagnostics, Gamma
+# ---------------------------------------------------------------------------
+
+
+def test_non_alphaface_shrink_runs_masks_on_unscaled_original_face():
+    orig_512 = torch.full((3, 512, 512), 180, dtype=torch.uint8)
+    orig_512[:, 156:356, 156:356] = 60
+    pipeline, worker = _make_pipeline_and_worker(orig_512)
+
+    captured_swapper_orig: list[torch.Tensor] = []
+    captured_occ_input: list[torch.Tensor] = []
+    captured_xseg_input: list[torch.Tensor] = []
+
+    def _spy_latents(original_faces, *_args, **_kwargs):
+        captured_swapper_orig.append(original_faces[0].clone())
+        return original_faces[0], None, 4, torch.zeros((1, 512))
+
+    def _spy_occlusion(img_256, *_args, **_kwargs):
+        captured_occ_input.append(img_256.clone())
+        return torch.ones((1, 256, 256), dtype=torch.float32)
+
+    def _spy_xseg(img_256, *_args, **_kwargs):
+        captured_xseg_input.append(img_256.clone())
+        zeros = torch.zeros((1, 256, 256), dtype=torch.float32)
+        return zeros, zeros.clone(), zeros.clone(), zeros.clone()
+
+    pipeline.get_affined_face_dim_and_swapping_latents = MagicMock(
+        side_effect=_spy_latents
+    )
+    worker.function_worker.apply_occlusion.side_effect = _spy_occlusion
+    worker.function_worker.apply_dfl_xseg.side_effect = _spy_xseg
+
+    params = _default_swapper_params(
+        SwapModelSelection="Inswapper128",
+        FaceAdjEnableToggle=True,
+        FaceScaleAmountSlider=-10,
+        OccluderEnableToggle=True,
+        DFLXSegEnableToggle=True,
+    )
+    img = torch.full((3, 512, 512), 40, dtype=torch.uint8)
+
+    pipeline.swap_core(
+        img,
+        _sample_kps_5(),
+        s_e=np.ones(512, dtype=np.float32),
+        t_e=np.ones(512, dtype=np.float32),
+        parameters=params,
+        control={},
+        is_perspective_crop=True,
+    )
+
+    assert len(captured_swapper_orig) == 1
+    assert len(captured_occ_input) == 1
+    assert len(captured_xseg_input) == 1
+    # Replicate-padded border avoids black border poisoning
+    assert int(captured_swapper_orig[0][0, 0, 0].item()) == 180
+    assert (
+        float(captured_swapper_orig[0][:, 156:356, 156:356].float().mean().item())
+        > 65.0
+    )
+    # Occluder and XSeg receive the unscaled original face
+    assert int(captured_occ_input[0][0, 0, 0].item()) == 180
+    assert int(captured_xseg_input[0][0, 0, 0].item()) == 180
+    assert (
+        abs(
+            float(captured_occ_input[0][:, 80:176, 80:176].float().mean().item()) - 60.0
+        )
+        <= 1.0
+    )
+    assert (
+        abs(
+            float(captured_xseg_input[0][:, 80:176, 80:176].float().mean().item())
+            - 60.0
+        )
+        <= 1.0
+    )
+
+
+def test_non_alphaface_enlarge_runs_masks_on_scaled_original_face():
+    orig_512 = torch.zeros((3, 512, 512), dtype=torch.uint8)
+    orig_512[:, 156:356, 156:356] = 255
+    pipeline, worker = _make_pipeline_and_worker(orig_512)
+
+    captured_xseg_input: list[torch.Tensor] = []
+
+    def _spy_xseg(img_256, *_args, **_kwargs):
+        captured_xseg_input.append(img_256.clone())
+        zeros = torch.zeros((1, 256, 256), dtype=torch.float32)
+        return zeros, zeros.clone(), zeros.clone(), zeros.clone()
+
+    pipeline.get_affined_face_dim_and_swapping_latents = MagicMock(
+        side_effect=lambda original_faces, *_a, **_kw: (
+            original_faces[0],
+            None,
+            4,
+            torch.zeros((1, 512)),
+        )
+    )
+    worker.function_worker.apply_dfl_xseg.side_effect = _spy_xseg
+
+    params = _default_swapper_params(
+        SwapModelSelection="Inswapper128",
+        FaceAdjEnableToggle=True,
+        FaceScaleAmountSlider=10,
+        DFLXSegEnableToggle=True,
+    )
+    img = torch.zeros((3, 512, 512), dtype=torch.uint8)
+
+    pipeline.swap_core(
+        img,
+        _sample_kps_5(),
+        s_e=np.ones(512, dtype=np.float32),
+        t_e=np.ones(512, dtype=np.float32),
+        parameters=params,
+        control={},
+        is_perspective_crop=True,
+    )
+
+    assert len(captured_xseg_input) == 1
+    unscaled_256 = worker.t256_near(orig_512)
+    assert int(captured_xseg_input[0][0].sum().item()) > int(
+        unscaled_256[0].sum().item()
+    )
+
+
+def test_alphaface_standard_shrink_keeps_unscaled_mask_and_fills_void():
+    yy, xx = torch.meshgrid(
+        torch.linspace(-1.0, 1.0, 512),
+        torch.linspace(-1.0, 1.0, 512),
+        indexing="ij",
+    )
+    rr = torch.sqrt(xx**2 + yy**2)
+    swap_512 = (
+        torch.where(
+            rr <= 0.30,
+            torch.full_like(rr, 200.0),
+            torch.full_like(rr, 120.0),
+        )
+        .unsqueeze(0)
+        .repeat(3, 1, 1)
+    )
+
+    orig_512 = torch.full((3, 512, 512), 40, dtype=torch.uint8)
+    pipeline, worker = _make_pipeline_and_worker(orig_512, swap_512=swap_512)
+
+    pipeline.get_affined_face_dim_and_swapping_latents = MagicMock(
+        side_effect=lambda original_faces, *_a, **_kw: (
+            original_faces[0],
+            None,
+            4,
+            torch.zeros((1, 512)),
+        )
+    )
+
+    yy_256, xx_256 = torch.meshgrid(
+        torch.linspace(-1.0, 1.0, 256),
+        torch.linspace(-1.0, 1.0, 256),
+        indexing="ij",
+    )
+    rr_256 = torch.sqrt(xx_256**2 + yy_256**2)
+    xseg_inv = (rr_256 > 0.30).float().unsqueeze(0)
+    worker.function_worker.apply_dfl_xseg.return_value = (
+        xseg_inv,
+        xseg_inv.clone(),
+        xseg_inv.clone(),
+        xseg_inv.clone(),
+    )
+
+    params = _default_swapper_params(
+        SwapModelSelection="AlphaFace",
+        FaceAdjEnableToggle=True,
+        FaceScaleAmountSlider=-10,
+        DFLXSegEnableToggle=True,
+        OverallMaskBlendAmountSlider=0,
+        OccluderXSegBlurSlider=0,
+        BordermaskEnableToggle=False,
+    )
+    img = torch.full((3, 512, 512), 40, dtype=torch.uint8)
+
+    out_img, _, _ = pipeline.swap_core(
+        img,
+        _sample_kps_5(),
+        s_e=np.ones(512, dtype=np.float32),
+        t_e=np.ones(512, dtype=np.float32),
+        parameters=params,
+        control={},
+        is_perspective_crop=False,
+    )
+
+    assert int(out_img[0, 256, 256].item()) == 200
+    void_val = int(out_img[0, 256, 256 + 73].item())
+    assert 116 <= void_val <= 124, f"Expected ~120 void fill, got {void_val}"
+    assert int(out_img[0, 256, 256 + 100].item()) == 40
+
+
+@pytest.mark.parametrize("is_perspective_crop", [False, True])
+def test_non_alphaface_shrink_with_transfer_texture_and_differencing(
+    is_perspective_crop: bool,
+):
+    orig_512 = torch.full((3, 512, 512), 180, dtype=torch.uint8)
+    orig_512[:, 156:356, 156:356] = 60
+    pipeline, worker = _make_pipeline_and_worker(orig_512)
+
+    cast(Any, pipeline).get_affined_face_dim_and_swapping_latents = MagicMock(
+        side_effect=lambda original_faces, *_a, **_kw: (
+            original_faces[0],
+            None,
+            4,
+            torch.zeros((1, 512)),
+        )
+    )
+    worker.function_worker.apply_vgg_mask_simple.return_value = (
+        torch.full((1, 512, 512), 0.5, dtype=torch.float32),
+        torch.full((1, 128, 128), 0.5, dtype=torch.float32),
+    )
+
+    captured_grad_orig: list[torch.Tensor] = []
+    real_gradient_magnitude = pipeline.gradient_magnitude
+
+    def _spy_gradient_magnitude(image, *args, **kwargs):
+        captured_grad_orig.append(image.clone())
+        return real_gradient_magnitude(image, *args, **kwargs)
+
+    pipeline.gradient_magnitude = _spy_gradient_magnitude  # type: ignore[method-assign]
+
+    captured_diff_orig: list[torch.Tensor] = []
+
+    def _spy_perceptual_diff(_swapped_face, original_face, *_args, **_kwargs):
+        captured_diff_orig.append(original_face.clone())
+        half = torch.full((1, 128, 128), 0.5, dtype=torch.float32)
+        return half, half.clone()
+
+    worker.function_worker.apply_perceptual_diff_onnx.side_effect = _spy_perceptual_diff
+
+    params = _default_swapper_params(
+        SwapModelSelection="Inswapper128",
+        FaceAdjEnableToggle=True,
+        FaceScaleAmountSlider=-5,
+        TransferTextureEnableToggle=True,
+        ExcludeOriginalVGGMaskEnableToggle=True,
+        ExcludeVGGMaskEnableToggle=False,
+        ExcludeMaskEnableToggle=False,
+        TextureUpperLimitSlider=100,
+        VGGMaskThresholdSlider=50,
+        TextureBlendAmountSlider=0,
+        FaceParserBlurTextureSlider=0,
+        TransferTextureModeEnableToggle=False,
+        TransferTextureClaheEnableToggle=False,
+        TransferTextureClipLimitDecimalSlider=2.0,
+        TransferTextureAlphaClaheDecimalSlider=0.5,
+        TransferTexturePreGammaDecimalSlider=1.0,
+        TransferTexturePreContrastDecimalSlider=1.0,
+        TransferTextureBlendAmountSlider=50,
+        DifferencingEnableToggle=True,
+        DifferencingLowerLimitThreshSlider=10,
+        DifferencingUpperLimitThreshSlider=80,
+        DifferencingMiddleLimitValueSlider=50,
+        DifferencingUpperLimitValueSlider=100,
+        DifferencingBlendAmountSlider=0,
+        EndingColorTransferEnableToggle=True,
+        EndingColorTransferTypeSelection="Reinhard Transfer",
+        EndingColorBlendAmountSlider=50,
+    )
+    img = torch.full((3, 512, 512), 40, dtype=torch.uint8)
+
+    out_first, out_second, _ = pipeline.swap_core(
+        img,
+        _sample_kps_5(),
+        s_e=np.ones(512, dtype=np.float32),
+        t_e=np.ones(512, dtype=np.float32),
+        parameters=params,
+        control={},
+        is_perspective_crop=is_perspective_crop,
+    )
+
+    assert out_first.shape == (3, 512, 512)
+    assert torch.isfinite(out_first.float()).all()
+    if is_perspective_crop:
+        assert out_second.shape == (1, 512, 512)
+        assert torch.isfinite(out_second.float()).all()
+    else:
+        assert out_first.dtype == torch.uint8
+    assert len(captured_grad_orig) == 1
+    assert len(captured_diff_orig) == 1
+    assert torch.equal(captured_grad_orig[0], orig_512)
+    assert torch.equal(captured_diff_orig[0], orig_512)
+
+
+def test_swap_core_perspective_crop_mask_selection_debug_outline_and_color_ema_reuse():
+    orig_512 = torch.full((3, 512, 512), 100, dtype=torch.uint8)
+    swap_512 = torch.full((3, 512, 512), 100.0, dtype=torch.float32)
+    pipeline, worker = _make_pipeline_and_worker(orig_512, swap_512=swap_512)
+    worker.is_view_face_mask = True
+
+    pipeline.get_affined_face_dim_and_swapping_latents = MagicMock(
+        side_effect=lambda original_faces, *_a, **_kw: (
+            original_faces[0],
+            None,
+            4,
+            torch.zeros((1, 512)),
+        )
+    )
+
+    # Provide a mouth_debug mask box so AutoMouthShowDebugOutlineToggle draws a green outline
+    mouth_debug = torch.zeros((1, 512, 512), dtype=torch.float32)
+    mouth_debug[:, 240:272, 240:272] = 1.0
+    worker.function_worker.process_masks_and_masks.return_value = {
+        "FaceParser_mask": torch.ones((1, 512, 512), dtype=torch.float32),
+        "mouth_debug": mouth_debug,
+    }
+    diff_val = torch.full((1, 128, 128), 0.25, dtype=torch.float32)
+    worker.function_worker.apply_perceptual_diff_onnx.return_value = (
+        diff_val,
+        diff_val.clone(),
+    )
+
+    t_e = np.ones(512, dtype=np.float32)
+    img = torch.full((3, 512, 512), 100, dtype=torch.uint8)
+
+    # 1. First eye establishes _color_stats_ema, draws green debug contour, and returns diff diagnostic mask
+    params_left = _default_swapper_params(
+        FaceParserEnableToggle=True,
+        AutoMouthShowDebugOutlineToggle=True,
+        DifferencingEnableToggle=True,
+        MaskShowSelection="diff",
+        AutoColorEnableToggle=True,
+        AutoColorTransferTypeSelection="Reinhard Transfer",
+        _vr_reuse_color_stats_ema=False,
+    )
+    swap_l, swap_mask_l, diag_mask_l = pipeline.swap_core(
+        img,
+        _sample_kps_5(),
+        s_e=t_e,
+        t_e=t_e,
+        parameters=params_left,
+        control={},
+        is_perspective_crop=True,
+    )
+    # Green outline [0, 255, 0] painted along the mouth_debug boundary (e.g. row 240, col 256)
+    assert float(swap_l[0, 240, 256]) == 0.0
+    assert float(swap_l[1, 240, 256]) == 255.0
+    assert float(swap_l[2, 240, 256]) == 0.0
+    # Diagnostic diff mask is separated into 3rd return (resized to 512x512, distinct from swap_mask)
+    assert diag_mask_l is not None and diag_mask_l.shape == (1, 512, 512)
+    assert 0.0 < float(diag_mask_l.mean().item()) < 1.0
+    assert swap_mask_l.shape == (1, 512, 512)
+    assert not torch.allclose(diag_mask_l, swap_mask_l)
+
+    ema_key = t_e.tobytes()
+    assert ema_key in pipeline._color_stats_ema
+    saved_mean = pipeline._color_stats_ema[ema_key]["mean"].clone()
+
+    # 2. Partner eye with a brighter original_face and _vr_reuse_color_stats_ema=True must NOT advance EMA
+    bright_512 = torch.full((3, 512, 512), 220, dtype=torch.uint8)
+    worker.get_transformed_and_scaled_faces.return_value = (
+        bright_512,
+        v2.functional.resize(bright_512, [384, 384], antialias=True),
+        v2.functional.resize(bright_512, [256, 256], antialias=True),
+        v2.functional.resize(bright_512, [128, 128], antialias=True),
+    )
+    params_right = dict(params_left)
+    params_right["_vr_reuse_color_stats_ema"] = True
+    pipeline.swap_core(
+        img,
+        _sample_kps_5(),
+        s_e=t_e,
+        t_e=t_e,
+        parameters=params_right,
+        control={},
+        is_perspective_crop=True,
+    )
+    torch.testing.assert_close(pipeline._color_stats_ema[ema_key]["mean"], saved_mean)
+
+
+def test_swap_core_color_gamma_normalized_for_float255_and_matches_uint8():
+    orig_512 = torch.full((3, 512, 512), 128, dtype=torch.uint8)
+    img = torch.full((3, 512, 512), 128, dtype=torch.uint8)
+    t_e = np.ones(512, dtype=np.float32)
+
+    def _run_gamma(swap_tensor: torch.Tensor, gamma: float) -> torch.Tensor:
+        pipeline, _worker = _make_pipeline_and_worker(orig_512, swap_512=swap_tensor)
+        cast(Any, pipeline).get_affined_face_dim_and_swapping_latents = MagicMock(
+            side_effect=lambda original_faces, *_a, **_kw: (
+                original_faces[0],
+                None,
+                4,
+                torch.zeros((1, 512)),
+            )
+        )
+        cast(Any, pipeline).get_swapped_and_prev_face = MagicMock(
+            return_value=(
+                swap_tensor.clone(),
+                torch.full((512, 512, 3), 0.5, dtype=torch.float32),
+            )
+        )
+        params = _default_swapper_params(
+            ColorEnableToggle=True,
+            ColorGammaDecimalSlider=gamma,
+            ColorRedSlider=0,
+            ColorGreenSlider=0,
+            ColorBlueSlider=0,
+            ColorBrightnessDecimalSlider=1.0,
+            ColorContrastDecimalSlider=1.0,
+            ColorSaturationDecimalSlider=1.0,
+            ColorSharpnessDecimalSlider=1.0,
+            ColorHueDecimalSlider=0.0,
+        )
+        swap_out, _, _ = pipeline.swap_core(
+            img,
+            _sample_kps_5(),
+            s_e=t_e,
+            t_e=t_e,
+            parameters=params,
+            control={},
+            is_perspective_crop=True,
+        )
+        return swap_out
+
+    mid_f = torch.full((3, 512, 512), 128.0, dtype=torch.float32)
+    mid_u8 = torch.full((3, 512, 512), 128, dtype=torch.uint8)
+
+    dark_f = _run_gamma(mid_f, 1.5)
+    dark_u8 = _run_gamma(mid_u8, 1.5)
+    bright_f = _run_gamma(mid_f, 0.5)
+
+    # gamma > 1 must darken (< 128); gamma < 1 must brighten (> 128)
+    assert float(dark_f.float().mean()) < 100.0
+    assert float(bright_f.float().mean()) > 170.0
+    torch.testing.assert_close(dark_f.float(), dark_u8.float(), atol=1.0, rtol=1e-3)
+
+
+def test_gabor_filter_bank_preserves_rgb_channel_separation():
+    pp = PipelineProcessor.__new__(PipelineProcessor)
+    pp._gabor_kernels_cache = OrderedDict()
+    pp._gabor_kernels_expanded_cache = OrderedDict()
+
+    img = torch.zeros((3, 32, 32), dtype=torch.float32)
+    img[0, :, 16:] = 1.0
+    thetas = torch.linspace(0, float(np.pi), 9)[:-1]
+
+    mag = pp.apply_gabor_filter_torch(
+        img,
+        kernel_size=5,
+        sigma=1.5,
+        lambd=4.0,
+        gamma=0.5,
+        psi=0.0,
+        theta_values=thetas,
+    )
+    assert mag.shape == (3, 32, 32)
+    assert float(mag[0].max().item()) > 0.1
+    assert float(mag[1].abs().max().item()) == 0.0
+    assert float(mag[2].abs().max().item()) == 0.0
+
+
+def test_dfm_missing_model_dark_uint8_and_itex_prev_face_handling():
+    mp = SimpleNamespace(
+        device=torch.device("cpu"),
+        device_type="cpu",
+        load_dfm_model=lambda _name: None,
+        dfm_inference_lock=threading.Lock(),
+    )
+    fw = SimpleNamespace(manage_dfm_swapper_model_state=lambda _m: None)
+    worker = SimpleNamespace(
+        models_processor=mp,
+        function_worker=fw,
+        t512=lambda x: x,
+        GHOSTFACE_MODELS=frozenset(),
+    )
+    pp = PipelineProcessor.__new__(PipelineProcessor)
+    pp.worker = cast(Any, worker)
+
+    f512 = torch.full((3, 64, 64), 100, dtype=torch.uint8)
+    affined, dfm_inst, _dim, _latent = pp.get_affined_face_dim_and_swapping_latents(
+        (f512, f512, f512, f512),
+        "DeepFaceLive (DFM)",
+        "missing.dfm",
+        None,
+        None,
+        {},
+        False,
+        None,
+    )
+    assert dfm_inst is None
+    assert affined is None
+
+    # Dark uint8 DFM output (pixel value 1) must NOT blow out to 255
+    dark_u8_celeb = torch.ones((64, 64, 3), dtype=torch.uint8)
+    fake_dfm = SimpleNamespace(
+        _cached_dfm_res=512,
+        convert=lambda *_a, **_k: (dark_u8_celeb, None, None),
+    )
+    params = {
+        "PreSwapSharpnessDecimalSlider": 1.0,
+        "DFMAmpMorphSlider": 75,
+        "DFMRCTColorToggle": False,
+    }
+    in_f = torch.full((64, 64, 3), 0.5, dtype=torch.float32)
+    swap_dark, _ = pp.get_swapped_and_prev_face(
+        torch.zeros((64, 64, 3), dtype=torch.float32),
+        in_f,
+        f512,
+        [],
+        1,
+        4,
+        "DeepFaceLive (DFM)",
+        fake_dfm,
+        params,
+    )
+    assert float(swap_dark.max().item()) <= 2.0
+
+    # itex == 0 short-circuits without calling convert; itex == 1 preserves prev_face
+    dfm_mock = MagicMock()
+    dfm_mock._cached_dfm_res = 512
+    dfm_mock.convert.return_value = (
+        torch.full((64, 64, 3), 200.0, dtype=torch.float32),
+        None,
+        None,
+    )
+    _swap0, prev0 = pp.get_swapped_and_prev_face(
+        torch.zeros((64, 64, 3)),
+        in_f,
+        f512,
+        [],
+        0,
+        4,
+        "DeepFaceLive (DFM)",
+        dfm_mock,
+        params,
+    )
+    assert dfm_mock.convert.call_count == 0
+    assert torch.allclose(prev0, in_f)
+
+    swap1, prev1 = pp.get_swapped_and_prev_face(
+        torch.zeros((64, 64, 3)),
+        in_f,
+        f512,
+        [],
+        1,
+        4,
+        "DeepFaceLive (DFM)",
+        dfm_mock,
+        params,
+    )
+    assert dfm_mock.convert.call_count == 1
+    assert torch.allclose(prev1, in_f)
+    assert float(swap1.mean().item()) > 190.0
+
+
+# ---------------------------------------------------------------------------
+# FrameWorker & StandardProcessor
+# ---------------------------------------------------------------------------
+
+
+def test_bicubic_warp_clamps_before_uint8_cast():
+    img = torch.zeros((3, 64, 64), dtype=torch.uint8)
+    img[:, :, 32:] = 255
+    kps = np.array([[20, 20], [44, 20], [32, 32], [22, 44], [42, 44]], dtype=np.float32)
+
+    fw = FrameWorker.__new__(FrameWorker)
+    fw.t256 = lambda x: x
+    fw.t384 = lambda x: x
+    fw.t128 = lambda x: x
+    tform = fw.get_face_similarity_tform("Inswapper128", kps)
+    out_512, _, _, _ = fw.get_transformed_and_scaled_faces(
+        tform, img, interp_mode="bicubic", only_256=True
+    )
+    assert out_512.dtype == torch.uint8
+    assert int(out_512[:, 256, 20].max()) < 30
+
+    std = StandardProcessor(fw)
+    crop = std.get_cropped_face_using_kps(
+        img, kps, {"SwapModelSelection": "Inswapper128"}, interp_mode="bicubic"
+    )
+    assert crop.dtype == torch.uint8
+    assert int(crop[:, 256, 20].max()) < 30
+
+
+def test_process_standard_frame_runs_under_no_grad():
+    grad_states: list[bool] = []
+    fw = SimpleNamespace(
+        local_control_state_from_feeder={"swap_enabled": False, "edit_enabled": False},
+        main_window=SimpleNamespace(
+            swapfacesButton=SimpleNamespace(isChecked=lambda: False),
+            editFacesButton=SimpleNamespace(isChecked=lambda: False),
+            target_faces={},
+        ),
+        video_processor=SimpleNamespace(state_lock=threading.Lock()),
+        lock=threading.Lock(),
+        is_view_face_compare=False,
+        is_view_face_mask=False,
+    )
+    proc = StandardProcessor(cast(Any, fw))
+    orig_img = torch.zeros((3, 512, 512), dtype=torch.uint8)
+
+    class _StopProbe(Exception):
+        pass
+
+    with torch.enable_grad():
+        assert torch.is_grad_enabled() is True
+
+        class _ProbeControl(dict):
+            def __getitem__(self, key):
+                grad_states.append(torch.is_grad_enabled())
+                if key == "ManualRotationEnableToggle":
+                    raise _StopProbe()
+                return super().__getitem__(key)
+
+            def get(self, key, default=None):
+                grad_states.append(torch.is_grad_enabled())
+                return super().get(key, default)
+
+        with pytest.raises(_StopProbe):
+            proc.process_standard_frame(
+                orig_img,
+                _ProbeControl({"swap_enabled": False, "edit_enabled": False}),
+                threading.Event(),
+            )
+        assert torch.is_grad_enabled() is True
+    assert grad_states and all(state is False for state in grad_states)
+
+
+def test_find_best_target_match_temporal_rescue_isolates_parameters_dict():
+    pd = ParametersDict(
+        {"SimilarityThresholdSlider": 75}, {"SimilarityThresholdSlider": 60}
+    )
+    seen_thresholds: list[float] = []
+
+    def fake_match(_emb, _fw, _faces, params, _defaults, _model):
+        seen_thresholds.append(params["f1"]["SimilarityThresholdSlider"])
+        return None, None, 0.0
+
+    fw = FrameWorker.__new__(FrameWorker)
+    fw.lock = threading.Lock()
+    fw.function_worker = MagicMock()
+    fw.main_window = SimpleNamespace(
+        target_faces={},
+        default_parameters=SimpleNamespace(data={"SimilarityThresholdSlider": 60}),
+    )
+    fw.parameters = {"f1": pd}
+
+    with patch(
+        "app.processors.workers.frame_worker.find_best_target_match",
+        side_effect=fake_match,
+    ):
+        fw._find_best_target_match(
+            np.ones(4, dtype=np.float32),
+            {"RecognitionModelSelection": "Inswapper128ArcFace"},
+            is_sequentially_tracked=True,
+            target_faces_snapshot={},
+        )
+
+    assert seen_thresholds == [0.0]
+    assert pd["SimilarityThresholdSlider"] == 75
+
+
+def test_standard_processor_oom_handler_shrinks_arena_and_throttles_toast():
+    fw = MagicMock()
+    mw = SimpleNamespace(
+        display_toast_signal=MagicMock(),
+        _last_cuda_oom_toast_ts=0.0,
+    )
+    worker = SimpleNamespace(function_worker=fw, main_window=mw)
+    proc = StandardProcessor(cast(Any, worker))
+
+    oom_exc = RuntimeError("CUDA out of memory. Tried to allocate 512.00 MiB")
+    proc._handle_swap_core_exception(oom_exc, "frame 1")
+    proc._handle_swap_core_exception(oom_exc, "frame 2")
+
+    assert fw.request_ort_arena_shrink.call_count == 2
+    assert mw.display_toast_signal.emit.call_count == 1
+    title, _body, level = mw.display_toast_signal.emit.call_args.args
+    assert "Out of Memory" in title
+    assert level == "warning"
+
+    fw.reset_mock()
+    mw.display_toast_signal.reset_mock()
+    proc._handle_swap_core_exception(ValueError("unrelated shape error"), "frame 3")
+    fw.request_ort_arena_shrink.assert_not_called()
+    mw.display_toast_signal.emit.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# FrameEdits & FaceEditors
+# ---------------------------------------------------------------------------
+
+
+def test_frame_edits_swap_edit_face_core_uses_control_mean_eyes_and_wh_bbox():
+    mp = MagicMock()
+    mp.device = "cpu"
+    fw = MagicMock()
+    fw.run_detect_landmark.return_value = (None, np.array([]), None)
+    fe = FrameEdits(mp, fw)
+
+    img = torch.full((3, 128, 256), 50, dtype=torch.uint8)
+    out = fe.swap_edit_face_core(
+        img,
+        img,
+        {"FaceEditorEnableToggle": True, "LandmarkMeanEyesToggle": False},
+        {"LandmarkMeanEyesToggle": True},
+    )
+    assert out is img
+    call_kw = fw.run_detect_landmark.call_args.kwargs
+    assert call_kw["use_mean_eyes"] is True
+    np.testing.assert_allclose(call_kw["bbox"], [0, 0, 256, 128])
+
+
+def test_frame_edits_set_transforms_atomic_and_blur_halo_inset():
+    mp = SimpleNamespace(device=torch.device("cpu"), device_type="cpu")
+
+    def _lp_motion(_img, _etype="Human-Face"):
+        return {
+            "kp": torch.zeros((1, 21, 3), dtype=torch.float32),
+            "exp": torch.zeros((1, 21, 3), dtype=torch.float32),
+            "pitch": torch.zeros((1, 1), dtype=torch.float32),
+            "yaw": torch.zeros((1, 1), dtype=torch.float32),
+            "roll": torch.zeros((1, 1), dtype=torch.float32),
+            "t": torch.zeros((1, 3), dtype=torch.float32),
+            "scale": torch.ones((1, 1), dtype=torch.float32),
+        }
+
+    lmk_203 = np.ones((203, 2), dtype=np.float32) * 32.0
+    fw = SimpleNamespace(
+        run_detect_landmark=MagicMock(return_value=(None, lmk_203, None)),
+        lp_motion_extractor=MagicMock(side_effect=_lp_motion),
+        lp_appearance_feature_extractor=MagicMock(
+            return_value=torch.zeros((1, 32, 16, 64, 64), dtype=torch.float32)
+        ),
+        lp_stitching=MagicMock(side_effect=lambda _xs, xd, _et: xd),
+        lp_warp_decode=MagicMock(
+            return_value=torch.ones((1, 3, 64, 64), dtype=torch.float32)
+        ),
+    )
+    fe = FrameEdits(cast(Any, mp), cast(Any, fw))
+
+    # 1. set_transforms updates atomically and handles None t256_face fallback
+    custom_resize = v2.Resize(
+        (256, 256), interpolation=v2.InterpolationMode.BICUBIC, antialias=False
+    )
+    fe.set_transforms(custom_resize, v2.InterpolationMode.BICUBIC)
+    t256, interp = fe._get_transforms()
+    assert t256 is custom_resize
+    assert interp == v2.InterpolationMode.BICUBIC
+
+    fe.set_transforms(None, v2.InterpolationMode.BILINEAR)
+    t256_fallback, interp_fallback = fe._get_transforms()
+    assert isinstance(t256_fallback, v2.Resize)
+    assert interp_fallback == v2.InterpolationMode.BILINEAR
+
+    # 2. FaceEditorBlurAmountSlider insets & zeroes the 2px border before warping so
+    #    background edge pixels stay at 200 (never pick up a black 0 halo).
+    from app.ui.widgets.face_editor_layout_data import FACE_EDITOR_LAYOUT_DATA
+
+    params: dict[str, Any] = {}
+    for section in FACE_EDITOR_LAYOUT_DATA.values():
+        if not isinstance(section, dict):
+            continue
+        for key, spec in section.items():
+            if not isinstance(spec, dict) or "default" not in spec:
+                continue
+            val = spec["default"]
+            if isinstance(val, str):
+                if "DecimalSlider" in key:
+                    try:
+                        val = float(val)
+                    except ValueError:
+                        pass
+                elif "Slider" in key:
+                    try:
+                        val = int(float(val))
+                    except ValueError:
+                        pass
+            params[key] = val
+    params.update(
+        {
+            "FaceEditorEnableToggle": True,
+            "FaceEditorTypeSelection": "Human-Face",
+            "FaceEditorBlurAmountSlider": 6,
+            "FaceEditorCropScaleDecimalSlider": 2.3,
+            "FaceEditorVYRatioDecimalSlider": -0.125,
+        }
+    )
+    img = torch.full((3, 64, 64), 200, dtype=torch.uint8)
+    identity_m = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+    with patch.object(
+        faceutil,
+        "warp_face_by_face_landmark_x",
+        return_value=(torch.full((3, 64, 64), 200.0), identity_m, identity_m),
+    ):
+        edited = fe.swap_edit_face_core(img, img, params, {})
+
+    assert edited.dtype == torch.uint8
+    # Center reflects decoded face (~255); 2px border remains pure background (200), no dark halo
+    assert int(edited[0, 32, 32].item()) >= 250
+    assert int(edited[0, 0, 32].item()) == 200
+    assert int(edited[0, 63, 32].item()) == 200
+    assert int(edited.min().item()) >= 198
+
+
+def test_frame_edits_guards_non_203_driving_kps():
+    fe = FrameEdits.__new__(FrameEdits)
+    fe.function_worker = MagicMock()
+    fe.function_worker.run_detect_landmark.return_value = (
+        np.empty((0, 2)),
+        np.empty((0, 2)),
+        None,
+    )
+    fe.interpolation_expression_faceeditor_back = None
+    fe.t256_face = MagicMock()
+
+    driving = torch.zeros((3, 512, 512), dtype=torch.uint8)
+    target = torch.full((3, 512, 512), 42, dtype=torch.uint8)
+    non_203_kps = np.ones((68, 2), dtype=np.float32) * 100.0
+
+    out = fe.apply_face_expression_restorer(
+        driving,
+        target,
+        parameters={"FaceExpressionModeSelection": "Advanced"},
+        control={"VR180ModeEnableToggle": True},
+        driving_kps=non_203_kps,
+    )
+    assert out is target
+    fe.function_worker.run_detect_landmark.assert_called_once()
+    assert (
+        fe.function_worker.run_detect_landmark.call_args.kwargs["detect_mode"] == "203"
+    )
+
+
+def _make_expression_restorer_fixture(
+    *,
+    c_s_lip: float = 0.25,
+    c_d_lip: float = 0.40,
+    c_s_eyes: tuple[float, float] = (0.35, 0.35),
+    c_d_eyes: tuple[float, float] = (0.12, 0.20),
+):
+    mp = SimpleNamespace(device=torch.device("cpu"), device_type="cpu", gpu_id=0)
+
+    def _lp_motion(_img, _etype="Human-Face"):
+        return {
+            "kp": torch.zeros((1, 21, 3), dtype=torch.float32),
+            "exp": torch.zeros((1, 21, 3), dtype=torch.float32),
+            "pitch": torch.zeros((1, 1), dtype=torch.float32),
+            "yaw": torch.zeros((1, 1), dtype=torch.float32),
+            "roll": torch.zeros((1, 1), dtype=torch.float32),
+            "t": torch.zeros((1, 3), dtype=torch.float32),
+            "scale": torch.ones((1, 1), dtype=torch.float32),
+        }
+
+    eye_calls: list[torch.Tensor] = []
+    lip_calls: list[tuple[torch.Tensor, str]] = []
+
+    def _lp_retarget_eye(_x_s, ratio, _etype="Human-Face"):
+        eye_calls.append(ratio.detach().clone())
+        return torch.zeros((1, 21, 3), dtype=torch.float32)
+
+    def _lp_retarget_lip(_x_s, ratio, _etype="Human-Face"):
+        lip_calls.append((ratio.detach().clone(), _etype))
+        return torch.zeros((1, 21, 3), dtype=torch.float32)
+
+    lmk_203_driving = np.ones((203, 2), dtype=np.float32) * 100.0
+    lmk_203_source = np.ones((203, 2), dtype=np.float32) * 200.0
+
+    fw = SimpleNamespace(
+        face_editors=SimpleNamespace(
+            lp_lip_array=np.zeros((1, 21, 3), dtype=np.float32)
+        ),
+        run_detect_landmark=MagicMock(return_value=(None, lmk_203_source, None)),
+        lp_motion_extractor=MagicMock(side_effect=_lp_motion),
+        lp_appearance_feature_extractor=MagicMock(
+            return_value=torch.zeros((1, 32, 16, 64, 64), dtype=torch.float32)
+        ),
+        lp_stitch=MagicMock(return_value=torch.zeros((1, 65), dtype=torch.float32)),
+        lp_retarget_eye=MagicMock(side_effect=_lp_retarget_eye),
+        lp_retarget_lip=MagicMock(side_effect=_lp_retarget_lip),
+        lp_warp_decode=MagicMock(
+            return_value=torch.zeros((1, 3, 512, 512), dtype=torch.float32)
+        ),
+    )
+
+    fe = FrameEdits(cast(Any, mp), cast(Any, fw))
+    cast(Any, fe)._apply_kornia_warp = MagicMock(
+        side_effect=lambda tensor, _m, dsize: torch.zeros(
+            (tensor.shape[0], dsize[0], dsize[1]), dtype=tensor.dtype
+        )
+    )
+
+    def _fake_lip_close_ratio(lmk_batch):
+        if float(lmk_batch[0, 0, 0]) == 100.0:
+            return np.array([[c_d_lip]], dtype=np.float32)
+        return np.array([[c_s_lip]], dtype=np.float32)
+
+    def _fake_eye_close_ratio(lmk_batch):
+        if float(lmk_batch[0, 0, 0]) == 100.0:
+            return np.array([[c_d_eyes[0], c_d_eyes[1]]], dtype=np.float32)
+        return np.array([[c_s_eyes[0], c_s_eyes[1]]], dtype=np.float32)
+
+    def _fake_warp(_img, _lmk, **_kwargs):
+        return (
+            torch.zeros((3, 512, 512), dtype=torch.float32),
+            np.eye(2, 3, dtype=np.float32),
+            np.eye(2, 3, dtype=np.float32),
+        )
+
+    return (
+        fe,
+        lmk_203_driving,
+        eye_calls,
+        lip_calls,
+        _fake_lip_close_ratio,
+        _fake_eye_close_ratio,
+        _fake_warp,
+    )
+
+
+def test_eye_retargeting_bias_offsets_only_target_column():
+    (
+        fe,
+        driving_kps,
+        eye_calls,
+        _lip_calls,
+        fake_lip_ratio,
+        fake_eye_ratio,
+        fake_warp,
+    ) = _make_expression_restorer_fixture(c_s_eyes=(0.35, 0.35), c_d_eyes=(0.12, 0.20))
+    img = torch.zeros((3, 512, 512), dtype=torch.float32)
+    params = {
+        "FaceExpressionModeSelection": "Advanced",
+        "FaceExpressionEyesToggle": True,
+        "FaceExpressionRetargetingEyesBothEnableToggle": True,
+        "FaceExpressionRetargetingEyesMultiplierBothDecimalSlider": 1.0,
+        "FaceExpressionRetargetingEyesBiasBothDecimalSlider": -0.15,
+        "FaceExpressionNormalizeEyesBothEnableToggle": False,
+        "FaceExpressionLipsToggle": False,
+    }
+    with (
+        patch.object(faceutil, "warp_face_by_face_landmark_x", side_effect=fake_warp),
+        patch.object(faceutil, "calc_eye_close_ratio", side_effect=fake_eye_ratio),
+        patch.object(faceutil, "calc_lip_close_ratio", side_effect=fake_lip_ratio),
+    ):
+        fe.apply_face_expression_restorer(
+            img, img, params, control={}, driving_kps=driving_kps
+        )
+
+    assert len(eye_calls) == 2
+    left_in, right_in = eye_calls
+    assert pytest.approx(float(left_in[0, 0]), abs=1e-5) == 0.35
+    assert pytest.approx(float(left_in[0, 1]), abs=1e-5) == 0.35
+    assert pytest.approx(float(right_in[0, 0]), abs=1e-5) == 0.35
+    assert pytest.approx(float(right_in[0, 1]), abs=1e-5) == 0.35
+    assert pytest.approx(float(left_in[0, 2]), abs=1e-5) == 0.0
+    assert pytest.approx(float(right_in[0, 2]), abs=1e-5) == 0.05
+
+
+def test_simple_mode_normalize_lips_targets_zero_not_driving():
+    (
+        fe,
+        driving_kps,
+        _eye_calls,
+        lip_calls,
+        fake_lip_ratio,
+        fake_eye_ratio,
+        fake_warp,
+    ) = _make_expression_restorer_fixture(c_s_lip=0.25, c_d_lip=0.40)
+    img = torch.zeros((3, 512, 512), dtype=torch.float32)
+    params = {
+        "FaceExpressionModeSelection": "Simple",
+        "FaceExpressionAnimationRegionSelection": "lips",
+        "FaceExpressionNormalizeLipsEnableToggle": True,
+        "FaceExpressionNormalizeLipsThresholdDecimalSlider": 0.03,
+    }
+    with (
+        patch.object(faceutil, "warp_face_by_face_landmark_x", side_effect=fake_warp),
+        patch.object(faceutil, "calc_eye_close_ratio", side_effect=fake_eye_ratio),
+        patch.object(faceutil, "calc_lip_close_ratio", side_effect=fake_lip_ratio),
+    ):
+        fe.apply_face_expression_restorer(
+            img, img, params, control={}, driving_kps=driving_kps
+        )
+
+    assert len(lip_calls) == 1
+    ratio, etype = lip_calls[0]
+    assert etype == "Human-Face"
+    assert pytest.approx(float(ratio[0, 0]), abs=1e-5) == 0.25
+    assert pytest.approx(float(ratio[0, 1]), abs=1e-5) == 0.0
+
+
+def test_advanced_mode_normalize_lips_does_not_skip_retarget_when_source_closed():
+    (
+        fe,
+        driving_kps,
+        _eye_calls,
+        lip_calls,
+        fake_lip_ratio,
+        fake_eye_ratio,
+        fake_warp,
+    ) = _make_expression_restorer_fixture(c_s_lip=0.01, c_d_lip=0.45)
+    img = torch.zeros((3, 512, 512), dtype=torch.float32)
+    params = {
+        "FaceExpressionModeSelection": "Advanced",
+        "FaceExpressionEyesToggle": False,
+        "FaceExpressionLipsToggle": True,
+        "FaceExpressionRelativeLipsToggle": True,
+        "FaceExpressionRetargetingLipsBothEnableToggle": True,
+        "FaceExpressionRetargetingLipsMultiplierBothDecimalSlider": 1.0,
+        "FaceExpressionNormalizeLipsBothEnableToggle": True,
+        "FaceExpressionNormalizeLipsThresholdBothDecimalSlider": 0.03,
+    }
+    with (
+        patch.object(faceutil, "warp_face_by_face_landmark_x", side_effect=fake_warp),
+        patch.object(faceutil, "calc_eye_close_ratio", side_effect=fake_eye_ratio),
+        patch.object(faceutil, "calc_lip_close_ratio", side_effect=fake_lip_ratio),
+    ):
+        fe.apply_face_expression_restorer(
+            img, img, params, control={}, driving_kps=driving_kps
+        )
+
+    assert len(lip_calls) == 1
+    ratio, _ = lip_calls[0]
+    assert pytest.approx(float(ratio[0, 0]), abs=1e-5) == 0.01
+    assert pytest.approx(float(ratio[0, 1]), abs=1e-5) == 0.45
+
+
+def test_advanced_mode_normalize_lips_relative_and_retarget_both_open():
+    (
+        fe,
+        driving_kps,
+        _eye_calls,
+        lip_calls,
+        fake_lip_ratio,
+        fake_eye_ratio,
+        fake_warp,
+    ) = _make_expression_restorer_fixture(c_s_lip=0.25, c_d_lip=0.45)
+    img = torch.zeros((3, 512, 512), dtype=torch.float32)
+    params = {
+        "FaceExpressionModeSelection": "Advanced",
+        "FaceExpressionEyesToggle": False,
+        "FaceExpressionLipsToggle": True,
+        "FaceExpressionRelativeLipsToggle": True,
+        "FaceExpressionRetargetingLipsBothEnableToggle": True,
+        "FaceExpressionRetargetingLipsMultiplierBothDecimalSlider": 1.0,
+        "FaceExpressionNormalizeLipsBothEnableToggle": True,
+        "FaceExpressionNormalizeLipsThresholdBothDecimalSlider": 0.03,
+    }
+    with (
+        patch.object(faceutil, "warp_face_by_face_landmark_x", side_effect=fake_warp),
+        patch.object(faceutil, "calc_eye_close_ratio", side_effect=fake_eye_ratio),
+        patch.object(faceutil, "calc_lip_close_ratio", side_effect=fake_lip_ratio),
+    ):
+        fe.apply_face_expression_restorer(
+            img, img, params, control={}, driving_kps=driving_kps
+        )
+
+    assert len(lip_calls) == 2
+    norm_ratio, _ = lip_calls[0]
+    retarget_ratio, _ = lip_calls[1]
+    assert pytest.approx(float(norm_ratio[0, 0]), abs=1e-5) == 0.25
+    assert pytest.approx(float(norm_ratio[0, 1]), abs=1e-5) == 0.0
+    assert pytest.approx(float(retarget_ratio[0, 0]), abs=1e-5) == 0.25
+    assert pytest.approx(float(retarget_ratio[0, 1]), abs=1e-5) == 0.45
+
+
+def test_advanced_mode_normalize_lips_skips_double_norm_in_pure_absolute_retarget():
+    (
+        fe,
+        driving_kps,
+        _eye_calls,
+        lip_calls,
+        fake_lip_ratio,
+        fake_eye_ratio,
+        fake_warp,
+    ) = _make_expression_restorer_fixture(c_s_lip=0.25, c_d_lip=0.45)
+    img = torch.zeros((3, 512, 512), dtype=torch.float32)
+    params = {
+        "FaceExpressionModeSelection": "Advanced",
+        "FaceExpressionEyesToggle": False,
+        "FaceExpressionLipsToggle": True,
+        "FaceExpressionRelativeLipsToggle": False,
+        "FaceExpressionRetargetingLipsBothEnableToggle": True,
+        "FaceExpressionRetargetingLipsMultiplierBothDecimalSlider": 1.0,
+        "FaceExpressionNormalizeLipsBothEnableToggle": True,
+        "FaceExpressionNormalizeLipsThresholdBothDecimalSlider": 0.03,
+    }
+    with (
+        patch.object(faceutil, "warp_face_by_face_landmark_x", side_effect=fake_warp),
+        patch.object(faceutil, "calc_eye_close_ratio", side_effect=fake_eye_ratio),
+        patch.object(faceutil, "calc_lip_close_ratio", side_effect=fake_lip_ratio),
+    ):
+        fe.apply_face_expression_restorer(
+            img, img, params, control={}, driving_kps=driving_kps
+        )
+
+    assert len(lip_calls) == 1
+    retarget_ratio, _ = lip_calls[0]
+    assert pytest.approx(float(retarget_ratio[0, 0]), abs=1e-5) == 0.25
+    assert pytest.approx(float(retarget_ratio[0, 1]), abs=1e-5) == 0.45
+
+
+def test_frame_edits_shaping_lru_and_unload_models_clear_caches():
+    fe = FrameEdits(cast(Any, SimpleNamespace(device="cpu")), MagicMock())
+    kps = np.array([[10, 10], [20, 10], [15, 15], [12, 20], [18, 20]], dtype=np.float32)
+    params = {"FaceShapingEnableToggle": True}
+    for s in range(12):
+        h = 32 + s * 2
+        fe.apply_face_shaping_gpu(
+            torch.zeros((3, h, h), dtype=torch.float32), kps, params
+        )
+    assert len(fe._shaping_cache) == fe._shaping_cache_max_size
+
+    fe._recast_feather_masks[(10, "cpu")] = torch.ones((1, 512, 512))
+    fe._recast_base_warp_masks["cpu"] = torch.ones((1, 512, 512))
+    fe._cached_lp_lip_tensor["cpu"] = torch.zeros(1)
+    fe.unload_models()
+    assert fe._recast_feather_masks == {}
+    assert fe._recast_base_warp_masks == {}
+    assert fe._shaping_cache == {}
+    assert fe._cached_lp_lip_tensor == {}
+
+
+def test_face_editors_uses_rlock_and_releases_lock_before_unload_model():
+    mp = MagicMock()
+    mp.device = "cpu"
+    mp.load_model.return_value = None
+    with patch.object(FaceEditors, "load_lip_array", side_effect=FileNotFoundError()):
+        fe = FaceEditors(mp, MagicMock())
+    assert isinstance(fe.editor_lock, type(threading.RLock()))
+    fe.current_face_editor_type = "Human-Face"
+    with fe.editor_lock:
+        fe.unload_models()
+    assert fe.current_face_editor_type is None
+
+    # Verify non-reentrant lock is released before calling models_processor.unload_model
+    fe_lock_free: list[bool] = []
+    fe2 = FaceEditors.__new__(FaceEditors)
+    fe2.editor_lock = threading.Lock()
+    fe2.editor_models = {"Human-Face": ["LivePortraitMotionExtractor"]}
+    fe2.current_face_editor_type = "Human-Face"
+    fe2.models_processor = cast(
+        Any,
+        SimpleNamespace(
+            models={},
+            unload_model=lambda _name: (
+                fe_lock_free.append(fe2.editor_lock.acquire(blocking=False)),
+                fe2.editor_lock.release() if fe_lock_free[-1] else None,
+            ),
+        ),
+    )
+    fe2.unload_models()
+    assert fe_lock_free == [True]
+
+
+# ---------------------------------------------------------------------------
+# FrameEnhancers
+# ---------------------------------------------------------------------------
+
+
+def test_frame_enhancer_zeroes_output_on_channel_mismatch():
+    mp = MagicMock()
+    mp.model_lock = threading.Lock()
+    mp.models = {}
+    mp.load_model.return_value = None
+    fe = FrameEnhancers(mp, MagicMock())
+
+    img = torch.ones((1, 3, 16, 16), dtype=torch.float32)
+    out = torch.full((1, 2, 16, 16), 99.0, dtype=torch.float32)
+    fe._run_enhancer_model("DDColor", img, out)
+    assert float(out.abs().max()) == 0.0
+
+
+def test_frame_enhancers_unpadded_output_and_alpha_fast_paths():
+    mp = SimpleNamespace(device=torch.device("cpu"), device_type="cpu")
+    fe = FrameEnhancers(cast(Any, mp), cast(Any, SimpleNamespace()))
+
+    tile_calls = 0
+
+    def fake_x2(_inp_tile, out_tile):
+        nonlocal tile_calls
+        tile_calls += 1
+        out_tile.fill_(0.5)
+
+    fe.run_realesrganx2 = fake_x2  # type: ignore[method-assign]
+
+    # Non-multiple of tile_size -> output must be exact unpadded (height*2, width*2)
+    src = torch.full((1, 3, 20, 30), 0.25, dtype=torch.float32)
+    out = fe.run_enhance_frame_tile_process(
+        src, "RealEsrgan-x2-Plus", tile_size=16, scale=2
+    )
+    assert tuple(out.shape) == (1, 3, 40, 60)
+    assert tile_calls == 4
+    assert torch.allclose(out, torch.full_like(out, 0.5))
+
+    # alpha == 0.0 skips enhancer entirely
+    tile_calls = 0
+    img_u8 = torch.full((3, 10, 12), 100, dtype=torch.uint8)
+    res0 = fe.enhance_core(
+        img_u8,
+        {
+            "FrameEnhancerTypeSelection": "RealEsrgan-x2-Plus",
+            "FrameEnhancerBlendSlider": 0,
+        },
+    )
+    assert tile_calls == 0
+    assert tuple(res0.shape) == (3, 20, 24)
+    assert res0.dtype == torch.uint8
+
+    # alpha == 100.0 returns full enhanced output without extra blend pass
+    res100 = fe.enhance_core(
+        img_u8,
+        {
+            "FrameEnhancerTypeSelection": "RealEsrgan-x2-Plus",
+            "FrameEnhancerBlendSlider": 100,
+        },
+    )
+    assert tuple(res100.shape) == (3, 20, 24)
+    assert int(res100[0, 0, 0]) == 127
+
+
+# ---------------------------------------------------------------------------
+# P1 Coverage: FaceEditors lifecycle/makeup & FrameEdits PerformRecast fallback
+# ---------------------------------------------------------------------------
+
+
+def test_face_editors_manage_models_and_makeup_blend_clamping():
+    import threading
+    from app.processors.face_editors import FaceEditors
+
+    unloaded: list[str] = []
+    mp = SimpleNamespace(
+        device="cpu",
+        device_type="cpu",
+        unload_model=lambda name: unloaded.append(name),
+    )
+    fe = FaceEditors.__new__(FaceEditors)
+    fe.models_processor = mp
+    fe.editor_lock = threading.RLock()
+    fe.current_face_editor_type = None
+    fe.editor_models = {
+        "Human-Face": ["LP_Human_A", "LP_Human_B"],
+        "Animal-Face": ["LP_Animal_A"],
+    }
+
+    fe._manage_editor_models("Human-Face")
+    assert fe.current_face_editor_type == "Human-Face"
+    assert unloaded == []
+
+    # Same editor type is a no-op
+    fe._manage_editor_models("Human-Face")
+    assert unloaded == []
+
+    # Switching editor type unloads previous group
+    fe._manage_editor_models("Animal-Face")
+    assert fe.current_face_editor_type == "Animal-Face"
+    assert unloaded == ["LP_Human_A", "LP_Human_B"]
+
+    # apply_face_makeup clamps blend_factor outside [0, 1] cleanly
+    seen_blends: list[float] = []
+    orig_masked = fe.face_parser_makeup_direct_rgb_masked
+
+    def _spy_masked(*, img, mask, color, blend_factor):
+        seen_blends.append(blend_factor)
+        return orig_masked(img=img, mask=mask, color=color, blend_factor=blend_factor)
+
+    fe.face_parser_makeup_direct_rgb_masked = _spy_masked  # type: ignore[method-assign]
+    labels = torch.ones((256, 256), dtype=torch.long)  # class 1 = skin
+    fe._get_faceparser_labels_via_facemasks = lambda _img: labels  # type: ignore[method-assign]
+
+    img = torch.full((3, 512, 512), 120, dtype=torch.uint8)
+    out_img, combined_mask = fe.apply_face_makeup(
+        img,
+        {
+            "FaceMakeupEnableToggle": True,
+            "FaceMakeupRedSlider": 220,
+            "FaceMakeupGreenSlider": 40,
+            "FaceMakeupBlueSlider": 40,
+            "FaceMakeupBlendAmountDecimalSlider": 2.5,
+            "HairMakeupEnableToggle": False,
+            "EyeBrowsMakeupEnableToggle": False,
+            "LipsMakeupEnableToggle": False,
+        },
+    )
+    assert seen_blends == [1.0]
+    assert out_img.dtype == torch.uint8 and tuple(out_img.shape) == (3, 512, 512)
+    assert tuple(combined_mask.shape) == (1, 512, 512)
+
+
+def test_frame_edits_apply_perform_recast_falls_back_on_runtime_error():
+    from app.processors.frame_edits import FrameEdits
+
+    edits = FrameEdits.__new__(FrameEdits)
+    edits.models_processor = SimpleNamespace(device_type="cpu", gpu_id=0)
+    edits.function_worker = SimpleNamespace(
+        perform_recast_prewarm=MagicMock(
+            side_effect=RuntimeError("PerformRecast model missing")
+        )
+    )
+
+    driving = torch.full((3, 64, 64), 100, dtype=torch.uint8)
+    target = torch.full((3, 64, 64), 180, dtype=torch.uint8)
+    res = edits.apply_perform_recast(driving, target, {}, {})
+    assert res.dtype == torch.float32
+    torch.testing.assert_close(res, target.to(dtype=torch.float32))
+
+
+# --- Pipeline hot-path, border mask cache, separable blur, and shared EMA tests ---
+import threading
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 import numpy as np
 import pytest
 import torch
+import torch.nn.functional as F
+from torchvision.transforms import v2
+from app.processors.workers.frame_worker import FrameWorker
+from app.processors.workers.frame_worker_pipeline import PipelineProcessor
 
 
-# ---------------------------------------------------------------------------
-# Local replicas of pure logic from FrameWorker
-# (keeps tests import-free and avoids heavy stubbing)
-# ---------------------------------------------------------------------------
-
-_MIN_FACE_PIXELS: int = 20  # mirrors FrameWorker._MIN_FACE_PIXELS
-_KPS_EMA_ALPHA: float = 0.35  # mirrors FrameWorker._KPS_EMA_ALPHA
-_COLOR_EMA_ALPHA: float = 0.30  # mirrors FrameWorker._COLOR_EMA_ALPHA
+def _make_minimal_pipeline() -> PipelineProcessor:
+    worker = MagicMock()
+    worker.models_processor = SimpleNamespace(device=torch.device("cpu"))
+    return PipelineProcessor(worker)
 
 
-def _is_kps_valid(kps, img_h: int, img_w: int) -> bool:
-    """Replica of FrameWorker._is_kps_valid for isolated unit testing."""
-    if kps is None or kps.size == 0:
-        return False
-    if np.any(np.isnan(kps)) or np.any(np.isinf(kps)):
-        return False
-    if np.any(kps[:, 0] < 0) or np.any(kps[:, 0] >= img_w):
-        return False
-    if np.any(kps[:, 1] < 0) or np.any(kps[:, 1] >= img_h):
-        return False
-    return True
+def test_face_restorer_auto_and_sharpness_equivalence():
+    pipeline = _make_minimal_pipeline()
+    torch.manual_seed(42)
+    orig_face = (torch.rand((3, 128, 128), dtype=torch.float32) * 255.0)
+    swap_orig = v2.functional.gaussian_blur(orig_face, kernel_size=[5, 5], sigma=[1.5, 1.5])
+    # Sharper restored image
+    swap_restored = (orig_face * 1.15).clamp(0.0, 255.0)
+    mask = torch.ones((1, 128, 128), dtype=torch.float32)
 
+    # Reference sharpness_score with separate kernels
+    gray = (orig_face / 255.0).mean(dim=0, keepdim=True).unsqueeze(0)
+    L_ref = F.conv2d(gray, pipeline.kernel_lap, padding=1).squeeze()
+    Gx_ref = F.conv2d(gray, pipeline.kernel_sobel_x, padding=1).squeeze()
+    Gy_ref = F.conv2d(gray, pipeline.kernel_sobel_y, padding=1).squeeze()
+    var_ref = (L_ref.pow(2).mean() - L_ref.mean().pow(2)).clamp(min=0.0)
+    tten_ref = ((Gx_ref.pow(2) + Gy_ref.pow(2)).sqrt() > 0.05).float().mean()
+    comb_ref = 0.5 * var_ref + 0.5 * tten_ref
 
-# ---------------------------------------------------------------------------
-# Q-BUG-03: _is_kps_valid
-# ---------------------------------------------------------------------------
+    scores = pipeline.sharpness_score(orig_face)
+    assert abs(float(scores["combined"].item()) - float(comb_ref.item())) < 1e-6
 
-
-class TestIsKpsValid:
-    IMG_H, IMG_W = 480, 640
-
-    def _valid_kps(self) -> np.ndarray:
-        """Five keypoints well inside a 640×480 image."""
-        return np.array(
-            [
-                [100.0, 100.0],
-                [200.0, 100.0],
-                [150.0, 150.0],
-                [110.0, 200.0],
-                [190.0, 200.0],
-            ],
-            dtype=np.float32,
-        )
-
-    def test_valid_kps_returns_true(self):
-        assert _is_kps_valid(self._valid_kps(), self.IMG_H, self.IMG_W) is True
-
-    def test_none_returns_false(self):
-        assert _is_kps_valid(None, self.IMG_H, self.IMG_W) is False
-
-    def test_empty_array_returns_false(self):
-        assert (
-            _is_kps_valid(np.empty((0, 2), dtype=np.float32), self.IMG_H, self.IMG_W)
-            is False
-        )
-
-    def test_nan_in_x_returns_false(self):
-        kps = self._valid_kps()
-        kps[0, 0] = np.nan
-        assert _is_kps_valid(kps, self.IMG_H, self.IMG_W) is False
-
-    def test_nan_in_y_returns_false(self):
-        kps = self._valid_kps()
-        kps[2, 1] = np.nan
-        assert _is_kps_valid(kps, self.IMG_H, self.IMG_W) is False
-
-    def test_pos_inf_returns_false(self):
-        kps = self._valid_kps()
-        kps[1, 0] = np.inf
-        assert _is_kps_valid(kps, self.IMG_H, self.IMG_W) is False
-
-    def test_neg_inf_returns_false(self):
-        kps = self._valid_kps()
-        kps[3, 1] = -np.inf
-        assert _is_kps_valid(kps, self.IMG_H, self.IMG_W) is False
-
-    def test_x_negative_returns_false(self):
-        kps = self._valid_kps()
-        kps[0, 0] = -1.0
-        assert _is_kps_valid(kps, self.IMG_H, self.IMG_W) is False
-
-    def test_y_negative_returns_false(self):
-        kps = self._valid_kps()
-        kps[0, 1] = -0.5
-        assert _is_kps_valid(kps, self.IMG_H, self.IMG_W) is False
-
-    def test_x_equals_width_is_out_of_bounds(self):
-        """x == img_w is invalid (valid range is [0, img_w-1])."""
-        kps = self._valid_kps()
-        kps[0, 0] = float(self.IMG_W)
-        assert _is_kps_valid(kps, self.IMG_H, self.IMG_W) is False
-
-    def test_y_equals_height_is_out_of_bounds(self):
-        kps = self._valid_kps()
-        kps[0, 1] = float(self.IMG_H)
-        assert _is_kps_valid(kps, self.IMG_H, self.IMG_W) is False
-
-    def test_x_at_max_valid_pixel_returns_true(self):
-        """x == img_w - 1 is the last valid column."""
-        kps = self._valid_kps()
-        kps[0, 0] = float(self.IMG_W - 1)
-        assert _is_kps_valid(kps, self.IMG_H, self.IMG_W) is True
-
-    def test_y_at_max_valid_pixel_returns_true(self):
-        kps = self._valid_kps()
-        kps[0, 1] = float(self.IMG_H - 1)
-        assert _is_kps_valid(kps, self.IMG_H, self.IMG_W) is True
-
-    def test_x_zero_is_valid(self):
-        kps = self._valid_kps()
-        kps[0, 0] = 0.0
-        assert _is_kps_valid(kps, self.IMG_H, self.IMG_W) is True
-
-
-# ---------------------------------------------------------------------------
-# Q-IMP-04: minimum face bounding-box side guard
-# ---------------------------------------------------------------------------
-
-
-def _bbox_shortest_side(bbox) -> float:
-    """width/height minimum — mirrors the guard in _process_frame_standard."""
-    return min(bbox[2] - bbox[0], bbox[3] - bbox[1])
-
-
-class TestMinFacePixelsGuard:
-    def test_tiny_face_below_threshold(self):
-        bbox = [10.0, 10.0, 25.0, 18.0]  # width=15, height=8
-        assert _bbox_shortest_side(bbox) < _MIN_FACE_PIXELS
-
-    def test_normal_face_above_threshold(self):
-        bbox = [10.0, 10.0, 60.0, 70.0]  # width=50, height=60
-        assert _bbox_shortest_side(bbox) >= _MIN_FACE_PIXELS
-
-    def test_exactly_at_threshold_is_not_skipped(self):
-        """Shortest side == 20 must NOT be skipped (guard is strictly < 20)."""
-        bbox = [10.0, 10.0, 30.0, 30.0]  # both sides == 20
-        assert not (_bbox_shortest_side(bbox) < _MIN_FACE_PIXELS)
-
-    def test_one_pixel_under_threshold_is_skipped(self):
-        bbox = [10.0, 10.0, 29.0, 30.0]  # width=19 < 20
-        assert _bbox_shortest_side(bbox) < _MIN_FACE_PIXELS
-
-    @pytest.mark.parametrize(
-        "w,h,expect_skip",
-        [
-            (5, 5, True),
-            (19, 100, True),
-            (20, 20, False),
-            (21, 21, False),
-            (100, 100, False),
-        ],
+    # face_restorer_auto scalar and alpha-map modes
+    alpha_val, blur_val = pipeline.face_restorer_auto(
+        orig_face, swap_orig, swap_restored, 1.0, 0.0, 1.0, False, mask, False
     )
-    def test_parametrized_sizes(self, w, h, expect_skip):
-        bbox = [0.0, 0.0, float(w), float(h)]
-        assert (_bbox_shortest_side(bbox) < _MIN_FACE_PIXELS) is expect_skip
+    assert isinstance(alpha_val, float) and 0.0 <= alpha_val <= 1.0
+    assert blur_val == 0
+
+    alpha_map, blur_val2 = pipeline.face_restorer_auto(
+        orig_face, swap_orig, swap_restored, 1.0, 0.0, 1.0, False, mask, True, 0.5, 5
+    )
+    assert isinstance(alpha_map, torch.Tensor)
+    assert alpha_map.shape == (1, 128, 128)
+    assert float(alpha_map.min().item()) >= 0.0 and float(alpha_map.max().item()) <= 1.0
+    assert blur_val2 == 0
+
+    # Trigger blur fallback (original much softer than swap_orig)
+    very_soft_orig = v2.functional.gaussian_blur(orig_face, kernel_size=[15, 15], sigma=[4.0, 4.0])
+    alpha_fb, blur_fb = pipeline.face_restorer_auto(
+        very_soft_orig, orig_face, swap_restored, 1.0, 0.0, 1.0, False, mask, False
+    )
+    assert alpha_fb == 0.0 and blur_fb >= 0
 
 
-# ---------------------------------------------------------------------------
-# Q-QUAL-01: keypoint EMA smoothing math
-# ---------------------------------------------------------------------------
+def test_border_mask_cache_returns_isolated_clones_and_dynamic_side_mask():
+    pipeline = _make_minimal_pipeline()
+    params = {
+        "BordermaskEnableToggle": True,
+        "BorderTopSlider": 10,
+        "BorderBottomSlider": 12,
+        "BorderLeftSlider": 8,
+        "BorderRightSlider": 9,
+        "TopBorderBlurSlider": 4,
+        "BottomBorderBlurSlider": 4,
+        "LeftBorderBlurSlider": 4,
+        "RightBorderBlurSlider": 4,
+    }
+    bm1, bmc1 = pipeline.get_border_mask(params)
+    assert len(pipeline._border_mask_cache) == 1
+    bm1.zero_()
+    bm2, bmc2 = pipeline.get_border_mask(params)
+    assert float(bm2.max().item()) > 0.9
+    assert torch.equal(bmc1, bmc2)
+
+    # get_dynamic_side_mask left-looking branch (yaw_deg < 0)
+    side_params = {
+        "ProfileAngleMaskEnableToggle": True,
+        "ProfileAngleMaskThresholdSlider": 20,
+        "ProfileAngleMaskStrengthSlider": 100,
+    }
+    kps = np.array([[40, 40], [80, 40], [60, 60], [45, 85], [75, 85]], dtype=np.float32)
+    mask_left = pipeline.get_dynamic_side_mask(
+        -45.0, 0.0, 128, 128, torch.device("cpu"), side_params, kps, None
+    )
+    assert mask_left.shape == (1, 128, 128)
+    assert float(mask_left[0, 0, 0].item()) == pytest.approx(1.0)
+    assert float(mask_left[0, 0, -1].item()) < 0.6
 
 
-class TestKpsEMA:
-    def test_first_frame_stores_raw_value(self):
-        """On first detection the smoothed value equals the raw keypoint."""
-        raw = np.array([[100.0, 200.0]], dtype=np.float32)
-        smoothed: dict = {}
-        i = 0
-        if i not in smoothed:
-            smoothed[i] = raw[i].copy()
-        else:
-            smoothed[i] = _KPS_EMA_ALPHA * raw[i] + (1.0 - _KPS_EMA_ALPHA) * smoothed[i]
-        assert np.allclose(smoothed[0], raw[0])
-
-    def test_second_frame_blends_old_and_new(self):
-        """EMA result is between prev and curr values."""
-        prev = np.array([0.0, 0.0], dtype=np.float32)
-        curr = np.array([100.0, 100.0], dtype=np.float32)
-        blended = _KPS_EMA_ALPHA * curr + (1.0 - _KPS_EMA_ALPHA) * prev
-        assert np.all(blended > prev)
-        assert np.all(blended < curr)
-
-    def test_ema_formula_matches_expected(self):
-        prev = np.array([10.0, 20.0], dtype=np.float32)
-        curr = np.array([50.0, 60.0], dtype=np.float32)
-        expected = _KPS_EMA_ALPHA * curr + (1.0 - _KPS_EMA_ALPHA) * prev
-        # With alpha=0.35: 0.35*50 + 0.65*10 = 17.5+6.5 = 24.0
-        assert np.isclose(expected[0], 0.35 * 50.0 + 0.65 * 10.0)
-        assert np.isclose(expected[1], 0.35 * 60.0 + 0.65 * 20.0)
-
-    def test_face_count_change_resets_state(self):
-        """When the number of detected faces changes, the EMA dict resets."""
-        smoothed = {0: np.array([1.0, 2.0]), 1: np.array([3.0, 4.0])}
-        n_faces_new = 1
-        if len(smoothed) != n_faces_new:
-            smoothed = {}
-        assert smoothed == {}
-
-    def test_ema_converges_to_stable_value(self):
-        """Repeated identical input converges the EMA to that value."""
-        target = np.array([77.0, 88.0], dtype=np.float32)
-        val = np.zeros(2, dtype=np.float32)
-        for _ in range(60):
-            val = _KPS_EMA_ALPHA * target + (1.0 - _KPS_EMA_ALPHA) * val
-        assert np.allclose(val, target, atol=0.5)
-
-    def test_alpha_weight_applied_correctly(self):
-        """New value contributes exactly alpha fraction."""
-        prev = np.array([0.0], dtype=np.float32)
-        curr = np.array([1.0], dtype=np.float32)
-        result = _KPS_EMA_ALPHA * curr + (1.0 - _KPS_EMA_ALPHA) * prev
-        assert np.isclose(result[0], _KPS_EMA_ALPHA)
-
-    def test_nan_raw_does_not_contaminate_ema_state(self):
-        """Q-BUG-EMA: a NaN raw detection must NOT update the EMA state.
-
-        Before the fix, blending NaN into the EMA would permanently corrupt it;
-        every subsequent frame would also become NaN and the face would never swap.
-        """
-        IMG_H, IMG_W = 480, 640
-        smoothed: dict = {}
-        smoothed[0] = np.array([300.0, 200.0], dtype=np.float32)  # prior good value
-
-        raw_nan = np.array([np.nan, np.nan], dtype=np.float32)
-        # Simulate the fixed EMA logic: skip update if raw is invalid
-        if not _is_kps_valid(raw_nan.reshape(1, 2), IMG_H, IMG_W):
-            pass  # do NOT update smoothed[0]
-        else:
-            smoothed[0] = (
-                _KPS_EMA_ALPHA * raw_nan + (1.0 - _KPS_EMA_ALPHA) * smoothed[0]
-            )
-
-        # EMA state must still be the prior good value
-        assert not np.any(np.isnan(smoothed[0]))
-        assert np.allclose(smoothed[0], [300.0, 200.0])
-
-    def test_nan_raw_falls_back_to_previous_smoothed(self):
-        """When raw is invalid and a prior smoothed value exists, use it as fallback."""
-        IMG_H, IMG_W = 480, 640
-        kpss_5 = np.array([[np.nan, np.nan]], dtype=np.float32)
-        smoothed: dict = {0: np.array([320.0, 210.0], dtype=np.float32)}
-
-        raw = kpss_5[0]
-        if not _is_kps_valid(raw.reshape(1, 2), IMG_H, IMG_W):
-            if 0 in smoothed:
-                kpss_5[0] = smoothed[0]  # fall back to last good value
-        else:
-            smoothed[0] = _KPS_EMA_ALPHA * raw + (1.0 - _KPS_EMA_ALPHA) * smoothed[0]
-            kpss_5[0] = smoothed[0]
-
-        # kpss_5[0] should now be the previous good smoothed value, not NaN
-        assert _is_kps_valid(kpss_5[0].reshape(1, 2), IMG_H, IMG_W)
-        assert np.allclose(kpss_5[0], [320.0, 210.0])
+def test_fix_drift_and_texture_separable_matches_dense_2d():
+    pipeline = _make_minimal_pipeline()
+    torch.manual_seed(11)
+    first = torch.rand((3, 128, 128), dtype=torch.float32)
+    curr = torch.roll(first, shifts=(2, -1), dims=(1, 2))
+    out = pipeline._fix_drift_and_texture(curr, first)
+    assert out.shape == curr.shape
+    assert torch.isfinite(out).all()
+    cache_entry = next(iter(pipeline._drift_cache.values()))
+    assert "blob_kernel_h" in cache_entry and "blob_kernel_v" in cache_entry
 
 
-# ---------------------------------------------------------------------------
-# Q-QUAL-03: AutoColor reference statistics EMA math
-# ---------------------------------------------------------------------------
+def test_shared_color_stats_ema_across_workers():
+    shared_mp = SimpleNamespace(device=torch.device("cpu"))
+    w1 = MagicMock(models_processor=shared_mp)
+    w2 = MagicMock(models_processor=shared_mp)
+    p1 = PipelineProcessor(w1)
+    p2 = PipelineProcessor(w2)
+    assert p1._color_stats_ema is p2._color_stats_ema
+    assert p1._color_stats_ema_lock is p2._color_stats_ema_lock
 
 
-class TestColorStatsEMA:
-    def test_first_call_ema_equals_current(self):
-        """No prior history → EMA = current stats (no blending)."""
-        ema_cache: dict = {}
-        key = b"fake_embedding"
-        curr_mean = torch.tensor([[[128.0]], [[64.0]], [[32.0]]])
-        curr_std = torch.tensor([[[30.0]], [[20.0]], [[10.0]]])
+def test_find_best_target_match_uses_default_params_snapshot():
+    worker = object.__new__(FrameWorker)
+    worker.lock = threading.Lock()
+    state_lock = MagicMock()
+    state_lock.__enter__ = MagicMock(return_value=None)
+    state_lock.__exit__ = MagicMock(return_value=False)
+    worker.video_processor = SimpleNamespace(state_lock=state_lock)
+    worker.main_window = SimpleNamespace(
+        target_faces={},
+        default_parameters=SimpleNamespace(data={"SimilarityThresholdSlider": 60}),
+    )
+    worker.parameters = {}
+    worker.function_worker = MagicMock()
 
-        if key not in ema_cache:
-            ema_mean, ema_std = curr_mean, curr_std
-        else:
-            prev = ema_cache[key]
-            ema_mean = (
-                _COLOR_EMA_ALPHA * curr_mean + (1 - _COLOR_EMA_ALPHA) * prev["mean"]
-            )
-            ema_std = _COLOR_EMA_ALPHA * curr_std + (1 - _COLOR_EMA_ALPHA) * prev["std"]
-
-        ema_cache[key] = {"mean": ema_mean.detach(), "std": ema_std.detach()}
-        assert torch.allclose(ema_cache[key]["mean"], curr_mean)
-        assert torch.allclose(ema_cache[key]["std"], curr_std)
-
-    def test_second_call_blends_stats(self):
-        """Second call blends current with stored history."""
-        alpha = _COLOR_EMA_ALPHA
-        prev_mean = torch.tensor([[[100.0]]])
-        curr_mean = torch.tensor([[[200.0]]])
-        result = alpha * curr_mean + (1 - alpha) * prev_mean
-        expected = torch.tensor([[[0.3 * 200.0 + 0.7 * 100.0]]])
-        assert torch.allclose(result, expected, atol=1e-4)
-
-    def test_different_keys_are_independent(self):
-        """Each target-face embedding has its own EMA history."""
-        ema_cache: dict = {}
-        ema_cache[b"face_a"] = {
-            "mean": torch.tensor([[[10.0]]]),
-            "std": torch.tensor([[[1.0]]]),
-        }
-        ema_cache[b"face_b"] = {
-            "mean": torch.tensor([[[200.0]]]),
-            "std": torch.tensor([[[20.0]]]),
-        }
-        assert not torch.allclose(
-            ema_cache[b"face_a"]["mean"], ema_cache[b"face_b"]["mean"]
-        )
-
-    def test_std_floor_prevents_division_by_zero(self):
-        """The 1e-6 std floor ensures no division-by-zero in colour normalisation."""
-        std = torch.tensor([[[0.0]]])
-        std_safe = std + 1e-6
-        assert std_safe.item() > 0.0
-
-    def test_ema_remapped_face_stays_in_range(self):
-        """After EMA remapping, values clamped to [0,255] stay in [0,255]."""
-        face_f = torch.full((3, 16, 16), 128.0)
-        curr_mean = face_f.mean(dim=(1, 2), keepdim=True)
-        curr_std = face_f.std(dim=(1, 2), keepdim=True) + 1e-6
-        ema_mean = curr_mean  # first frame: EMA == current
-        ema_std = curr_std
-        remapped = ((face_f - curr_mean) / curr_std * ema_std + ema_mean).clamp(0, 255)
-        assert remapped.min().item() >= 0.0
-        assert remapped.max().item() <= 255.0
-
-
-# ---------------------------------------------------------------------------
-# Q-QUAL-07: denoiser output clamped to [0, 255]
-# ---------------------------------------------------------------------------
-
-
-class TestDenoiserClamp:
-    def test_values_above_255_are_clamped(self):
-        t = torch.tensor([200.0, 300.0, 256.0, 1000.0])
-        assert torch.clamp(t, 0, 255).max().item() <= 255.0
-
-    def test_negative_values_are_clamped(self):
-        t = torch.tensor([-10.0, -1.0, 0.0, 128.0])
-        assert torch.clamp(t, 0, 255).min().item() >= 0.0
-
-    def test_in_range_values_unchanged(self):
-        t = torch.tensor([0.0, 64.0, 128.0, 255.0])
-        assert torch.equal(torch.clamp(t, 0, 255), t)
-
-    def test_dtype_preserved_after_clamp(self):
-        """clamp must not change float32 to another dtype."""
-        t = torch.randn(3, 32, 32) * 400  # deliberately out-of-range
-        clamped = torch.clamp(t, 0, 255)
-        assert clamped.dtype == torch.float32
-
-    def test_chw_tensor_clamped_correctly(self):
-        """Realistic denoiser output shape (C, H, W) is fully clamped."""
-        t = torch.randn(3, 64, 64) * 500
-        clamped = torch.clamp(t, 0, 255)
-        assert clamped.min().item() >= 0.0
-        assert clamped.max().item() <= 255.0
+    snap_defaults = {"SimilarityThresholdSlider": 60}
+    target, params, score = worker._find_best_target_match(
+        np.ones(512, dtype=np.float32),
+        {"RecognitionModelSelection": "Inswapper128ArcFace", "SimilarityTypeSelection": "Opal"},
+        target_faces_snapshot={},
+        default_params_snapshot=snap_defaults,
+    )
+    assert target is None and params is None and score == -1.0
+    # Neither target_faces nor default_parameters needed vp_state_lock when snapshots were passed
+    assert state_lock.__enter__.call_count == 0

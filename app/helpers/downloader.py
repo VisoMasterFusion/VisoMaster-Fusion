@@ -53,7 +53,7 @@ def download_file(
                 f"\n[INFO] Skipping '{model_name}': file exists (hash check skipped — optimized models mode)."
             )
             return True
-        if check_file_integrity(file_path, correct_hash):
+        if not correct_hash or check_file_integrity(file_path, correct_hash):
             print(
                 f"\n[INFO] Skipping '{model_name}': file already exists and is valid."
             )
@@ -66,6 +66,7 @@ def download_file(
             os.remove(file_path)
 
     print(f"\n[INFO] Downloading '{model_name}' from {url}")
+    part_path = f"{file_path}.part"
 
     # Use a for loop for a fixed number of retries. It's cleaner than a while loop with a counter.
     for attempt in range(1, MAX_DOWNLOAD_ATTEMPTS + 1):
@@ -83,7 +84,7 @@ def download_file(
                 with tqdm(
                     total=total_size, unit="B", unit_scale=True, desc=model_name
                 ) as progress_bar:
-                    with open(file_path, "wb") as f:
+                    with open(part_path, "wb") as f:
                         for chunk in response.iter_content(
                             chunk_size=DOWNLOAD_CHUNK_SIZE
                         ):
@@ -91,8 +92,9 @@ def download_file(
                                 f.write(chunk)
                                 progress_bar.update(len(chunk))
 
-                # After a successful download, verify the file's integrity.
-                if check_file_integrity(file_path, correct_hash):
+                # After a successful download, verify the file's integrity before moving into place.
+                if not correct_hash or check_file_integrity(part_path, correct_hash):
+                    os.replace(part_path, file_path)
                     print(
                         f"\n[INFO] Successfully downloaded and verified '{model_name}'."
                     )
@@ -102,12 +104,20 @@ def download_file(
                     print(
                         f"\n[WARN] Download complete, but integrity check failed (Attempt {attempt}/{MAX_DOWNLOAD_ATTEMPTS})."
                     )
-                    os.remove(file_path)  # Clean up the corrupt file before retrying.
+                    if os.path.exists(part_path):
+                        os.remove(
+                            part_path
+                        )  # Clean up the corrupt file before retrying.
 
-        except requests.exceptions.RequestException as e:
+        except (requests.exceptions.RequestException, OSError) as e:
             print(
                 f"\n[ERROR] An error occurred during download (Attempt {attempt}/{MAX_DOWNLOAD_ATTEMPTS}): {e}"
             )
+            if os.path.exists(part_path):
+                try:
+                    os.remove(part_path)
+                except OSError:
+                    pass
 
         # This message will be shown if the loop continues to the next attempt.
         if attempt < MAX_DOWNLOAD_ATTEMPTS:

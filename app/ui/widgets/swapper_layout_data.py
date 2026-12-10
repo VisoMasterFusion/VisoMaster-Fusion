@@ -182,7 +182,7 @@ SWAPPER_LAYOUT_DATA: Any = {  # noqa: F811
             "requiredToggleValue": True,
             "help": "Soft-knee threshold for edge clamping. Prevents high-contrast edges (jawlines, hair, iris) from bleeding while keeping subtle skin pores.",
         },
-        "FaceAlignmentInterpolation": {
+        "FaceAlignmentInterpolationSelection": {
             "level": 1,
             "label": "Face Alignment Interpolation",
             "options": ["Bilinear", "Bicubic"],
@@ -1213,6 +1213,8 @@ SWAPPER_LAYOUT_DATA: Any = {  # noqa: F811
             "label": "Differencing",
             "default": False,
             "help": "Diffing between swap and original. advanced diffing model, which weights the difference between pixel.",
+            "exec_function": control_actions.handle_vgg_mask_toggle_change,
+            "exec_function_args": ["DifferencingEnableToggle"],
         },
         "DifferencingLowerLimitThreshSlider": {
             "level": 2,
@@ -1274,6 +1276,8 @@ SWAPPER_LAYOUT_DATA: Any = {  # noqa: F811
             "label": "Transfer Texture",
             "default": False,
             "help": "Enable Texture Transfer",
+            "exec_function": control_actions.handle_vgg_mask_toggle_change,
+            "exec_function_args": ["TransferTextureEnableToggle"],
         },
         "TransferTextureModeEnableToggle": {
             "level": 2,
@@ -1559,11 +1563,6 @@ SWAPPER_LAYOUT_DATA: Any = {  # noqa: F811
             "level": 1,
             "label": "AutoColor Transfer",
             "default": False,
-            # Toggling color transfer must NOT trigger a single-frame refresh.
-            # The refresh path mutates det_faces_data_for_display bboxes in place,
-            # which corrupted the bbox passed to _detect_mouth_action_score on the
-            # next refresh and broke the auto-mouth state machine on stopped frames.
-            "enable_refresh_frame": False,
             "help": "Enable AutoColor Transfer: 1. Hans Test without mask, 2. Hans Test with mask, 3. DFL Method without mask, 4. DFL Original Method.",
         },
         "AutoColorTransferTypeSelection": {
@@ -1603,11 +1602,6 @@ SWAPPER_LAYOUT_DATA: Any = {  # noqa: F811
             "level": 1,
             "label": "Enable Ending Color Transfer",
             "default": False,
-            # Toggling color transfer must NOT trigger a single-frame refresh.
-            # See AutoColorEnableToggle above for the same rationale — refresh
-            # corrupted bboxes broke auto-mouth on stopped frames after color
-            # transfer was toggled.
-            "enable_refresh_frame": False,
             "help": "Enables a final color transfer pass after face restoration to match original skin tone.",
         },
         "EndingColorTransferTypeSelection": {

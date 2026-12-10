@@ -1,7 +1,10 @@
 import os
+import sys
 import math
 import json
 import subprocess
+import threading
+from collections import OrderedDict
 from typing import Dict, Any, Optional, Mapping, Tuple, List, Union
 import numpy
 import torch
@@ -23,7 +26,9 @@ class FFmpegEncoder:
         self._nv_encoder: Optional[NvVideoEncoder] = None
         self._last_nv_codec: Optional[str] = None
         self.frames_written: int = 0
-        self._source_metrics_cache: Dict[str, Dict[str, Any]] = {}
+        self._source_metrics_cache: "OrderedDict[Tuple[str, int, int], Dict[str, Any]]" = OrderedDict()
+        self._source_metrics_cache_max: int = 64
+        self._io_lock = threading.RLock()
 
     @property
     def is_gpu_encoder(self) -> bool:
@@ -65,9 +70,16 @@ class FFmpegEncoder:
         if not file_path or not os.path.isfile(file_path):
             return None
 
-        # Return from cache if available to prevent redundant blocking I/O calls
-        if file_path in self._source_metrics_cache:
-            return self._source_metrics_cache[file_path]
+        try:
+            st = os.stat(file_path)
+            cache_key = (file_path, st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+        # Return from LRU cache if available to prevent redundant blocking I/O calls
+        if cache_key in self._source_metrics_cache:
+            self._source_metrics_cache.move_to_end(cache_key)
+            return self._source_metrics_cache[cache_key]
 
         try:
             args = [
@@ -120,7 +132,10 @@ class FFmpegEncoder:
                 "fps": float(fps),
                 "codec_name": str(video_stream.get("codec_name") or "").lower(),
             }
-            self._source_metrics_cache[file_path] = metrics
+            self._source_metrics_cache[cache_key] = metrics
+            self._source_metrics_cache.move_to_end(cache_key)
+            while len(self._source_metrics_cache) > self._source_metrics_cache_max:
+                self._source_metrics_cache.popitem(last=False)
             return metrics
         except Exception as e:
             print(f"[WARN] Failed to probe source metrics for {file_path}: {e}")
@@ -364,7 +379,7 @@ class FFmpegEncoder:
                     "-pix_fmt",
                     "yuv420p10le",
                     "-x265-params",
-                    f"crf={ffquality}:vbv-bufsize=10000:vbv-maxrate=10000:selective-sao=0:no-sao=1:strong-intra-smoothing=0:rect=0:aq-mode={int(control.get('FFSpatialAQToggle', 0))}:t-aq={int(control.get('FFTemporalAQToggle', 0))}:hdr-opt=1:repeat-headers=1:colorprim=bt2020:range=limited:transfer=smpte2084:colormatrix=bt2020nc:master-display='G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1)':max-cll=1000,400",
+                    f"crf={ffquality}:vbv-bufsize=10000:vbv-maxrate=10000:selective-sao=0:no-sao=1:strong-intra-smoothing=0:rect=0:aq-mode={int(control.get('FFSpatialAQToggle', 0))}:hdr-opt=1:repeat-headers=1:colorprim=bt2020:range=limited:transfer=smpte2084:colormatrix=bt2020nc:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,400",
                 ]
             )
         else:
@@ -373,92 +388,227 @@ class FFmpegEncoder:
                 .strip()
                 .lower()
             )
-            if sdr_codec == "h264":
-                args.extend(
-                    [
-                        "-c:v",
-                        "h264_nvenc",
-                        "-preset",
-                        str(control.get("FFPresetsSDRSelection", "p4")),
-                        "-profile:v",
-                        "high",
-                        "-cq",
-                        str(ffquality),
-                        "-pix_fmt",
-                        "yuv420p",
-                        "-color_primaries",
-                        "bt709",
-                        "-color_trc",
-                        "bt709",
-                        "-spatial-aq",
-                        str(int(control.get("FFSpatialAQToggle", 0))),
-                        "-temporal-aq",
-                        str(int(control.get("FFTemporalAQToggle", 0))),
-                    ]
-                )
-            elif sdr_codec == "av1":
-                args.extend(
-                    [
-                        "-c:v",
-                        "av1_nvenc",
-                        "-preset",
-                        str(control.get("FFPresetsSDRSelection", "p4")),
-                        "-cq",
-                        str(ffquality),
-                        "-pix_fmt",
-                        "yuv420p10le",
-                        "-color_primaries",
-                        "bt709",
-                        "-color_trc",
-                        "bt709",
-                        "-spatial-aq",
-                        str(int(control.get("FFSpatialAQToggle", 0))),
-                        "-temporal-aq",
-                        str(int(control.get("FFTemporalAQToggle", 0))),
-                    ]
-                )
+            use_nvenc = (
+                torch.cuda.is_available()
+                and getattr(torch.version, "hip", None) is None
+            )
+            resolved_gpu_id = int(gpu_id) if gpu_id is not None else 0
+            is_macos = sys.platform == "darwin"
+            if use_nvenc:
+                if sdr_codec == "av1":
+                    try:
+                        cap = torch.cuda.get_device_capability(resolved_gpu_id)
+                    except Exception:
+                        cap = (0, 0)
+                    if cap < (8, 9):
+                        print(
+                            f"[WARN] GPU {resolved_gpu_id} (CC {cap[0]}.{cap[1]}) does not support av1_nvenc "
+                            "(requires Ada Lovelace CC >= 8.9); falling back to hevc_nvenc."
+                        )
+                        sdr_codec = "hevc"
+
+                if sdr_codec == "h264":
+                    args.extend(
+                        [
+                            "-c:v",
+                            "h264_nvenc",
+                            "-gpu",
+                            str(resolved_gpu_id),
+                            "-preset",
+                            str(control.get("FFPresetsSDRSelection", "p4")),
+                            "-profile:v",
+                            "high",
+                            "-cq",
+                            str(ffquality),
+                            "-pix_fmt",
+                            "yuv420p",
+                            "-colorspace",
+                            "bt709",
+                            "-color_primaries",
+                            "bt709",
+                            "-color_trc",
+                            "bt709",
+                            "-color_range",
+                            "tv",
+                            "-spatial-aq",
+                            str(int(control.get("FFSpatialAQToggle", 0))),
+                            "-temporal-aq",
+                            str(int(control.get("FFTemporalAQToggle", 0))),
+                        ]
+                    )
+                elif sdr_codec == "av1":
+                    args.extend(
+                        [
+                            "-c:v",
+                            "av1_nvenc",
+                            "-gpu",
+                            str(resolved_gpu_id),
+                            "-preset",
+                            str(control.get("FFPresetsSDRSelection", "p4")),
+                            "-cq",
+                            str(ffquality),
+                            "-pix_fmt",
+                            "yuv420p10le",
+                            "-colorspace",
+                            "bt709",
+                            "-color_primaries",
+                            "bt709",
+                            "-color_trc",
+                            "bt709",
+                            "-color_range",
+                            "tv",
+                            "-spatial-aq",
+                            str(int(control.get("FFSpatialAQToggle", 0))),
+                            "-temporal-aq",
+                            str(int(control.get("FFTemporalAQToggle", 0))),
+                        ]
+                    )
+                else:
+                    args.extend(
+                        [
+                            "-c:v",
+                            "hevc_nvenc",
+                            "-gpu",
+                            str(resolved_gpu_id),
+                            "-preset",
+                            str(control.get("FFPresetsSDRSelection", "p4")),
+                            "-profile:v",
+                            "main10",
+                            "-cq",
+                            str(ffquality),
+                            "-pix_fmt",
+                            "yuv420p10le",
+                            "-colorspace",
+                            "bt709",
+                            "-color_primaries",
+                            "bt709",
+                            "-color_trc",
+                            "bt709",
+                            "-color_range",
+                            "tv",
+                            "-spatial-aq",
+                            str(int(control.get("FFSpatialAQToggle", 0))),
+                            "-temporal-aq",
+                            str(int(control.get("FFTemporalAQToggle", 0))),
+                            "-tier",
+                            "high",
+                            "-tag:v",
+                            "hvc1",
+                        ]
+                    )
             else:
-                args.extend(
-                    [
-                        "-c:v",
-                        "hevc_nvenc",
-                        "-preset",
-                        str(control.get("FFPresetsSDRSelection", "p4")),
-                        "-profile:v",
-                        "main10",
-                        "-cq",
-                        str(ffquality),
-                        "-pix_fmt",
-                        "yuv420p10le",
-                        "-colorspace",
-                        "rgb",
-                        "-color_primaries",
-                        "bt709",
-                        "-color_trc",
-                        "bt709",
-                        "-spatial-aq",
-                        str(int(control.get("FFSpatialAQToggle", 0))),
-                        "-temporal-aq",
-                        str(int(control.get("FFTemporalAQToggle", 0))),
-                        "-tier",
-                        "high",
-                        "-tag:v",
-                        "hvc1",
-                    ]
-                )
+                if sdr_codec == "h264":
+                    if is_macos:
+                        args.extend(
+                            [
+                                "-c:v",
+                                "h264_videotoolbox",
+                                "-pix_fmt",
+                                "yuv420p",
+                                "-colorspace",
+                                "bt709",
+                                "-color_primaries",
+                                "bt709",
+                                "-color_trc",
+                                "bt709",
+                                "-color_range",
+                                "tv",
+                            ]
+                        )
+                    else:
+                        args.extend(
+                            [
+                                "-c:v",
+                                "libx264",
+                                "-preset",
+                                "medium",
+                                "-crf",
+                                str(ffquality),
+                                "-pix_fmt",
+                                "yuv420p",
+                                "-colorspace",
+                                "bt709",
+                                "-color_primaries",
+                                "bt709",
+                                "-color_trc",
+                                "bt709",
+                                "-color_range",
+                                "tv",
+                            ]
+                        )
+                elif sdr_codec == "av1":
+                    args.extend(
+                        [
+                            "-c:v",
+                            "libsvtav1",
+                            "-crf",
+                            str(ffquality),
+                            "-pix_fmt",
+                            "yuv420p10le",
+                            "-colorspace",
+                            "bt709",
+                            "-color_primaries",
+                            "bt709",
+                            "-color_trc",
+                            "bt709",
+                            "-color_range",
+                            "tv",
+                        ]
+                    )
+                else:
+                    if is_macos:
+                        args.extend(
+                            [
+                                "-c:v",
+                                "hevc_videotoolbox",
+                                "-pix_fmt",
+                                "yuv420p",
+                                "-colorspace",
+                                "bt709",
+                                "-color_primaries",
+                                "bt709",
+                                "-color_trc",
+                                "bt709",
+                                "-color_range",
+                                "tv",
+                                "-tag:v",
+                                "hvc1",
+                            ]
+                        )
+                    else:
+                        args.extend(
+                            [
+                                "-c:v",
+                                "libx265",
+                                "-preset",
+                                "medium",
+                                "-crf",
+                                str(ffquality),
+                                "-pix_fmt",
+                                "yuv420p10le",
+                                "-colorspace",
+                                "bt709",
+                                "-color_primaries",
+                                "bt709",
+                                "-color_trc",
+                                "bt709",
+                                "-color_range",
+                                "tv",
+                                "-tag:v",
+                                "hvc1",
+                            ]
+                        )
 
         target_matrix = "bt2020nc" if control.get("HDREncodeToggle") else "bt709"
         scale_params = f"in_range=pc:out_range=tv:out_color_matrix={target_matrix}"
 
         if control.get("FrameEnhancerDownToggle"):
-            args.extend(
-                [
-                    "-vf",
-                    f"scale={frame_width_down}x{frame_height_down}:{scale_params}:flags=lanczos+accurate_rnd+full_chroma_int",
-                ]
-            )
+            vf_filter = f"scale={frame_width_down}x{frame_height_down}:{scale_params}:flags=lanczos+accurate_rnd+full_chroma_int"
         else:
-            args.extend(["-vf", f"scale={scale_params}"])
+            vf_filter = f"scale={scale_params}"
+        if out_width % 2 != 0 or out_height % 2 != 0:
+            vf_filter = f"{vf_filter},pad=ceil(iw/2)*2:ceil(ih/2)*2"
+        args.extend(["-vf", vf_filter])
 
         args.append(output_filename)
 
@@ -479,35 +629,44 @@ class FFmpegEncoder:
 
     def write_frame(self, frame: Union[torch.Tensor, numpy.ndarray]) -> bool:
         """Encodes a CUDA RGB CHW tensor directly via NVENC or writes BGR to FFmpeg."""
-        if self._nv_encoder is not None and self._nv_encoder.is_running():
-            if isinstance(frame, torch.Tensor):
-                ok = self._nv_encoder.write_frame_gpu(frame)
-            else:
-                ok = self._nv_encoder.write_frame_cpu_bgr(frame)
-            if ok:
-                self.frames_written += 1
-            return ok
-
-        if (
-            self.recording_sp
-            and self.recording_sp.stdin
-            and not self.recording_sp.stdin.closed
-        ):
-            try:
+        lock = getattr(self, "_io_lock", None)
+        if lock is not None:
+            lock.acquire()
+        try:
+            if self._nv_encoder is not None and self._nv_encoder.is_running():
                 if isinstance(frame, torch.Tensor):
-                    # Fallback conversion: GPU RGB [3, H, W] -> CPU BGR [H, W, 3]
-                    frame_np = (
-                        frame[[2, 1, 0]].permute(1, 2, 0).contiguous().cpu().numpy()
-                    )
-                    self.recording_sp.stdin.write(frame_np.tobytes())
+                    ok = self._nv_encoder.write_frame_gpu(frame)
                 else:
-                    self.recording_sp.stdin.write(frame.tobytes())
-                self.frames_written += 1
-                return True
-            except OSError as e:
-                print(f"[WARN] Error writing frame to FFmpeg stdin: {e}")
-                return False
-        return False
+                    ok = self._nv_encoder.write_frame_cpu_bgr(frame)
+                if ok:
+                    self.frames_written += 1
+                return ok
+
+            if (
+                self.recording_sp
+                and self.recording_sp.stdin
+                and not self.recording_sp.stdin.closed
+            ):
+                try:
+                    if isinstance(frame, torch.Tensor):
+                        # Fallback conversion: GPU RGB [3, H, W] -> CPU BGR [H, W, 3]
+                        frame_np = (
+                            frame[[2, 1, 0]].permute(1, 2, 0).contiguous().cpu().numpy()
+                        )
+                        self.recording_sp.stdin.write(memoryview(frame_np))
+                    else:
+                        self.recording_sp.stdin.write(
+                            memoryview(numpy.ascontiguousarray(frame))
+                        )
+                    self.frames_written += 1
+                    return True
+                except OSError as e:
+                    print(f"[WARN] Error writing frame to FFmpeg stdin: {e}")
+                    return False
+            return False
+        finally:
+            if lock is not None:
+                lock.release()
 
     def close_process(
         self,
@@ -517,50 +676,61 @@ class FFmpegEncoder:
         skip_vui_remux: bool = False,
     ) -> None:
         """Flushes and closes the active NVENC or FFmpeg encoder session."""
-        if self._nv_encoder is not None:
-            try:
-                self._nv_encoder.close(abort=abort, skip_vui_remux=skip_vui_remux)
-            except Exception as e:
-                print(f"[ERROR] Error closing PyNvVideoCodec encoder: {e}")
-            self._nv_encoder = None
-
-        if not self.recording_sp:
-            return
-
-        # 1. Graceful Shutdown Request (Send EOF via stdin)
-        if self.recording_sp.stdin and not self.recording_sp.stdin.closed:
-            try:
-                self.recording_sp.stdin.close()
-            except OSError as e:
-                print(f"[WARN] Error closing FFmpeg stdin: {e}")
-
-        # 2. Wait for natural finalization
+        lock = getattr(self, "_io_lock", None)
+        if lock is not None:
+            lock.acquire()
         try:
-            # Wait up to 'timeout' seconds for FFmpeg to safely flush buffers and write the MOOV atom.
-            # Crucial for 4K/8K/VR180 where I/O flushing takes time.
-            self.recording_sp.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            print(
-                f"[WARN] FFmpeg subprocess timed out after {timeout}s. Attempting graceful terminate..."
-            )
+            self.last_audio_mux_warning: Optional[str] = None
+            if self._nv_encoder is not None:
+                try:
+                    self._nv_encoder.close(abort=abort, skip_vui_remux=skip_vui_remux)
+                    self.last_audio_mux_warning = getattr(
+                        self._nv_encoder, "last_audio_mux_warning", None
+                    )
+                except Exception as e:
+                    print(f"[ERROR] Error closing PyNvVideoCodec encoder: {e}")
+                self._nv_encoder = None
 
-            # 3. Escalation Step 1: SIGTERM (Polite request to stop)
-            self.recording_sp.terminate()
+            if not self.recording_sp:
+                return
+
+            # 1. Graceful Shutdown Request (Send EOF via stdin)
+            if self.recording_sp.stdin and not self.recording_sp.stdin.closed:
+                try:
+                    self.recording_sp.stdin.close()
+                except OSError as e:
+                    print(f"[WARN] Error closing FFmpeg stdin: {e}")
+
+            # 2. Wait for natural finalization
             try:
-                # Give FFmpeg 5 seconds to respond to the terminate signal and write headers
-                self.recording_sp.wait(timeout=5)
-                print("[INFO] FFmpeg closed cleanly after terminate signal.")
+                # Wait up to 'timeout' seconds for FFmpeg to safely flush buffers and write the MOOV atom.
+                # Crucial for 4K/8K/VR180 where I/O flushing takes time.
+                self.recording_sp.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
-                # 4. Escalation Step 2: SIGKILL (Forceful destruction)
                 print(
-                    "[ERROR] FFmpeg ignored terminate signal and is hanging. Forcing kill (SIGKILL)."
+                    f"[WARN] FFmpeg subprocess timed out after {timeout}s. Attempting graceful terminate..."
                 )
-                self.recording_sp.kill()
-                self.recording_sp.wait()
-        except Exception as e:
-            print(f"[ERROR] Error waiting for FFmpeg subprocess: {e}")
 
-        self.recording_sp = None
+                # 3. Escalation Step 1: SIGTERM (Polite request to stop)
+                self.recording_sp.terminate()
+                try:
+                    # Give FFmpeg 5 seconds to respond to the terminate signal and write headers
+                    self.recording_sp.wait(timeout=5)
+                    print("[INFO] FFmpeg closed cleanly after terminate signal.")
+                except subprocess.TimeoutExpired:
+                    # 4. Escalation Step 2: SIGKILL (Forceful destruction)
+                    print(
+                        "[ERROR] FFmpeg ignored terminate signal and is hanging. Forcing kill (SIGKILL)."
+                    )
+                    self.recording_sp.kill()
+                    self.recording_sp.wait()
+            except Exception as e:
+                print(f"[ERROR] Error waiting for FFmpeg subprocess: {e}")
+
+            self.recording_sp = None
+        finally:
+            if lock is not None:
+                lock.release()
 
     def is_running(self) -> bool:
         """Check if either NVENC or the FFmpeg subprocess is currently active."""
@@ -687,13 +857,17 @@ class FFmpegPostProcessor:
                 print(
                     f"[INFO] Extracting audio segment {idx + 1}/{len(segments)}: {start_time:.3f}s → {end_time:.3f}s"
                 )
-                subprocess.run(args, check=True, capture_output=True, text=True)
+                subprocess.run(
+                    args, check=True, capture_output=True, text=True, timeout=600
+                )
 
                 if not FFmpegPostProcessor.validate_audio_file(audio_file):
                     print(
                         f"[WARN] Validation failed for segment {idx + 1}, retrying extraction once"
                     )
-                    subprocess.run(args, check=True, capture_output=True, text=True)
+                    subprocess.run(
+                        args, check=True, capture_output=True, text=True, timeout=600
+                    )
                     if not FFmpegPostProcessor.validate_audio_file(audio_file):
                         print(
                             f"[ERROR] Retried segment {idx + 1} is still invalid after validation"
@@ -730,10 +904,10 @@ class FFmpegPostProcessor:
 
         concat_file = os.path.join(temp_audio_dir, "concat_manifest.txt")
         try:
-            with open(concat_file, "w") as f:
+            with open(concat_file, "w", encoding="utf-8") as f:
                 for audio_file in audio_files:
                     abs_path = os.path.abspath(audio_file)
-                    formatted_path = abs_path.replace("\\", "/")
+                    formatted_path = abs_path.replace("\\", "/").replace("'", "'\\''")
                     f.write(f"file '{formatted_path}'\n")
         except OSError as e:
             print(f"[ERROR] Failed to create concat manifest: {e}")
@@ -764,7 +938,7 @@ class FFmpegPostProcessor:
 
         try:
             print(f"[INFO] Concatenating {len(audio_files)} audio segment(s)...")
-            subprocess.run(args, check=True)
+            subprocess.run(args, check=True, timeout=600)
             print("[INFO] ✓ Successfully concatenated audio segments")
             return output_audio
         except Exception as e:
@@ -818,7 +992,7 @@ class FFmpegPostProcessor:
         )
 
         try:
-            subprocess.run(args, check=True)
+            subprocess.run(args, check=True, timeout=600)
             print(
                 f"[WARN] Audio processing failed; emitted video-only output: {output_video}"
             )
@@ -853,7 +1027,7 @@ class FFmpegPostProcessor:
         ]
 
         try:
-            subprocess.run(args, check=True)
+            subprocess.run(args, check=True, timeout=600)
             print(
                 f"[WARN] Segment audio concat failed; emitted video-only output: {final_file_path}"
             )

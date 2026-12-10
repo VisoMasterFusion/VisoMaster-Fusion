@@ -98,3 +98,41 @@ def test_copy_mapping_data_accepts_parameters_dict(defaults):
 def test_copy_mapping_data_rejects_non_mapping():
     assert copy_mapping_data(None) == {}
     assert copy_mapping_data(123) == {}
+
+
+def test_getitem_deep_copies_mutable_defaults_without_mutating_data_and_copy():
+    defaults = {"a": 1, "items": [1, 2]}
+    pd = ParametersDict({"x": 10}, defaults)
+
+    got = pd["items"]
+    got.append(3)
+    assert "items" not in pd.data
+    assert defaults["items"] == [1, 2]
+    assert pd["items"] == [1, 2]
+
+    cp = pd.copy()
+    assert isinstance(cp, ParametersDict)
+    assert cp.data == {"x": 10}
+    cp["x"] = 99
+    assert pd["x"] == 10
+
+
+# --- Fast copy regression test ---
+import numpy as np
+
+
+def test_parameters_dict_fast_copy_deep_copies_mutables():
+    from app.helpers.miscellaneous import ParametersDict
+
+    defaults = {"a": 1, "b": "hello", "c": [1, 2], "d": {"x": 10}}
+    arr = np.array([1.0, 2.0], dtype=np.float32)
+    pd = ParametersDict({"a": 5, "b": "world", "c": [3, 4], "arr": arr}, defaults)
+    copied = pd.copy()
+
+    assert copied["a"] == 5
+    assert copied["b"] == "world"
+    assert copied["d"] == {"x": 10}
+    copied["c"].append(99)
+    copied["arr"][0] = 42.0
+    assert pd["c"] == [3, 4]
+    assert pd["arr"][0] == 1.0

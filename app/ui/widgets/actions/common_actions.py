@@ -6,22 +6,39 @@ from pyqttoast import Toast, ToastPreset, ToastPosition
 from PySide6 import QtWidgets, QtCore, QtGui
 
 from app.ui.widgets import widget_components
-from app.ui.widgets.settings_layout_data import SETTINGS_LAYOUT_DATA
-from app.ui.widgets.common_layout_data import COMMON_LAYOUT_DATA
-from app.ui.widgets.denoiser_layout_data import DENOISER_LAYOUT_DATA
 import app.helpers.miscellaneous as misc_helpers
 from app.helpers.miscellaneous import get_video_rotation
-from app.helpers.typing_helper import ControlTypes
+from app.helpers.typing_helper import (
+    ControlTypes,
+    FacesParametersTypes,
+    ParametersTypes,
+)
 
 if TYPE_CHECKING:
     from app.ui.main_ui import MainWindow
 
-# PERF-01: Module-level constant built once from layout data, reused in set_control_widgets_values
-_ALL_CONTROL_WIDGET_OPTIONS: dict = {}
-for _layout_source in [SETTINGS_LAYOUT_DATA, COMMON_LAYOUT_DATA, DENOISER_LAYOUT_DATA]:
-    for _group_data in _layout_source.values():
-        for _widget_key, _widget_data in _group_data.items():
-            _ALL_CONTROL_WIDGET_OPTIONS[_widget_key] = _widget_data
+# PERF-01: Lazily built once from layout data (avoids circular import with control_actions)
+_ALL_CONTROL_WIDGET_OPTIONS: Optional[dict] = None
+
+
+def _get_all_control_widget_options() -> dict:
+    global _ALL_CONTROL_WIDGET_OPTIONS
+    if _ALL_CONTROL_WIDGET_OPTIONS is None:
+        from app.ui.widgets.common_layout_data import COMMON_LAYOUT_DATA
+        from app.ui.widgets.denoiser_layout_data import DENOISER_LAYOUT_DATA
+        from app.ui.widgets.settings_layout_data import SETTINGS_LAYOUT_DATA
+
+        options: dict = {}
+        for _layout_source in (
+            SETTINGS_LAYOUT_DATA,
+            COMMON_LAYOUT_DATA,
+            DENOISER_LAYOUT_DATA,
+        ):
+            for _group_data in _layout_source.values():
+                for _widget_key, _widget_data in _group_data.items():
+                    options[_widget_key] = _widget_data
+        _ALL_CONTROL_WIDGET_OPTIONS = options
+    return _ALL_CONTROL_WIDGET_OPTIONS
 
 
 @QtCore.Slot(str, str, QtWidgets.QWidget)
@@ -82,7 +99,10 @@ def update_control(
     control_value,
     exec_function: Optional[Callable] = None,
     exec_function_args: Optional[list] = None,
+    enable_refresh_frame: bool = True,
 ):
+    if getattr(main_window, "_syncing_marker_widgets", False):
+        return
     exec_function_args = exec_function_args or []
     current_position = main_window.videoSeekSlider.value()
 
@@ -90,7 +110,9 @@ def update_control(
     # FIX: We MUST update the dictionary value regardless of the exec_function,
     # otherwise marker data becomes stale and reverts user changes on seek.
     if main_window.markers.get(current_position):
-        main_window.markers[current_position]["control"][control_name] = control_value
+        main_window.markers[current_position].setdefault(
+            "control", cast(ControlTypes, {})
+        )[control_name] = control_value
 
     if exec_function:
         # Only execute the function if the value is different from current
@@ -115,7 +137,8 @@ def update_control(
                     control_name
                 ] = control_value
 
-    refresh_frame(main_window)
+    if enable_refresh_frame:
+        refresh_frame(main_window)
 
 
 def create_default_parameter(
@@ -147,6 +170,8 @@ def update_parameter(
     exec_function: Optional[Callable] = None,
     exec_function_args: Optional[list] = None,
 ):
+    if getattr(main_window, "_syncing_marker_widgets", False):
+        return
     exec_function_args = exec_function_args or []
     current_position = main_window.videoSeekSlider.value()
     face_id = main_window.selected_target_face_id
@@ -169,9 +194,13 @@ def update_parameter(
 
     # Update marker parameters if applicable
     if main_window.markers.get(current_position) and face_id:
-        main_window.markers[current_position]["parameters"][face_id][parameter_name] = (
-            parameter_value
+        marker_params = main_window.markers[current_position].setdefault(
+            "parameters", cast(FacesParametersTypes, {})
         )
+        face_marker_params = marker_params.setdefault(
+            face_id, cast(ParametersTypes, {})
+        )
+        face_marker_params[parameter_name] = parameter_value
 
     # Update parameters for the selected face
     if main_window.target_faces and face_id:
@@ -209,8 +238,10 @@ def update_parameter(
 
 
 def refresh_frame(main_window: "MainWindow", synchronous: bool = False):
-    # PERF-05: Skip frame refresh if a batch update is in progress
-    if getattr(main_window, "_batch_update_in_progress", False):
+    # PERF-05: Skip frame refresh if a batch update or marker widget sync is in progress
+    if getattr(main_window, "_batch_update_in_progress", False) or getattr(
+        main_window, "_syncing_marker_widgets", False
+    ):
         return
     video_processor = main_window.video_processor
     if not video_processor.processing:
@@ -363,6 +394,157 @@ def set_parameter_row_visibility(current_widget, visible: bool):
         current_widget.line_edit.setVisible(visible)
 
 
+def _is_widget_layout_visible(
+    main_window: "MainWindow",
+    group_layout_data: dict,
+    widget_name: str,
+    _visited: Optional[set[str]] = None,
+) -> bool:
+    """Recursively evaluate whether a widget's parent selection/toggle chain allows visibility."""
+    if _visited is None:
+        _visited = set()
+    if widget_name in _visited:
+        return True
+    _visited.add(widget_name)
+
+    layout_info = group_layout_data.get(widget_name)
+    if not isinstance(layout_info, dict):
+        return True
+
+    # 1. Check Selection Condition (ALL parent selections must match AND be visible)
+    parent_selections = layout_info.get("parentSelection", [])
+    if isinstance(parent_selections, str):
+        parent_selections = [parent_selections]
+    required_values = layout_info.get("requiredSelectionValue", [])
+    if isinstance(required_values, str):
+        required_values = [required_values]
+
+    for p_sel, req_val in zip(parent_selections, required_values):
+        sel_widget = main_window.parameter_widgets.get(p_sel)
+        if not sel_widget or sel_widget.currentText() != req_val:
+            return False
+        if p_sel in group_layout_data and not _is_widget_layout_visible(
+            main_window, group_layout_data, p_sel, _visited
+        ):
+            return False
+
+    # 2. Check Toggle Condition (and recursive parent visibility)
+    parent_toggles = layout_info.get("parentToggle", "")
+    if parent_toggles:
+        required_val = layout_info.get("requiredToggleValue", True)
+        if "," in parent_toggles:
+            # Legacy comma logic (iterative check)
+            result = [item.strip() for item in parent_toggles.split(",")]
+            parent_toggle_is_checked = False
+            last_name = ""
+            for required_widget_name in result:
+                last_name = required_widget_name
+                w = main_window.parameter_widgets.get(required_widget_name)
+                if w:
+                    parent_toggle_is_checked = w.isChecked()
+            if required_val != parent_toggle_is_checked:
+                return False
+            if last_name in group_layout_data and not _is_widget_layout_visible(
+                main_window, group_layout_data, last_name, _visited
+            ):
+                return False
+        elif "|" in parent_toggles:
+            result = [item.strip() for item in parent_toggles.split("|")]
+            any_active = False
+            for required_widget_name in result:
+                w = main_window.parameter_widgets.get(required_widget_name)
+                if w and w.isChecked():
+                    if (
+                        required_widget_name not in group_layout_data
+                        or _is_widget_layout_visible(
+                            main_window,
+                            group_layout_data,
+                            required_widget_name,
+                            set(_visited),
+                        )
+                    ):
+                        any_active = True
+                        break
+            if required_val != any_active:
+                return False
+        elif "&" in parent_toggles:
+            result = [item.strip() for item in parent_toggles.split("&")]
+            all_active = True
+            for required_widget_name in result:
+                w = main_window.parameter_widgets.get(required_widget_name)
+                if w and not w.isChecked():
+                    all_active = False
+                    break
+                if (
+                    required_widget_name in group_layout_data
+                    and not _is_widget_layout_visible(
+                        main_window,
+                        group_layout_data,
+                        required_widget_name,
+                        set(_visited),
+                    )
+                ):
+                    all_active = False
+                    break
+            if required_val != all_active:
+                return False
+        else:
+            t_name = parent_toggles.strip()
+            w = main_window.parameter_widgets.get(t_name)
+            parent_toggle_is_checked = w.isChecked() if w else False
+            if required_val != parent_toggle_is_checked:
+                return False
+            if t_name in group_layout_data and not _is_widget_layout_visible(
+                main_window, group_layout_data, t_name, _visited
+            ):
+                return False
+
+    return True
+
+
+def _widget_depends_on(
+    group_layout_data: dict,
+    widget_name: str,
+    target_parent: str,
+    _visited: Optional[set[str]] = None,
+) -> bool:
+    """Return True if target_parent appears anywhere in widget_name's parent chain."""
+    if _visited is None:
+        _visited = set()
+    if widget_name in _visited:
+        return False
+    _visited.add(widget_name)
+
+    layout_info = group_layout_data.get(widget_name)
+    if not isinstance(layout_info, dict):
+        return False
+
+    parents: list[str] = []
+    p_sel = layout_info.get("parentSelection", [])
+    if isinstance(p_sel, str):
+        parents.append(p_sel.strip())
+    elif isinstance(p_sel, (list, tuple)):
+        parents.extend(str(s).strip() for s in p_sel if s)
+
+    p_tog = layout_info.get("parentToggle", "")
+    if isinstance(p_tog, str) and p_tog:
+        for sep in (",", "|", "&"):
+            if sep in p_tog:
+                parents.extend(s.strip() for s in p_tog.split(sep) if s.strip())
+                break
+        else:
+            parents.append(p_tog.strip())
+
+    for p in parents:
+        if p == target_parent:
+            return True
+        if p in group_layout_data and _widget_depends_on(
+            group_layout_data, p, target_parent, _visited
+        ):
+            return True
+    return False
+
+
 # Function to Hide Elements conditionally from values in LayoutData (Currently supports using Selection box and Toggle button to hide other widgets)
 def show_hide_related_widgets(
     main_window: "MainWindow",
@@ -374,159 +556,26 @@ def show_hide_related_widgets(
     if main_window.parameter_widgets:
         group_layout_data = parent_widget.group_layout_data  # Dictionary contaning layout data of all elements in the group of the parent_widget
 
-        # --- CASE 1: PARENT IS A SELECTION BOX (e.g., Simple/Advanced) ---
-        if "Selection" in parent_widget_name:
-            for widget_name in group_layout_data.keys():
-                current_widget = main_window.parameter_widgets.get(widget_name)
-                layout_info = group_layout_data[widget_name]
-
-                # Normalize parent selections and required values into lists
-                parent_selections = layout_info.get("parentSelection", [])
-                if isinstance(parent_selections, str):
-                    parent_selections = [parent_selections]
-
-                required_values = layout_info.get("requiredSelectionValue", [])
-                if isinstance(required_values, str):
-                    required_values = [required_values]
-
-                # Only process widgets that depend on THIS selection box
-                if parent_widget_name in parent_selections and current_widget:
-                    # 1. Check Selection Condition (ALL parent selections must be met)
-                    selection_condition_met = True
-                    for p_sel, req_val in zip(parent_selections, required_values):
-                        sel_widget = main_window.parameter_widgets.get(p_sel)
-                        if not sel_widget or sel_widget.currentText() != req_val:
-                            selection_condition_met = False
-                            break
-
-                    # 2. Check Toggle Condition (Cross-Check)
-                    # Even if selection matches, we must check if the parent toggles are ON
-                    toggle_condition_met = True
-                    parentToggles = layout_info.get("parentToggle", "")
-
-                    if parentToggles and selection_condition_met:
-                        if "&" in parentToggles:
-                            toggles = [t.strip() for t in parentToggles.split("&")]
-                            for t_name in toggles:
-                                t_widget = main_window.parameter_widgets.get(t_name)
-                                if t_widget and not t_widget.isChecked():
-                                    toggle_condition_met = False
-                                    break
-                        elif "|" in parentToggles:
-                            toggle_condition_met = False
-                            toggles = [t.strip() for t in parentToggles.split("|")]
-                            for t_name in toggles:
-                                t_widget = main_window.parameter_widgets.get(t_name)
-                                if t_widget and t_widget.isChecked():
-                                    toggle_condition_met = True
-                                    break
-                        else:
-                            # Single toggle or simple logic
-                            t_widget = main_window.parameter_widgets.get(parentToggles)
-                            required_val = layout_info.get("requiredToggleValue", True)
-                            if t_widget and t_widget.isChecked() != required_val:
-                                toggle_condition_met = False
-
-                    # Final Decision
-                    if selection_condition_met and toggle_condition_met:
-                        set_parameter_row_visibility(current_widget, True)
-                    else:
-                        set_parameter_row_visibility(current_widget, False)
-
-        # --- CASE 2: PARENT IS A TOGGLE BUTTON ---
-        elif "Toggle" in parent_widget_name:
-            for widget_name in group_layout_data.keys():
-                if widget_name not in main_window.parameter_widgets:
+        if "Selection" in parent_widget_name or "Toggle" in parent_widget_name:
+            for widget_name, layout_info in group_layout_data.items():
+                if not isinstance(layout_info, dict):
                     continue
-                current_widget = main_window.parameter_widgets[widget_name]
-                layout_info = group_layout_data[widget_name]
+                if not _widget_depends_on(
+                    group_layout_data, widget_name, parent_widget_name
+                ):
+                    continue
+                current_widget = main_window.parameter_widgets.get(widget_name)
+                if current_widget is None:
+                    continue
+                is_visible = _is_widget_layout_visible(
+                    main_window, group_layout_data, widget_name
+                )
+                set_parameter_row_visibility(current_widget, is_visible)
 
-                parentToggles = layout_info.get("parentToggle", "")
-
-                # Only process widgets that depend on THIS toggle (or have it in their chain)
-                if parent_widget_name in parentToggles:
-                    # 1. Check Selection Condition (Cross-Check)
-                    # Before evaluating toggles, check if ALL parent Selections are valid
-                    selection_condition_met = True
-
-                    # Normalize to handle multi-selections
-                    parent_selections = layout_info.get("parentSelection", [])
-                    if isinstance(parent_selections, str):
-                        parent_selections = [parent_selections]
-
-                    required_values = layout_info.get("requiredSelectionValue", [])
-                    if isinstance(required_values, str):
-                        required_values = [required_values]
-
-                    if parent_selections:
-                        for p_sel, req_val in zip(parent_selections, required_values):
-                            sel_widget = main_window.parameter_widgets.get(p_sel)
-                            if sel_widget and sel_widget.currentText() != req_val:
-                                selection_condition_met = False
-                                break
-
-                    # 2. Check Toggle Condition
-                    toggle_condition_met = False
-
-                    # DEPRECATED: comma-separated toggle syntax; evaluates only the last toggle. Use '&' or '|' instead.
-                    if "," in parentToggles:
-                        # Legacy comma logic (iterative check)
-                        result = [item.strip() for item in parentToggles.split(",")]
-                        parentToggle_ischecked = False
-                        for _, required_widget_name in enumerate(result):
-                            w = main_window.parameter_widgets.get(required_widget_name)
-                            if w:
-                                parentToggle_ischecked = w.isChecked()
-
-                        if (
-                            layout_info.get("requiredToggleValue")
-                            == parentToggle_ischecked
-                        ):
-                            toggle_condition_met = True
-
-                    elif "|" in parentToggles:
-                        # OR Logic
-                        result = [item.strip() for item in parentToggles.split("|")]
-                        any_checked = False
-                        for required_widget_name in result:
-                            w = main_window.parameter_widgets.get(required_widget_name)
-                            if w and w.isChecked():
-                                any_checked = True
-                                break
-
-                        if layout_info.get("requiredToggleValue") == any_checked:
-                            toggle_condition_met = True
-
-                    elif "&" in parentToggles:
-                        # AND Logic
-                        result = [item.strip() for item in parentToggles.split("&")]
-                        all_checked = True
-                        for required_widget_name in result:
-                            w = main_window.parameter_widgets.get(required_widget_name)
-                            if w and not w.isChecked():
-                                all_checked = False
-                                break
-
-                        if layout_info.get("requiredToggleValue") == all_checked:
-                            toggle_condition_met = True
-
-                    else:
-                        # Single Toggle
-                        w = main_window.parameter_widgets.get(parentToggles)
-                        parentToggle_ischecked = w.isChecked() if w else False
-                        if (
-                            layout_info.get("requiredToggleValue")
-                            == parentToggle_ischecked
-                        ):
-                            toggle_condition_met = True
-
-                    # Final Decision
-                    if selection_condition_met and toggle_condition_met:
-                        set_parameter_row_visibility(current_widget, True)
-                    else:
-                        set_parameter_row_visibility(current_widget, False)
-
-            parent_widget.start_animation()
+            if "Toggle" in parent_widget_name and hasattr(
+                parent_widget, "start_animation"
+            ):
+                parent_widget.start_animation()
 
 
 # @misc_helpers.benchmark
@@ -545,11 +594,11 @@ def get_pixmap_from_frame(main_window: "MainWindow", frame: np.ndarray):
             QtGui.QImage.Format.Format_Grayscale8,
         )
     else:
-        # Frame in color
+        # Frame in color (BGR888 directly avoids full-frame CPU .rgbSwapped() copy)
         bytes_per_line = 3 * width
         q_img = QtGui.QImage(
-            frame.data, width, height, bytes_per_line, QtGui.QImage.Format.Format_RGB888
-        ).rgbSwapped()
+            frame.data, width, height, bytes_per_line, QtGui.QImage.Format.Format_BGR888
+        )
     pixmap = QtGui.QPixmap.fromImage(q_img)
     return pixmap
 
@@ -583,8 +632,15 @@ def update_gpu_memory_progressbar(main_window: "MainWindow"):
 def set_gpu_memory_progressbar_value(
     main_window: "MainWindow", memory_used, memory_total
 ):
-    main_window.vramProgressBar.setMaximum(memory_total)
-    main_window.vramProgressBar.setValue(memory_used)
+    memory_total = max(0, int(memory_total))
+    memory_used = max(0, int(memory_used))
+    last_vals = getattr(main_window, "_last_vram_progressbar_vals", None)
+    if last_vals == (memory_used, memory_total):
+        return
+    main_window._last_vram_progressbar_vals = (memory_used, memory_total)
+    display_used = min(memory_used, memory_total) if memory_total > 0 else 0
+    main_window.vramProgressBar.setMaximum(max(memory_total, 1))
+    main_window.vramProgressBar.setValue(display_used)
     main_window.vramProgressBar.setFormat(
         f"{round(memory_used / 1024, 2)} GB / {round(memory_total / 1024, 2)} GB (%p%)"
     )
@@ -656,21 +712,22 @@ def extract_frame_as_image(
         height, width, _ = frame.shape
         bytes_per_line = 3 * width
 
-        # Format_RGB888 strictly respects PySide6 enums
+        # Format_BGR888 avoids full-frame CPU .rgbSwapped() copy on OpenCV BGR frames
         q_img = QtGui.QImage(
-            frame.data, width, height, bytes_per_line, QtGui.QImage.Format.Format_RGB888
-        ).rgbSwapped()
+            frame.data, width, height, bytes_per_line, QtGui.QImage.Format.Format_BGR888
+        )
 
         if scale is None:
-            # .copy() decouples the QImage from the numpy array memory, which
-            # .scaled() would otherwise have done for us.
+            # .copy() decouples the QImage from the numpy array memory.
             return q_img.copy()
-        # .scaled() returns a deep copy, completely decoupling from the numpy array memory!
-        return q_img.scaled(
+        scaled_img = q_img.scaled(
             *scale,
             QtCore.Qt.AspectRatioMode.KeepAspectRatio,
             QtCore.Qt.TransformationMode.SmoothTransformation,
         )
+        # Qt's QImage.scaled() returns *this (a shallow view into frame.data) when the
+        # image already matches target size (e.g. cached thumbnails); always detach!
+        return scaled_img.copy() if scaled_img.size() == q_img.size() else scaled_img
 
     # For images and videos, first check for a cached thumbnail.
     if file_type in ["image", "video"]:
@@ -732,45 +789,46 @@ def extract_frame_as_image(
 
         for _attempt in range(3):
             cap = cv2.VideoCapture(media_file_path)
-            if cap.isOpened():
-                # Explicitly enable OpenCV's auto-rotation
-                if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
-                    cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
-                width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-                height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-                total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-                frame_rate = float(cap.get(cv2.CAP_PROP_FPS))
-                bitrate_kbits = float(cap.get(cv2.CAP_PROP_BITRATE))
-                if rotation_angle in (90, 270):
-                    width, height = height, width
-                metadata = misc_helpers.MediaMetadata(
-                    width=max(0, width),
-                    height=max(0, height),
-                    total_frames=max(0, total_frames),
-                    frame_rate=max(0.0, frame_rate),
-                    bitrate_kbits=max(0.0, bitrate_kbits),
-                )
-                if total_frames > 0:
-                    middle_frame_no = total_frames // 2
-                    cap.set(cv2.CAP_PROP_POS_FRAMES, middle_frame_no)
-                    ret, frame = misc_helpers.read_frame(cap, rotation_angle)
-                    cap.release()
-                    if ret:
-                        break  # success — exit retry loop
-                    cap = None  # mark for next attempt
-                else:
-                    cap.release()
-                    cap = None
-            else:
-                cap = None
+            ret = False
+            try:
+                if cap.isOpened():
+                    # Explicitly enable OpenCV's auto-rotation
+                    if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
+                        cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
+                    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+                    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+                    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+                    frame_rate = float(cap.get(cv2.CAP_PROP_FPS))
+                    bitrate_kbits = float(cap.get(cv2.CAP_PROP_BITRATE))
+                    if rotation_angle in (90, 270):
+                        width, height = height, width
+                    metadata = misc_helpers.MediaMetadata(
+                        width=max(0, width),
+                        height=max(0, height),
+                        total_frames=max(0, total_frames),
+                        frame_rate=max(0.0, frame_rate),
+                        bitrate_kbits=max(0.0, bitrate_kbits),
+                    )
+                    if total_frames > 0:
+                        middle_frame_no = total_frames // 2
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, middle_frame_no)
+                        ret, frame = misc_helpers.read_frame(cap, rotation_angle)
+            finally:
+                misc_helpers.release_capture(cap)
+            if ret:
+                break  # success — exit retry loop
             if _attempt < 2:
                 _time.sleep(0.5)  # wait before retry (file may still be flushed)
     elif file_type == "webcam":
         camera = cv2.VideoCapture(webcam_index, webcam_backend)
-        if camera.isOpened():
-            # Pass 0 for webcam rotation
-            ret, frame = misc_helpers.read_frame(camera, 0)
-            camera.release()  # Release camera immediately after grabbing one frame
+        try:
+            if camera.isOpened():
+                # Pass 0 for webcam rotation
+                ret, frame = misc_helpers.read_frame(camera, 0)
+        finally:
+            misc_helpers.release_capture(
+                camera
+            )  # Release camera immediately after grabbing one frame
 
     if isinstance(frame, np.ndarray):
         # Create a new thumbnail in the cache for next time.
@@ -846,10 +904,13 @@ def set_widgets_values_using_face_id_parameters(
             widget = parameter_widgets.get(parameter_name)
             if widget:
                 # temporarily disable refreshing the frame to prevent slowing due to unnecessary processing
+                prev_refresh = getattr(widget, "enable_refresh_frame", True)
                 widget.enable_refresh_frame = False
-                # QUAL-05: Delegate to shared helper instead of inline isinstance chain
-                _set_single_widget_value(widget, parameter_value)
-                widget.enable_refresh_frame = True
+                try:
+                    # QUAL-05: Delegate to shared helper instead of inline isinstance chain
+                    _set_single_widget_value(widget, parameter_value)
+                finally:
+                    widget.enable_refresh_frame = prev_refresh
     finally:
         main_window._batch_update_in_progress = previous_batch_flag
         # Trigger a single refresh only if this function owns the outermost batch scope.
@@ -868,39 +929,68 @@ def set_control_widgets_values(main_window: "MainWindow", enable_exec_func=True)
     parameter_widgets = main_window.parameter_widgets
 
     # PERF-01: Use the module-level pre-built constant instead of rebuilding the dict on every call
-    all_widget_options = _ALL_CONTROL_WIDGET_OPTIONS
+    all_widget_options = _get_all_control_widget_options()
 
-    # Iterate through control items and update widgets
-    for control_name, control_value in control.items():
-        widget = parameter_widgets.get(control_name)
+    previous_batch_flag = getattr(main_window, "_batch_update_in_progress", False)
+    main_window._batch_update_in_progress = True
+    main_window._batch_denoiser_state_synced = False
+    if not previous_batch_flag:
+        main_window._batch_kv_recalc_needed = False
+    try:
+        # Iterate through control items and update widgets
+        for control_name, control_value in control.items():
+            widget = parameter_widgets.get(control_name)
 
-        if widget:
-            # Temporarily disable frame refresh
-            widget.enable_refresh_frame = False
+            if widget:
+                # Temporarily disable frame refresh
+                prev_refresh = getattr(widget, "enable_refresh_frame", True)
+                widget.enable_refresh_frame = False
+                try:
+                    # QUAL-05: Delegate to shared helper instead of inline isinstance chain
+                    _set_single_widget_value(widget, control_value)
 
-            # QUAL-05: Delegate to shared helper instead of inline isinstance chain
-            _set_single_widget_value(widget, control_value)
-
-            if enable_exec_func:
-                # Execute any associated function, if defined
-                widget_definition = all_widget_options.get(
-                    control_name
-                )  # Use .get() for safety
-                if widget_definition:
-                    exec_function_data = widget_definition.get("exec_function")
-                    if exec_function_data:
-                        # The functions in control_actions.py are typically (main_window, value, *additional_args)
-                        exec_args_from_layout = widget_definition.get(
-                            "exec_function_args", []
-                        )
-                        final_exec_args = [
-                            main_window,
-                            control_value,
-                        ] + exec_args_from_layout
-                        exec_function_data(*final_exec_args)
-
-            # Re-enable frame refresh
-            widget.enable_refresh_frame = True
+                    if enable_exec_func:
+                        # Execute any associated function, if defined
+                        widget_definition = all_widget_options.get(
+                            control_name
+                        )  # Use .get() for safety
+                        if widget_definition:
+                            exec_function_data = widget_definition.get("exec_function")
+                            if exec_function_data:
+                                # The functions in control_actions.py are typically (main_window, value, *additional_args)
+                                exec_args_from_layout = widget_definition.get(
+                                    "exec_function_args", []
+                                )
+                                final_exec_args = [
+                                    main_window,
+                                    control_value,
+                                ] + exec_args_from_layout
+                                exec_function_data(*final_exec_args)
+                finally:
+                    # Restore previous frame refresh flag
+                    widget.enable_refresh_frame = prev_refresh
+    finally:
+        main_window._batch_denoiser_state_synced = False
+        main_window._batch_update_in_progress = previous_batch_flag
+        if not previous_batch_flag:
+            if getattr(main_window, "_batch_kv_recalc_needed", False):
+                main_window._batch_kv_recalc_needed = False
+                target_faces = getattr(main_window, "target_faces", None) or {}
+                for target_face in target_faces.values():
+                    if hasattr(target_face, "assigned_kv_map"):
+                        target_face.assigned_kv_map = None
+                    if hasattr(target_face, "aged_kv_map"):
+                        target_face.aged_kv_map = None
+                    if hasattr(target_face, "calculate_assigned_input_embedding"):
+                        target_face.calculate_assigned_input_embedding()
+                selected_id = getattr(main_window, "selected_target_face_id", None)
+                if selected_id and selected_id in target_faces:
+                    active_face = target_faces.get(selected_id)
+                    if active_face is not None and hasattr(
+                        active_face, "assigned_kv_map"
+                    ):
+                        main_window.current_kv_tensors_map = active_face.assigned_kv_map
+            refresh_frame(main_window)
 
 
 @QtCore.Slot(QtWidgets.QListWidget, bool)

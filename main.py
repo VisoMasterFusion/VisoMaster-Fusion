@@ -14,10 +14,6 @@ from pathlib import Path
 # rebuild, e.g. PYTORCH_CUDA_ALLOC_CONF="max_split_size_mb:512,garbage_collection_threshold:0.8"
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "garbage_collection_threshold:0.8")
 
-import torch
-
-torch.set_grad_enabled(False)
-
 
 def _write_crash_log(exc: BaseException) -> Path:
     """Persist a full traceback to disk so the diagnostic survives even if the
@@ -48,6 +44,10 @@ def _run_app() -> None:
     """Boot the Qt app. Imports are inside the function so any startup error is
     captured by the outer try/except (otherwise a top-level import error would
     bypass the crash-log writer)."""
+    import torch
+
+    torch.set_grad_enabled(False)
+
     from app.ui import main_ui
     from PySide6 import QtWidgets
 
@@ -63,9 +63,12 @@ def _run_app() -> None:
     )
     args, remaining = parser.parse_known_args()
 
-    app = QtWidgets.QApplication(remaining)
-    app.setStyle(ProxyStyle())
-    with open("app/ui/styles/true_dark_styles.qss", "r") as f:
+    app = QtWidgets.QApplication([sys.argv[0], *remaining])
+    proxy_style = ProxyStyle()
+    app._proxy_style = proxy_style
+    app.setStyle(proxy_style)
+    qss_path = Path(__file__).resolve().parent / "app/ui/styles/true_dark_styles.qss"
+    with open(qss_path, "r", encoding="utf-8") as f:
         _style = f.read()
         _style = (
             qdarktheme.load_stylesheet(
@@ -80,7 +83,8 @@ def _run_app() -> None:
 
     frame_step_actions.add_frame_step_controls(window)
     screenshot_actions.add_screenshot_controls(window)
-    window.show()
+    if not window.isVisible():
+        window.show()
     app.exec()
 
 
@@ -90,7 +94,11 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         pass
     except Exception as e:
-        log_path = _write_crash_log(e)
+        log_path: Path | str
+        try:
+            log_path = _write_crash_log(e)
+        except Exception as log_err:
+            log_path = f"<failed to write crash log: {log_err}>"
         print("\n" + "=" * 70)
         print("[FATAL] VisoMaster crashed.")
         print("  Crash log written to:")

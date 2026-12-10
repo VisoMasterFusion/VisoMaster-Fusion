@@ -79,9 +79,11 @@ def main() -> int:
 
         # Reconstruct the providers list (JSON turns tuples into lists).
         providers = []
+        trt_requested = False
         for entry in providers_list:
             name = entry[0] if isinstance(entry, (tuple, list)) else entry
             if name == "TensorrtExecutionProvider":
+                trt_requested = True
                 providers.append((name, trt_options))
             elif isinstance(entry, (tuple, list)) and len(entry) > 1:
                 providers.append(tuple(entry))
@@ -96,6 +98,15 @@ def main() -> int:
         session = onnxruntime.InferenceSession(
             model_path, sess_options=session_options, providers=providers
         )
+
+        if trt_requested and "TensorrtExecutionProvider" not in session.get_providers():
+            print(
+                "[ONNX Prober]: ERROR - TensorrtExecutionProvider was requested but "
+                f"is not active in session providers: {session.get_providers()}",
+                flush=True,
+            )
+            del session
+            return 1
 
         # Wait until all CUDA operations (i.e., the engine build and the
         # serialization to disk) are *fully* complete before exiting.

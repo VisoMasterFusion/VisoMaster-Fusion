@@ -1463,5 +1463,246 @@ class SnapshotDefaultTests(unittest.TestCase):
         self.assertIsNone(commands._snapshot_out(None, False))
 
 
+class RuntimeSafetyAndTrtLabelTests(unittest.TestCase):
+    def test_widget_defs_populates_when_lazy_cache_is_none(self):
+        try:
+            from app.ui.widgets.actions import common_actions
+        except ImportError:
+            self.skipTest("app package unavailable outside VisoMaster checkout")
+
+        with mock.patch.object(common_actions, "_ALL_CONTROL_WIDGET_OPTIONS", None):
+            defs = commands._widget_defs()
+        self.assertIsInstance(defs, dict)
+        self.assertIn("ProvidersPrioritySelection", defs)
+
+    def test_multi_segment_frames_written_is_cumulative(self):
+        try:
+            from app.processors.video_processor import VideoProcessor
+        except ImportError:
+            self.skipTest("app package unavailable outside VisoMaster checkout")
+
+        vp = VideoProcessor.__new__(VideoProcessor)
+        vp.is_processing_segments = True
+        vp.frames_written = 50
+        vp.segment_frames_written_total = 0
+
+        rec = {"segments": 2, "written_base": 0}
+        self.assertEqual(commands._frames_written(vp, rec), 50)
+
+        vp.segment_frames_written_total += vp.frames_written
+        vp.frames_written = 0
+        self.assertEqual(vp.total_frames_written, 50)
+        self.assertEqual(commands._frames_written(vp, rec), 50)
+
+        vp.frames_written = 40
+        self.assertEqual(vp.total_frames_written, 90)
+        self.assertEqual(commands._frames_written(vp, rec), 90)
+
+    def test_off_gui_thread_commands_never_touch_qt_widgets_or_signals(self):
+        import threading
+
+        class _ForbidQt:
+            def isVisible(self):
+                raise AssertionError("Qt widget isVisible() called from worker thread!")
+
+            def isChecked(self):
+                raise AssertionError("Qt widget isChecked() called from worker thread!")
+
+            def connect(self, *_a, **_k):
+                raise AssertionError("Qt signal connect() called from worker thread!")
+
+        mp = SimpleNamespace(
+            model_lock=threading.RLock(),
+            models_pending_build={"ModelA"},
+            _trt_build_dialog=_ForbidQt(),
+            build_dialog_show=_ForbidQt(),
+            build_dialog_hide=_ForbidQt(),
+            show_build_dialog=_ForbidQt(),
+            hide_build_dialog=_ForbidQt(),
+        )
+        vp = SimpleNamespace(
+            processing=False,
+            recording=False,
+            is_processing_segments=False,
+            worker_pool_manager=None,
+        )
+        mw = SimpleNamespace(
+            models_processor=mp,
+            video_processor=vp,
+            build_progress_dialog=_ForbidQt(),
+            swapfacesButton=_ForbidQt(),
+            control={},
+            target_faces={},
+        )
+        ctx = SimpleNamespace(mw=mw)
+        with commands._UI_STATE_LOCK:
+            saved_ui_state = dict(commands._UI_STATE)
+        try:
+            commands._set_ui_state("swap_enabled", True)
+            commands._set_ui_state("build_dialog_visible", False)
+
+            ready = commands.cmd_ready_status(ctx)
+            self.assertTrue(ready["ready"])
+            self.assertEqual(ready["tensorrt_compiled_on_first_use"], ["ModelA"])
+
+            swap_state = commands._swap_state(mw, allow_qt_reads=False)
+            self.assertTrue(swap_state["enabled"])
+        finally:
+            with commands._UI_STATE_LOCK:
+                commands._UI_STATE.clear()
+                commands._UI_STATE.update(saved_ui_state)
+
+    def test_trt_worker_releases_session_before_force_unload(self):
+        import gc
+        import weakref
+
+        class _TrackableSession:
+            pass
+
+        holder = {}
+        alive_at_unload = []
+
+        mp = SimpleNamespace(models={}, models_pending_build=set())
+        mw = SimpleNamespace(models_processor=mp)
+
+        def fake_load(_mp, name, _item):
+            s = _TrackableSession()
+            holder["ref"] = weakref.ref(s)
+            _mp.models[name] = s
+            return s
+
+        def fake_unload(_mp, name):
+            _mp.models[name] = None
+            gc.collect()
+            alive_at_unload.append(holder["ref"]() is not None)
+
+        job = {
+            "cancel": False,
+            "running": True,
+            "current": None,
+            "items": [{"model": "FaceParser", "rebuild": False}],
+        }
+        with (
+            mock.patch.object(commands, "_atomic_models", return_value=["FaceParser"]),
+            mock.patch.object(commands, "_cache_state", return_value=None),
+            mock.patch.object(commands, "_load_with_capture", side_effect=fake_load),
+            mock.patch.object(commands, "_force_unload", side_effect=fake_unload),
+        ):
+            commands._trt_worker(mw, job)
+
+        self.assertEqual(alive_at_unload, [False])
+
+    def test_engine_label_delimiter_boundary_and_stale_precision_mismatch(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_dir = Path(tmpdir) / "trt"
+            cache_dir.mkdir()
+            (cache_dir / "Foo_ctx.onnx").write_bytes(b"ctx")
+            (cache_dir / "Foo2_sm89.engine").write_bytes(b"sibling-engine")
+
+            mp = SimpleNamespace(
+                trt_ep_options={"trt_engine_cache_path": str(cache_dir)},
+                models_pending_build=set(),
+                models_path={"Foo": "models/Foo.onnx"},
+                _is_base_onnx_name_unique=lambda _b: True,
+            )
+            label = commands._engine_label(mp, "Foo", "models/Foo.onnx", None)
+            self.assertEqual(label, commands.LAZY_LABEL)
+
+            (cache_dir / "MyModel_ctx.onnx").write_bytes(b"ctx")
+            (cache_dir / "MyModel_sm89_fp32.engine").write_bytes(b"stale")
+            mp2 = SimpleNamespace(
+                trt_ep_options={"trt_engine_cache_path": str(cache_dir)},
+                models_pending_build=set(),
+                _is_base_onnx_name_unique=lambda _b: True,
+                _engine_belongs_to_model=lambda fname, name, allow_legacy=True: (
+                    fname.startswith(name)
+                ),
+            )
+            stale_label = commands._engine_label(
+                mp2, "MyModel", "models/my_model.onnx", None
+            )
+            self.assertEqual(stale_label, "absent")
+
+    def test_recording_status_lock_safe_and_scan_active_attr(self):
+        mw = SimpleNamespace(
+            scan_issue_worker=None,
+            scan_issue_ui_state={"active": True},
+            swapfacesButton=None,
+            target_faces={},
+            video_processor=SimpleNamespace(
+                recording=False, is_processing_segments=False, processing=False
+            ),
+        )
+        self.assertTrue(commands._scan_active(mw, allow_qt_reads=False))
+        self.assertIsNone(commands._swap_state(mw, allow_qt_reads=True)["enabled"])
+
+        with commands._REC_LOCK:
+            saved_rec = dict(commands._REC)
+            commands._REC.clear()
+        with commands._BATCH_LOCK:
+            saved_batch = dict(commands._BATCH)
+            commands._BATCH.clear()
+        try:
+            res = commands.cmd_recording_status(SimpleNamespace(mw=mw))
+            self.assertFalse(res["active"])
+        finally:
+            with commands._REC_LOCK:
+                commands._REC.clear()
+                commands._REC.update(saved_rec)
+            with commands._BATCH_LOCK:
+                commands._BATCH.clear()
+                commands._BATCH.update(saved_batch)
+
+    def test_select_embedding_deselect_preserves_other_assigned_embeddings(self):
+        class _FakeBtn:
+            def __init__(self, name, checked=True):
+                self.embedding_name = name
+                self._checked = checked
+                self.clicked = False
+
+            def isEnabled(self):
+                return True
+
+            def isChecked(self):
+                return self._checked
+
+            def setChecked(self, v):
+                self._checked = bool(v)
+
+            def blockSignals(self, _b):
+                return False
+
+            def click(self):
+                self.clicked = True
+
+        btn_a = _FakeBtn("A", checked=True)
+        btn_b = _FakeBtn("B", checked=True)
+        recalc_called = {"n": 0}
+        face = SimpleNamespace(
+            assigned_merged_embeddings={"e1": {"arc": [1]}, "e2": {"arc": [2]}},
+            calculate_assigned_input_embedding=lambda: recalc_called.__setitem__(
+                "n", recalc_called["n"] + 1
+            ),
+        )
+        mw = SimpleNamespace(
+            target_faces={"f1": face},
+            selected_target_face_id="f1",
+            cur_selected_target_face_button=face,
+            merged_embeddings={"e1": btn_a, "e2": btn_b},
+            embedding_tab_states=[],
+        )
+        ctx = SimpleNamespace(mw=mw)
+        with mock.patch.object(commands, "_refresh", lambda _mw: None):
+            res = commands.cmd_select_embedding(ctx, "e1", face_id="f1", selected=False)
+        self.assertTrue(res["changed"])
+        self.assertEqual(res["assigned"], ["e2"])
+        self.assertFalse(btn_a.isChecked())
+        self.assertFalse(btn_a.clicked)
+        self.assertTrue(btn_b.isChecked())
+        self.assertEqual(recalc_called["n"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

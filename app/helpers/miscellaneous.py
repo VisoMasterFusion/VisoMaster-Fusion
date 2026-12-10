@@ -1,5 +1,7 @@
+import copy
 import math
 import os
+import re
 import shutil
 import cv2
 import time
@@ -26,6 +28,7 @@ from skimage import transform as trans
 # Scaling transforms cache — bounded LRU so long sessions with many interpolation
 # setting changes cannot grow this indefinitely.  In practice 2–5 entries are used.
 _transform_cache: OrderedDict = OrderedDict()
+_transform_cache_lock = threading.Lock()
 _TRANSFORM_CACHE_MAX = 32
 image_extensions = (
     ".jpg",
@@ -280,16 +283,18 @@ class ThumbnailManager:
 
         if not metadata_payload:
             try:
-                # The write, the size verdict and the cleanup are one atomic
-                # transaction. Readers only hold the lock while they open the file
-                # by path, so releasing it between the imwrite() and the os.remove()
-                # lets the UI thread open an oversized reject or hit a
-                # PermissionError on a thumbnail that is being deleted underneath it.
+                ok, encoded = cv2.imencode(".png", resized_frame)
+                if not ok:
+                    raise RuntimeError("Failed to encode PNG thumbnail.")
+                png_bytes = encoded.tobytes()
+                if len(png_bytes) > max_png_bytes:
+                    raise Exception("PNG file too large, falling back to JPEG.")
+                # Write and stale-sibling cleanup are one atomic transaction
+                # under self._lock; using cv2.imencode + open(..., "wb") also
+                # supports non-ASCII Windows paths where cv2.imwrite fails.
                 with self._lock:
-                    cv2.imwrite(png_path, resized_frame)
-                    if os.path.getsize(png_path) > max_png_bytes:
-                        os.remove(png_path)
-                        raise Exception("PNG file too large, falling back to JPEG.")
+                    with open(png_path, "wb") as f:
+                        f.write(png_bytes)
                     if os.path.exists(jpg_path):
                         os.remove(jpg_path)
                 return png_path
@@ -302,10 +307,13 @@ class ThumbnailManager:
                     cv2.IMWRITE_JPEG_PROGRESSIVE,
                     1,
                 ]
-                # self._lock is a plain (non-reentrant) Lock; the raise above has
-                # already unwound out of the with-block, so re-acquiring is safe.
+                ok, encoded = cv2.imencode(".jpg", resized_frame, jpeg_params)
+                if not ok:
+                    raise RuntimeError("Failed to encode JPEG thumbnail.")
+                jpg_bytes = encoded.tobytes()
                 with self._lock:
-                    cv2.imwrite(jpg_path, resized_frame, jpeg_params)
+                    with open(jpg_path, "wb") as f:
+                        f.write(jpg_bytes)
                     if os.path.exists(png_path):
                         os.remove(png_path)
                 return jpg_path
@@ -388,7 +396,7 @@ class ThumbnailManager:
                         if ret and decoded is not None:
                             frame = decoded
             finally:
-                cap.release()
+                release_capture(cap)
 
         if frame is not None:
             thumb_path = self.create_thumbnail(frame, file_str, metadata=metadata)
@@ -452,11 +460,24 @@ class ParametersDict(UserDict):
         self._default_parameters = default_parameters
 
     def __getitem__(self, key):
-        try:
+        if key in self.data:
             return self.data[key]
-        except KeyError:
-            self.__setitem__(key, self._default_parameters[key])
-            return self._default_parameters[key]
+        val = self._default_parameters[key]
+        if isinstance(val, (int, float, str, bool, bytes, type(None))):
+            return val
+        return copy.deepcopy(val)
+
+    def copy(self):
+        new_data = {
+            k: v
+            if isinstance(v, (int, float, str, bool, bytes, type(None)))
+            else copy.deepcopy(v)
+            for k, v in self.data.items()
+        }
+        return ParametersDict(new_data, self._default_parameters)
+
+    def __copy__(self):
+        return self.copy()
 
     def get(self, key, default=None):
         # Python 3.12 added UserDict.get(), which short-circuits on
@@ -523,10 +544,25 @@ def find_best_target_match(
     default_params_dict = dict(default_params)
 
     for target_id, target_face in target_faces.items():
-        face_id_str = str(getattr(target_face, "face_id", target_id))
+        if isinstance(target_face, Mapping):
+            face_id_str = str(target_face.get("face_id", target_id))
+            embs_by_model = target_face.get("embeddings_by_model") or {}
+            model_embs = (
+                embs_by_model.get(recognition_model)
+                if isinstance(embs_by_model, Mapping)
+                else None
+            )
+            if isinstance(model_embs, Mapping):
+                target_embedding = model_embs.get("Auto")
+                if target_embedding is None and model_embs:
+                    target_embedding = next(iter(model_embs.values()))
+            else:
+                target_embedding = model_embs
+        else:
+            face_id_str = str(getattr(target_face, "face_id", target_id))
+            target_embedding = target_face.get_embedding(recognition_model)
         face_specific_params = copy_mapping_data(face_parameters.get(face_id_str))
         current_params_pd = ParametersDict(face_specific_params, default_params_dict)
-        target_embedding = target_face.get_embedding(recognition_model)
         if not isinstance(target_embedding, np.ndarray) or target_embedding.size == 0:
             continue
 
@@ -632,9 +668,10 @@ def get_scaling_transforms(control_params: dict) -> tuple:
     )
 
     # Performance check: If this exact configuration is already in the cache, return it immediately.
-    if config_key in _transform_cache:
-        _transform_cache.move_to_end(config_key)  # refresh LRU position
-        return _transform_cache[config_key]
+    with _transform_cache_lock:
+        if config_key in _transform_cache:
+            _transform_cache.move_to_end(config_key)  # refresh LRU position
+            return _transform_cache[config_key]
 
     # --- If not cached, create the new set of transforms ---
 
@@ -645,25 +682,32 @@ def get_scaling_transforms(control_params: dict) -> tuple:
         "BICUBIC": v2.InterpolationMode.BICUBIC,
     }
     interpolation_get_cropped_face_kps = interpolation_map.get(
-        control_params.get("get_cropped_face_kpsTypeSelection", "BILINEAR")
+        control_params.get("get_cropped_face_kpsTypeSelection", "BILINEAR"),
+        v2.InterpolationMode.BILINEAR,
     )
     interpolation_original_face_128_384 = interpolation_map.get(
-        control_params.get("original_face_128_384TypeSelection", "BILINEAR")
+        control_params.get("original_face_128_384TypeSelection", "BILINEAR"),
+        v2.InterpolationMode.BILINEAR,
     )
     interpolation_original_face_512 = interpolation_map.get(
-        control_params.get("original_face_512TypeSelection", "BILINEAR")
+        control_params.get("original_face_512TypeSelection", "BILINEAR"),
+        v2.InterpolationMode.BILINEAR,
     )
     interpolation_Untransform = interpolation_map.get(
-        control_params.get("UntransformTypeSelection", "BILINEAR")
+        control_params.get("UntransformTypeSelection", "BILINEAR"),
+        v2.InterpolationMode.BILINEAR,
     )
     interpolation_scaleback = interpolation_map.get(
-        control_params.get("ScalebackFrameTypeSelection", "BILINEAR")
+        control_params.get("ScalebackFrameTypeSelection", "BILINEAR"),
+        v2.InterpolationMode.BILINEAR,
     )
     interpolation_expression_faceeditor_t256 = interpolation_map.get(
-        control_params.get("expression_faceeditor_t256TypeSelection", "BILINEAR")
+        control_params.get("expression_faceeditor_t256TypeSelection", "BILINEAR"),
+        v2.InterpolationMode.BILINEAR,
     )
     interpolation_expression_faceeditor_back = interpolation_map.get(
-        control_params.get("expression_faceeditor_backTypeSelection", "BILINEAR")
+        control_params.get("expression_faceeditor_backTypeSelection", "BILINEAR"),
+        v2.InterpolationMode.BILINEAR,
     )
 
     interpolation_block_shift_map = {
@@ -672,7 +716,8 @@ def get_scaling_transforms(control_params: dict) -> tuple:
         "BICUBIC": "bicubic",
     }
     interpolation_block_shift = interpolation_block_shift_map.get(
-        control_params.get("block_shiftTypeSelection", "NEAREST")
+        control_params.get("block_shiftTypeSelection", "NEAREST"),
+        "nearest",
     )
 
     antialias_method = control_params.get("AntialiasTypeSelection", "False") == "True"
@@ -722,9 +767,10 @@ def get_scaling_transforms(control_params: dict) -> tuple:
 
     # Save the result in the cache before returning it.
     # Evict the oldest entry first if the cache is at capacity (LRU).
-    if len(_transform_cache) >= _TRANSFORM_CACHE_MAX:
-        _transform_cache.popitem(last=False)
-    _transform_cache[config_key] = result
+    with _transform_cache_lock:
+        if len(_transform_cache) >= _TRANSFORM_CACHE_MAX:
+            _transform_cache.popitem(last=False)
+        _transform_cache[config_key] = result
 
     return result
 
@@ -1316,18 +1362,19 @@ def release_capture(capture_obj: cv2.VideoCapture):
     Releases the OpenCV capture object in a thread-safe manner.
     Uses the same global lock as read_frame to prevent deadlocks.
     """
-    if capture_obj is None:
+    if capture_obj is None or not hasattr(capture_obj, "release"):
         return
 
     obj_id = id(capture_obj)
     capture_lock = _get_capture_lock(capture_obj)
 
-    with capture_lock:
-        if capture_obj.isOpened():
-            capture_obj.release()
-
-    with _locks_mutex:
-        _capture_locks.pop(obj_id, None)
+    try:
+        with capture_lock:
+            if not hasattr(capture_obj, "isOpened") or capture_obj.isOpened():
+                capture_obj.release()
+    finally:
+        with _locks_mutex:
+            _capture_locks.pop(obj_id, None)
 
 
 def read_image_file(image_path):
@@ -1378,18 +1425,26 @@ def get_output_file_path(
     input_filename = os.path.basename(original_media_path)
     temp_path = Path(input_filename)
 
+    def _sanitize_output_base_name(raw_name: Any) -> str:
+        text = str(raw_name).strip()
+        text = text.replace("\\", "_").replace("/", "_").replace("..", "_")
+        text = re.sub(r'[<>:"|?*\x00-\x1f]', "_", text)
+        text = re.sub(r"_+", "_", text).strip(" ._")
+        return text
+
+    fallback_stem = _sanitize_output_base_name(temp_path.stem) or "output"
     output_base_name = None
 
     # --- Filename Priority Logic ---
     # Priority 1: Use the specific `output_file_name` if provided and not overridden by the job name flag.
     if not use_job_name_for_output and output_file_name:
-        output_base_name = output_file_name
+        output_base_name = _sanitize_output_base_name(output_file_name)
     # Priority 2: Use the `job_name` if the corresponding flag is checked.
     elif use_job_name_for_output and job_name:
-        output_base_name = job_name
+        output_base_name = _sanitize_output_base_name(job_name)
     # Priority 3 (Fallback): Use the original filename with a timestamp to ensure uniqueness.
-    else:
-        output_base_name = f"{temp_path.stem}_{date_and_time}"
+    if not output_base_name:
+        output_base_name = f"{fallback_stem}_{date_and_time}"
 
     # --- Extension Logic ---
     if media_type == "video":
@@ -1405,6 +1460,14 @@ def get_output_file_path(
     # --- Final Path Construction ---
     output_filename = f"{output_base_name}{extension}"
     output_file_path = os.path.join(output_folder, output_filename)
+    try:
+        base_dir = Path(output_folder).resolve()
+        candidate = Path(output_file_path).resolve()
+        if base_dir not in candidate.parents and candidate != base_dir:
+            output_filename = f"{fallback_stem}_{date_and_time}{extension}"
+            output_file_path = os.path.join(output_folder, output_filename)
+    except Exception:
+        pass
     return output_file_path
 
 
@@ -1660,7 +1723,8 @@ def keypoints_adjustments(
 # Bounded LRU cache for static target grids to prevent unbounded VRAM growth over long sessions.
 _STATIC_GRID_CACHE_MAX = 16
 _static_grid_cache: OrderedDict[
-    Tuple[int, int, str], Tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    Tuple[int, int, str],
+    Tuple[torch.Tensor, torch.Tensor, Any],
 ] = OrderedDict()
 _static_grid_cache_lock = threading.Lock()
 
@@ -1679,30 +1743,57 @@ def get_grid_for_pasting(
     source_h: int,
     source_w: int,
     device: torch.device,
-) -> Tuple[torch.Tensor, torch.Tensor]:
+    return_target_grid: bool = False,
+) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
     """
     ULTRA-OPTIMIZED: Generates a sampling grid for grid_sample.
-    Uses 1D tensor broadcasting and caches the static target grids in a bounded
-    LRU cache to eliminate VRAM memory leaks and allocation overhead per face/frame.
+    Uses 1D tensor broadcasting and caches only the lightweight 1D coordinate
+    vectors (x, y) in a bounded LRU cache with cross-stream CUDA event
+    synchronization (H-06 / MEM-03) instead of retaining a full 2D (1, H, W, 2)
+    pixel grid in VRAM.
     """
     grid_key = (target_h, target_w, str(device))
 
     with _static_grid_cache_lock:
-        if grid_key in _static_grid_cache:
+        cached_entry = _static_grid_cache.get(grid_key)
+        if cached_entry is not None:
             _static_grid_cache.move_to_end(grid_key)
-            x, y, target_grid_yx_pixels = _static_grid_cache[grid_key]
-        else:
-            y = torch.arange(target_h, device=device, dtype=torch.float32).view(-1, 1)
-            x = torch.arange(target_w, device=device, dtype=torch.float32).view(1, -1)
 
-            grid_y = y.expand(target_h, target_w)
-            grid_x = x.expand(target_h, target_w)
-            target_grid_yx_pixels = torch.stack((grid_y, grid_x), dim=-1).unsqueeze(0)
+    if cached_entry is not None:
+        x, y, ready_event = cached_entry
+        if x.is_cuda:
+            cur_stream = torch.cuda.current_stream(x.device)
+            if ready_event is not None:
+                cur_stream.wait_event(ready_event)
+            x.record_stream(cur_stream)
+            y.record_stream(cur_stream)
+    else:
+        y = torch.arange(target_h, device=device, dtype=torch.float32).view(-1, 1)
+        x = torch.arange(target_w, device=device, dtype=torch.float32).view(1, -1)
 
-            if len(_static_grid_cache) >= _STATIC_GRID_CACHE_MAX:
-                _static_grid_cache.popitem(last=False)
+        ready_event = None
+        if x.is_cuda:
+            ready_event = torch.cuda.Event()
+            ready_event.record(torch.cuda.current_stream(x.device))
 
-            _static_grid_cache[grid_key] = (x, y, target_grid_yx_pixels)
+        with _static_grid_cache_lock:
+            if grid_key not in _static_grid_cache:
+                if len(_static_grid_cache) >= _STATIC_GRID_CACHE_MAX:
+                    _static_grid_cache.popitem(last=False)
+                _static_grid_cache[grid_key] = (
+                    x,
+                    y,
+                    ready_event,
+                )
+
+    if return_target_grid:
+        grid_y = y.expand(target_h, target_w)
+        grid_x = x.expand(target_h, target_w)
+        target_grid_yx_pixels: Optional[torch.Tensor] = torch.stack(
+            (grid_y, grid_x), dim=-1
+        ).unsqueeze(0)
+    else:
+        target_grid_yx_pixels = None
 
     # Transformation matrix from tform_target_to_source (2x3)
     M = torch.tensor(
@@ -1871,3 +1962,58 @@ def paint_landmarks_on_image(img: torch.Tensor, landmarks_data: list) -> torch.T
                     img_out_hwc[y_min:y_max, x_min:x_max] = kcolor_tensor
 
     return img_out_hwc
+
+
+def merge_embeddings(
+    embeddings: Sequence[np.ndarray],
+    merge_type: str = "Mean",
+) -> np.ndarray:
+    """Merge facial identity embeddings with per-vector L2 normalization.
+
+    Each input embedding is L2-normalized before aggregation so raw ArcFace
+    vectors (norms ~15-28) and saved unit embeddings (norm 1.0) contribute on
+    an equal footing, then the merged result is L2-normalized again.
+
+    - ``"Mean"``: ``np.mean`` across L2-normalized embeddings.
+    - ``"Median"``: ``np.median`` across L2-normalized embeddings.
+    """
+    if not embeddings:
+        return np.array([], dtype=np.float32)
+
+    arrays = [np.asarray(e) for e in embeddings if e is not None]
+    if not arrays:
+        return np.array([], dtype=np.float32)
+
+    orig_shape = arrays[0].shape
+    float_dtypes = [a.dtype for a in arrays if np.issubdtype(a.dtype, np.floating)]
+    out_dtype = np.result_type(*float_dtypes) if float_dtypes else np.float32
+
+    unit_vecs: list[np.ndarray] = []
+    for arr in arrays:
+        vec = arr.astype(np.float64, copy=False).reshape(-1)
+        if not np.all(np.isfinite(vec)):
+            continue
+        norm = float(np.linalg.norm(vec))
+        if norm > 1e-12:
+            unit_vecs.append(vec / norm)
+
+    if not unit_vecs:
+        return np.zeros(orig_shape, dtype=out_dtype)
+
+    if len(unit_vecs) == 1:
+        return unit_vecs[0].reshape(orig_shape).astype(out_dtype, copy=False)
+
+    stacked = np.stack(unit_vecs, axis=0)
+
+    if merge_type == "Median":
+        merged = np.median(stacked, axis=0)
+    else:
+        merged = np.mean(stacked, axis=0)
+
+    final_norm = float(np.linalg.norm(merged))
+    if np.isfinite(final_norm) and final_norm > 1e-12:
+        merged = merged / final_norm
+    else:
+        merged = np.zeros_like(merged)
+
+    return merged.reshape(orig_shape).astype(out_dtype, copy=False)

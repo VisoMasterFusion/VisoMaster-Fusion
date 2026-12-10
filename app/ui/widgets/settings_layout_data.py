@@ -586,19 +586,20 @@ SETTINGS_LAYOUT_DATA: Any = {
             "level": 1,
             "label": "Enable VR Mode",
             "default": False,
+            "exec_function": control_actions.handle_vr_mode_toggle_change,
             "help": "Enable VR mode. This will treat the input video as spherical VR footage and apply face swapping within undistorted perspective crops. Set the projection and coverage below to match your video — the defaults are standard VR180.",
         },
         "VR180EyeModeSelection": {
-            "level": 1,
+            "level": 2,
             "label": "VR Eye Mode",
-            "options": ["Both Eyes", "Single Eye"],
+            "options": ["Both Eyes", "Both Eyes (TB)", "Single Eye"],
             "default": "Both Eyes",
-            "help": "Select 'Both Eyes' for standard stereo VR video (left+right eye side-by-side). Select 'Single Eye' if the input video already contains only one eye's view (full frame = one view).",
+            "help": "Select 'Both Eyes' for side-by-side stereo VR video, 'Both Eyes (TB)' for top-bottom stereo VR video, or 'Single Eye' if the input video already contains only one eye's view (full frame = one view).",
             "parentToggle": "VR180ModeEnableToggle",
             "requiredToggleValue": True,
         },
         "VRProjectionSelection": {
-            "level": 1,
+            "level": 2,
             "label": "VR Projection",
             "options": ["Equirectangular", "Fisheye (equidistant)"],
             "default": "Equirectangular",
@@ -607,7 +608,7 @@ SETTINGS_LAYOUT_DATA: Any = {
             "requiredToggleValue": True,
         },
         "VRCoverageSlider": {
-            "level": 1,
+            "level": 2,
             "label": "VR Coverage (per eye)",
             "min_value": "90",
             "max_value": "360",
@@ -618,21 +619,19 @@ SETTINGS_LAYOUT_DATA: Any = {
             "requiredToggleValue": True,
         },
         "VR180TileDetectionToggle": {
-            "level": 1,
+            "level": 2,
             "label": "VR Tiled Face Detection",
-            # Default flipped to True to address the user-reported "head tilted
-            # back / near pole" detection failures. Tiled detection adds extra
-            # detector runs per keyframe but is the only way to find faces at
-            # high latitudes where equirectangular projection severely compresses
-            # horizontal resolution. Power users can disable for max throughput
-            # in scenes that don't need it.
+            # Default is False for throughput; enabling tiled detection runs
+            # extra perspective-tile detector passes per frame to catch faces
+            # near the poles or frame edges where equirectangular projection
+            # compresses horizontal resolution.
             "default": False,
-            "help": "Run face detection on a grid of undistorted perspective crops covering the whole sphere your footage spans (24 crops at the default coverage) to catch faces missed by standard detection (faces near the poles, near an eye's edge, head tilted back, or very close to the camera). Recommended for most VR content. Disable only when you are certain the standard detector finds every face you need.",
+            "help": "Run face detection on a grid of undistorted perspective crops covering the whole sphere your footage spans (24 crops at the default coverage) to catch faces missed by standard detection (faces near the poles, near an eye's edge, head tilted back, or very close to the camera). Enable when standard detection misses faces.",
             "parentToggle": "VR180ModeEnableToggle",
             "requiredToggleValue": True,
         },
         "VR180MaxFOVSlider": {
-            "level": 1,
+            "level": 2,
             "label": "VR Max Crop FOV",
             "min_value": "60",
             "max_value": "150",
@@ -643,11 +642,11 @@ SETTINGS_LAYOUT_DATA: Any = {
             "requiredToggleValue": True,
         },
         "VR180CropResolutionSelection": {
-            "level": 1,
+            "level": 2,
             "label": "VR Crop Resolution",
-            "options": ["512", "768", "1024"],
+            "options": ["Auto", "512", "768", "1024"],
             "default": "512",
-            "help": "Resolution of perspective crops used for face swapping. Higher values improve quality on high-resolution VR content at the cost of VRAM and processing time.",
+            "help": "Resolution of perspective crops used for face swapping. 'Auto' picks 512/768/1024 based on source angular pixel density. Higher values improve quality on high-resolution VR content at the cost of VRAM and processing time.",
             "parentToggle": "VR180ModeEnableToggle",
             "requiredToggleValue": True,
         },
@@ -665,7 +664,9 @@ SETTINGS_LAYOUT_DATA: Any = {
             "label": "Embedding Merge Method",
             "options": ["Mean", "Median"],
             "default": "Mean",
-            "help": 'Select the method to merge facial embeddings. "Mean" averages the embeddings, while "Median" selects the middle value, providing more robustness to outliers.',
+            "exec_function": control_actions.handle_emb_merge_method_change,
+            "exec_function_args": ["EmbMergeMethodSelection"],
+            "help": 'Select the method to merge facial embeddings. "Mean" averages L2-normalized embeddings, while "Median" takes the per-dimension median for stronger robustness to outliers.',
         },
     },
     "Detectors": {
@@ -809,6 +810,8 @@ SETTINGS_LAYOUT_DATA: Any = {
                 "also turns this off, and the safeguard falls back to the landmark-based "
                 "estimate."
             ),
+            "exec_function": control_actions.handle_yawnet_toggle_change,
+            "exec_function_args": ["YawNetEnableToggle"],
         },
         "YawNetMinKappaDecimalSlider": {
             "level": 3,
@@ -1057,7 +1060,7 @@ SETTINGS_LAYOUT_DATA: Any = {
             "parentToggle": "SendVirtCamFramesEnableToggle",
             "requiredToggleValue": True,
             "exec_function": control_actions.enable_virtualcam,
-            "exec_funtion_args": [],
+            "exec_function_args": [],
         },
     },
     "Misc": {

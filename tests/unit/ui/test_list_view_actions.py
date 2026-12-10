@@ -179,7 +179,9 @@ def test_clear_all_target_media_confirm_clears_state(monkeypatch):
     assert main_window.targetVideosPathLineEdit.value == "E:/media"
     assert main_window.targetVideosPathLineEdit.tooltip == "E:/media"
     assert main_window.last_target_media_folder_path == "E:/media"
-    main_window.video_processor.stop_processing.assert_called_once_with()
+    main_window.video_processor.stop_processing.assert_called_once_with(
+        refresh_current_frame=False
+    )
     assert main_window.video_processor.media_capture is None
     assert main_window.video_processor.media_path is None
     assert main_window.video_processor.current_frame is None
@@ -619,3 +621,102 @@ def test_prune_missing_and_remove_subfolder_target_media(tmp_path):
     assert list_widget.count() == 0
     assert main_window.target_videos == {}
     assert main_window.selected_video_button is None
+
+
+def test_delete_all_target_media_releases_handles_before_trash(tmp_path, monkeypatch):
+    from app.ui.widgets.actions import target_videos_list_actions
+    import send2trash as send2trash_mod
+
+    f = tmp_path / "clip.mp4"
+    f.write_bytes(b"data")
+    events: list[str] = []
+
+    fake_cap = SimpleNamespace(
+        isOpened=lambda: True, release=lambda: events.append("cap_release")
+    )
+    btn = SimpleNamespace(
+        media_path=str(f),
+        is_webcam=False,
+        media_capture=fake_cap,
+        remove_target_media_from_list=lambda: events.append("remove_btn"),
+    )
+    mw = SimpleNamespace(
+        control={"SkipClearConfirmationToggle": True},
+        target_videos={"m1": btn},
+        target_faces={},
+        selected_video_button=btn,
+        targetVideosList=None,
+        scene=MagicMock(),
+        graphicsViewFrame=MagicMock(),
+        placeholder_update_signal=MagicMock(),
+        videoSeekSlider=MagicMock(),
+        videoSeekLineEdit=MagicMock(),
+        video_processor=SimpleNamespace(
+            stop_processing=lambda *_a, **_k: events.append("stop_proc"),
+            media_pipeline=SimpleNamespace(
+                release_live_sound_source=lambda: events.append("release_sound")
+            ),
+            media_capture=None,
+            _clear_single_frame_preview_caches=lambda: None,
+        ),
+    )
+
+    monkeypatch.setattr(
+        list_view_actions, "clear_stop_loading_target_media", lambda *_a, **_k: None
+    )
+    monkeypatch.setattr(
+        send2trash_mod, "send2trash", lambda p: events.append(f"trash:{p}")
+    )
+    monkeypatch.setattr(
+        target_videos_list_actions,
+        "update_target_folder_button_tooltip",
+        lambda *_a: None,
+    )
+
+    list_view_actions.delete_all_target_media_to_trash(mw)
+    assert events.index("release_sound") < events.index(f"trash:{f}")
+    assert events.index("cap_release") < events.index(f"trash:{f}")
+
+
+def test_select_media_passes_drag_drop_folder_keys_for_files_list(monkeypatch):
+    from app.ui.widgets.actions import target_videos_list_actions
+
+    sortable_widgets = list_view_actions.sortable_widgets
+    captured: dict = {}
+    monkeypatch.setattr(
+        list_view_actions,
+        "_start_target_media_worker",
+        lambda _mw, **kw: captured.update(kw),
+    )
+    monkeypatch.setattr(
+        list_view_actions, "clear_stop_loading_target_media", lambda *_a, **_k: None
+    )
+    monkeypatch.setattr(
+        list_view_actions.card_actions, "clear_target_faces", lambda *_a, **_k: None
+    )
+    monkeypatch.setattr(
+        list_view_actions, "set_target_folder_auto_watch", lambda *_a, **_k: None
+    )
+    monkeypatch.setattr(
+        target_videos_list_actions,
+        "update_target_folder_button_tooltip",
+        lambda *_a: None,
+    )
+    monkeypatch.setattr(
+        QtWidgets.QFileDialog,
+        "getOpenFileNames",
+        lambda *_a, **_k: (["a.mp4", "b.mp4"], ""),
+    )
+
+    mw = SimpleNamespace(
+        control={},
+        last_target_media_folder_path="",
+        _loaded_target_folder_paths=[],
+        _dropped_target_file_paths=[],
+        targetVideosPathLineEdit=MagicMock(),
+    )
+    list_view_actions.select_target_medias(mw, source_type="files")
+    assert captured["folder_keys"] == [
+        sortable_widgets.DRAG_DROP_FOLDER_KEY,
+        sortable_widgets.DRAG_DROP_FOLDER_KEY,
+    ]

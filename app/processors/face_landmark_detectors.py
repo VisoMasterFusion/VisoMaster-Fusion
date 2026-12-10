@@ -2,7 +2,6 @@ import logging
 import threading
 from itertools import product as product
 from typing import TYPE_CHECKING, List, Dict, Optional, Any, Callable
-import pickle
 
 import torch
 import numpy as np
@@ -11,7 +10,6 @@ from torchvision.transforms import v2
 if TYPE_CHECKING:
     from app.processors.models_processor import ModelsProcessor
     from app.processors.workers.function_worker import FunctionWorker
-from app.processors.models_data import models_dir
 from app.processors.utils import faceutil
 
 logger = logging.getLogger(__name__)
@@ -123,6 +121,9 @@ class FaceLandmarkDetectors:
     helper methods for image preparation and filtering of detection results.
     """
 
+    _anchor_lock: threading.Lock
+    _cache_lock: threading.Lock
+
     def unload_models(self, keep_essential: bool = False):
         """
         Unloads landmark models.
@@ -140,12 +141,26 @@ class FaceLandmarkDetectors:
                 continue
 
             self.models_processor.unload_model(model_name)
-            # Also remove it from the active_landmark_models set
-            with self._cache_lock:
-                self.active_landmark_models.discard(model_name)
+            # Only discard from active_landmark_models when actually unloaded
+            # (not deferred or skipped because the model is still active in UI).
+            models_dict = getattr(self.models_processor, "models", None)
+            still_loaded = (
+                isinstance(models_dict, dict)
+                and models_dict.get(model_name) is not None
+            )
+            if not still_loaded:
+                with self._cache_lock:
+                    self.active_landmark_models.discard(model_name)
 
         # Keep models registered concurrently after the snapshot for the next unload.
         # Never hold _cache_lock while calling the model manager (it has its own lock).
+        if not keep_essential or getattr(
+            self.models_processor, "force_unload_in_progress", False
+        ):
+            with self._cache_lock:
+                self.landmark_5_scale1_cache.clear()
+            with self._anchor_lock:
+                self.landmark_5_priors = None
 
     def __init__(
         self,
@@ -257,9 +272,6 @@ class FaceLandmarkDetectors:
         loaded_model_instance = self.models_processor.models.get(model_name)
         if not loaded_model_instance:
             loaded_model_instance = self.models_processor.load_model(model_name)
-            if loaded_model_instance:
-                with self._cache_lock:
-                    self.active_landmark_models.add(model_name)
 
         # If model still not loaded (e.g., failed to load), print a warning and return empty
         if not loaded_model_instance:
@@ -267,6 +279,9 @@ class FaceLandmarkDetectors:
                 f"[WARN] Landmark model '{model_name}' failed to load or is not available. Skipping detection."
             )
             return kpss_5, kpss, scores
+
+        with self._cache_lock:
+            self.active_landmark_models.add(model_name)
 
         # Handle special setup cases for certain models.
         if detect_mode == "5":
@@ -279,17 +294,18 @@ class FaceLandmarkDetectors:
         # geometry and force the bbox-based warp path instead — it is less
         # accurate on aligned faces but produces sane output for side angles
         # where the keypoint-based warp simply cannot work.
+        has_valid_det_kpss = det_kpss is not None and len(det_kpss) >= 5
         is_degenerate = False
-        if det_kpss is not None and len(det_kpss) >= 5:
+        if has_valid_det_kpss:
             try:
                 is_degenerate = _kps5_is_degenerate(det_kpss, detect_mode=detect_mode)
             except TypeError:
                 is_degenerate = _kps5_is_degenerate(det_kpss)
 
-        # Fallback to BBox if the face angle is too extreme for the template
-        effective_from_points = from_points
-        if from_points and is_degenerate:
-            effective_from_points = False
+        # Fallback to BBox if keypoints are missing or face angle is too extreme
+        effective_from_points = bool(
+            from_points and has_valid_det_kpss and not is_degenerate
+        )
 
         # Call the specific detection function with kwargs
         try:
@@ -331,45 +347,57 @@ class FaceLandmarkDetectors:
 
         return [], [], []
 
-    def _ensure_landmark_5_anchors(self) -> None:
-        """
-        Initializes the anchors for the FaceLandmark5 model.
-        This complex calculation is performed only once and the result is cached for efficiency.
-        Uses double-checked locking to ensure thread-safe initialization.
-        """
-        if self.landmark_5_priors is not None:
-            return
+    @staticmethod
+    def _normalize_device(device: Any) -> torch.device:
+        dev = torch.device(device)
+        if dev.type == "mps" and dev.index is None:
+            return torch.device("mps", 0)
+        return dev
 
+    def _ensure_landmark_5_anchors(
+        self, target_device: Any | None = None
+    ) -> torch.Tensor:
+        """
+        Initializes the anchors for the FaceLandmark5 model and returns the
+        device-resident priors tensor under lock to prevent unload TOCTOU races.
+        """
+        resolved_device = self._normalize_device(
+            self.models_processor.device if target_device is None else target_device
+        )
         with self._anchor_lock:
-            # Second check inside the lock to prevent redundant initialization
-            # by another thread that acquired the lock first.
-            if self.landmark_5_priors is not None:
-                return
+            if (
+                self.landmark_5_priors is not None
+                and self._normalize_device(self.landmark_5_priors.device)
+                == resolved_device
+            ):
+                return self.landmark_5_priors
 
-            feature_maps, min_sizes, steps, image_size = (
-                [[64, 64], [32, 32], [16, 16]],
-                [[16, 32], [64, 128], [256, 512]],
-                [8, 16, 32],
-                512,
-            )
-            anchors = []
-            for k, f in enumerate(feature_maps):
-                for i, j in product(range(f[0]), range(f[1])):
-                    for min_size in min_sizes[k]:
-                        s_kx, s_ky = min_size / image_size, min_size / image_size
-                        dense_cx, dense_cy = (
-                            [x * steps[k] / image_size for x in [j + 0.5]],
-                            [y * steps[k] / image_size for y in [i + 0.5]],
-                        )
-                        for cy, cx in product(dense_cy, dense_cx):
-                            anchors.extend([cx, cy, s_kx, s_ky])
+            if not self.landmark_5_anchors:
+                feature_maps, min_sizes, steps, image_size = (
+                    [[64, 64], [32, 32], [16, 16]],
+                    [[16, 32], [64, 128], [256, 512]],
+                    [8, 16, 32],
+                    512,
+                )
+                anchors = []
+                for k, f in enumerate(feature_maps):
+                    for i, j in product(range(f[0]), range(f[1])):
+                        for min_size in min_sizes[k]:
+                            s_kx, s_ky = min_size / image_size, min_size / image_size
+                            dense_cx, dense_cy = (
+                                [x * steps[k] / image_size for x in [j + 0.5]],
+                                [y * steps[k] / image_size for y in [i + 0.5]],
+                            )
+                            for cy, cx in product(dense_cy, dense_cx):
+                                anchors.extend([cx, cy, s_kx, s_ky])
 
-            self.landmark_5_anchors = anchors
-            self.landmark_5_priors = (
-                torch.tensor(self.landmark_5_anchors)
-                .view(-1, 4)
-                .to(self.models_processor.device)
+                self.landmark_5_anchors = anchors
+
+            priors = (
+                torch.tensor(self.landmark_5_anchors).view(-1, 4).to(resolved_device)
             )
+            self.landmark_5_priors = priors
+            return priors
 
     def _prepare_crop(
         self,
@@ -395,6 +423,8 @@ class FaceLandmarkDetectors:
         if not from_points:
             # Align the face using the bounding box center and size.
             w, h = (bbox[2] - bbox[0]), (bbox[3] - bbox[1])
+            if max(float(w), float(h)) <= 1e-6 or scale <= 1e-6:
+                return None, None, None
             center = (bbox[2] + bbox[0]) / 2, (bbox[3] + bbox[1]) / 2
             _scale = target_size / (max(w, h) * scale)
 
@@ -495,8 +525,13 @@ class FaceLandmarkDetectors:
             )
 
         try:
-            # Run inference
-            self.function_worker.run_ort_with_iobinding(model, io_binding)
+            # Run inference (sync_outputs=True ensures async ort_stream drains before CPU copy)
+            try:
+                self.function_worker.run_ort_with_iobinding(
+                    model, io_binding, sync_outputs=True
+                )
+            except TypeError:
+                self.function_worker.run_ort_with_iobinding(model, io_binding)
 
             # Copy results back to CPU safely
             net_outs = io_binding.copy_outputs_to_cpu()
@@ -510,6 +545,8 @@ class FaceLandmarkDetectors:
     def detect_face_landmark_5(self, img, bbox, det_kpss, from_points=False, **kwargs):
         if not from_points:
             w, h = (bbox[2] - bbox[0]), (bbox[3] - bbox[1])
+            if max(float(w), float(h)) <= 1e-6:
+                return [], [], []
             center = (bbox[2] + bbox[0]) / 2, (bbox[3] + bbox[1]) / 2
             _scale = 512.0 / (max(w, h) * 1.5)
             image, M = faceutil.transform(img, center, 512, _scale, 0)
@@ -524,24 +561,30 @@ class FaceLandmarkDetectors:
 
         # OPTIMIZATION: Bypassed multiple .permute() ping-pongs.
         # Broadcasting the mean subtraction directly on the (C, H, W) tensor saves VRAM operations.
+        target_device = self._normalize_device(self.models_processor.device)
         mean = torch.tensor(
             [104.0, 117.0, 123.0],
             dtype=torch.float32,
-            device=self.models_processor.device,
+            device=target_device,
         ).view(3, 1, 1)
-        image = torch.sub(image.float(), mean).unsqueeze(0)
+        image = torch.sub(image[[2, 1, 0], :, :].float(), mean).unsqueeze(0)
 
         # Prepare scaling factor for post-processing.
         height, width = 512, 512
-        # CRITICAL FIX: Thread-safe cache access without destructive clear
+        device_str = str(target_device)
+        scale1_key = (width, height, device_str)
+        # CRITICAL FIX: Thread-safe device-keyed cache access without destructive clear
         with self._cache_lock:
-            if (width, height) not in self.landmark_5_scale1_cache:
-                self.landmark_5_scale1_cache[(width, height)] = torch.tensor(
+            if scale1_key not in self.landmark_5_scale1_cache:
+                self.landmark_5_scale1_cache[scale1_key] = torch.tensor(
                     [width, height] * 5,
                     dtype=torch.float32,
-                    device=self.models_processor.device,
+                    device=target_device,
                 )
-            scale1 = self.landmark_5_scale1_cache[(width, height)]
+            scale1 = self.landmark_5_scale1_cache[scale1_key]
+
+        # Capture local reference under lock so concurrent unload_models() cannot None it mid-inference
+        priors = self._ensure_landmark_5_anchors(target_device)
 
         # Run inference.
         net_outs = self._run_onnx_binding(
@@ -549,12 +592,12 @@ class FaceLandmarkDetectors:
         )
         if not net_outs or len(net_outs) < 2:
             return [], [], []
-        conf = torch.from_numpy(net_outs[0]).to(self.models_processor.device)
-        landmarks = torch.from_numpy(net_outs[1]).to(self.models_processor.device)
+        conf = torch.from_numpy(net_outs[0]).to(target_device)
+        landmarks = torch.from_numpy(net_outs[1]).to(target_device)
 
         # Post-process the raw model output.
         scores = torch.squeeze(conf)[:, 1]
-        priors, pre = self.landmark_5_priors, torch.squeeze(landmarks, 0)
+        pre = torch.squeeze(landmarks, 0)
 
         # OPTIMIZATION: Vectorized decoding on the GPU.
         # Replaces the slow Python list comprehension [priors... for i in range(0, 10, 2)]
@@ -642,17 +685,6 @@ class FaceLandmarkDetectors:
     def detect_face_landmark_3d68(
         self, img, bbox, det_kpss, from_points=False, **kwargs
     ):
-        # Ensure the 'meanshape_68.pkl' dependency is loaded once
-        if len(self.models_processor.mean_lmk) == 0:
-            try:
-                with open(f"{models_dir}/meanshape_68.pkl", "rb") as f:
-                    self.models_processor.mean_lmk = pickle.load(f)
-            except Exception as e:
-                print(
-                    f"[ERROR] Failed to load 'meanshape_68.pkl' for FaceLandmark3d68: {e}"
-                )
-                return [], [], []  # Cannot proceed without this
-
         aimg, _, IM = self._prepare_crop(
             img, bbox, det_kpss, from_points, target_size=192, warp_mode="arcface128"
         )
@@ -876,6 +908,8 @@ class FaceLandmarkDetectors:
             landmark = faceutil.trans_points3d(landmarks[0], IM)[:, :2].reshape(-1, 2)
 
             # This model uses a second network ('FaceBlendShapes') to get scores.
+            with self._cache_lock:
+                self.active_landmark_models.add("FaceBlendShapes")
             landmark_for_score = landmark[self.models_processor.LandmarksSubsetIdxs]
             landmark_for_score = torch.from_numpy(
                 np.expand_dims(landmark_for_score, axis=0).astype(np.float32)

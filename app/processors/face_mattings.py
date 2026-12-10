@@ -29,11 +29,23 @@ class FaceMattings:
         self._warned = False
 
     def unload_models(self) -> None:
-        """Unloads MODNet via the central processor."""
+        """Unloads MODNet (and FaceParser only if not actively used elsewhere in UI)."""
+        force_unload = bool(
+            getattr(self.models_processor, "force_unload_in_progress", False)
+        )
         with self.models_processor.model_lock:
+            remaining: set[str] = set()
             for model_name in list(self.active_models):
+                if (
+                    model_name == "FaceParser"
+                    and not force_unload
+                    and hasattr(self.models_processor, "is_model_active_in_ui")
+                    and self.models_processor.is_model_active_in_ui("FaceParser")
+                ):
+                    remaining.add(model_name)
+                    continue
                 self.models_processor.unload_model(model_name)
-            self.active_models.clear()
+            self.active_models = remaining
 
     # ------------------------------------------------------------------
     # Inference
@@ -67,8 +79,9 @@ class FaceMattings:
                 )
                 self._warned = True
             return None
-        with self.models_processor.model_lock:
-            self.active_models.add(MODNET_MODEL_NAME)
+        if MODNET_MODEL_NAME not in self.active_models:
+            with self.models_processor.model_lock:
+                self.active_models.add(MODNET_MODEL_NAME)
 
         _, in_h, in_w = img_chw.shape
         try:
@@ -150,8 +163,9 @@ class FaceMattings:
             crop.unsqueeze(0), size=(512, 512), mode="bilinear", align_corners=False
         ).squeeze(0)
         labels = self.function_worker.face_masks._faceparser_labels(crop)
-        with self.models_processor.model_lock:
-            self.active_models.add("FaceParser")
+        if "FaceParser" not in self.active_models:
+            with self.models_processor.model_lock:
+                self.active_models.add("FaceParser")
         return labels
 
     @staticmethod
@@ -193,6 +207,7 @@ class FaceMattings:
         swap_mask: torch.Tensor,
         target_face_crop: torch.Tensor,
         parameters: dict,
+        labels_orig: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Adjusts a 512-space swap mask using the MODNet hair region of the
@@ -202,6 +217,8 @@ class FaceMattings:
             swap_mask: (1, 512, 512) float swap mask at its final pipeline stage.
             target_face_crop: (3, 512, 512) aligned target face (0-255).
             parameters: per-face parameters dict; all keys read with defaults.
+            labels_orig: optional precomputed (H, W) FaceParser label map for
+                target_face_crop to avoid running FaceParser a second time (N-M06).
 
         Returns:
             The adjusted swap mask. On any failure the input is returned
@@ -229,8 +246,13 @@ class FaceMattings:
                 mode="bilinear",
                 align_corners=False,
             ).squeeze(0)
-            labels = self.run_hair_labels(target_face_crop)
-            if labels.ndim != 2 or not torch.isfinite(labels).all():
+            if labels_orig is not None and labels_orig.ndim == 2:
+                labels = labels_orig
+            else:
+                labels = self.run_hair_labels(target_face_crop)
+            if labels.ndim != 2 or (
+                labels.is_floating_point() and not torch.isfinite(labels).all()
+            ):
                 return swap_mask
             hair = self.compute_hair_region(
                 matte,

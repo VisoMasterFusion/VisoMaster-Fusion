@@ -37,7 +37,7 @@ class FaceDenoiser:
 
         # --- KV Extractor State ---
         self.kv_extractor: Optional[KVExtractor] = None
-        self.kv_extraction_lock = threading.Lock()
+        self.kv_extraction_lock = threading.RLock()
 
         # Denoiser specific initializations (VR180 feature compatible)
         num_ddpm_timesteps = 1000
@@ -52,20 +52,12 @@ class FaceDenoiser:
         self.alphas_np = 1.0 - self.betas_np
         self.alphas_cumprod_np = np.cumprod(self.alphas_np, axis=0)
 
-        # We store the base tensor here. Note: If the device changes,
-        # ModelsProcessor's switch_providers_priority will need to update this,
-        # or we dynamically cast it during inference.
-        self.alphas_cumprod_torch = (
-            torch.from_numpy(self.alphas_cumprod_np)
-            .float()
-            .to(self.models_processor.device)
-        )
-
         # NOTE: vae_scale_factor=1.0 is intentional for this model's specific VAE configuration
         self.vae_scale_factor = 1.0
 
-        # Cache for DDIM schedule tensors, keyed by (ddim_steps, ddim_eta).
+        # Cache for DDIM schedule tensors, keyed by (ddim_steps, ddim_eta, device).
         self._ddim_schedule_cache: OrderedDict = OrderedDict()
+        self._ddim_cache_lock = threading.Lock()
         self._DDIM_CACHE_MAX = 20
 
     @staticmethod
@@ -193,26 +185,18 @@ class FaceDenoiser:
         return out.view(b, *((1,) * (len(x_shape) - 1)))
 
     def ensure_denoiser_models_loaded(self):
-        """Loads the UNet and VAE models if they are not already loaded."""
-        with self.models_processor.model_lock:
-            unet_model_name = self.models_processor.main_window.fixed_unet_model_name
-            vae_encoder_name = "RefLDMVAEEncoder"
-            vae_decoder_name = "RefLDMVAEDecoder"
+        """Loads the UNet and VAE models if they are not already loaded.
 
-            if not self.models_processor.models.get(unet_model_name):
-                self.models_processor.models[unet_model_name] = (
-                    self.models_processor.load_model(unet_model_name)
-                )
+        Never holds ``model_lock`` across ``load_model()`` calls so concurrent
+        loaders/waiters cannot AB-BA deadlock.
+        """
+        unet_model_name = self.models_processor.main_window.fixed_unet_model_name
+        vae_encoder_name = "RefLDMVAEEncoder"
+        vae_decoder_name = "RefLDMVAEDecoder"
 
-            if not self.models_processor.models.get(vae_encoder_name):
-                self.models_processor.models[vae_encoder_name] = (
-                    self.models_processor.load_model(vae_encoder_name)
-                )
-
-            if not self.models_processor.models.get(vae_decoder_name):
-                self.models_processor.models[vae_decoder_name] = (
-                    self.models_processor.load_model(vae_decoder_name)
-                )
+        for model_name in (unet_model_name, vae_encoder_name, vae_decoder_name):
+            if not self.models_processor.models.get(model_name):
+                self.models_processor.load_model(model_name)
 
     def unload_models(self):
         """Unloads the UNet and VAE models."""
@@ -236,19 +220,23 @@ class FaceDenoiser:
         """
         kv_map = {}
         try:
-            # 1. Load the extractor
-            self.ensure_kv_extractor_loaded()
+            with self.kv_extraction_lock:
+                # 1. Load the extractor
+                self.ensure_kv_extractor_loaded()
 
-            if self.kv_extractor is None:
-                raise RuntimeError("KV Extractor model failed to load.")
+                with self.models_processor.model_lock:
+                    extractor = self.kv_extractor
 
-            # 2. Perform the extraction
-            print("[INFO] Extracting K/V from reference image...")
-            kv_map = self.kv_extractor.extract_kv(image)
+                if extractor is None:
+                    raise RuntimeError("KV Extractor model failed to load.")
 
-            print(
-                f"[INFO] Successfully extracted K/V for {len(kv_map)} attention layers."
-            )
+                # 2. Perform the extraction
+                print("[INFO] Extracting K/V from reference image...")
+                kv_map = extractor.extract_kv(image)
+
+                print(
+                    f"[INFO] Successfully extracted K/V for {len(kv_map)} attention layers."
+                )
 
         except Exception as e:
             print(f"[ERROR] Failed the K/V extraction: {e}")
@@ -269,27 +257,51 @@ class FaceDenoiser:
         Guarantees that the KVExtractor (Ref-LDM) model is loaded and ready.
         Downloads the required config and checkpoint files on first use.
         """
-        base_path = "model_assets/ref-ldm_embedding"
+        from app.processors.models_data import models_dir, models_list
+
+        base_path = os.path.join(models_dir, "ref-ldm_embedding")
         configs_path = os.path.join(base_path, "configs")
         ckpts_path = os.path.join(base_path, "ckpts")
         os.makedirs(configs_path, exist_ok=True)
         os.makedirs(ckpts_path, exist_ok=True)
 
+        known_hashes = {
+            m["model_name"]: m.get("hash")
+            for m in models_list
+            if isinstance(m, dict) and m.get("model_name")
+        }
         ref_ldm_files = {
-            "configs/ldm.yaml": "https://raw.githubusercontent.com/Glat0s/ref-ldm-onnx/slim-fast/configs/ldm.yaml",
-            "configs/refldm.yaml": "https://raw.githubusercontent.com/Glat0s/ref-ldm-onnx/slim-fast/configs/refldm.yaml",
-            "configs/vqgan.yaml": "https://raw.githubusercontent.com/Glat0s/ref-ldm-onnx/slim-fast/configs/vqgan.yaml",
-            "ckpts/refldm.ckpt": "https://github.com/ChiWeiHsiao/ref-ldm/releases/download/1.0.0/refldm.ckpt",
-            "ckpts/vqgan.ckpt": "https://github.com/ChiWeiHsiao/ref-ldm/releases/download/1.0.0/vqgan.ckpt",
+            "configs/ldm.yaml": (
+                "https://raw.githubusercontent.com/Glat0s/ref-ldm-onnx/slim-fast/configs/ldm.yaml",
+                None,
+            ),
+            "configs/refldm.yaml": (
+                "https://raw.githubusercontent.com/Glat0s/ref-ldm-onnx/slim-fast/configs/refldm.yaml",
+                None,
+            ),
+            "configs/vqgan.yaml": (
+                "https://raw.githubusercontent.com/Glat0s/ref-ldm-onnx/slim-fast/configs/vqgan.yaml",
+                None,
+            ),
+            "ckpts/refldm.ckpt": (
+                "https://github.com/ChiWeiHsiao/ref-ldm/releases/download/1.0.0/refldm.ckpt",
+                known_hashes.get("RefLdm"),
+            ),
+            "ckpts/vqgan.ckpt": (
+                "https://github.com/ChiWeiHsiao/ref-ldm/releases/download/1.0.0/vqgan.ckpt",
+                known_hashes.get("VQGAN"),
+            ),
         }
 
-        for rel_path, url in ref_ldm_files.items():
+        for rel_path, (url, expected_hash) in ref_ldm_files.items():
             full_path = os.path.join(base_path, rel_path)
             if not is_file_exists(full_path):
                 print(
                     f"[INFO] Downloading ReF-LDM file: {os.path.basename(full_path)}..."
                 )
-                download_file(os.path.basename(full_path), full_path, None, url)
+                download_file(
+                    os.path.basename(full_path), full_path, expected_hash, url
+                )
 
         config_path = os.path.join(configs_path, "refldm.yaml")
         model_path = os.path.join(ckpts_path, "refldm.ckpt")
@@ -341,13 +353,23 @@ class FaceDenoiser:
                 )
                 return
 
-        with self.models_processor.model_lock:
-            if self.kv_extractor is not None:
-                print("[INFO] Unloading KV Extractor...")
-                del self.kv_extractor
-                self.kv_extractor = None
+        extractor_to_release = None
+        with self.kv_extraction_lock:
+            with self.models_processor.model_lock:
+                if self.kv_extractor is not None:
+                    print("[INFO] Unloading KV Extractor...")
+                    extractor_to_release = self.kv_extractor
+                    self.kv_extractor = None
+
+        if extractor_to_release is not None:
+            del extractor_to_release
+            fw = getattr(self, "function_worker", None)
+            if fw is not None and callable(getattr(fw, "safe_empty_cuda_cache", None)):
+                fw.safe_empty_cuda_cache(run_gc=True, synchronize=True)
+            else:
                 gc.collect()
-                if torch.cuda.is_available():
+                if torch.cuda.is_available() and torch.cuda.is_initialized():
+                    torch.cuda.synchronize()
                     torch.cuda.empty_cache()
 
     @torch.no_grad()
@@ -396,8 +418,8 @@ class FaceDenoiser:
                 image_cxhxw_uint8, "Initial input image_cxhxw_uint8", DEBUG_DENOISER
             )
 
+        self.ensure_denoiser_models_loaded()
         with self.models_processor.model_lock:
-            self.ensure_denoiser_models_loaded()
             unet_session = self.models_processor.models.get(unet_model_name)
             vae_enc_session = self.models_processor.models.get(vae_encoder_name)
             vae_dec_session = self.models_processor.models.get(vae_decoder_name)
@@ -406,15 +428,42 @@ class FaceDenoiser:
                 return image_cxhxw_uint8
 
         kv_tensor_map_for_this_run: Optional[Dict[str, Dict[str, torch.Tensor]]] = None
-        if reference_kv_map:
+        if use_reference_exclusive_path and reference_kv_map:
             try:
-                kv_tensor_map_for_this_run = {
-                    layer: {"k": tens_dict["k"], "v": tens_dict["v"]}
-                    for layer, tens_dict in reference_kv_map.items()
-                    if tens_dict
-                    and isinstance(tens_dict.get("k"), torch.Tensor)
-                    and isinstance(tens_dict.get("v"), torch.Tensor)
-                }
+                target_kv_device = torch.device(self.models_processor.device)
+                kv_tensor_map_for_this_run = {}
+                for layer, tens_dict in reference_kv_map.items():
+                    if not (
+                        tens_dict
+                        and isinstance(tens_dict.get("k"), torch.Tensor)
+                        and isinstance(tens_dict.get("v"), torch.Tensor)
+                    ):
+                        continue
+                    k_t = tens_dict["k"]
+                    v_t = tens_dict["v"]
+                    # Upload once per denoiser pass if source K/V tensors reside on CPU
+                    # (or wrong device/dtype) so DDIM steps never repeat H2D copies.
+                    if (
+                        k_t.device != target_kv_device
+                        or k_t.dtype != torch.float32
+                        or not k_t.is_contiguous()
+                    ):
+                        k_t = k_t.to(
+                            device=target_kv_device,
+                            dtype=torch.float32,
+                            non_blocking=True,
+                        ).contiguous()
+                    if (
+                        v_t.device != target_kv_device
+                        or v_t.dtype != torch.float32
+                        or not v_t.is_contiguous()
+                    ):
+                        v_t = v_t.to(
+                            device=target_kv_device,
+                            dtype=torch.float32,
+                            non_blocking=True,
+                        ).contiguous()
+                    kv_tensor_map_for_this_run[layer] = {"k": k_t, "v": v_t}
             except Exception as e:
                 print(f"[ERROR] Denoiser: Error copying K/V map: {e}. Skipping.")
                 return image_cxhxw_uint8
@@ -473,9 +522,13 @@ class FaceDenoiser:
             device=self.models_processor.device,
         ).contiguous()
 
-        self.function_worker.run_vae_encoder(
-            image_srgb_float_minus1_1_batched, encoded_latent_direct_vae_out_bchw
-        )
+        if (
+            self.function_worker.run_vae_encoder(
+                image_srgb_float_minus1_1_batched, encoded_latent_direct_vae_out_bchw
+            )
+            is False
+        ):
+            return image_cxhxw_uint8
 
         lq_latent_x0_scaled_for_unet: torch.Tensor = (
             encoded_latent_direct_vae_out_bchw * self.vae_scale_factor
@@ -541,17 +594,18 @@ class FaceDenoiser:
                 device=self.models_processor.device,
             ).contiguous()
 
-            if torch.cuda.is_available():
-                platform_support.blocking_stream_sync()
-
-            self.function_worker.run_ref_ldm_unet(
-                x_noisy_plus_lq_latent=unet_input_16_channel,
-                timesteps_tensor=timesteps_tensor_unet,
-                is_ref_flag_tensor=is_ref_flag_tensor_for_unet,
-                use_reference_exclusive_path_globally_tensor=actual_use_exclusive_path_tensor_for_unet,
-                kv_tensor_map=kv_tensor_map_for_this_run,
-                output_unet_tensor=predicted_noise_from_unet,
-            )
+            if (
+                self.function_worker.run_ref_ldm_unet(
+                    x_noisy_plus_lq_latent=unet_input_16_channel,
+                    timesteps_tensor=timesteps_tensor_unet,
+                    is_ref_flag_tensor=is_ref_flag_tensor_for_unet,
+                    use_reference_exclusive_path_globally_tensor=actual_use_exclusive_path_tensor_for_unet,
+                    kv_tensor_map=kv_tensor_map_for_this_run,
+                    output_unet_tensor=predicted_noise_from_unet,
+                )
+                is False
+            ):
+                return image_cxhxw_uint8
 
             predicted_noise_sanitized: torch.Tensor = torch.nan_to_num(
                 predicted_noise_from_unet, nan=0.0, posinf=4.0, neginf=-4.0
@@ -579,55 +633,93 @@ class FaceDenoiser:
         # --- PROCESS: Full Restore (DDIM) ---
         elif denoiser_mode == "Full Restore (DDIM)":
             num_ddpm_timesteps: int = self.alphas_cumprod_np.shape[0]
-
-            _ddim_raw_ddpm_timesteps_np: np.ndarray = self.make_ddim_timesteps(
-                ddim_discr_method="uniform",
-                num_ddim_timesteps=denoiser_ddim_steps,
-                num_ddpm_timesteps=num_ddpm_timesteps,
-                verbose=DEBUG_DENOISER,
+            ddim_cache_key = (
+                int(denoiser_ddim_steps),
+                round(float(denoiser_ddim_eta), 6),
+                str(self.models_processor.device),
             )
-            _ddim_sigmas_np, _ddim_alphas_np, _ddim_alphas_prev_np = (
-                self.make_ddim_sampling_parameters(
-                    alphacums=self.alphas_cumprod_np,
-                    ddim_timesteps=_ddim_raw_ddpm_timesteps_np,
-                    eta=denoiser_ddim_eta,
+            cached_schedule = None
+            ddim_lock = getattr(self, "_ddim_cache_lock", None)
+            if ddim_lock is not None:
+                with ddim_lock:
+                    cached_schedule = self._ddim_schedule_cache.get(ddim_cache_key)
+                    if cached_schedule is not None:
+                        self._ddim_schedule_cache.move_to_end(ddim_cache_key)
+
+            if cached_schedule is not None:
+                (
+                    alphas_e,
+                    alphas_prev_e,
+                    sigmas_e,
+                    sqrt_one_minus_e,
+                    time_range_ddpm_indices,
+                ) = cached_schedule
+                ddim_alphas_view = faceutil._cache_wait_and_record(alphas_e)
+                ddim_alphas_prev_view = faceutil._cache_wait_and_record(alphas_prev_e)
+                ddim_sigmas_view = faceutil._cache_wait_and_record(sigmas_e)
+                ddim_sqrt_one_minus_alphas_view = faceutil._cache_wait_and_record(
+                    sqrt_one_minus_e
+                )
+            else:
+                _ddim_raw_ddpm_timesteps_np: np.ndarray = self.make_ddim_timesteps(
+                    ddim_discr_method="uniform",
+                    num_ddim_timesteps=denoiser_ddim_steps,
+                    num_ddpm_timesteps=num_ddpm_timesteps,
                     verbose=DEBUG_DENOISER,
                 )
-            )
+                _ddim_sigmas_np, _ddim_alphas_np, _ddim_alphas_prev_np = (
+                    self.make_ddim_sampling_parameters(
+                        alphacums=self.alphas_cumprod_np,
+                        ddim_timesteps=_ddim_raw_ddpm_timesteps_np,
+                        eta=denoiser_ddim_eta,
+                        verbose=DEBUG_DENOISER,
+                    )
+                )
 
-            ddim_sigmas: torch.Tensor = (
-                torch.from_numpy(_ddim_sigmas_np)
-                .float()
-                .to(self.models_processor.device, non_blocking=True)
-            )
-            ddim_alphas: torch.Tensor = (
-                torch.from_numpy(_ddim_alphas_np)
-                .float()
-                .to(self.models_processor.device, non_blocking=True)
-            )
-            ddim_alphas_prev: torch.Tensor = (
-                torch.from_numpy(_ddim_alphas_prev_np)
-                .float()
-                .to(self.models_processor.device, non_blocking=True)
-            )
+                ddim_sigmas: torch.Tensor = (
+                    torch.from_numpy(_ddim_sigmas_np)
+                    .float()
+                    .to(self.models_processor.device, non_blocking=True)
+                )
+                ddim_alphas: torch.Tensor = (
+                    torch.from_numpy(_ddim_alphas_np)
+                    .float()
+                    .to(self.models_processor.device, non_blocking=True)
+                )
+                ddim_alphas_prev: torch.Tensor = (
+                    torch.from_numpy(_ddim_alphas_prev_np)
+                    .float()
+                    .to(self.models_processor.device, non_blocking=True)
+                )
 
-            ddim_sqrt_one_minus_alphas: torch.Tensor = torch.sqrt(
-                torch.clamp(1.0 - ddim_alphas, min=0.0)
-            )
+                ddim_sqrt_one_minus_alphas: torch.Tensor = torch.sqrt(
+                    torch.clamp(1.0 - ddim_alphas, min=0.0)
+                )
 
-            # --- OPTIMIZATION: Pre-view schedule tensors for O(1) direct indexing ---
-            # We reshape to (N, 1, 1, 1) so PyTorch automatically broadcasts to (1, 8, H, W)
-            view_shape: tuple[int, int, int, int] = (-1, 1, 1, 1)
-            ddim_alphas_view: torch.Tensor = ddim_alphas.view(view_shape)
-            ddim_alphas_prev_view: torch.Tensor = ddim_alphas_prev.view(view_shape)
-            ddim_sigmas_view: torch.Tensor = ddim_sigmas.view(view_shape)
-            ddim_sqrt_one_minus_alphas_view: torch.Tensor = (
-                ddim_sqrt_one_minus_alphas.view(view_shape)
-            )
+                # --- OPTIMIZATION: Pre-view schedule tensors for O(1) direct indexing ---
+                # We reshape to (N, 1, 1, 1) so PyTorch automatically broadcasts to (1, 8, H, W)
+                view_shape: tuple[int, int, int, int] = (-1, 1, 1, 1)
+                ddim_alphas_view = ddim_alphas.view(view_shape)
+                ddim_alphas_prev_view = ddim_alphas_prev.view(view_shape)
+                ddim_sigmas_view = ddim_sigmas.view(view_shape)
+                ddim_sqrt_one_minus_alphas_view = ddim_sqrt_one_minus_alphas.view(
+                    view_shape
+                )
+                time_range_ddpm_indices = np.flip(_ddim_raw_ddpm_timesteps_np).copy()
 
-            time_range_ddpm_indices: np.ndarray = np.flip(
-                _ddim_raw_ddpm_timesteps_np
-            ).copy()
+                if ddim_lock is not None:
+                    entry = (
+                        faceutil._cache_record_ready(ddim_alphas_view),
+                        faceutil._cache_record_ready(ddim_alphas_prev_view),
+                        faceutil._cache_record_ready(ddim_sigmas_view),
+                        faceutil._cache_record_ready(ddim_sqrt_one_minus_alphas_view),
+                        time_range_ddpm_indices,
+                    )
+                    with ddim_lock:
+                        if len(self._ddim_schedule_cache) >= self._DDIM_CACHE_MAX:
+                            self._ddim_schedule_cache.popitem(last=False)
+                        self._ddim_schedule_cache[ddim_cache_key] = entry
+
             total_steps: int = len(time_range_ddpm_indices)
 
             noise_init: torch.Tensor = torch.randn(
@@ -661,7 +753,7 @@ class FaceDenoiser:
             e_t_cond: torch.Tensor = torch.empty_like(lq_latent_x0_scaled_for_unet)
             e_t_uncond: Optional[torch.Tensor] = (
                 torch.empty_like(lq_latent_x0_scaled_for_unet)
-                if denoiser_cfg_scale != 1.0
+                if denoiser_cfg_scale != 1.0 and kv_tensor_map_for_this_run is not None
                 else None
             )
             noise_ddim_buffer: torch.Tensor = torch.empty_like(
@@ -681,37 +773,92 @@ class FaceDenoiser:
             # Biological latent dynamic envelope for VQGAN (codebook upper bound is ~2.8)
             LATENT_DYNAMIC_BOUND: float = 2.8
 
+            # Pre-format external K/V tensors once for all DDIM steps (per-step io_binding
+            # is created fresh inside run_ref_ldm_unet so async ort_stream steps and
+            # mid-loop session reloads never race or alias a stale IOBinding).
+            prepared_kv_for_loop = None
+            _unet_name = getattr(
+                getattr(self.models_processor, "main_window", None),
+                "fixed_unet_model_name",
+                None,
+            )
+            _unet_sess = (
+                self.models_processor.models.get(_unet_name) if _unet_name else None
+            )
+            _fr = getattr(self.function_worker, "face_restorers", None)
+            if _unet_sess is not None:
+                if _fr is not None and hasattr(_fr, "prepare_ref_ldm_kv_tensors"):
+                    try:
+                        prepared_kv_for_loop = _fr.prepare_ref_ldm_kv_tensors(
+                            _unet_sess,
+                            kv_tensor_map_for_this_run,
+                            self.models_processor.device,
+                        )
+                    except Exception:
+                        prepared_kv_for_loop = None
+
+            def _call_unet_step(
+                *,
+                exclusive_flag: torch.Tensor,
+                kv_map: Optional[Dict],
+                output_tensor: torch.Tensor,
+                prepared_kv: Optional[Dict[str, torch.Tensor]],
+            ) -> bool:
+                if prepared_kv is not None:
+                    try:
+                        return bool(
+                            self.function_worker.run_ref_ldm_unet(
+                                x_noisy_plus_lq_latent=ddim_unet_input_16_channel,
+                                timesteps_tensor=ts_unet,
+                                is_ref_flag_tensor=is_ref_flag_tensor_for_unet,
+                                use_reference_exclusive_path_globally_tensor=exclusive_flag,
+                                kv_tensor_map=kv_map,
+                                output_unet_tensor=output_tensor,
+                                prepared_kv_tensors=prepared_kv,
+                            )
+                        )
+                    except TypeError:
+                        pass
+                return bool(
+                    self.function_worker.run_ref_ldm_unet(
+                        x_noisy_plus_lq_latent=ddim_unet_input_16_channel,
+                        timesteps_tensor=ts_unet,
+                        is_ref_flag_tensor=is_ref_flag_tensor_for_unet,
+                        use_reference_exclusive_path_globally_tensor=exclusive_flag,
+                        kv_tensor_map=kv_map,
+                        output_unet_tensor=output_tensor,
+                    )
+                )
+
             for i, step_ddpm_idx in enumerate(time_range_ddpm_indices):
                 index_for_schedules: int = total_steps - 1 - i
                 ts_unet.fill_(step_ddpm_idx)
                 # Update only the dynamic noisy channels (0-7) in-place.
                 ddim_unet_input_16_channel[:, :8] = current_latent_xt_scaled
 
-                if torch.cuda.is_available():
-                    platform_support.blocking_stream_sync()
-
-                self.function_worker.run_ref_ldm_unet(
-                    x_noisy_plus_lq_latent=ddim_unet_input_16_channel,
-                    timesteps_tensor=ts_unet,
-                    is_ref_flag_tensor=is_ref_flag_tensor_for_unet,
-                    use_reference_exclusive_path_globally_tensor=actual_use_exclusive_path_tensor_for_unet,
-                    kv_tensor_map=kv_tensor_map_for_this_run,
-                    output_unet_tensor=e_t_cond,
-                )
+                if (
+                    _call_unet_step(
+                        exclusive_flag=actual_use_exclusive_path_tensor_for_unet,
+                        kv_map=kv_tensor_map_for_this_run,
+                        output_tensor=e_t_cond,
+                        prepared_kv=prepared_kv_for_loop,
+                    )
+                    is False
+                ):
+                    return image_cxhxw_uint8
 
                 if denoiser_cfg_scale != 1.0 and e_t_uncond is not None:
-                    if torch.cuda.is_available():
-                        platform_support.blocking_stream_sync()
-
                     # We re-use ddim_unet_input_16_channel directly.
-                    self.function_worker.run_ref_ldm_unet(
-                        x_noisy_plus_lq_latent=ddim_unet_input_16_channel,
-                        timesteps_tensor=ts_unet,
-                        is_ref_flag_tensor=is_ref_flag_tensor_for_unet,
-                        use_reference_exclusive_path_globally_tensor=false_tensor_for_unet,
-                        kv_tensor_map=None,
-                        output_unet_tensor=e_t_uncond,
-                    )
+                    if (
+                        _call_unet_step(
+                            exclusive_flag=false_tensor_for_unet,
+                            kv_map=None,
+                            output_tensor=e_t_uncond,
+                            prepared_kv={},
+                        )
+                        is False
+                    ):
+                        return image_cxhxw_uint8
 
                     # Sanitized CFG delta calculation to prevent contrast runaway
                     cond_clean = torch.nan_to_num(
@@ -809,9 +956,13 @@ class FaceDenoiser:
             device=self.models_processor.device,
         ).contiguous()
 
-        self.function_worker.run_vae_decoder(
-            final_latent_sanitized, decoded_image_normalized_bchw
-        )
+        if (
+            self.function_worker.run_vae_decoder(
+                final_latent_sanitized, decoded_image_normalized_bchw
+            )
+            is False
+        ):
+            return image_cxhxw_uint8
         del final_latent_sanitized
 
         # --- POST-DECODER HOT-PIXEL & NAN NEUTRALIZATION ---
@@ -820,6 +971,8 @@ class FaceDenoiser:
             decoded_image_normalized_bchw, nan=0.0, posinf=1.0, neginf=-1.0
         )
 
+        # Softly map decoded VQGAN output into [-1, 1] using tanh_() (preserving
+        # original soft highlight/shadow rolloff and hot-spot threshold calibration).
         decoded_image_normalized_bchw.tanh_()
         image_after_postproc_float_0_1: torch.Tensor = (
             decoded_image_normalized_bchw.squeeze(0)
@@ -844,12 +997,11 @@ class FaceDenoiser:
         )
 
         hot_spot_mask: torch.Tensor = (input_luma < 0.20) & (output_luma > 0.75)
-        if hot_spot_mask.any():
-            image_after_postproc_float_0_1 = torch.where(
-                hot_spot_mask.expand_as(image_after_postproc_float_0_1),
-                input_ref_float_0_1,
-                image_after_postproc_float_0_1,
-            )
+        image_after_postproc_float_0_1 = torch.where(
+            hot_spot_mask.expand_as(image_after_postproc_float_0_1),
+            input_ref_float_0_1,
+            image_after_postproc_float_0_1,
+        )
 
         # --- COLOR MATCHING BLOCK ---
         if ENABLE_COLOR_MATCH:

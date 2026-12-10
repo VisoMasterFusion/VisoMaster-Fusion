@@ -1,3 +1,4 @@
+from collections import OrderedDict
 import logging
 from typing import TYPE_CHECKING, Dict
 
@@ -5,7 +6,6 @@ import torch
 import threading
 import cv2
 import numpy as np
-from torchvision import transforms
 from torchvision.transforms import v2
 import torch.nn.functional as F
 
@@ -66,9 +66,13 @@ class FaceMasks:
         self.function_worker = function_worker
 
         # Caches for morphological operations to avoid re-allocating tensors
-        self._morph_kernels: Dict[tuple, torch.Tensor] = {}
-        self._kernel_cache: Dict[str, torch.Tensor] = {}
-        self._meshgrid_cache: Dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._morph_kernels: OrderedDict[tuple, torch.Tensor] = OrderedDict()
+        self._morph_kernels_max_size = 64
+        self._kernel_cache: Dict[tuple[str, str], torch.Tensor] = {}
+        self._meshgrid_cache: OrderedDict[tuple, tuple[torch.Tensor, torch.Tensor]] = (
+            OrderedDict()
+        )
+        self._meshgrid_cache_max_size = 64
 
         # --- Thread safety locks for caches and lazy loading ---
         self._morph_cache_lock = threading.Lock()
@@ -85,6 +89,12 @@ class FaceMasks:
             for model_name in list(self.active_models):
                 self.models_processor.unload_model(model_name)
             self.active_models.clear()
+        with self._meshgrid_cache_lock:
+            self._meshgrid_cache.clear()
+        with self._kernel_cache_lock:
+            self._kernel_cache.clear()
+        with self._morph_cache_lock:
+            self._morph_kernels.clear()
 
     # --- Inference Helpers ---
 
@@ -96,15 +106,20 @@ class FaceMasks:
         """
         model_name = "FaceParser"
 
-        # Preprocessing: [0..255] -> [0..1] -> Normalize (shared by all paths)
+        # Preprocessing: [0..255] -> [0..1] -> Resize to 512x512 if needed -> Normalize
         x = img_uint8_3x512x512.float().div(255.0)
+        if x.shape[-2:] != (512, 512):
+            x = v2.functional.resize(x, [512, 512], antialias=True)
         x = v2.functional.normalize(x, (0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
         x = x.unsqueeze(0).contiguous()
 
-        # ORT path
+        # ORT path — never hold model_lock across load_model() (prevents AB-BA deadlock)
         ort_session = self.models_processor.models.get(model_name)
         if not ort_session:
             ort_session = self.models_processor.load_model(model_name)
+        if ort_session and model_name not in self.active_models:
+            with self.models_processor.model_lock:
+                self.active_models.add(model_name)
 
         if not ort_session:
             # Fallback empty labels
@@ -176,6 +191,10 @@ class FaceMasks:
         if mouth_swap.sum() == 0:
             return None, None
 
+        if swap_img.shape[-2:] != labels_swap.shape[-2:]:
+            swap_img = v2.functional.resize(
+                swap_img, list(labels_swap.shape[-2:]), antialias=True
+            )
         enhanced_swap_img = swap_img.clone()
 
         # --- Thresholded Edge-Aware Unsharp Masking (USM) ---
@@ -183,14 +202,17 @@ class FaceMasks:
 
         if sharpen_amount > 0.0:
             y_ind, x_ind = torch.where(mouth_swap)
-            # Add padding for processing
+            # Add padding for processing (batched single D2H sync)
+            y_lo, y_hi, x_lo, x_hi = torch.stack(
+                [y_ind.min(), y_ind.max(), x_ind.min(), x_ind.max()]
+            ).tolist()
             ymin, ymax = (
-                max(0, y_ind.min().item() - 15),
-                min(swap_img.shape[1], y_ind.max().item() + 15),
+                max(0, int(y_lo) - 15),
+                min(swap_img.shape[1], int(y_hi) + 15),
             )
             xmin, xmax = (
-                max(0, x_ind.min().item() - 15),
-                min(swap_img.shape[2], x_ind.max().item() + 15),
+                max(0, int(x_lo) - 15),
+                min(swap_img.shape[2], int(x_hi) + 15),
             )
 
             mouth_crop = swap_img[:, ymin:ymax, xmin:xmax].clone().float()
@@ -246,13 +268,14 @@ class FaceMasks:
 
         mouthzoom = parameters.get("MouthParserStretchDecimalSlider", 1.05)
 
-        # Affine transform parameters
+        # Affine transform parameters (batched single D2H sync)
+        cx_s_val, cy_s_val = torch.stack([cx_s, cy_s]).tolist()
         affine_kwargs = {
             "angle": 0.0,
             "translate": [0.0, 0.0],
             "scale": mouthzoom,
             "shear": [0.0, 0.0],
-            "center": [cx_s.item(), cy_s.item()],
+            "center": [cx_s_val, cy_s_val],
         }
 
         overlay = v2.functional.affine(
@@ -329,6 +352,14 @@ class FaceMasks:
         ) & clear_mask
         mouth_swap = (labels_swap == 11) | (labels_swap == 12) | (labels_swap == 13)
 
+        if img_orig.shape[-2:] != labels_orig.shape[-2:]:
+            img_orig = v2.functional.resize(
+                img_orig, list(labels_orig.shape[-2:]), antialias=True
+            )
+        if img_swap.shape[-2:] != labels_swap.shape[-2:]:
+            img_swap = v2.functional.resize(
+                img_swap, list(labels_swap.shape[-2:]), antialias=True
+            )
         enhanced_img_orig = img_orig.clone()
 
         # --- Thresholded Edge-Aware Unsharp Masking (USM) ---
@@ -336,13 +367,16 @@ class FaceMasks:
 
         if sharpen_amount > 0.0:
             y_ind, x_ind = torch.where(mouth_orig)
+            y_lo, y_hi, x_lo, x_hi = torch.stack(
+                [y_ind.min(), y_ind.max(), x_ind.min(), x_ind.max()]
+            ).tolist()
             ymin, ymax = (
-                max(0, y_ind.min().item() - 15),
-                min(img_orig.shape[1], y_ind.max().item() + 15),
+                max(0, int(y_lo) - 15),
+                min(img_orig.shape[1], int(y_hi) + 15),
             )
             xmin, xmax = (
-                max(0, x_ind.min().item() - 15),
-                min(img_orig.shape[2], x_ind.max().item() + 15),
+                max(0, int(x_lo) - 15),
+                min(img_orig.shape[2], int(x_hi) + 15),
             )
 
             mouth_crop = img_orig[:, ymin:ymax, xmin:xmax].clone().float()
@@ -423,12 +457,15 @@ class FaceMasks:
         translate_x = cx_s - cx_o
         translate_y = cy_s - cy_o
 
+        tx_val, ty_val, sf_val, cxo_val, cyo_val = torch.stack(
+            [translate_x, translate_y, scale_factor, cx_o, cy_o]
+        ).tolist()
         affine_kwargs = {
             "angle": 0.0,
-            "translate": [translate_x.item(), translate_y.item()],
-            "scale": scale_factor.item(),
+            "translate": [tx_val, ty_val],
+            "scale": sf_val,
             "shear": [0.0, 0.0],
-            "center": [cx_o.item(), cy_o.item()],
+            "center": [cxo_val, cyo_val],
         }
 
         overlay = v2.functional.affine(
@@ -466,7 +503,7 @@ class FaceMasks:
 
         # DARKENING: Non-linear Gamma Correction (Controlled by UI Slider)
         cavity_gamma = parameters.get("MouthOriginalCavityDarkenDecimalSlider", 1.5)
-        blurred_swap_norm = blurred_swap / 255.0
+        blurred_swap_norm = (blurred_swap / 255.0).clamp_(0.0, 1.0)
         dark_cavity = torch.pow(blurred_swap_norm, cavity_gamma) * 255.0
 
         # --- Original Cavity Blending ---
@@ -502,7 +539,7 @@ class FaceMasks:
         soft_limit = torch.maximum(soft_limit, content_mask)
 
         # 4. Multiply the final mask by this soft limit to gently but rapidly fade out any excess blur
-        final_mask = blurred_mask * soft_limit
+        final_mask = (blurred_mask * soft_limit).clamp(0.0, 1.0)
 
         # PHASE 2: ALIGNED TONGUE OVERRIDE
         tongue_alpha = None
@@ -566,10 +603,13 @@ class FaceMasks:
                         padding = int(
                             mouth_s_w * 0.10
                         )  # 10% padding for smooth blending
-                        x_min = max(0, x_spill.min().item() - padding)
+                        xs_lo, xs_hi = torch.stack(
+                            [x_spill.min(), x_spill.max()]
+                        ).tolist()
+                        x_min = max(0, int(xs_lo) - padding)
                         x_max = min(
                             candidate_orig_transformed.shape[1],
-                            x_spill.max().item() + padding,
+                            int(xs_hi) + padding,
                         )
 
                         horizontal_mask = torch.zeros_like(candidate_orig_transformed)
@@ -583,7 +623,7 @@ class FaceMasks:
 
                         raw_tongue = tongue_base * (1.0 - shield)
                         raw_tongue = self._dilate_binary(
-                            raw_tongue, -2, mode="pool"
+                            raw_tongue, 2, mode="pool"
                         )  # Fill gaps
 
                         # TONGUE HOLE FILLING (OpenCV Contours)
@@ -826,7 +866,10 @@ class FaceMasks:
             )
 
         # Debug mouth-region mask (inner mouth + lips), used only for preview contour.
-        if labels_swap is not None:
+        show_mouth_debug = bool(
+            parameters.get("AutoMouthShowDebugOutlineToggle", False)
+        )
+        if show_mouth_debug and labels_swap is not None:
             mouth_debug = self._mask_from_labels_lut(labels_swap, [11, 12, 13])
             result["mouth_debug"] = (
                 resize_to_target(mouth_debug.unsqueeze(0)).clamp(0, 1).squeeze()
@@ -884,7 +927,7 @@ class FaceMasks:
                     labels_swap, swap_restorecalc
                 )
 
-            if upper_teeth_keep_mask is not None:
+            if show_mouth_debug and upper_teeth_keep_mask is not None:
                 result["mouth_debug_teeth"] = (
                     resize_to_target(upper_teeth_keep_mask.unsqueeze(0))
                     .clamp(0, 1)
@@ -924,30 +967,71 @@ class FaceMasks:
             if upper_teeth_keep_mask is not None:
                 fp = fp * (1.0 - upper_teeth_keep_mask)
 
-            # Recompute mouth-only dilated mask to reflect actual slider values in debug outline.
-            _fp_mouth = torch.zeros((512, 512), device=device, dtype=torch.float32)
-            for _cls, _pname in [
-                (11, "MouthParserSlider"),
-                (12, "UpperLipParserSlider"),
-                (13, "LowerLipParserSlider"),
-            ]:
-                _val = int(parameters.get(_pname, 0))
-                if _val > 0:
-                    _m = self._mask_from_labels_lut(labels_swap, [_cls])
-                    _m = self._dilate_binary(_m, _val, mode)
-                    _fp_mouth = torch.maximum(_fp_mouth, _m)
-            if _fp_mouth.sum() > 0:
-                result["mouth_debug"] = (
-                    resize_to_target(_fp_mouth.unsqueeze(0)).clamp(0, 1).squeeze()
+            # Recompute mouth-only dilated mask ONLY when debug outline is enabled.
+            if show_mouth_debug:
+                _fp_mouth = torch.zeros((512, 512), device=device, dtype=torch.float32)
+                for _cls, _pname in [
+                    (11, "MouthParserSlider"),
+                    (12, "UpperLipParserSlider"),
+                    (13, "LowerLipParserSlider"),
+                ]:
+                    _val = int(parameters.get(_pname, 0))
+                    if _val > 0:
+                        _m = self._mask_from_labels_lut(labels_swap, [_cls])
+                        _m = self._dilate_binary(_m, _val, mode)
+                        _fp_mouth = torch.maximum(_fp_mouth, _m)
+                if _fp_mouth.sum() > 0:
+                    result["mouth_debug"] = (
+                        resize_to_target(_fp_mouth.unsqueeze(0)).clamp(0, 1).squeeze()
+                    )
+
+            face_blur = int(parameters.get("FaceBlurParserSlider", 0) or 0)
+            if face_blur > 0:
+                k_f = face_blur * 2 + 1
+                s_f = (face_blur + 1) * 0.2
+                fp = (
+                    v2.functional.gaussian_blur(
+                        fp.unsqueeze(0).unsqueeze(0), [k_f, k_f], [s_f, s_f]
+                    )
+                    .squeeze()
+                    .clamp(0.0, 1.0)
                 )
 
-            if parameters.get("FaceBlurParserSlider", 0) > 0:
-                b = parameters["FaceBlurParserSlider"]
-                gauss = transforms.GaussianBlur(b * 2 + 1, (b + 1) * 0.2)
-                fp = gauss(fp.unsqueeze(0).unsqueeze(0)).squeeze()
+            mask_high_res = (1.0 - fp).clamp(0.0, 1.0)
 
-            mask_high_res = (1.0 - fp).unsqueeze(0)
-            mask_final = resize_to_target(mask_high_res)
+            # BackgroundParserSlider + BackgroundBlurParserSlider:
+            # Behaves like the other FaceParser parts: morphologically adjusts the
+            # swapped-face background mask (classes 0=bg, 14=neck, 15=necklace,
+            # 16=cloth, 17=hair, 18=hat) with -bg_val (positive grows face / erodes bg,
+            # negative shrinks face / dilates bg), then unions with undilated
+            # labels_orig background via torch.maximum(m1, m2).
+            # Blurred independently with BackgroundBlurParserSlider.
+            # Strict no-op when BackgroundParserSlider == 0.
+            bg_val = int(parameters.get("BackgroundParserSlider", 0) or 0)
+            if bg_val != 0:
+                bg_classes = [0, 14, 15, 16, 17, 18]
+                bg_m1 = self._mask_from_labels_lut(labels_swap, bg_classes)
+                bg_m1 = self._dilate_binary(bg_m1, -bg_val, mode)
+                if labels_orig is not None:
+                    bg_m2 = self._mask_from_labels_lut(labels_orig, bg_classes)
+                    bg_comb = torch.maximum(bg_m1, bg_m2)
+                else:
+                    bg_comb = bg_m1
+                fg_mask = 1.0 - bg_comb
+                bg_blur = int(parameters.get("BackgroundBlurParserSlider", 0) or 0)
+                if bg_blur > 0:
+                    k_b = bg_blur * 2 + 1
+                    s_b = (bg_blur + 1) * 0.2
+                    fg_mask = (
+                        v2.functional.gaussian_blur(
+                            fg_mask.unsqueeze(0).unsqueeze(0), [k_b, k_b], [s_b, s_b]
+                        )
+                        .squeeze()
+                        .clamp(0.0, 1.0)
+                    )
+                mask_high_res = mask_high_res * fg_mask
+
+            mask_final = resize_to_target(mask_high_res.unsqueeze(0))
 
             if parameters.get("FaceParserBlendSlider", 0) > 0:
                 mask_final = (
@@ -1016,8 +1100,8 @@ class FaceMasks:
 
                 elif d < 0:
                     d_abs = abs(d)
-                    m_s = self._dilate_binary(m_s, -d_abs, mode)
-                    m_o = self._dilate_binary(m_o, -d_abs, mode)
+                    m_s = self._dilate_binary(m_s, d_abs, mode)
+                    m_o = self._dilate_binary(m_o, d_abs, mode)
                     if parameters.get("FaceParserBlendTextureSlider", 0):
                         bl = parameters["FaceParserBlendTextureSlider"] / 100.0
                         m_s = (m_s + bl).clamp(0, 1)
@@ -1029,6 +1113,9 @@ class FaceMasks:
             comb = torch.minimum(1.0 - tex.clamp(0, 1), 1.0 - tex_o.clamp(0, 1))
             result["texture_mask"] = comb.unsqueeze(0).clamp(0, 1)
 
+        if labels_orig is not None:
+            result["labels_orig"] = labels_orig
+
         return result
 
     # --- Morphological Helpers ---
@@ -1036,10 +1123,11 @@ class FaceMasks:
     def _get_circle_kernel(self, r: int, device: str) -> torch.Tensor:
         key = (int(r), str(device))
 
-        # Thread-safe read
+        # Thread-safe LRU read
         with self._morph_cache_lock:
             k = self._morph_kernels.get(key)
             if k is not None:
+                self._morph_kernels.move_to_end(key)
                 return k
 
         rr = int(r)
@@ -1051,9 +1139,16 @@ class FaceMasks:
         )
         kernel = ((xs * xs + ys * ys) <= rr * rr).float().unsqueeze(0).unsqueeze(0)
 
-        # Thread-safe write
+        # Thread-safe LRU write
         with self._morph_cache_lock:
-            self._morph_kernels[key] = kernel
+            if key in self._morph_kernels:
+                self._morph_kernels.move_to_end(key)
+            else:
+                if len(self._morph_kernels) >= getattr(
+                    self, "_morph_kernels_max_size", 64
+                ):
+                    self._morph_kernels.popitem(last=False)
+                self._morph_kernels[key] = kernel
 
         return kernel
 
@@ -1073,19 +1168,24 @@ class FaceMasks:
             raise ValueError(f"_dilate_binary: unsupported shape {m.shape}")
 
         rr = abs(int(r))
+        erode = r < 0
+        work = (1.0 - m_in) if erode else m_in
 
         if mode == "pool":
-            out = F.max_pool2d(m_in, kernel_size=2 * rr + 1, stride=1, padding=rr)
+            out = F.max_pool2d(work, kernel_size=2 * rr + 1, stride=1, padding=rr)
             out = (out > 0).float()
         elif mode == "iter_pool":
-            out = m_in
+            out = work
             for _ in range(rr):
                 out = F.max_pool2d(out, kernel_size=3, stride=1, padding=1)
             out = (out > 0).float()
         else:
-            kernel = self._get_circle_kernel(rr, m_in.device)
-            hits = F.conv2d(m_in, kernel, padding=rr)
+            kernel = self._get_circle_kernel(rr, work.device)
+            hits = F.conv2d(work, kernel, padding=rr)
             out = (hits > 0).float()
+
+        if erode:
+            out = 1.0 - out
 
         return out.squeeze(0).squeeze(0) if squeeze_back else out
 
@@ -1114,8 +1214,9 @@ class FaceMasks:
         if y_idx.numel() == 0:
             return None
 
-        y_min = int(y_idx.min().item())
-        y_max = int(y_idx.max().item())
+        y_lo, y_hi = torch.stack([y_idx.min(), y_idx.max()]).tolist()
+        y_min = int(y_lo)
+        y_max = int(y_hi)
         mouth_h = max(1, y_max - y_min + 1)
 
         H = labels_swap.shape[0]
@@ -1125,6 +1226,10 @@ class FaceMasks:
         # Detect bright teeth core in top 35 % of inner-mouth.
         top_limit = y_min + int(max(2, mouth_h * 0.35))
         top_band = (y_grid <= top_limit).expand(H, labels_swap.shape[1])
+        if swap_restorecalc.shape[-2:] != labels_swap.shape[-2:]:
+            swap_restorecalc = v2.functional.resize(
+                swap_restorecalc, list(labels_swap.shape[-2:]), antialias=True
+            )
         bright_map = swap_restorecalc.float().div(255.0).mean(dim=0)
         keep_core = ((inner_swap > 0.5) & top_band & (bright_map >= 0.50)).float()
         if keep_core.sum() == 0:
@@ -1312,14 +1417,15 @@ class FaceMasks:
 
         # Standard Morphology (Size Slider)
         if amount > 0:
+            kernel_key = ("3x3", str(outpred.device))
             with self._kernel_cache_lock:
-                if "3x3" not in self._kernel_cache:
-                    self._kernel_cache["3x3"] = torch.ones(
+                if kernel_key not in self._kernel_cache:
+                    self._kernel_cache[kernel_key] = torch.ones(
                         (1, 1, 3, 3),
                         dtype=torch.float32,
-                        device=self.models_processor.device,
+                        device=outpred.device,
                     )
-                kernel = self._kernel_cache["3x3"]
+                kernel = self._kernel_cache[kernel_key]
 
             for _ in range(int(amount)):
                 outpred = torch.nn.functional.conv2d(outpred, kernel, padding=(1, 1))
@@ -1360,7 +1466,8 @@ class FaceMasks:
 
         if not ort_session:
             ort_session = self.models_processor.load_model(model_name)
-            if ort_session:
+        if ort_session and model_name not in self.active_models:
+            with self.models_processor.model_lock:
                 self.active_models.add(model_name)
 
         # FM-01: guard against None model
@@ -1614,7 +1721,21 @@ class FaceMasks:
                     outpred2, [k_size2, k_size2], [sigma2, sigma2]
                 )
 
-            outpred[mouth > 0.01] = outpred2[mouth > 0.01]
+            # Issue #199: Feather the mouth transition mask and alpha-blend instead
+            # of hard boolean slicing (which left a sharp seam at mouth > 0.01).
+            if isinstance(mouth, torch.Tensor):
+                mouth_alpha = (mouth > 0.01).to(
+                    dtype=outpred.dtype, device=outpred.device
+                )
+                if blur_amount2 > 0:
+                    k_m = blur_amount2 * 2 + 1
+                    s_m = (blur_amount2 + 1) * 0.2
+                    mouth_alpha = v2.functional.gaussian_blur(
+                        mouth_alpha, [k_m, k_m], [s_m, s_m]
+                    ).clamp(0.0, 1.0)
+                outpred = torch.lerp(outpred, outpred2, mouth_alpha)
+            elif mouth > 0.01:
+                outpred = outpred2
 
         outpred = torch.reshape(outpred, (1, 256, 256))
 
@@ -1672,6 +1793,9 @@ class FaceMasks:
         ort_session = self.models_processor.models.get(model_name)
         if not ort_session:
             ort_session = self.models_processor.load_model(model_name)
+        if ort_session and model_name not in self.active_models:
+            with self.models_processor.model_lock:
+                self.active_models.add(model_name)
 
         if not ort_session:
             return
@@ -1713,6 +1837,9 @@ class FaceMasks:
         sess = self.models_processor.models.get(model_key)
         if sess is None:
             sess = self.models_processor.load_model(model_key)
+        if sess is not None and model_key not in self.active_models:
+            with self.models_processor.model_lock:
+                self.active_models.add(model_key)
 
         # FM-02: guard against None model
         if sess is None:
@@ -1759,25 +1886,6 @@ class FaceMasks:
 
     def run_CLIPs(self, img, CLIPText, CLIPAmount):
         device = img.device
-        # --- OPTIMIZATION: Double-Checked Locking Pattern ---
-        # Ensures the model is only loaded ONCE in VRAM, preventing Memory Leaks.
-        # The first 'if' avoids lock overhead for 99% of frames.
-        if not self.models_processor.clip_session:
-            with self._clip_load_lock:
-                # Check again inside the lock in case another thread already loaded it
-                if not self.models_processor.clip_session:
-                    self.models_processor.clip_session = CLIPDensePredT(
-                        version="ViT-B/16", reduce_dim=64, complex_trans_conv=True
-                    )
-                    self.models_processor.clip_session.eval()
-                    self.models_processor.clip_session.load_state_dict(
-                        torch.load(
-                            f"{models_dir}/rd64-uni-refined.pth", weights_only=True
-                        ),
-                        strict=False,
-                    )
-                    self.models_processor.clip_session.to(device)
-
         clip_mask = torch.ones((352, 352), device=device)
 
         # OPTIMIZED: Direct functional tensor operations (no Compose CPU overhead)
@@ -1788,13 +1896,44 @@ class FaceMasks:
         )
         CLIPimg = CLIPimg.unsqueeze(0).contiguous().to(device)
 
-        if CLIPText != "":
-            prompts = CLIPText.split(",")
-            with torch.no_grad():
-                preds = self.models_processor.clip_session(
-                    CLIPimg.repeat(len(prompts), 1, 1, 1), prompts
-                )[0]
+        prompts: list[str] = (
+            [p.strip() for p in str(CLIPText).split(",") if p.strip()]
+            if CLIPText
+            else []
+        )
+        if not prompts:
+            return torch.ones((1, 512, 512), dtype=torch.float32, device=device)
 
+        # Hold _clip_load_lock across load/device-check AND forward pass so
+        # concurrent unload_clip_session() cannot swap clip_session -> [] mid-run
+        # and multi-worker CLIPSeg inference stays thread-safe.
+        preds = None
+        with self._clip_load_lock:
+            session = self.models_processor.clip_session
+            if not session:
+                session = CLIPDensePredT(
+                    version="ViT-B/16", reduce_dim=64, complex_trans_conv=True
+                )
+                session.eval()
+                session.load_state_dict(
+                    torch.load(
+                        f"{models_dir}/rd64-uni-refined.pth",
+                        map_location="cpu",
+                        weights_only=True,
+                    ),
+                    strict=False,
+                )
+                session.to(device)
+                self.models_processor.clip_session = session
+            else:
+                first_param = next(session.parameters(), None)
+                if first_param is not None and first_param.device != device:
+                    session.to(device)
+
+            with torch.no_grad():
+                preds = session(CLIPimg, prompts)[0]
+
+        if preds is not None:
             clip_mask = 1 - torch.sigmoid(preds[0][0])
             for i in range(len(prompts) - 1):
                 clip_mask *= 1 - torch.sigmoid(preds[i + 1][0])
@@ -1802,7 +1941,7 @@ class FaceMasks:
             thresh = CLIPAmount / 100.0
             clip_mask = (clip_mask > thresh).float()
 
-        return clip_mask.unsqueeze(0)
+        return clip_mask.unsqueeze(0).to(device)
 
     # --- Restoration Helpers (Eyes/Mouth) ---
 
@@ -1826,9 +1965,10 @@ class FaceMasks:
         _device = device if device is not None else self.models_processor.device
         cache_key = (height, width, str(_device))
 
-        # Thread-safe read and write
+        # Thread-safe bounded LRU read and write
         with self._meshgrid_cache_lock:
             if cache_key in self._meshgrid_cache:
+                self._meshgrid_cache.move_to_end(cache_key)
                 y, x = self._meshgrid_cache[cache_key]
             else:
                 y, x = torch.meshgrid(
@@ -1837,6 +1977,8 @@ class FaceMasks:
                     indexing="ij",
                 )
                 self._meshgrid_cache[cache_key] = (y, x)
+                if len(self._meshgrid_cache) > self._meshgrid_cache_max_size:
+                    self._meshgrid_cache.popitem(last=False)
 
         normalized_distance = torch.sqrt(
             ((x - center[0]) / rx) ** 2 + ((y - center[1]) / ry) ** 2
@@ -1875,11 +2017,14 @@ class FaceMasks:
         xmin = max(0, mouth_center[0] - radius_x)
         xmax = min(img_orig.size(2), mouth_center[0] + radius_x)
 
+        if ymax <= ymin or xmax <= xmin:
+            return img_swap
+
         mouth_region_orig = img_orig[:, ymin:ymax, xmin:xmax]
         mouth_mask = self.soft_oval_mask(
             ymax - ymin,
             xmax - xmin,
-            (radius_x, radius_y),
+            (mouth_center[0] - xmin, mouth_center[1] - ymin),
             radius_x,
             radius_y,
             feather_radius,
@@ -1946,11 +2091,14 @@ class FaceMasks:
             xmin = max(0, eye_center[0] - radius_x)
             xmax = min(img_orig.size(2), eye_center[0] + radius_x)
 
+            if ymax <= ymin or xmax <= xmin:
+                return
+
             eye_region_orig = img_orig[:, ymin:ymax, xmin:xmax]
             eye_mask = self.soft_oval_mask(
                 ymax - ymin,
                 xmax - xmin,
-                (radius_x, radius_y),
+                (eye_center[0] - xmin, eye_center[1] - ymin),
                 radius_x,
                 radius_y,
                 feather_radius,
@@ -2083,11 +2231,21 @@ class FaceMasks:
         }
 
         model_key = feature_layer
-        if model_key not in self.models_processor.models:
-            self.models_processor.models[model_key] = self.models_processor.load_model(
-                model_key
+        sess = self.models_processor.models.get(model_key)
+        if sess is None:
+            sess = self.models_processor.load_model(model_key)
+        if sess is not None and model_key not in self.active_models:
+            with self.models_processor.model_lock:
+                self.active_models.add(model_key)
+
+        shape = feature_shapes[feature_layer]
+        if sess is None:
+            zeros = torch.zeros(
+                (1, shape[2], shape[3]),
+                dtype=torch.float32,
+                device=swapped_face.device,
             )
-            self.models_processor.active_models.add(model_key)
+            return zeros, zeros.clone()
 
         def preprocess(img: torch.Tensor) -> torch.Tensor:
             img = img.clone().float() / 255.0
@@ -2098,7 +2256,6 @@ class FaceMasks:
         swapped = preprocess(swapped_face)
         original = preprocess(original_face)
 
-        shape = feature_shapes[feature_layer]
         outpred = torch.empty(shape, dtype=torch.float32, device=swapped.device)
         outpred2 = torch.empty_like(outpred)
 

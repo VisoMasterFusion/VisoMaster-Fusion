@@ -32,12 +32,20 @@ def _load_model_bytes_with_shape_inference(model_path: str) -> bytes:
 
 
 class DFMModel:
-    def __init__(self, model_path: str, providers, device="cuda", gpu_id=0):
+    def __init__(
+        self,
+        model_path: str,
+        providers,
+        device="cuda",
+        gpu_id=0,
+        function_worker=None,
+    ):
         self._model_path = model_path
         self.providers = providers
         self.device = device
         self.device_type = device.split(":")[0]
         self.gpu_id = gpu_id
+        self._function_worker = function_worker
         self.syncvec = torch.empty((1, 1), dtype=torch.float32, device=device)
 
         # Run ONNX shape inference before session creation so TensorRT can
@@ -46,11 +54,48 @@ class DFMModel:
         #   "TensorRT input: … has no shape specified. Please run shape inference first."
         model_bytes = _load_model_bytes_with_shape_inference(model_path)
 
+        def _make_session_options(provider_list):
+            sess_opts = onnxruntime.SessionOptions()
+            sess_opts.log_severity_level = 3
+            sess_opts.inter_op_num_threads = 1
+            try:
+                sess_opts.execution_mode = onnxruntime.ExecutionMode.ORT_SEQUENTIAL
+            except Exception:
+                pass
+            provider_names = {
+                (p[0] if isinstance(p, (list, tuple)) else p)
+                for p in (provider_list or ())
+            }
+            if provider_names & {
+                "TensorrtExecutionProvider",
+                "CUDAExecutionProvider",
+                "CoreMLExecutionProvider",
+            }:
+                sess_opts.intra_op_num_threads = 1
+                for cfg_key in (
+                    "session.intra_op.allow_spinning",
+                    "session.inter_op.allow_spinning",
+                ):
+                    try:
+                        sess_opts.add_session_config_entry(cfg_key, "0")
+                    except Exception:
+                        pass
+            if "CUDAExecutionProvider" in provider_names:
+                try:
+                    sess_opts.add_session_config_entry(
+                        "session.use_device_allocator_for_initializers", "1"
+                    )
+                except Exception:
+                    pass
+            return sess_opts
+
         # D-05: wrap session creation with descriptive error context.
         # If TensorRT still fails (e.g. unsupported ops), retry without it.
         try:
             sess = self._sess = onnxruntime.InferenceSession(
-                model_bytes, providers=self.providers
+                model_bytes,
+                sess_options=_make_session_options(self.providers),
+                providers=self.providers,
             )
         except Exception as e:
             trt_error = "TensorRT" in str(e) or "tensorrt" in str(e).lower()
@@ -67,7 +112,9 @@ class DFMModel:
                 )
                 try:
                     sess = self._sess = onnxruntime.InferenceSession(
-                        model_bytes, providers=fallback_providers
+                        model_bytes,
+                        sess_options=_make_session_options(fallback_providers),
+                        providers=fallback_providers,
                     )
                 except Exception as e2:
                     raise RuntimeError(f"Failed to load DFM model: {e2}") from e2
@@ -92,6 +139,7 @@ class DFMModel:
         # Mapping function from ONNX Runtime data types to PyTorch dtypes (you may need to adjust based on your actual usage)
         self.onnx_to_torch_dtype = {
             "tensor(float)": torch.float32,
+            "tensor(float16)": torch.float16,
             "tensor(double)": torch.float64,
             "tensor(int32)": torch.int32,
             "tensor(int64)": torch.int64,
@@ -101,6 +149,7 @@ class DFMModel:
         # Mapping function from ONNX Runtime data types to NumPy dtypes for binding
         self.onnx_to_numpy_dtype = {
             "tensor(float)": np.float32,
+            "tensor(float16)": np.float16,
             "tensor(double)": np.float64,
             "tensor(int32)": np.int32,
             "tensor(int64)": np.int64,
@@ -152,8 +201,11 @@ class DFMModel:
         # Convert from RGB to BGR Format (assuming input is RGB)
         img = img[:, [2, 1, 0], :, :]  # Reverse the channel dimension (C)
 
-        # Transform from NCHW to NHWC and ensure all bytes are contiguous
-        img = img.permute(0, 2, 3, 1).contiguous()
+        # Transform from NCHW to NHWC and ensure tensor lives on self.device before data_ptr()
+        img = img.permute(0, 2, 3, 1)
+        if img.device != torch.device(self.device):
+            img = img.to(self.device, non_blocking=True)
+        img = img.contiguous()
 
         _, H, W, _ = img.shape
 
@@ -185,43 +237,97 @@ class DFMModel:
 
         # Prepare output tensors and bind them
         outputs = self._sess.get_outputs()
-        binding_outputs: list[torch.Tensor] = []
+        binding_outputs: list[torch.Tensor | None] = []
+        has_dynamic_outputs = False
 
         for idx, output in enumerate(outputs):
-            # Convert shape to a valid tuple of integers
-            shape = self.convert_shape(output.shape)
-
-            # Create a torch tensor with the shape and dtype of the output
-            torch_dtype = self.onnx_to_torch_dtype[output.type]
-            tensor_output = torch.empty(
-                shape, dtype=torch_dtype, device=self.device
-            ).contiguous()
-
-            # Append the tensor to the list
-            binding_outputs.append(tensor_output)
-
-            # Bind the output using ONNX Runtime's io_binding
-            io_binding.bind_output(
-                name=output.name,
-                device_type=self.device_type,
-                device_id=self.binding_device_id,
-                element_type=self.onnx_to_numpy_dtype[
-                    output.type
-                ],  # Use NumPy dtype for element_type
-                shape=shape,
-                buffer_ptr=binding_outputs[idx].data_ptr(),
+            raw_shape = output.shape
+            is_dynamic = any(
+                not (
+                    (isinstance(dim, int) and dim > 0)
+                    or (isinstance(dim, str) and dim.isdigit() and int(dim) > 0)
+                )
+                for dim in raw_shape[1:]
             )
+            if is_dynamic:
+                # Issue #347: PyTorch DFL .dfm models often export symbolic/dynamic
+                # output spatial dimensions; let ORT allocate the output buffer instead
+                # of binding a (1, 1, 1, 1) placeholder that fails shape verification.
+                has_dynamic_outputs = True
+                binding_outputs.append(None)
+                io_binding.bind_output(
+                    name=output.name,
+                    device_type=self.device_type,
+                    device_id=self.binding_device_id,
+                )
+            else:
+                # Convert shape to a valid tuple of integers
+                shape = self.convert_shape(raw_shape)
 
-        if self.device_type == "cuda":
-            platform_support.blocking_stream_sync()
-        elif self.device_type != "cpu":
-            self.syncvec.cpu()
-        self._sess.run_with_iobinding(io_binding)
+                # Create a torch tensor with the shape and dtype of the output
+                torch_dtype = self.onnx_to_torch_dtype[output.type]
+                tensor_output = torch.empty(
+                    shape, dtype=torch_dtype, device=self.device
+                ).contiguous()
 
-        # POST-INFERENCE SYNC: binding_outputs are pre-allocated PyTorch VRAM tensors
-        # and ORT writes them asynchronously on its own stream. They are read directly
-        # below, so without this we can consume half-written data.
-        io_binding.synchronize_outputs()
+                # Append the tensor to the list
+                binding_outputs.append(tensor_output)
+
+                # Bind the output using ONNX Runtime's io_binding
+                io_binding.bind_output(
+                    name=output.name,
+                    device_type=self.device_type,
+                    device_id=self.binding_device_id,
+                    element_type=self.onnx_to_numpy_dtype[
+                        output.type
+                    ],  # Use NumPy dtype for element_type
+                    shape=shape,
+                    buffer_ptr=tensor_output.data_ptr(),
+                )
+
+        fw = getattr(self, "_function_worker", None)
+        if fw is not None:
+            fw.run_ort_with_iobinding(self._sess, io_binding)
+        else:
+            if self.device_type == "cuda":
+                platform_support.blocking_stream_sync(device=self.gpu_id)
+            elif self.device_type != "cpu":
+                self.syncvec.cpu()
+            self._sess.run_with_iobinding(io_binding)
+
+            # POST-INFERENCE SYNC: binding_outputs are pre-allocated PyTorch VRAM tensors
+            # and ORT writes them asynchronously on its own stream. They are read directly
+            # below, so without this we can consume half-written data.
+            io_binding.synchronize_outputs()
+
+        if has_dynamic_outputs:
+            extracted_on_gpu = False
+            if self.device_type == "cuda" and hasattr(io_binding, "get_outputs"):
+                try:
+                    ort_values = io_binding.get_outputs()
+                    if len(ort_values) == len(binding_outputs) and all(
+                        hasattr(ov, "to_dlpack") for ov in ort_values
+                    ):
+                        gpu_extracted: list[torch.Tensor | None] = list(binding_outputs)
+                        for idx, existing in enumerate(gpu_extracted):
+                            if existing is None:
+                                # Clone out of ORT's ephemeral OrtValue buffer so deleting
+                                # io_binding below cannot invalidate the returned tensor.
+                                gpu_extracted[idx] = (
+                                    torch.from_dlpack(ort_values[idx].to_dlpack())
+                                    .to(device=self.device, copy=True)
+                                )
+                        binding_outputs = gpu_extracted
+                        extracted_on_gpu = True
+                except Exception:
+                    extracted_on_gpu = False
+            if not extracted_on_gpu:
+                ort_outputs_cpu = io_binding.copy_outputs_to_cpu()
+                for idx, existing in enumerate(binding_outputs):
+                    if existing is None:
+                        binding_outputs[idx] = torch.from_numpy(
+                            np.ascontiguousarray(ort_outputs_cpu[idx])
+                        ).to(self.device)
 
         # Process outputs (resize, clip channels, and convert back to original dtype)
         out_face_mask = self.to_dtype(
@@ -249,14 +355,15 @@ class DFMModel:
         if rct:
             # convert img back to original dtype
             img = self.to_dtype(img, dtype)
+            # Convert BGR -> RGB before RCT (which expects RGB for rgb_to_lab)
+            if out_celeb.shape[-1] == 3:
+                out_celeb = out_celeb[..., [2, 1, 0]]
+            if img.shape[-1] == 3:
+                img = img[..., [2, 1, 0]]
             # apply rct
             out_celeb = self.rct(out_celeb, img, out_celeb_mask, out_celeb_mask, 0.3)
-            # NHWC to HWC
+            # NHWC to HWC (already RGB)
             out_celeb = torch.squeeze(out_celeb, dim=0)
-            if out_celeb.shape[-1] == 3:  # Check if there are 3 channels
-                out_celeb = out_celeb[
-                    ..., [2, 1, 0]
-                ]  # Safe way to reorder channels from BGR to RGB
         else:
             # NHWC to HWC
             out_celeb = torch.squeeze(out_celeb, dim=0)
@@ -309,51 +416,51 @@ class DFMModel:
             [faceutil.rgb_to_lab(like_for_stat[i], False) for i in range(N)]
         )  # Convert to LAB in (N, 3, H, W)
 
-        # Apply like mask
-        if like_mask is not None:
-            like_mask = self.get_image(
-                self.ch(self.to_ufloat32(like_mask), 1), "NHW"
-            )  # Convert to (N, H, W)
-            like_mask = like_mask.unsqueeze(1).expand(
-                -1, 3, -1, -1
-            )  # Convert to (N, 3, H, W) to match (N, 3, H, W)
-            like_lab = like_lab.clone()
-            like_lab[like_mask < mask_cutoff] = 0  # Zero out regions below cutoff
-
-        # Apply img mask
-        img_for_stat = img_lab.clone()
-        if mask is not None:
-            mask = self.get_image(
-                self.ch(self.to_ufloat32(mask), 1), "NHW"
-            )  # Convert to (N, H, W)
-            mask = mask.unsqueeze(1).expand(
-                -1, 3, -1, -1
-            )  # Convert to (N, 3, H, W) to match (N, 3, H, W)
-            img_for_stat = img_for_stat.clone()
-            img_for_stat[mask < mask_cutoff] = 0  # Zero out regions below cutoff
+        # Prepare masks in (N, H, W) format without corrupting LAB pixels with zeros
+        like_mask_nhw = (
+            self.get_image(self.ch(self.to_ufloat32(like_mask), 1), "NHW")
+            if like_mask is not None
+            else None
+        )
+        img_mask_nhw = (
+            self.get_image(self.ch(self.to_ufloat32(mask), 1), "NHW")
+            if mask is not None
+            else None
+        )
 
         # Initialize the output tensor
         img_out = torch.zeros_like(img_lab)
 
         # Process each image in the batch
         for i in range(N):
-            # Compute statistics for LAB channels in (3, H, W)
-            source_l_mean, source_l_std = (
-                img_for_stat[i, 0].mean(),
-                img_for_stat[i, 0].std(),
-            )
-            source_a_mean, source_a_std = (
-                img_for_stat[i, 1].mean(),
-                img_for_stat[i, 1].std(),
-            )
-            source_b_mean, source_b_std = (
-                img_for_stat[i, 2].mean(),
-                img_for_stat[i, 2].std(),
-            )
+            # Compute statistics strictly over valid pixels (guarding valid.sum() >= 2)
+            if img_mask_nhw is not None:
+                src_valid = img_mask_nhw[i] >= mask_cutoff
+                src_pixels = (
+                    img_lab[i][:, src_valid]
+                    if int(src_valid.sum().item()) >= 2
+                    else img_lab[i].reshape(3, -1)
+                )
+            else:
+                src_pixels = img_lab[i].reshape(3, -1)
 
-            like_l_mean, like_l_std = like_lab[i, 0].mean(), like_lab[i, 0].std()
-            like_a_mean, like_a_std = like_lab[i, 1].mean(), like_lab[i, 1].std()
-            like_b_mean, like_b_std = like_lab[i, 2].mean(), like_lab[i, 2].std()
+            if like_mask_nhw is not None:
+                like_valid = like_mask_nhw[i] >= mask_cutoff
+                like_pixels = (
+                    like_lab[i][:, like_valid]
+                    if int(like_valid.sum().item()) >= 2
+                    else like_lab[i].reshape(3, -1)
+                )
+            else:
+                like_pixels = like_lab[i].reshape(3, -1)
+
+            source_l_mean, source_l_std = src_pixels[0].mean(), src_pixels[0].std()
+            source_a_mean, source_a_std = src_pixels[1].mean(), src_pixels[1].std()
+            source_b_mean, source_b_std = src_pixels[2].mean(), src_pixels[2].std()
+
+            like_l_mean, like_l_std = like_pixels[0].mean(), like_pixels[0].std()
+            like_a_mean, like_a_std = like_pixels[1].mean(), like_pixels[1].std()
+            like_b_mean, like_b_std = like_pixels[2].mean(), like_pixels[2].std()
 
             # Perform color transfer adjustments in (3, H, W)
             source_l = img_lab[i, 0]
@@ -380,7 +487,7 @@ class DFMModel:
             img_out[i] = torch.stack([source_l, source_a, source_b], dim=0)
 
         # Clean up intermediate tensors to free VRAM before final conversion
-        del img_lab, like_lab, img_for_stat
+        del img_lab, like_lab
 
         # Convert back to RGB for each image in the batch
         img_out = torch.stack(

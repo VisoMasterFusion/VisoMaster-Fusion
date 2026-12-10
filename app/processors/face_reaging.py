@@ -62,7 +62,7 @@ class FaceReaging:
             print(
                 f"[ERROR] FaceReaging: model '{self.MODEL_NAME}' could not be loaded."
             )
-            return face_chw_uint8
+            return face_chw_uint8.cpu()
 
         try:
             # BUG-09: normalise to [0,1] float regardless of caller's tensor dtype/scale.
@@ -104,4 +104,4 @@ class FaceReaging:
 
         except Exception as exc:
             print(f"[ERROR] FaceReaging.apply_reaging: {exc}")
-            return face_chw_uint8
+            return face_chw_uint8.cpu()

@@ -309,3 +309,40 @@ def test_on_thumbnail_ready_ignores_stale_worker_sender(qapp, monkeypatch):
 
     active_worker.thumbnail_ready.emit(10, img)
     assert 10 in track.thumbnail_cache
+
+
+# --- Bisect marker insertion & playback thumbnail suppression tests ---
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+from app.ui.widgets.actions.video_seek_actions import (
+    ThumbnailTrackWidget,
+    TimelineSeekSlider,
+)
+
+
+def test_timeline_slider_bisect_and_thumbnail_suppression_during_playback():
+    slider = TimelineSeekSlider.__new__(TimelineSeekSlider)
+    mset: set[int] = set()
+    mlist: list[int] = []
+    for v in (50, 10, 30, 10, 20, 40):
+        slider._add_sorted_marker(mset, mlist, v)
+    assert mlist == [10, 20, 30, 40, 50]
+
+    # Thumbnail suppression when video_processor.processing or is_processing_segments is True
+    thumb = ThumbnailTrackWidget.__new__(ThumbnailTrackWidget)
+    thumb.setVisible = MagicMock()
+    thumb._retire_active_worker = MagicMock()
+    thumb.main_window = SimpleNamespace(
+        control={"ShowSeekBarThumbnailsToggle": True},
+        video_processor=SimpleNamespace(
+            processing=True,
+            is_processing_segments=False,
+            file_type="video",
+            media_path="dummy.mp4",
+            max_frame_number=100,
+        ),
+    )
+    thumb.request_thumbnails()
+    # Retires any active worker and marks deferred refresh until processing stops
+    assert thumb._retire_active_worker.call_count == 1
+    assert thumb._pending_refresh_after_processing is True

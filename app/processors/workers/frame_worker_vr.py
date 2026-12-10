@@ -1,6 +1,7 @@
 import gc
 import math
 import threading
+import time
 import traceback
 from typing import TYPE_CHECKING, Any, cast
 
@@ -12,12 +13,20 @@ from torchvision.transforms import v2
 from app.helpers.miscellaneous import (
     ParametersDict,
     draw_bounding_boxes_on_detected_faces,
+    draw_head_yaw_ring_on_faces,
     get_grid_for_pasting,
+    is_detected_face_eligible_for_matching,
     keypoints_adjustments,
+    paint_landmarks_on_image,
 )
-from app.helpers.vr_geometry import VRGeometry, rays_to_frame_pixels
+from app.helpers.vr_geometry import (
+    VRGeometry,
+    rays_to_frame_pixels,
+    vr_rotation_matrix_np,
+)
 from app.helpers.vr_utils import EquirectangularConverter, PerspectiveConverter
 from app.processors.utils import faceutil, platform_support
+from .frame_worker_pipeline import ensure_target_face_kv_map
 
 if TYPE_CHECKING:
     from app.ui.widgets import widget_components
@@ -53,15 +62,48 @@ class VRProcessor:
         self._vr_p2e_converter: PerspectiveConverter | None = None
         self._vr_p2e_geometry: VRGeometry | None = None
 
-        # VR tracking state
-        self.last_detected_faces_vr: list[dict[str, Any]] = []
-        self.last_processed_frame_number_vr: int = -1
-
         # VRAM Management: periodic CUDA allocator flush counter
         self._vr_processed_count: int = 0
 
         # Dirty-check cache for scaling transforms to prevent redundant recreations
         self._last_vr_scaling_control: dict[str, Any] | None = None
+
+    @staticmethod
+    def _build_vr_stitch_support_mask(
+        raw_alpha_1hw: torch.Tensor,
+        pad_radius: int = 2,
+        ramp_radius: int = 2,
+    ) -> torch.Tensor:
+        """Build a P2E stitch support mask from the crop-space face alpha mask.
+
+        Because ``processed_crop`` is already alpha-blended once with ``raw_alpha_1hw``
+        in perspective space, passing ``raw_alpha_1hw`` directly to ``GetEquirecROI``
+        would apply alpha a second time (effective weight ``alpha**2``), shrinking
+        feathered face borders inward and exposing the original face outline.
+
+        Instead, this returns a support mask that is strictly ``1.0`` across the
+        entire face + feather region plus ``pad_radius`` pixels (covering bicubic
+        resampling taps), then tapers smoothly to ``0.0`` over an outer ring in
+        the unmodified background so the equirectangular background remains
+        bit-identical outside the face.
+        """
+        support = (raw_alpha_1hw > 1e-3).to(dtype=torch.float32)
+        h, w = int(support.shape[-2]), int(support.shape[-1])
+        if h < 2 * ramp_radius + 1 or w < 2 * ramp_radius + 1:
+            return support
+
+        work = support.unsqueeze(0)  # (1, 1, H, W)
+        total_dilate = pad_radius + ramp_radius
+        if total_dilate > 0:
+            k_dilate = 2 * total_dilate + 1
+            work = torch.nn.functional.max_pool2d(
+                work, kernel_size=k_dilate, stride=1, padding=total_dilate
+            )
+        if ramp_radius > 0:
+            k_blur = 2 * ramp_radius + 1
+            sigma = max(float(ramp_radius) * 0.5, 0.5)
+            work = faceutil.gaussian_blur_fast(work, k_blur, sigma)
+        return work.squeeze(0).clamp_(0.0, 1.0)
 
     @staticmethod
     def _rodrigues_np(axis_angle: np.ndarray) -> np.ndarray:
@@ -96,14 +138,10 @@ class VRProcessor:
         Returns (x1, y1, x2, y2) float32 in frame pixel space, or None if the
         resulting box is degenerate (<2 px on either side).
         """
-        y_axis = np.array([0.0, 1.0, 0.0], np.float64)
-        z_axis = np.array([0.0, 0.0, 1.0], np.float64)
         # Same longitude convention as E2P: frame-level for equirectangular,
         # eye-relative for a fisheye.
         rot_theta = geometry.rotation_theta(theta, is_left_eye)
-        R1 = VRProcessor._rodrigues_np(z_axis * math.radians(rot_theta))
-        R2 = VRProcessor._rodrigues_np(np.dot(R1, y_axis) * math.radians(-phi))
-        R = R2 @ R1
+        R = vr_rotation_matrix_np(rot_theta, phi)
 
         w_len = math.tan(math.radians(fov / 2.0))
 
@@ -143,11 +181,37 @@ class VRProcessor:
         x_pxs = x_px_t.numpy()
         y_pxs = y_px_t.numpy()
 
-        eq_w, eq_h = geometry.frame_width, geometry.frame_height
-        x1_eq = float(np.clip(x_pxs.min(), 0.0, eq_w - 1))
-        y1_eq = float(np.clip(y_pxs.min(), 0.0, eq_h - 1))
-        x2_eq = float(np.clip(x_pxs.max(), 0.0, eq_w - 1))
-        y2_eq = float(np.clip(y_pxs.max(), 0.0, eq_h - 1))
+        # VR-C7: clip projected bbox strictly to the addressed eye's bounds and
+        # handle 360° horizontal seam wrap-around cleanly without spanning the frame.
+        x_lo, x_hi = geometry.eye_x_bounds(is_left_eye)
+        if hasattr(geometry, "eye_y_bounds"):
+            y_lo, y_hi = geometry.eye_y_bounds(is_left_eye)
+        else:
+            y_lo, y_hi = 0.0, float(geometry.frame_height - 1)
+
+        eye_w = max(1.0, float(x_hi - x_lo + 1.0))
+        if (
+            getattr(geometry, "wraps_longitude", False)
+            and float(x_pxs.max() - x_pxs.min()) > eye_w * 0.5
+        ):
+            # Unwrap points around the projected bbox centre (index 4 = (mx_c, my_c))
+            x_center = float(x_pxs[4])
+            x_unwrapped = np.where(
+                x_pxs - x_center > eye_w * 0.5,
+                x_pxs - eye_w,
+                x_pxs,
+            )
+            x_unwrapped = np.where(
+                x_unwrapped - x_center < -eye_w * 0.5,
+                x_unwrapped + eye_w,
+                x_unwrapped,
+            )
+            x_pxs = x_unwrapped
+
+        x1_eq = float(np.clip(x_pxs.min(), x_lo, x_hi))
+        y1_eq = float(np.clip(y_pxs.min(), y_lo, y_hi))
+        x2_eq = float(np.clip(x_pxs.max(), x_lo, x_hi))
+        y2_eq = float(np.clip(y_pxs.max(), y_lo, y_hi))
 
         if x2_eq - x1_eq < 2.0 or y2_eq - y1_eq < 2.0:
             return None
@@ -187,6 +251,13 @@ class VRProcessor:
             if tile_crop is None or tile_crop.numel() == 0:
                 continue
 
+            # VR-Q3: near poles (|phi| > 60°), allow multi-angle detection in
+            # perspective tile space when AutoRotationToggle is enabled.
+            _tile_rot_angles = (
+                [0, 90, 180, 270]
+                if (abs(phi) > 60.0 and control.get("AutoRotationToggle", False))
+                else [0]
+            )
             bboxes_tile, _, _ = self.worker.function_worker.run_detect(
                 tile_crop,
                 control["DetectorModelSelection"],
@@ -196,9 +267,10 @@ class VRProcessor:
                 landmark_detect_mode=control["LandmarkDetectModelSelection"],
                 landmark_score=control["LandmarkDetectScoreSlider"] / 100.0,
                 from_points=False,
-                rotation_angles=[0],
+                rotation_angles=_tile_rot_angles,
                 use_mean_eyes=False,
                 previous_detections=None,
+                bypass_bytetrack=True,
             )
 
             if not isinstance(bboxes_tile, np.ndarray):
@@ -241,29 +313,36 @@ class VRProcessor:
         edit_button_is_checked_global: bool,
         eye_side_for_debug: str = "",
         kv_map_for_swap: dict[str, Any] | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        kps_203_on_crop_param: np.ndarray | None = None,
+        yawnet_deg: float | None = None,
+        precomputed_params_for_swap: dict[str, Any] | None = None,
+        reuse_color_stats_ema: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Processes a single perspective crop extracted from a VR frame.
 
         Returns:
-            (processed_crop, swap_mask_1x512x512_float_or_None)
-            The mask is only populated when self.is_view_face_mask is True.
+            (processed_crop, swap_mask_1x512x512_float_or_None, persp_alpha_mask_1xHxW_or_None)
+            The second element is only populated when self.worker.is_view_face_mask is True.
+            The third element is the exact transformed face mask in crop space for P2E stitching.
         """
-        # VR-12: assert crop is square with the configured render size so downstream
-        # swap_core assumptions hold.  Improvement F allows 512/768/1024 via UI.
-        _expected_crop_size = self.VR_PERSPECTIVE_RENDER_SIZE
-        assert perspective_crop_torch_rgb_uint8.shape[-2:] == (
-            _expected_crop_size,
-            _expected_crop_size,
-        ), (
-            f"VR perspective crop must be {_expected_crop_size}×{_expected_crop_size}, "
+        # VR-12 / VR-Q3: assert crop is square and non-empty (supports fixed 512/768/1024
+        # as well as per-face "Auto" crop resolutions).
+        crop_h, crop_w = (
+            int(perspective_crop_torch_rgb_uint8.shape[-2]),
+            int(perspective_crop_torch_rgb_uint8.shape[-1]),
+        )
+        assert crop_h == crop_w and crop_h > 0, (
+            f"VR perspective crop must be square and non-empty, "
             f"got {perspective_crop_torch_rgb_uint8.shape}"
         )
-        processed_crop_torch_rgb_uint8 = perspective_crop_torch_rgb_uint8.clone()
+        # Avoid eager .clone() so no-op crops keep identity (`is perspective_crop_torch_rgb_uint8`)
+        # and bypass legacy full-frame P2E stitching (~2.6 GiB @ 8K).
+        processed_crop_torch_rgb_uint8 = perspective_crop_torch_rgb_uint8
         if kps_5_on_crop_param is None or kps_5_on_crop_param.size == 0:
-            return processed_crop_torch_rgb_uint8, None
+            return processed_crop_torch_rgb_uint8, None, None
 
         if not (swap_button_is_checked_global or edit_button_is_checked_global):
-            return processed_crop_torch_rgb_uint8, None
+            return processed_crop_torch_rgb_uint8, None, None
 
         arcface_model_for_swap = self.worker.function_worker.get_arcface_model(
             parameters_for_face["SwapModelSelection"]
@@ -293,7 +372,10 @@ class VRProcessor:
             else None
         )
         dfm_model_instance_local = None
-        if parameters_for_face["SwapModelSelection"] == "DeepFaceLive (DFM)":
+        if (
+            swap_button_is_checked_global
+            and parameters_for_face["SwapModelSelection"] == "DeepFaceLive (DFM)"
+        ):
             dfm_model_name = parameters_for_face["DFMModelSelection"]
             if dfm_model_name:
                 dfm_model_instance_local = self.worker.models_processor.load_dfm_model(
@@ -302,6 +384,7 @@ class VRProcessor:
 
         s_e_for_swap_core = s_e_for_swap_np if swap_button_is_checked_global else None
         vr_swap_mask_for_compare: torch.Tensor | None = None
+        stitch_alpha_mask: torch.Tensor | None = None
 
         # --- Early Exit for No-Op Swaps ---
         _is_dfm = parameters_for_face["SwapModelSelection"] == "DeepFaceLive (DFM)"
@@ -315,6 +398,62 @@ class VRProcessor:
         ) or edit_button_is_checked_global
 
         if _should_run_pipeline:
+            # VR-C2: extract 203-pt landmarks on the perspective crop when any
+            # 203-dependent feature is enabled and current landmarks are not 203-pt.
+            kps_203_on_crop = kps_203_on_crop_param
+            if (
+                kps_203_on_crop is None
+                and kps_all_on_crop_param is not None
+                and hasattr(kps_all_on_crop_param, "__len__")
+                and len(kps_all_on_crop_param) == 203
+            ):
+                kps_203_on_crop = kps_all_on_crop_param
+
+            _needs_203 = bool(
+                parameters_for_face.get("FaceExpressionEnableBothToggle", False)
+                or parameters_for_face.get("AutoMouthExpressionEnableToggle", False)
+                or (
+                    edit_button_is_checked_global
+                    and (
+                        parameters_for_face.get("FaceEditorEnableToggle", False)
+                        or any(
+                            parameters_for_face.get(f, False)
+                            for f in (
+                                "FaceMakeupEnableToggle",
+                                "HairMakeupEnableToggle",
+                                "EyeBrowsMakeupEnableToggle",
+                                "LipsMakeupEnableToggle",
+                            )
+                        )
+                    )
+                )
+            )
+            if _needs_203 and (
+                kps_203_on_crop is None
+                or not hasattr(kps_203_on_crop, "__len__")
+                or len(kps_203_on_crop) != 203
+            ):
+                _pad_203 = int(crop_w * 0.025)
+                _bbox_203 = np.array(
+                    [_pad_203, _pad_203, crop_w - _pad_203, crop_h - _pad_203],
+                    dtype=np.float32,
+                )
+                _, _lm_203, _ = self.worker.function_worker.run_detect_landmark(
+                    img=perspective_crop_torch_rgb_uint8,
+                    bbox=_bbox_203,
+                    det_kpss=kps_5_on_crop_param,
+                    detect_mode="203",
+                    score=0.5,
+                    from_points=True,
+                    use_mean_eyes=control_global.get("LandmarkMeanEyesToggle", False),
+                )
+                if (
+                    _lm_203 is not None
+                    and hasattr(_lm_203, "__len__")
+                    and len(_lm_203) == 203
+                ):
+                    kps_203_on_crop = _lm_203
+
             source_kps = None
             if target_face_button:
                 # 1. Prioritize assigned Input Faces
@@ -342,20 +481,34 @@ class VRProcessor:
                 cast(dict, parameters_for_face),
                 source_kps=source_kps,  # type: ignore[arg-type]
             )
-            _params_for_swap_vr = self.worker._apply_auto_mouth(
-                parameters_for_face.data,  # plain dict — VR convention
-                target_face_button,
-                vr_crop_chw=perspective_crop_torch_rgb_uint8,  # already a focused face region
-            )
+            if precomputed_params_for_swap is not None:
+                _params_for_swap_vr = precomputed_params_for_swap
+            else:
+                _params_for_swap_vr = self.worker._apply_auto_mouth(
+                    cast(dict, parameters_for_face),
+                    target_face_button,
+                    vr_crop_chw=perspective_crop_torch_rgb_uint8,  # already a focused face region
+                )
+            if reuse_color_stats_ema:
+                _params_for_swap_vr = (
+                    _params_for_swap_vr.copy()
+                    if hasattr(_params_for_swap_vr, "copy")
+                    else dict(_params_for_swap_vr)
+                )
+                _params_for_swap_vr["_vr_reuse_color_stats_ema"] = True
+
+            _swap_core_succeeded = True
+            diag_mask_1x512x512_from_swap_core: torch.Tensor | None = None
             try:
                 (
                     swapped_face_512_torch_rgb_uint8,
                     comprehensive_mask_1x512x512_from_swap_core,
-                    _,
+                    diag_mask_1x512x512_from_swap_core,
                 ) = self.worker.swap_core(
                     perspective_crop_torch_rgb_uint8,
                     kps_5_on_crop_param,
                     kps=kps_all_on_crop_param,
+                    kps_203=kps_203_on_crop,
                     s_e=s_e_for_swap_core,
                     t_e=t_e_for_swap_np,
                     parameters=_params_for_swap_vr,
@@ -363,150 +516,269 @@ class VRProcessor:
                     dfm_model_name=parameters_for_face["DFMModelSelection"],
                     is_perspective_crop=True,
                     kv_map=kv_map_for_swap,
+                    yawnet_deg=yawnet_deg,
                 )
             except Exception as e_swap_core:
-                print(
-                    f"[ERROR] Error in swap_core for VR crop {eye_side_for_debug}: {e_swap_core}"
+                _swap_core_succeeded = False
+                diag_mask_1x512x512_from_swap_core = None
+                _err_msg = str(e_swap_core).lower()
+                _oom_tokens = (
+                    "out of memory",
+                    "cudamalloc",
+                    "failed to allocate memory",
+                    "bfc_arena",
+                    "available memory of",
                 )
-                traceback.print_exc()
-                swapped_face_512_torch_rgb_uint8 = cast(v2.Resize, self.worker.t512)(
-                    perspective_crop_torch_rgb_uint8
-                )
-                comprehensive_mask_1x512x512_from_swap_core = torch.zeros(
-                    (1, 512, 512),
-                    dtype=torch.float32,
-                    device=perspective_crop_torch_rgb_uint8.device,
-                )
-
-            tform_persp_to_512template = self.worker.get_face_similarity_tform(
-                parameters_for_face["SwapModelSelection"], kps_5_on_crop_param
-            )
-
-            # FW-PERF-5: use promoted instance-attribute transform for masks
-            t512_mask = self.worker.t512_mask
-            assert t512_mask is not None, (
-                "t512_mask must be initialized via set_scaling_transforms"
-            )
-
-            if (
-                comprehensive_mask_1x512x512_from_swap_core is None
-                or comprehensive_mask_1x512x512_from_swap_core.numel() == 0
-            ):
-                # Fallback mask logic
-                persp_final_combined_mask_1x512x512_float_for_paste = (
-                    t512_mask(
-                        self.worker.get_border_mask(parameters_for_face.data)[0]
-                    ).float()
-                    if swap_button_is_checked_global
-                    else torch.zeros(
-                        (1, 512, 512),
-                        dtype=torch.float32,
-                        device=perspective_crop_torch_rgb_uint8.device,
+                _is_oom = isinstance(
+                    e_swap_core, getattr(torch.cuda, "OutOfMemoryError", ())
+                ) or any(tok in _err_msg for tok in _oom_tokens)
+                if _is_oom:
+                    print(
+                        f"[ERROR] CUDA OOM in swap_core for VR crop {eye_side_for_debug} "
+                        f"(skipping face): {e_swap_core}"
                     )
-                )
-                vr_swap_mask_for_compare = None
-            else:
-                # Primary path
-                persp_final_combined_mask_1x512x512_float_for_paste = (
-                    comprehensive_mask_1x512x512_from_swap_core.float()
-                )
-                vr_swap_mask_for_compare = (
-                    comprehensive_mask_1x512x512_from_swap_core
-                    if self.worker.is_view_face_mask
-                    else None
-                )
-
-                if parameters_for_face.get("BordermaskEnableToggle", False):
-                    border_mask_128, _ = self.worker.get_border_mask(
-                        parameters_for_face.data
+                    fw = getattr(self.worker, "function_worker", None)
+                    if fw is not None and hasattr(fw, "request_ort_arena_shrink"):
+                        try:
+                            fw.request_ort_arena_shrink()
+                        except Exception:
+                            pass
+                    if fw is not None and hasattr(fw, "safe_empty_cuda_cache"):
+                        try:
+                            fw.safe_empty_cuda_cache(run_gc=True)
+                        except Exception:
+                            pass
+                    else:
+                        gc.collect()
+                        if torch.cuda.is_available() and torch.cuda.is_initialized():
+                            try:
+                                torch.cuda.empty_cache()
+                            except Exception:
+                                pass
+                    vp = getattr(self.worker, "video_processor", None)
+                    mw = getattr(self.worker, "main_window", None)
+                    now_t = time.monotonic()
+                    last_t = (
+                        getattr(vp, "_last_oom_toast_sec", 0.0)
+                        if vp is not None
+                        else 0.0
                     )
-                    border_mask_512 = t512_mask(border_mask_128)
-                    persp_final_combined_mask_1x512x512_float_for_paste *= (
-                        border_mask_512
+                    if mw is not None and (now_t - last_t) >= 10.0:
+                        if vp is not None:
+                            vp._last_oom_toast_sec = now_t
+                        toast_sig = getattr(mw, "display_toast_signal", None)
+                        if toast_sig is not None and hasattr(toast_sig, "emit"):
+                            try:
+                                toast_sig.emit(
+                                    "VRAM Low (OOM)",
+                                    "Skipped a VR face due to insufficient GPU memory. Lower VR crop size or worker threads if this persists.",
+                                    "warning",
+                                )
+                            except Exception:
+                                pass
+                else:
+                    print(
+                        f"[ERROR] Error in swap_core for VR crop {eye_side_for_debug}: {e_swap_core}"
                     )
+                    traceback.print_exc()
+                # Bail out cleanly without unguarded GPU allocations or second tform/paste
+                return perspective_crop_torch_rgb_uint8, None, None
 
-            persp_final_combined_mask_3x512x512_float_for_paste = (
-                persp_final_combined_mask_1x512x512_float_for_paste.repeat(3, 1, 1)
-            )
-            masked_swapped_face_to_paste_float = (
-                swapped_face_512_torch_rgb_uint8.float()
-                * persp_final_combined_mask_3x512x512_float_for_paste
-            )
-
-            crop_h, crop_w = (
-                perspective_crop_torch_rgb_uint8.shape[1],
-                perspective_crop_torch_rgb_uint8.shape[2],
-            )
-            _, source_grid_normalized_xy_persp = get_grid_for_pasting(
-                tform_persp_to_512template,
-                crop_h,
-                crop_w,
-                512,
-                512,
-                perspective_crop_torch_rgb_uint8.device,
-            )
-
-            # Bug 5 fix: use align_corners=True to match the E2P/P2E projection convention.
-            # Previously align_corners=False introduced a sub-pixel shift (~0.2% for 512px)
-            # at the face-paste step, causing slight misalignment at crop boundaries.
-            pasted_face_on_persp_float = torch.nn.functional.grid_sample(
-                masked_swapped_face_to_paste_float.unsqueeze(0),
-                source_grid_normalized_xy_persp,
-                mode="bilinear",
-                padding_mode="zeros",
-                align_corners=True,
-            ).squeeze(0)
-            transformed_mask_on_persp_float = torch.nn.functional.grid_sample(
-                persp_final_combined_mask_3x512x512_float_for_paste.unsqueeze(0),
-                source_grid_normalized_xy_persp,
-                mode="bilinear",
-                padding_mode="zeros",
-                align_corners=True,
-            ).squeeze(0)
-            blended_persp_crop_float = (
-                pasted_face_on_persp_float
-                + perspective_crop_torch_rgb_uint8.float()
-                * (1.0 - transformed_mask_on_persp_float)
-            )
-            processed_crop_torch_rgb_uint8 = torch.clamp(
-                blended_persp_crop_float, 0, 255
-            ).byte()
-
-            if edit_button_is_checked_global:
-                _, _, kps_all_for_editor_list = self.worker.function_worker.run_detect(
-                    processed_crop_torch_rgb_uint8,
-                    control_global["DetectorModelSelection"],
-                    max_num=1,
-                    score=control_global["DetectorScoreSlider"] / 100.0,
-                    input_size=(
-                        processed_crop_torch_rgb_uint8.shape[1],
-                        processed_crop_torch_rgb_uint8.shape[2],
-                    ),
-                    use_landmark_detection=True,
-                    landmark_detect_mode="203",
-                    landmark_score=control_global["LandmarkDetectScoreSlider"] / 100.0,
-                    from_points=True,
-                    rotation_angles=[0],
-                    use_mean_eyes=control_global.get("LandmarkMeanEyesToggle", False),
+            try:
+                tform_persp_to_512template = self.worker.get_face_similarity_tform(
+                    parameters_for_face["SwapModelSelection"], kps_5_on_crop_param
                 )
-                kps_all_for_editor_on_crop = (
-                    kps_all_for_editor_list[0]
-                    if len(kps_all_for_editor_list) > 0
-                    else None
+                tform_persp_to_512template_unscaled = tform_persp_to_512template
+                _alphaface_shrink = False
+
+                # VR-C4 / N-H07: apply AlphaFace FaceScaleAmountSlider to the paste-back transform
+                # whenever primary OR active compatible secondary swapper is AlphaFace.
+                _vr_compat_arcface = frozenset(
+                    {
+                        "Inswapper128",
+                        "AlphaFace",
+                        "InStyleSwapper256 Version A",
+                        "InStyleSwapper256 Version B",
+                        "InStyleSwapper256 Version C",
+                    }
                 )
-                if (
-                    kps_all_for_editor_on_crop is not None
-                    and kps_all_for_editor_on_crop.size > 0
+                _vr_primary_swap = parameters_for_face.get("SwapModelSelection")
+                _vr_uses_alphaface = (_vr_primary_swap == "AlphaFace") or (
+                    bool(parameters_for_face.get("SecondarySwapperEnableToggle", False))
+                    and parameters_for_face.get(
+                        "SecondarySwapModelSelection", "AlphaFace"
+                    )
+                    == "AlphaFace"
+                    and _vr_primary_swap in _vr_compat_arcface
+                )
+                if _vr_uses_alphaface and parameters_for_face.get(
+                    "FaceAdjEnableToggle", False
                 ):
-                    processed_crop_torch_rgb_uint8 = (
-                        self.worker.function_worker.swap_edit_face_core(
-                            processed_crop_torch_rgb_uint8,
-                            processed_crop_torch_rgb_uint8,
-                            parameters_for_face.data,
-                            control_global,
+                    _alphaface_scale_val = 1.0 + (
+                        float(parameters_for_face.get("FaceScaleAmountSlider", 0))
+                        / 100.0
+                    )
+                    if (
+                        _alphaface_scale_val > 1e-6
+                        and abs(_alphaface_scale_val - 1.0) > 1e-6
+                    ):
+                        _inv_af_scale = 1.0 / _alphaface_scale_val
+                        _inv_scale_matrix = np.array(
+                            [
+                                [_inv_af_scale, 0.0, 256.0 * (1.0 - _inv_af_scale)],
+                                [0.0, _inv_af_scale, 256.0 * (1.0 - _inv_af_scale)],
+                                [0.0, 0.0, 1.0],
+                            ],
+                            dtype=np.float32,
+                        )
+                        _scaled_params = _inv_scale_matrix @ np.asarray(
+                            tform_persp_to_512template.params, dtype=np.float32
+                        )
+
+                        class _ScaledTform:
+                            def __init__(self, params: np.ndarray):
+                                self.params = params
+
+                        tform_persp_to_512template = _ScaledTform(_scaled_params)
+                        _alphaface_shrink = _alphaface_scale_val < 1.0
+
+                # FW-PERF-5: use promoted instance-attribute transform for masks
+                t512_mask = self.worker.t512_mask
+                assert t512_mask is not None, (
+                    "t512_mask must be initialized via set_scaling_transforms"
+                )
+
+                if (
+                    comprehensive_mask_1x512x512_from_swap_core is None
+                    or comprehensive_mask_1x512x512_from_swap_core.numel() == 0
+                ):
+                    # Fallback mask logic
+                    persp_final_combined_mask_1x512x512_float_for_paste = (
+                        t512_mask(
+                            self.worker.get_border_mask(
+                                cast(dict, parameters_for_face)
+                            )[0]
+                        ).float()
+                        if swap_button_is_checked_global
+                        else torch.zeros(
+                            (1, 512, 512),
+                            dtype=torch.float32,
+                            device=perspective_crop_torch_rgb_uint8.device,
                         )
                     )
-                    if any(
+                    vr_swap_mask_for_compare = None
+                else:
+                    # Primary path (VR-C5: swap_core already multiplied border_mask
+                    # before returning for is_perspective_crop=True — do not multiply twice)
+                    persp_final_combined_mask_1x512x512_float_for_paste = (
+                        comprehensive_mask_1x512x512_from_swap_core.float()
+                    )
+                    vr_swap_mask_for_compare = (
+                        (
+                            diag_mask_1x512x512_from_swap_core
+                            if diag_mask_1x512x512_from_swap_core is not None
+                            else comprehensive_mask_1x512x512_from_swap_core
+                        )
+                        if self.worker.is_view_face_mask
+                        else None
+                    )
+
+                _, source_grid_normalized_xy_persp = get_grid_for_pasting(
+                    tform_persp_to_512template,
+                    crop_h,
+                    crop_w,
+                    512,
+                    512,
+                    perspective_crop_torch_rgb_uint8.device,
+                )
+
+                # Bug 5 fix: use align_corners=True to match the E2P/P2E projection convention.
+                if _alphaface_shrink:
+                    _, source_grid_mask_persp = get_grid_for_pasting(
+                        tform_persp_to_512template_unscaled,
+                        crop_h,
+                        crop_w,
+                        512,
+                        512,
+                        perspective_crop_torch_rgb_uint8.device,
+                    )
+                    unmasked_face_on_persp_float = torch.nn.functional.grid_sample(
+                        swapped_face_512_torch_rgb_uint8.float().unsqueeze(0),
+                        source_grid_normalized_xy_persp,
+                        mode="bilinear",
+                        padding_mode="border",
+                        align_corners=True,
+                    ).squeeze(0)
+                    transformed_mask_on_persp_1hw = torch.nn.functional.grid_sample(
+                        persp_final_combined_mask_1x512x512_float_for_paste.unsqueeze(
+                            0
+                        ),
+                        source_grid_mask_persp,
+                        mode="bilinear",
+                        padding_mode="zeros",
+                        align_corners=True,
+                    ).squeeze(0)
+                    pasted_face_on_persp_float = (
+                        unmasked_face_on_persp_float * transformed_mask_on_persp_1hw
+                    )
+                else:
+                    masked_swapped_face_to_paste_float = (
+                        swapped_face_512_torch_rgb_uint8.float()
+                        * persp_final_combined_mask_1x512x512_float_for_paste
+                    )
+                    packed_4ch = torch.cat(
+                        (
+                            masked_swapped_face_to_paste_float,
+                            persp_final_combined_mask_1x512x512_float_for_paste,
+                        ),
+                        dim=0,
+                    ).unsqueeze(0)
+                    warped_4ch = torch.nn.functional.grid_sample(
+                        packed_4ch,
+                        source_grid_normalized_xy_persp,
+                        mode="bilinear",
+                        padding_mode="zeros",
+                        align_corners=True,
+                    ).squeeze(0)
+                    pasted_face_on_persp_float = warped_4ch[:3]
+                    transformed_mask_on_persp_1hw = warped_4ch[3:4]
+                # VR-Q1: build a dilated 1xHxW support mask for P2E stitch so the
+                # already-blended crop is never alpha-blended a second time (alpha**2).
+                stitch_alpha_mask = self._build_vr_stitch_support_mask(
+                    transformed_mask_on_persp_1hw
+                )
+                blended_persp_crop_float = (
+                    pasted_face_on_persp_float
+                    + perspective_crop_torch_rgb_uint8.float()
+                    * (1.0 - transformed_mask_on_persp_1hw)
+                )
+                # VR-Q2: round_() before byte() to eliminate truncation bias
+                processed_crop_torch_rgb_uint8 = (
+                    torch.clamp(blended_persp_crop_float, 0, 255).round_().byte()
+                )
+
+                if edit_button_is_checked_global:
+                    _editor_positions = (
+                        "Beginning",
+                        "After First Restorer",
+                        "After Second Restorer",
+                        "After Texture Transfer",
+                    )
+                    _swap_core_ran_editor = (
+                        _swap_core_succeeded
+                        and bool(
+                            parameters_for_face.get("FaceEditorEnableToggle", False)
+                        )
+                        and parameters_for_face.get(
+                            "FaceEditorBeforeTypeSelection", "Beginning"
+                        )
+                        in _editor_positions
+                    )
+                    _needs_editor_fallback = (
+                        bool(parameters_for_face.get("FaceEditorEnableToggle", False))
+                        and not _swap_core_ran_editor
+                    )
+                    _needs_makeup = any(
                         parameters_for_face.get(f, False)
                         for f in (
                             "FaceMakeupEnableToggle",
@@ -514,20 +786,136 @@ class VRProcessor:
                             "EyeBrowsMakeupEnableToggle",
                             "LipsMakeupEnableToggle",
                         )
-                    ):
-                        assert (
-                            kps_all_on_crop_param is not None
-                        )  # guarded by outer landmark check
-                        processed_crop_torch_rgb_uint8 = (
-                            self.worker.function_worker.swap_edit_face_core_makeup(
+                    )
+                    if _needs_editor_fallback or _needs_makeup:
+                        _, _, kps_all_for_editor_list = (
+                            self.worker.function_worker.run_detect(
                                 processed_crop_torch_rgb_uint8,
-                                kps_all_on_crop_param,
-                                parameters_for_face.data,
-                                control_global,
+                                control_global["DetectorModelSelection"],
+                                max_num=1,
+                                score=control_global["DetectorScoreSlider"] / 100.0,
+                                input_size=(512, 512),
+                                use_landmark_detection=True,
+                                landmark_detect_mode="203",
+                                landmark_score=control_global[
+                                    "LandmarkDetectScoreSlider"
+                                ]
+                                / 100.0,
+                                from_points=True,
+                                rotation_angles=[0],
+                                use_mean_eyes=control_global.get(
+                                    "LandmarkMeanEyesToggle", False
+                                ),
+                                bypass_bytetrack=True,
                             )
                         )
+                        kps_all_for_editor_on_crop = (
+                            kps_all_for_editor_list[0]
+                            if len(kps_all_for_editor_list) > 0
+                            else None
+                        )
+                        if (
+                            kps_all_for_editor_on_crop is not None
+                            and kps_all_for_editor_on_crop.size > 0
+                        ):
+                            if _needs_editor_fallback:
+                                processed_crop_torch_rgb_uint8 = (
+                                    self.worker.function_worker.swap_edit_face_core(
+                                        processed_crop_torch_rgb_uint8,
+                                        processed_crop_torch_rgb_uint8,
+                                        cast(dict, parameters_for_face),
+                                        control_global,
+                                    )
+                                )
+                                stitch_alpha_mask = None
+                            if _needs_makeup:
+                                processed_crop_torch_rgb_uint8 = self.worker.function_worker.swap_edit_face_core_makeup(
+                                    processed_crop_torch_rgb_uint8,
+                                    kps_all_for_editor_on_crop,
+                                    cast(dict, parameters_for_face),
+                                    control_global,
+                                )
+                                stitch_alpha_mask = None
+            except Exception as e_post:
+                _err_msg_p = str(e_post).lower()
+                _oom_tokens_p = (
+                    "out of memory",
+                    "cudamalloc",
+                    "failed to allocate memory",
+                    "bfc_arena",
+                    "available memory of",
+                )
+                if isinstance(
+                    e_post, getattr(torch.cuda, "OutOfMemoryError", ())
+                ) or any(tok in _err_msg_p for tok in _oom_tokens_p):
+                    fw = getattr(self.worker, "function_worker", None)
+                    if fw is not None and hasattr(fw, "request_ort_arena_shrink"):
+                        try:
+                            fw.request_ort_arena_shrink()
+                        except Exception:
+                            pass
+                    if fw is not None and hasattr(fw, "safe_empty_cuda_cache"):
+                        try:
+                            fw.safe_empty_cuda_cache(run_gc=True)
+                        except Exception:
+                            pass
+                    else:
+                        gc.collect()
+                        if torch.cuda.is_available() and torch.cuda.is_initialized():
+                            try:
+                                torch.cuda.empty_cache()
+                            except Exception:
+                                pass
+                print(
+                    f"[ERROR] Error in VR post-swap paste/edit for {eye_side_for_debug} "
+                    f"(skipping face): {e_post}"
+                )
+                return perspective_crop_torch_rgb_uint8, None, None
 
-        return processed_crop_torch_rgb_uint8, vr_swap_mask_for_compare
+        return (
+            processed_crop_torch_rgb_uint8,
+            vr_swap_mask_for_compare,
+            stitch_alpha_mask,
+        )
+
+    def _build_vr_compare_image(
+        self,
+        vr_compare_crops: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]],
+    ) -> torch.Tensor | None:
+        """Build side-by-side crop strips for VR Face Compare / Face Mask view."""
+        imgs_to_vstack = []
+        for original_chw, processed_chw, mask_1chw_float in vr_compare_crops:
+            imgs_to_cat: list[torch.Tensor] = []
+            if self.worker.is_view_face_compare:
+                imgs_to_cat.append(original_chw)
+                imgs_to_cat.append(processed_chw)
+            elif not self.worker.is_view_face_mask:
+                imgs_to_cat.append(processed_chw)
+            if self.worker.is_view_face_mask and mask_1chw_float is not None:
+                mask_display = torch.sub(1.0, mask_1chw_float.clamp(0.0, 1.0)).repeat(
+                    3, 1, 1
+                )
+                if mask_display.shape[-2:] != processed_chw.shape[-2:]:
+                    mask_display = torch.nn.functional.interpolate(
+                        mask_display.unsqueeze(0),
+                        size=processed_chw.shape[-2:],
+                        mode="bilinear",
+                        align_corners=False,
+                    ).squeeze(0)
+                mask_display = (
+                    torch.mul(mask_display, 255.0).clamp(0.0, 255.0).type(torch.uint8)
+                )
+                imgs_to_cat.append(mask_display)
+            if imgs_to_cat:
+                imgs_to_vstack.append(torch.cat(imgs_to_cat, dim=2))
+        if imgs_to_vstack:
+            max_width = max(t.size(2) for t in imgs_to_vstack)
+            padded = [
+                torch.nn.functional.pad(t, (0, max_width - t.size(2), 0, 0))
+                for t in imgs_to_vstack
+            ]
+            return torch.cat(padded, dim=1)
+        return None
 
     @torch.no_grad()
     def process_frame_vr180(
@@ -544,12 +932,16 @@ class VRProcessor:
         - Processing per crop
         - Stitching back
         """
-        # FW-RACE-02: read from snapshotted feeder state instead of live Qt button
+        # FW-RACE-02 / M-03: read from snapshotted feeder state, falling back to Qt widgets only when absent
         swap_button_is_checked_global = (
-            self.worker.main_window.swapfacesButton.isChecked()
+            bool(control["swap_enabled"])
+            if "swap_enabled" in control
+            else self.worker.main_window.swapfacesButton.isChecked()
         )
         edit_button_is_checked_global = (
-            self.worker.main_window.editFacesButton.isChecked()
+            bool(control["edit_enabled"])
+            if "edit_enabled" in control
+            else self.worker.main_window.editFacesButton.isChecked()
         )
 
         # How this frame's pixels map to directions: eye layout, storage projection
@@ -568,20 +960,32 @@ class VRProcessor:
         # instance and update its image data in-place directly from GPU VRAM
         # (avoiding redundant CPU->GPU re-uploads).
         if self._vr_converter is None or self._vr_geometry != geometry:
-            self._vr_converter = EquirectangularConverter(
-                original_equirect_tensor_for_vr,
-                device=self.worker.models_processor.device,
-                geometry=geometry,
-            )
+            try:
+                self._vr_converter = EquirectangularConverter(
+                    original_equirect_tensor_for_vr,
+                    device=self.worker.models_processor.device,
+                    geometry=geometry,
+                    copy_tensor=False,
+                )
+            except TypeError:
+                self._vr_converter = EquirectangularConverter(
+                    original_equirect_tensor_for_vr,
+                    device=self.worker.models_processor.device,
+                    geometry=geometry,
+                )
             self._vr_geometry = geometry
         else:
-            # VR-MEM-01: update in-place directly in VRAM to avoid new GPU allocation per frame.
-            self._vr_converter.equirect_tensor_cxhxw_rgb_uint8.copy_(
-                original_equirect_tensor_for_vr
-            )
-            # VR-PERF-11: invalidate the per-frame float cache so GetPerspective
-            # recomputes it once from the fresh uint8 data (instead of 24+ times).
-            self._vr_converter.e2p_instance._img_float = None
+            if isinstance(EquirectangularConverter, type) and isinstance(
+                self._vr_converter, EquirectangularConverter
+            ):
+                # Phase 5: zero-copy frame pointer rebind (saves ~100 MB/worker @ 8K)
+                self._vr_converter.update_frame(original_equirect_tensor_for_vr)
+            else:
+                # Fallback for test mocks/fakes
+                self._vr_converter.equirect_tensor_cxhxw_rgb_uint8.copy_(
+                    original_equirect_tensor_for_vr
+                )
+                self._vr_converter.e2p_instance._img_float = None
         equirect_converter = self._vr_converter
         assert equirect_converter is not None, (
             "VR converter must be initialized before use"
@@ -591,10 +995,16 @@ class VRProcessor:
         # geometrically invalid spherical coordinates.
         vr_rotation_angles = [0]
 
-        # Improvement F: read perspective crop resolution from UI (512/768/1024).
-        self.VR_PERSPECTIVE_RENDER_SIZE = int(
-            control.get("VR180CropResolutionSelection", "512")
-        )
+        # Improvement F / VR-Q3: read perspective crop resolution from UI (512/768/1024/Auto).
+        _raw_crop_res = str(control.get("VR180CropResolutionSelection", "512")).strip()
+        _auto_crop_res = _raw_crop_res.lower() == "auto"
+        if _auto_crop_res:
+            self.VR_PERSPECTIVE_RENDER_SIZE = 512
+        else:
+            try:
+                self.VR_PERSPECTIVE_RENDER_SIZE = int(_raw_crop_res)
+            except ValueError:
+                self.VR_PERSPECTIVE_RENDER_SIZE = 512
         # VR-15: ensure scaling transforms are set for this resolution.
         # FW-PERF-07b: mirror the standard-path dirty-check so set_scaling_transforms
         # is not called on every VR frame when settings have not changed.
@@ -625,9 +1035,9 @@ class VRProcessor:
         # letterboxing the full 2:1 equirect to 512×256.
         _eq_h = geometry.frame_height
         _eq_w = geometry.frame_width
-        _is_both_eyes = geometry.both_eyes
         _aspect = _eq_w / max(_eq_h, 1)
-        _do_per_eye_detect = _is_both_eyes and _aspect >= 1.8
+        _do_per_eye_detect_tb = geometry.is_tb
+        _do_per_eye_detect_sbs = geometry.is_sbs and _aspect >= 1.8
 
         _det_score = control["DetectorScoreSlider"] / 100.0
         _det_mode = control["DetectorModelSelection"]
@@ -659,8 +1069,18 @@ class VRProcessor:
             return arr
 
         # --- Strict Early Exit (No Targets in VR) ---
-        with self.worker.lock:
+        # VR-C6: snapshot target_faces under shared video_processor.state_lock
+        # (falling back to self.worker.lock), matching frame_worker_standard.py.
+        _vp = getattr(self.worker, "video_processor", None)
+        _state_lock = getattr(_vp, "state_lock", None) or self.worker.lock
+        with _state_lock:
             target_faces_snapshot = dict(self.worker.main_window.target_faces)
+            _dp = getattr(self.worker.main_window, "default_parameters", None)
+            default_params_snapshot = (
+                dict(_dp.data)
+                if hasattr(_dp, "data")
+                else (dict(_dp) if isinstance(_dp, dict) else None)
+            )
 
         show_bboxes = control.get(
             "ShowAllDetectedFacesBBoxToggle", False
@@ -670,7 +1090,31 @@ class VRProcessor:
         if len(target_faces_snapshot) == 0 and not show_bboxes:
             bboxes_eq_np = np.array([])
         else:
-            if _do_per_eye_detect:
+            if _do_per_eye_detect_tb:
+                _half_h = original_equirect_tensor_for_vr.shape[1] // 2
+                _top_tensor = original_equirect_tensor_for_vr[:, :_half_h, :]
+                _bottom_tensor = original_equirect_tensor_for_vr[:, _half_h:, :]
+
+                _bboxes_top = _norm_bboxes(
+                    _run_det(_top_tensor, bypass_bytetrack=True)[0]
+                )
+                _bboxes_bottom = _norm_bboxes(
+                    _run_det(_bottom_tensor, bypass_bytetrack=True)[0]
+                )
+
+                # Offset bottom-half y-coordinates into full-equirect space
+                if _bboxes_bottom.ndim == 2 and _bboxes_bottom.shape[0] > 0:
+                    _bboxes_bottom = _bboxes_bottom.copy()
+                    _bboxes_bottom[:, 1] += _half_h
+                    _bboxes_bottom[:, 3] += _half_h
+
+                _pieces = []
+                if _bboxes_top.ndim == 2 and _bboxes_top.shape[0] > 0:
+                    _pieces.append(_bboxes_top)
+                if _bboxes_bottom.ndim == 2 and _bboxes_bottom.shape[0] > 0:
+                    _pieces.append(_bboxes_bottom)
+                bboxes_eq_np = np.vstack(_pieces) if _pieces else np.array([])
+            elif _do_per_eye_detect_sbs:
                 _half_w = original_equirect_tensor_for_vr.shape[2] // 2
                 _left_tensor = original_equirect_tensor_for_vr[:, :, :_half_w]
                 _right_tensor = original_equirect_tensor_for_vr[:, :, _half_w:]
@@ -698,9 +1142,10 @@ class VRProcessor:
                 bboxes_eq_np = np.vstack(_pieces) if _pieces else np.array([])
             else:
                 # Single Eye or non-2:1 equirect — detect on the full frame as before.
-                # Use the standard (512, 512) input size — TRT engines are compiled for this shape.
+                # VR-C6: pass bypass_bytetrack=True so concurrent VR pool workers never
+                # corrupt the shared ByteTrack Kalman state.
                 bboxes_eq_np = _norm_bboxes(
-                    _run_det(original_equirect_tensor_for_vr)[0]
+                    _run_det(original_equirect_tensor_for_vr, bypass_bytetrack=True)[0]
                 )
 
             if not isinstance(bboxes_eq_np, np.ndarray):
@@ -712,32 +1157,38 @@ class VRProcessor:
 
             # Improvement A: tiled perspective detection — catch faces missed by equirect
             if control.get("VR180TileDetectionToggle", False):
-                _tile_bboxes = self._detect_faces_vr_tiled(
-                    equirect_converter,
-                    control,
-                    geometry,
-                    self.VR_PERSPECTIVE_RENDER_SIZE,
-                    stop_event=stop_event,
-                )
+                try:
+                    _tile_bboxes = self._detect_faces_vr_tiled(
+                        equirect_converter,
+                        control,
+                        geometry,
+                        min(512, self.VR_PERSPECTIVE_RENDER_SIZE),
+                        stop_event=stop_event,
+                    )
+                except Exception:
+                    if (
+                        hasattr(equirect_converter, "e2p_instance")
+                        and equirect_converter.e2p_instance is not None
+                    ):
+                        equirect_converter.e2p_instance._img_float = None
+                    raise
                 if _tile_bboxes:
                     _tile_arr = np.array(_tile_bboxes, dtype=np.float32)
                     if _tile_arr.ndim == 1 and _tile_arr.shape[0] in (4, 5):
                         _tile_arr = _tile_arr.reshape(1, -1)
                     if _tile_arr.ndim == 2 and _tile_arr.shape[0] > 0:
-                        _dev = self.worker.models_processor.device
                         _tile_boxes_t = torch.from_numpy(
-                            _tile_arr[:, :4].astype(np.float32)
-                        ).to(_dev)
+                            _tile_arr[:, :4].astype(np.float32, copy=False)
+                        )
 
-                        # Step 1 — intra-tile NMS: the same face is often detected by
-                        # multiple overlapping tiles (90° FOV with 60° spacing gives 30°
-                        # of overlap).  Run a tight NMS to merge these near-duplicates
-                        # before comparing against the equirect detections.
+                        # Step 1 — intra-tile NMS on CPU (no CUDA H2D/D2H sync for tiny arrays):
+                        # the same face is often detected by multiple overlapping tiles (90° FOV
+                        # with 60° spacing gives 30° of overlap).
                         if _tile_arr.shape[0] > 1:
                             _t_scores = (
-                                torch.from_numpy(_tile_arr[:, 4].astype(np.float32))
-                                .to(_dev)
-                                .clamp(min=1e-6)
+                                torch.from_numpy(
+                                    _tile_arr[:, 4].astype(np.float32, copy=False)
+                                ).clamp(min=1e-6)
                                 if _tile_arr.shape[1] >= 5
                                 else (
                                     (_tile_boxes_t[:, 2] - _tile_boxes_t[:, 0])
@@ -747,10 +1198,10 @@ class VRProcessor:
                             _t_keep = torchvision.ops.nms(
                                 _tile_boxes_t, _t_scores, iou_threshold=0.3
                             )
-                            _tile_arr = _tile_arr[_t_keep.cpu().numpy()]
+                            _tile_arr = _tile_arr[_t_keep.numpy()]
                             _tile_boxes_t = torch.from_numpy(
-                                _tile_arr[:, :4].astype(np.float32)
-                            ).to(_dev)
+                                _tile_arr[:, :4].astype(np.float32, copy=False)
+                            )
 
                         # Step 2 — suppress tile detections that already have a
                         # corresponding equirect detection.  If a tile bbox overlaps any
@@ -761,15 +1212,15 @@ class VRProcessor:
                         # bboxes) are merged into the candidate list.
                         if bboxes_eq_np.ndim == 2 and bboxes_eq_np.shape[0] > 0:
                             _eq_boxes_t = torch.from_numpy(
-                                bboxes_eq_np[:, :4].astype(np.float32)
-                            ).to(_dev)
+                                bboxes_eq_np[:, :4].astype(np.float32, copy=False)
+                            )
                             # pairwise IoU matrix: shape (N_tile, N_equirect)
                             _iou_tile_vs_eq = torchvision.ops.box_iou(
                                 _tile_boxes_t, _eq_boxes_t
                             )
                             _novel_mask = (
-                                (_iou_tile_vs_eq.max(dim=1).values < 0.3).cpu().numpy()
-                            )
+                                _iou_tile_vs_eq.max(dim=1).values < 0.3
+                            ).numpy()
                             _novel_tile = _tile_arr[_novel_mask]
                             if _novel_tile.shape[0] > 0:
                                 # Pad score column with 0.9 default where missing
@@ -811,41 +1262,38 @@ class VRProcessor:
 
         # VR-03 / Bug 2 fix: IoU-NMS using detector confidence score when available,
         # falling back to bbox area only when scores are not present.
-        if bboxes_eq_np.ndim == 2 and bboxes_eq_np.shape[0] > 1:
-            _boxes_t = torch.from_numpy(bboxes_eq_np[:, :4].astype(np.float32)).to(
-                self.worker.models_processor.device
-            )
-            if bboxes_eq_np.shape[1] >= 5:
-                # Use detector confidence score — keeps the highest-confidence detection
-                _scores_t = (
-                    torch.from_numpy(bboxes_eq_np[:, 4].astype(np.float32))
-                    .to(self.worker.models_processor.device)
-                    .clamp(min=1e-6)
+        try:
+            if bboxes_eq_np.ndim == 2 and bboxes_eq_np.shape[0] > 1:
+                _boxes_t = torch.from_numpy(
+                    bboxes_eq_np[:, :4].astype(np.float32, copy=False)
                 )
-            else:
-                # Fall back to area when no confidence score column is present
-                _scores_t = (
-                    (_boxes_t[:, 2] - _boxes_t[:, 0])
-                    * (_boxes_t[:, 3] - _boxes_t[:, 1])
-                ).clamp(min=0.0)
-            _keep = torchvision.ops.nms(_boxes_t, _scores_t, iou_threshold=0.5)
-            bboxes_eq_np = bboxes_eq_np[_keep.cpu().numpy()]
-
-        # Update VR tracking state for the next frame. Done here — post-NMS so the
-        # stored bboxes are clean, pre-VR-MIRROR so synthetic bboxes are not tracked.
-        _vr_state_for_next: list = (
-            [
-                {"bbox": row[:4], "score": float(row[4]) if len(row) >= 5 else 1.0}
-                for row in bboxes_eq_np
-            ]
-            if bboxes_eq_np.ndim == 2 and bboxes_eq_np.shape[0] > 0
-            else []
-        )
-        with self.worker.lock:
-            self.last_detected_faces_vr = _vr_state_for_next
-            self.last_processed_frame_number_vr = self.worker.frame_number
+                if bboxes_eq_np.shape[1] >= 5:
+                    # Use detector confidence score — keeps the highest-confidence detection
+                    _scores_t = torch.from_numpy(
+                        bboxes_eq_np[:, 4].astype(np.float32, copy=False)
+                    ).clamp(min=1e-6)
+                else:
+                    # Fall back to area when no confidence score column is present
+                    _scores_t = (
+                        (_boxes_t[:, 2] - _boxes_t[:, 0])
+                        * (_boxes_t[:, 3] - _boxes_t[:, 1])
+                    ).clamp(min=0.0)
+                _keep = torchvision.ops.nms(_boxes_t, _scores_t, iou_threshold=0.5)
+                bboxes_eq_np = bboxes_eq_np[_keep.numpy()]
+        except Exception:
+            if (
+                hasattr(equirect_converter, "e2p_instance")
+                and equirect_converter.e2p_instance is not None
+            ):
+                equirect_converter.e2p_instance._img_float = None
+            raise
 
         if len(bboxes_eq_np) == 0:
+            if (
+                hasattr(equirect_converter, "e2p_instance")
+                and equirect_converter.e2p_instance is not None
+            ):
+                equirect_converter.e2p_instance._img_float = None
             return original_equirect_tensor_for_vr
 
         # VR-MIRROR: in Both-Eyes mode, if a face is detected on one eye side but not
@@ -855,33 +1303,71 @@ class VRProcessor:
         # differences between the two stereo views.
         # Only applies to Both-Eyes mode (not to a single-view frame).
         if geometry.both_eyes and bboxes_eq_np.ndim == 2 and bboxes_eq_np.shape[0] > 0:
-            _half_w = float(geometry.eye_width)
-            _cx = (bboxes_eq_np[:, 0] + bboxes_eq_np[:, 2]) / 2.0
-            _is_left = _cx < _half_w
             _mirrored_bboxes: list[np.ndarray] = []
-            for _i in range(len(bboxes_eq_np)):
-                _b = bboxes_eq_np[_i]
-                _tol = max(_b[2] - _b[0], _b[3] - _b[1]) * 0.5
-                if _is_left[_i]:
-                    _mx1, _mx2 = _b[0] + _half_w, _b[2] + _half_w
-                    _other_mask = ~_is_left
-                else:
-                    _mx1, _mx2 = _b[0] - _half_w, _b[2] - _half_w
-                    _other_mask = _is_left
-                _mcx = (_mx1 + _mx2) / 2.0
-                _mcy = (_b[1] + _b[3]) / 2.0
-                _found = False
-                for _j in np.where(_other_mask)[0]:
-                    _ocx = (bboxes_eq_np[_j, 0] + bboxes_eq_np[_j, 2]) / 2.0
-                    _ocy = (bboxes_eq_np[_j, 1] + bboxes_eq_np[_j, 3]) / 2.0
-                    if abs(_ocx - _mcx) < _tol and abs(_ocy - _mcy) < _tol:
-                        _found = True
-                        break
-                if not _found:
-                    _mb = _b.copy()
-                    _mb[0] = _mx1
-                    _mb[2] = _mx2
-                    _mirrored_bboxes.append(_mb)
+            if geometry.is_tb:
+                _half_h = float(geometry.eye_height)
+                _frame_h = float(geometry.frame_height)
+                _cy = (bboxes_eq_np[:, 1] + bboxes_eq_np[:, 3]) / 2.0
+                _is_top = _cy < _half_h
+                for _i in range(len(bboxes_eq_np)):
+                    _b = bboxes_eq_np[_i]
+                    _tol = max(_b[2] - _b[0], _b[3] - _b[1]) * 0.5
+                    if _is_top[_i]:
+                        _my1 = float(np.clip(_b[1] + _half_h, _half_h, _frame_h))
+                        _my2 = float(np.clip(_b[3] + _half_h, _half_h, _frame_h))
+                        _other_mask = ~_is_top
+                    else:
+                        _my1 = float(np.clip(_b[1] - _half_h, 0.0, _half_h))
+                        _my2 = float(np.clip(_b[3] - _half_h, 0.0, _half_h))
+                        _other_mask = _is_top
+                    if _my2 <= _my1:
+                        continue
+                    _mcx = (_b[0] + _b[2]) / 2.0
+                    _mcy = (_my1 + _my2) / 2.0
+                    _found = False
+                    for _j in np.where(_other_mask)[0]:
+                        _ocx = (bboxes_eq_np[_j, 0] + bboxes_eq_np[_j, 2]) / 2.0
+                        _ocy = (bboxes_eq_np[_j, 1] + bboxes_eq_np[_j, 3]) / 2.0
+                        if abs(_ocx - _mcx) < _tol and abs(_ocy - _mcy) < _tol:
+                            _found = True
+                            break
+                    if not _found:
+                        _mb = _b.copy()
+                        _mb[1] = _my1
+                        _mb[3] = _my2
+                        _mirrored_bboxes.append(_mb)
+            else:
+                _half_w = float(geometry.eye_width)
+                _frame_w = float(geometry.frame_width)
+                _cx = (bboxes_eq_np[:, 0] + bboxes_eq_np[:, 2]) / 2.0
+                _is_left = _cx < _half_w
+                for _i in range(len(bboxes_eq_np)):
+                    _b = bboxes_eq_np[_i]
+                    _tol = max(_b[2] - _b[0], _b[3] - _b[1]) * 0.5
+                    if _is_left[_i]:
+                        _mx1 = float(np.clip(_b[0] + _half_w, _half_w, _frame_w))
+                        _mx2 = float(np.clip(_b[2] + _half_w, _half_w, _frame_w))
+                        _other_mask = ~_is_left
+                    else:
+                        _mx1 = float(np.clip(_b[0] - _half_w, 0.0, _half_w))
+                        _mx2 = float(np.clip(_b[2] - _half_w, 0.0, _half_w))
+                        _other_mask = _is_left
+                    if _mx2 <= _mx1:
+                        continue
+                    _mcx = (_mx1 + _mx2) / 2.0
+                    _mcy = (_b[1] + _b[3]) / 2.0
+                    _found = False
+                    for _j in np.where(_other_mask)[0]:
+                        _ocx = (bboxes_eq_np[_j, 0] + bboxes_eq_np[_j, 2]) / 2.0
+                        _ocy = (bboxes_eq_np[_j, 1] + bboxes_eq_np[_j, 3]) / 2.0
+                        if abs(_ocx - _mcx) < _tol and abs(_ocy - _mcy) < _tol:
+                            _found = True
+                            break
+                    if not _found:
+                        _mb = _b.copy()
+                        _mb[0] = _mx1
+                        _mb[2] = _mx2
+                        _mirrored_bboxes.append(_mb)
             if _mirrored_bboxes:
                 bboxes_eq_np = np.vstack([bboxes_eq_np, np.array(_mirrored_bboxes)])
 
@@ -899,93 +1385,125 @@ class VRProcessor:
         # Failures are kept (kps_on_crop=None) so Phase 2 can attempt to fill them
         # from the partner eye view before discarding.
         _crop_landmark_results: list[dict] = []
-        for bbox_eq_single in bboxes_eq_np:
-            if stop_event.is_set():
-                break
+        try:
+            for bbox_eq_single in bboxes_eq_np:
+                if stop_event.is_set():
+                    break
 
-            theta, phi = equirect_converter.calculate_theta_phi_from_bbox(
-                bbox_eq_single
-            )
-            _is_left_eye = geometry.eye_of_pixel(
-                (float(bbox_eq_single[0]) + float(bbox_eq_single[2])) / 2.0
-            )
-            # None = the frame holds a single view, so there is no side to name.
-            original_eye_side = (
-                "single" if _is_left_eye is None else ("L" if _is_left_eye else "R")
-            )
-
-            # VR-13: use renamed VR_FOV_SCALE_FACTOR (was VR_DYNAMIC_FOV_PADDING_FACTOR)
-            # The angular size (including the equirectangular latitude-compression
-            # correction, which a fisheye does not need) is computed by the geometry.
-            angular_width_deg, angular_height_deg = geometry.bbox_angular_size_deg(
-                bbox_eq_single, phi
-            )
-            # Improvement C: use VR180MaxFOVSlider instead of the previous hard-cap of
-            # 100°.  Near-camera faces can subtend >100° and were being clipped.
-            _vr_max_fov = float(control.get("VR180MaxFOVSlider", 120))
-            dynamic_fov_for_crop = float(
-                np.clip(
-                    max(angular_width_deg, angular_height_deg)
-                    * self.VR_FOV_SCALE_FACTOR,
-                    15.0,
-                    _vr_max_fov,
+                theta, phi = equirect_converter.calculate_theta_phi_from_bbox(
+                    bbox_eq_single
                 )
-            )
-
-            face_crop_tensor = equirect_converter.get_perspective_crop(
-                dynamic_fov_for_crop,
-                theta,
-                phi,
-                self.VR_PERSPECTIVE_RENDER_SIZE,
-                self.VR_PERSPECTIVE_RENDER_SIZE,
-                is_left_eye=_is_left_eye,
-            )
-            if face_crop_tensor is None or face_crop_tensor.numel() == 0:
-                continue
-
-            # Landmark detection on the crop
-            crop_size = self.VR_PERSPECTIVE_RENDER_SIZE
-            padding = int(crop_size * 0.025)
-            dummy_bbox_on_crop = np.array(
-                [padding, padding, crop_size - padding, crop_size - padding]
-            )
-
-            kpss_5_crop_list, kpss_crop_list, _ = (
-                self.worker.function_worker.run_detect_landmark(
-                    img=face_crop_tensor,
-                    bbox=dummy_bbox_on_crop,
-                    det_kpss=[],
-                    detect_mode=control["LandmarkDetectModelSelection"],
-                    score=control["LandmarkDetectScoreSlider"] / 100.0,
-                    from_points=False,
-                    use_mean_eyes=control.get("LandmarkMeanEyesToggle", False),
+                _is_left_eye = geometry.eye_of_pixel(
+                    (float(bbox_eq_single[0]) + float(bbox_eq_single[2])) / 2.0,
+                    (float(bbox_eq_single[1]) + float(bbox_eq_single[3])) / 2.0,
                 )
-            )
+                # None = the frame holds a single view, so there is no side to name.
+                original_eye_side = (
+                    "single" if _is_left_eye is None else ("L" if _is_left_eye else "R")
+                )
 
-            kpss_5_crop = [kpss_5_crop_list] if len(kpss_5_crop_list) > 0 else []
-            kpss_crop = [kpss_crop_list] if len(kpss_crop_list) > 0 else []
+                # VR-13: use renamed VR_FOV_SCALE_FACTOR (was VR_DYNAMIC_FOV_PADDING_FACTOR)
+                # The angular size (including the equirectangular latitude-compression
+                # correction, which a fisheye does not need) is computed by the geometry.
+                angular_width_deg, angular_height_deg = geometry.bbox_angular_size_deg(
+                    bbox_eq_single, phi
+                )
+                # Improvement C: use VR180MaxFOVSlider instead of the previous hard-cap of
+                # 100°.  Near-camera faces can subtend >100° and were being clipped.
+                _vr_max_fov = float(control.get("VR180MaxFOVSlider", 120))
+                dynamic_fov_for_crop = float(
+                    np.clip(
+                        max(angular_width_deg, angular_height_deg)
+                        * self.VR_FOV_SCALE_FACTOR,
+                        15.0,
+                        _vr_max_fov,
+                    )
+                )
 
-            # FW-BUG-07: fixed check — kpss_crop is a list not ndarray; use truthiness
-            landmark_ok = (
-                isinstance(kpss_5_crop, np.ndarray)
-                and kpss_5_crop.shape[0] > 0
-                or isinstance(kpss_5_crop, list)
-                and len(kpss_5_crop) > 0
-            )
-            _crop_landmark_results.append(
-                {
-                    "theta": theta,
-                    "phi": phi,
-                    "original_eye_side": original_eye_side,
-                    "is_left_eye": _is_left_eye,
-                    "face_crop_tensor": face_crop_tensor,
-                    "fov_used_for_crop": dynamic_fov_for_crop,
-                    "kps_on_crop": kpss_5_crop[0] if landmark_ok else None,
-                    "kps_all_on_crop": (
-                        kpss_crop[0] if (landmark_ok and kpss_crop) else None
-                    ),
-                }
-            )
+                # VR-Q3: per-face "Auto" crop resolution adapts to local angular density
+                if _auto_crop_res:
+                    _deg_per_px = geometry.coverage_deg / max(
+                        1.0, float(geometry.eye_pixel_span(_is_left_eye))
+                    )
+                    crop_size = max(
+                        512,
+                        min(
+                            1024,
+                            int(
+                                round(
+                                    (dynamic_fov_for_crop / max(_deg_per_px, 1e-6))
+                                    / 64.0
+                                )
+                                * 64
+                            ),
+                        ),
+                    )
+                else:
+                    crop_size = self.VR_PERSPECTIVE_RENDER_SIZE
+
+                face_crop_tensor = equirect_converter.get_perspective_crop(
+                    dynamic_fov_for_crop,
+                    theta,
+                    phi,
+                    crop_size,
+                    crop_size,
+                    is_left_eye=_is_left_eye,
+                )
+                if face_crop_tensor is None or face_crop_tensor.numel() == 0:
+                    continue
+
+                # Landmark detection on the crop
+                padding = int(crop_size * 0.025)
+                dummy_bbox_on_crop = np.array(
+                    [padding, padding, crop_size - padding, crop_size - padding]
+                )
+
+                kpss_5_crop_list, kpss_crop_list, _ = (
+                    self.worker.function_worker.run_detect_landmark(
+                        img=face_crop_tensor,
+                        bbox=dummy_bbox_on_crop,
+                        det_kpss=[],
+                        detect_mode=control["LandmarkDetectModelSelection"],
+                        score=control["LandmarkDetectScoreSlider"] / 100.0,
+                        from_points=False,
+                        use_mean_eyes=control.get("LandmarkMeanEyesToggle", False),
+                    )
+                )
+
+                kpss_5_crop = [kpss_5_crop_list] if len(kpss_5_crop_list) > 0 else []
+                kpss_crop = [kpss_crop_list] if len(kpss_crop_list) > 0 else []
+
+                # FW-BUG-07: fixed check — kpss_crop is a list not ndarray; use truthiness
+                landmark_ok = (
+                    isinstance(kpss_5_crop, np.ndarray)
+                    and kpss_5_crop.shape[0] > 0
+                    or isinstance(kpss_5_crop, list)
+                    and len(kpss_5_crop) > 0
+                )
+                _crop_landmark_results.append(
+                    {
+                        "theta": theta,
+                        "phi": phi,
+                        "bbox_eq": bbox_eq_single,
+                        "original_eye_side": original_eye_side,
+                        "is_left_eye": _is_left_eye,
+                        "face_crop_tensor": face_crop_tensor,
+                        "fov_used_for_crop": dynamic_fov_for_crop,
+                        "crop_size": crop_size,
+                        "kps_on_crop": kpss_5_crop[0] if landmark_ok else None,
+                        "kps_all_on_crop": (
+                            kpss_crop[0] if (landmark_ok and kpss_crop) else None
+                        ),
+                    }
+                )
+        finally:
+            # VR-Q2 / MEM-03: always release cached float32 equirect (~354 MB/worker at 8K)
+            # when Phase 1 finishes or raises, before swap_core and P2E run.
+            if (
+                hasattr(equirect_converter, "e2p_instance")
+                and equirect_converter.e2p_instance is not None
+            ):
+                equirect_converter.e2p_instance._img_float = None
 
         # Improvement I / VR-LANDMARK-MIRROR:
         # Step 1: for faces that failed landmark detection, retry with a reduced
@@ -1015,30 +1533,137 @@ class VRProcessor:
                 _fd["kps_on_crop"] = _r5
                 _fd["kps_all_on_crop"] = _rall if len(_rall) > 0 else None
 
-        # Step 2: VR-LANDMARK-MIRROR — if a face crop still has no landmarks but the
-        # partner eye view (same face, other stereo half) succeeded, reuse those
-        # keypoints as a last resort.  Both eyes look the same way, so the partner
-        # sits at the identical eye-relative angle — one coverage width away in
-        # frame-level theta (180° on standard VR180).
+        def _angular_diff_deg(a: float, b: float) -> float:
+            if getattr(geometry, "wraps_longitude", False):
+                return abs((a - b + 180.0) % 360.0 - 180.0)
+            return abs(a - b)
+
+        # Step 2: VR-LANDMARK-MIRROR (VR-Q4) — if a face crop still has no landmarks
+        # but the partner eye view succeeded, reuse those keypoints (rescaled across
+        # differing Auto crop_size values). Widen horizontal disparity tolerance to
+        # 12.0° and adapt vertical epipolar tolerance to close-up off-axis geometry.
         if geometry.both_eyes:
-            _kps_cache: dict[tuple[float, float], tuple] = {}
+            _kps_candidates: list[tuple[float, float, bool | None, int, Any, Any]] = []
             for _fd in _crop_landmark_results:
                 if _fd["kps_on_crop"] is not None:
-                    _kps_cache[(_fd["theta"], _fd["phi"])] = (
-                        _fd["kps_on_crop"],
-                        _fd["kps_all_on_crop"],
+                    _src_cs = int(
+                        _fd.get("crop_size") or _fd["face_crop_tensor"].shape[-1]
+                    )
+                    _kps_candidates.append(
+                        (
+                            _fd["theta"],
+                            _fd["phi"],
+                            _fd["is_left_eye"],
+                            _src_cs,
+                            _fd["kps_on_crop"],
+                            _fd["kps_all_on_crop"],
+                        )
                     )
             for _fd in _crop_landmark_results:
                 if _fd["kps_on_crop"] is None:
                     _mir_theta = geometry.partner_theta(
                         _fd["theta"], _fd["is_left_eye"]
                     )
-                    for (_ct, _cp), _ckps in _kps_cache.items():
-                        if abs(_ct - _mir_theta) < 1.0 and abs(_cp - _fd["phi"]) < 0.5:
-                            _fd["kps_on_crop"], _fd["kps_all_on_crop"] = _ckps
-                            break
+                    _dst_cs = int(
+                        _fd.get("crop_size") or _fd["face_crop_tensor"].shape[-1]
+                    )
+                    _phi_tol = max(
+                        3.5, 0.15 * float(_fd.get("fov_used_for_crop", 60.0))
+                    )
+                    _best_dist = float("inf")
+                    _best_ckps = None
+                    for _ct, _cp, _cleft, _src_cs, _ck5, _ckall in _kps_candidates:
+                        if _cleft == _fd["is_left_eye"]:
+                            continue
+                        _td = _angular_diff_deg(_ct, _mir_theta)
+                        _pd = abs(_cp - _fd["phi"])
+                        if _td < 12.0 and _pd < _phi_tol:
+                            _dist = _pd * 4.0 + _td
+                            if _dist < _best_dist:
+                                _best_dist = _dist
+                                _best_ckps = (_src_cs, _ck5, _ckall)
+                    if _best_ckps is not None:
+                        _src_cs, _ck5, _ckall = _best_ckps
+                        _scale = float(_dst_cs) / float(_src_cs) if _src_cs > 0 else 1.0
+                        _k5_copy = np.asarray(_ck5, dtype=np.float32).copy()
+                        if abs(_scale - 1.0) > 1e-6:
+                            _k5_copy *= _scale
+                        _fd["kps_on_crop"] = _k5_copy
+                        if _ckall is not None:
+                            _kall_copy = np.asarray(_ckall, dtype=np.float32).copy()
+                            if abs(_scale - 1.0) > 1e-6:
+                                _kall_copy *= _scale
+                            _fd["kps_all_on_crop"] = _kall_copy
+                        else:
+                            _fd["kps_all_on_crop"] = None
+
+        # Optional VR temporal KPS EMA smoothing (when enabled & supported by sequential_detector)
+        if control.get("KPSSmoothingEnableToggle", False):
+            _seq_det = getattr(
+                getattr(self.worker, "video_processor", None),
+                "sequential_detector",
+                None,
+            )
+            _smooth_fn = getattr(_seq_det, "smooth_vr_crop_landmarks", None)
+            if callable(_smooth_fn):
+                _kps_alpha = max(
+                    0.01,
+                    min(1.0, float(control.get("KPSEmaAlphaSlider", 35)) / 100.0),
+                )
+                _raw_fn = getattr(self.worker, "frame_number", -1)
+                _frame_arg = (
+                    int(_raw_fn)
+                    if isinstance(_raw_fn, (int, np.integer)) and int(_raw_fn) >= 0
+                    else None
+                )
+                for _fd in _crop_landmark_results:
+                    if _fd["kps_on_crop"] is None:
+                        continue
+                    try:
+                        _eye_key = _fd["original_eye_side"]
+                        _crop_sz = int(
+                            _fd.get("crop_size") or _fd["face_crop_tensor"].shape[-1]
+                        )
+                        _rot_theta = geometry.rotation_theta(
+                            _fd["theta"], _fd["is_left_eye"]
+                        )
+                        _smoothed_5 = _smooth_fn(
+                            _eye_key,
+                            _fd["theta"],
+                            _fd["phi"],
+                            _fd["kps_on_crop"],
+                            _kps_alpha,
+                            frame_number=_frame_arg,
+                            fov=_fd["fov_used_for_crop"],
+                            crop_size=_crop_sz,
+                            rot_theta=_rot_theta,
+                        )
+                        if isinstance(_smoothed_5, np.ndarray):
+                            _fd["kps_on_crop"] = _smoothed_5
+                        _kps_all = _fd.get("kps_all_on_crop")
+                        if isinstance(_kps_all, np.ndarray) and _kps_all.size > 0:
+                            if _kps_all.shape == _fd["kps_on_crop"].shape:
+                                _fd["kps_all_on_crop"] = _fd["kps_on_crop"]
+                            else:
+                                _smoothed_all = _smooth_fn(
+                                    _eye_key,
+                                    _fd["theta"],
+                                    _fd["phi"],
+                                    _kps_all,
+                                    _kps_alpha,
+                                    frame_number=_frame_arg,
+                                    fov=_fd["fov_used_for_crop"],
+                                    crop_size=_crop_sz,
+                                    rot_theta=_rot_theta,
+                                )
+                                if isinstance(_smoothed_all, np.ndarray):
+                                    _fd["kps_all_on_crop"] = _smoothed_all
+                    except Exception as _ema_err:
+                        print(f"[WARN] VR KPS EMA smoothing failed: {_ema_err}")
 
         # Phase 2: recognition and target matching for all faces with valid landmarks.
+        _min_face_pixels = getattr(self.worker, "_MIN_FACE_PIXELS", 20)
+        _recognized_faces: list[dict[str, Any]] = []
         for _fd in _crop_landmark_results:
             if stop_event.is_set():
                 break
@@ -1054,6 +1679,12 @@ class VRProcessor:
                 continue
 
             kps_on_crop = _fd["kps_on_crop"]
+            if not is_detected_face_eligible_for_matching(
+                kps_on_crop, _fd.get("bbox_eq"), _min_face_pixels
+            ):
+                del _fd["face_crop_tensor"]
+                continue
+
             kps_all_on_crop = _fd["kps_all_on_crop"]
             face_crop_tensor = _fd["face_crop_tensor"]
             theta = _fd["theta"]
@@ -1077,63 +1708,187 @@ class VRProcessor:
                 del face_crop_tensor
                 continue
 
-            best_target_button_vr, best_params_for_target_vr, _ = (
-                self.worker._find_best_target_match(face_emb_crop, control)
-            )
-
-            # Force Swap Toggle validation
-            _force_swap = control.get("ForceSwapToggle", True)
-
-            if best_target_button_vr or _force_swap:
-                # If no target but force swap is on, we ensure default dummy parameters are loaded
-                if not best_target_button_vr:
-                    with self.worker.lock:
-                        _default_params = dict(
-                            self.worker.main_window.default_parameters.data
+            try:
+                best_target_button_vr, best_params_for_target_vr, match_score_vr = (
+                    self.worker._find_best_target_match(
+                        face_emb_crop,
+                        control,
+                        target_faces_snapshot,
+                        default_params_snapshot=default_params_snapshot,
+                    )
+                )
+            except TypeError:
+                try:
+                    best_target_button_vr, best_params_for_target_vr, match_score_vr = (
+                        self.worker._find_best_target_match(
+                            face_emb_crop, control, target_faces_snapshot
                         )
-                    best_params_for_target_vr = ParametersDict(
-                        _default_params, _default_params
+                    )
+                except TypeError:
+                    best_target_button_vr, best_params_for_target_vr, match_score_vr = (
+                        self.worker._find_best_target_match(face_emb_crop, control)
                     )
 
-                denoiser_on = (
-                    control.get("DenoiserUNetEnableBeforeRestorersToggle", False)
-                    or control.get("DenoiserAfterFirstRestorerToggle", False)
-                    or control.get("DenoiserAfterRestorersToggle", False)
-                )
-                if (
-                    denoiser_on
-                    and best_target_button_vr
-                    and best_target_button_vr.assigned_kv_map is None
-                    and best_target_button_vr.assigned_input_faces
-                ):
-                    with self.worker.models_processor.model_lock:
-                        if (
-                            best_target_button_vr.assigned_kv_map is None
-                        ):  # Double Check inside lock
-                            best_target_button_vr.calculate_assigned_input_embedding()
+            _recognized_faces.append(
+                {
+                    "theta": theta,
+                    "phi": phi,
+                    "original_eye_side": original_eye_side,
+                    "is_left_eye": _fd["is_left_eye"],
+                    "face_crop_tensor": face_crop_tensor,
+                    "kps_on_crop": kps_on_crop,
+                    "kps_all_on_crop": kps_all_on_crop,
+                    "target_button": best_target_button_vr,
+                    "params": best_params_for_target_vr,
+                    "match_score": float(match_score_vr)
+                    if match_score_vr is not None
+                    else -1.0,
+                    "embedding": face_emb_crop,
+                    "fov_used_for_crop": dynamic_fov_for_crop,
+                    "pair_id": None,
+                }
+            )
 
-                analyzed_faces_for_vr.append(
-                    {
-                        "theta": theta,
-                        "phi": phi,
-                        "original_eye_side": original_eye_side,
-                        "is_left_eye": _fd["is_left_eye"],
-                        "face_crop_tensor": face_crop_tensor,
-                        "kps_on_crop": kps_on_crop,
-                        "kps_all_on_crop": kps_all_on_crop,
-                        "target_button": best_target_button_vr,
-                        "params": best_params_for_target_vr,
-                        "fov_used_for_crop": dynamic_fov_for_crop,
-                    }
-                )
+        # VR-Q4: Pair L/R crops by adaptive epipolar phi + horizontal partner_theta
+        # (< 12.0° disparity, wrapping longitude mod 360° when applicable) with
+        # embedding compatibility so marginal similarity differences never cause
+        # one-eye-only swaps while never overwriting Person B with Person A's target.
+        def _emb_cos_sim(e1: Any, e2: Any) -> float | None:
+            if e1 is None or e2 is None:
+                return None
+            a = np.asarray(e1, dtype=np.float32).ravel()
+            b = np.asarray(e2, dtype=np.float32).ravel()
+            if a.size == 0 or a.size != b.size:
+                return None
+            denom = float(np.linalg.norm(a) * np.linalg.norm(b))
+            if denom <= 1e-12:
+                return None
+            return float(np.dot(a, b) / denom)
+
+        _next_pair_id = 0
+        if geometry.both_eyes and len(_recognized_faces) >= 2:
+            _left_idxs = [
+                i for i, f in enumerate(_recognized_faces) if f["is_left_eye"] is True
+            ]
+            _right_idxs = [
+                i for i, f in enumerate(_recognized_faces) if f["is_left_eye"] is False
+            ]
+            _pair_candidates: list[tuple[float, int, int]] = []
+            for _li in _left_idxs:
+                _lf = _recognized_faces[_li]
+                _expected_r_theta = geometry.partner_theta(_lf["theta"], True)
+                for _ri in _right_idxs:
+                    _rf = _recognized_faces[_ri]
+                    _phi_diff = abs(_rf["phi"] - _lf["phi"])
+                    _theta_diff = _angular_diff_deg(_rf["theta"], _expected_r_theta)
+                    _phi_tol = max(
+                        3.5,
+                        0.15
+                        * max(
+                            float(_lf["fov_used_for_crop"]),
+                            float(_rf["fov_used_for_crop"]),
+                        ),
+                    )
+                    if _phi_diff < _phi_tol and _theta_diff < 12.0:
+                        _cos = _emb_cos_sim(_lf.get("embedding"), _rf.get("embedding"))
+                        if _cos is not None and _cos < 0.4:
+                            continue
+                        _pair_candidates.append(
+                            (_phi_diff * 4.0 + _theta_diff, _li, _ri)
+                        )
+            _pair_candidates.sort(key=lambda t: t[0])
+            _used_l: set[int] = set()
+            _used_r: set[int] = set()
+            for _, _li, _ri in _pair_candidates:
+                if _li in _used_l or _ri in _used_r:
+                    continue
+                _lf = _recognized_faces[_li]
+                _rf = _recognized_faces[_ri]
+                _l_tgt = _lf["target_button"]
+                _r_tgt = _rf["target_button"]
+                # Never overwrite a distinct matched person in the other eye
+                if _l_tgt is not None and _r_tgt is not None:
+                    _l_id = getattr(_l_tgt, "face_id", id(_l_tgt))
+                    _r_id = getattr(_r_tgt, "face_id", id(_r_tgt))
+                    if _l_id != _r_id:
+                        continue
+                _used_l.add(_li)
+                _used_r.add(_ri)
+                _lf["pair_id"] = _next_pair_id
+                _rf["pair_id"] = _next_pair_id
+                _next_pair_id += 1
+
+                # Share the stronger target match across both eyes of the stereo pair
+                if _l_tgt is not None and _r_tgt is None:
+                    _rf["target_button"] = _l_tgt
+                    _rf["params"] = _lf["params"]
+                    _rf["match_score"] = _lf["match_score"]
+                elif _r_tgt is not None and _l_tgt is None:
+                    _lf["target_button"] = _r_tgt
+                    _lf["params"] = _rf["params"]
+                    _lf["match_score"] = _rf["match_score"]
+                elif _l_tgt is not None and _r_tgt is not None:
+                    if _lf["match_score"] >= _rf["match_score"]:
+                        _rf["target_button"] = _l_tgt
+                        _rf["params"] = _lf["params"]
+                        _rf["match_score"] = _lf["match_score"]
+                    else:
+                        _lf["target_button"] = _r_tgt
+                        _lf["params"] = _rf["params"]
+                        _lf["match_score"] = _rf["match_score"]
+
+        for _rf_item in _recognized_faces:
+            if _rf_item["pair_id"] is None:
+                _rf_item["pair_id"] = _next_pair_id
+                _next_pair_id += 1
+
+        # VR-C3: Only matched targets enter analyzed_faces_for_vr (never unmatched
+        # bystanders when ForceSwapToggle is True; ForceSwapToggle is checked inside
+        # _process_single_vr_perspective_crop_multi for matched targets without inputs).
+        for _rf_item in _recognized_faces:
+            best_target_button_vr = _rf_item["target_button"]
+            if best_target_button_vr:
+                ensure_target_face_kv_map(self.worker, best_target_button_vr, control)
+                analyzed_faces_for_vr.append(_rf_item)
             else:
                 if compare_mode_vr_early:
-                    # No target match — save the raw crop for compare display (shown as-is)
-                    unmatched_compare_crops.append(face_crop_tensor)
+                    unmatched_compare_crops.append(_rf_item["face_crop_tensor"])
                 else:
-                    del face_crop_tensor
+                    del _rf_item["face_crop_tensor"]
 
-        # Process collected faces
+        # VR-F3d: Enforce SwapOnlyBestMatchEnableToggle in VR (keep single best-matching
+        # stereo pair per target face in Both-Eyes mode, or single best match in Single-Eye).
+        if (
+            control.get("SwapOnlyBestMatchEnableToggle", False)
+            and analyzed_faces_for_vr
+        ):
+            _best_pair_per_target: dict[Any, tuple[float, int]] = {}
+            for _item in analyzed_faces_for_vr:
+                _tid = getattr(
+                    _item["target_button"], "face_id", id(_item["target_button"])
+                )
+                _pid = _item["pair_id"]
+                _score = _item["match_score"]
+                if (
+                    _tid not in _best_pair_per_target
+                    or _score > _best_pair_per_target[_tid][0]
+                ):
+                    _best_pair_per_target[_tid] = (_score, _pid)
+            _kept_faces: list[dict[str, Any]] = []
+            for _item in analyzed_faces_for_vr:
+                _tid = getattr(
+                    _item["target_button"], "face_id", id(_item["target_button"])
+                )
+                if _item["pair_id"] == _best_pair_per_target[_tid][1]:
+                    _kept_faces.append(_item)
+                else:
+                    if compare_mode_vr_early:
+                        unmatched_compare_crops.append(_item["face_crop_tensor"])
+                    else:
+                        del _item["face_crop_tensor"]
+            analyzed_faces_for_vr = _kept_faces
+
+        # Process collected faces (grouped by stereo pair_id for VR-Q4 consistency)
         compare_mode_active_vr = (
             self.worker.is_view_face_mask or self.worker.is_view_face_compare
         )
@@ -1144,15 +1899,119 @@ class VRProcessor:
         for _unmatched in unmatched_compare_crops:
             vr_compare_crops.append((_unmatched, _unmatched, None))
 
-        for item_data in analyzed_faces_for_vr:
-            original_crop_for_compare = (
-                item_data["face_crop_tensor"].clone()
-                if compare_mode_active_vr
-                else None
-            )
-            if swap_button_is_checked_global or edit_button_is_checked_global:
-                processed_crop_for_stitching, vr_crop_swap_mask = (
-                    self._process_single_vr_perspective_crop_multi(
+        _yawnet_enabled = bool(
+            control.get("LandmarkDetectToggle", True)
+            and control.get("YawNetEnableToggle", False)
+        )
+        _yawnet_min_kappa = float(
+            control.get("YawNetMinKappaDecimalSlider", 0.0) or 0.0
+        )
+
+        # Group analyzed faces by pair_id while preserving order
+        _pair_groups: dict[int, list[dict[str, Any]]] = {}
+        for _item in analyzed_faces_for_vr:
+            _pair_groups.setdefault(_item["pair_id"], []).append(_item)
+
+        for _group_items in _pair_groups.values():
+            # VR-Q4: For a stereo pair with AutoMouth enabled, evaluate mouth score
+            # on both eyes, take the higher score, and tick _apply_auto_mouth ONCE
+            # so both eyes get identical mouth-restorer params and 1 EMA tick/frame.
+            _shared_pair_params: dict[str, Any] | None = None
+            if len(_group_items) == 2 and _group_items[0]["params"].get(
+                "AutoMouthExpressionEnableToggle", False
+            ):
+                _pipeline = getattr(self.worker, "pipeline_processor", None)
+                _detect_mouth_fn = getattr(
+                    _pipeline, "_detect_mouth_action_score", None
+                )
+                if callable(_detect_mouth_fn):
+                    _scores = []
+                    for _gi in _group_items:
+                        _sc = _detect_mouth_fn(vr_crop_chw=_gi["face_crop_tensor"])
+                        if _sc is not None:
+                            _scores.append(float(_sc))
+                    _pair_ratio = max(_scores) if _scores else None
+                    try:
+                        _shared_pair_params = self.worker._apply_auto_mouth(
+                            cast(dict, _group_items[0]["params"]),
+                            _group_items[0]["target_button"],
+                            precomputed_ratio=_pair_ratio,
+                            use_precomputed_ratio=True,
+                        )
+                    except TypeError:
+                        _shared_pair_params = self.worker._apply_auto_mouth(
+                            cast(dict, _group_items[0]["params"]),
+                            _group_items[0]["target_button"],
+                            vr_crop_chw=_group_items[0]["face_crop_tensor"],
+                        )
+                else:
+                    _shared_pair_params = self.worker._apply_auto_mouth(
+                        cast(dict, _group_items[0]["params"]),
+                        _group_items[0]["target_button"],
+                        vr_crop_chw=_group_items[0]["face_crop_tensor"],
+                    )
+
+            for _eye_idx, item_data in enumerate(_group_items):
+                original_crop_for_compare = (
+                    item_data["face_crop_tensor"].clone()
+                    if compare_mode_active_vr
+                    else None
+                )
+
+                # VR-F3c: run YawNet on perspective crop when enabled
+                _crop_yawnet_deg: float | None = None
+                _crop_bbox_for_yaw: np.ndarray | None = None
+                if _yawnet_enabled:
+                    _ch, _cw = (
+                        int(item_data["face_crop_tensor"].shape[1]),
+                        int(item_data["face_crop_tensor"].shape[2]),
+                    )
+                    _k5 = item_data["kps_on_crop"]
+                    if _k5 is not None and len(_k5) > 0:
+                        _kmin = np.min(_k5, axis=0)
+                        _kmax = np.max(_k5, axis=0)
+                        _span = max(
+                            float(_kmax[0] - _kmin[0]),
+                            float(_kmax[1] - _kmin[1]),
+                            _cw * 0.25,
+                        )
+                        _cx_k = float((_kmin[0] + _kmax[0]) * 0.5)
+                        _cy_k = float((_kmin[1] + _kmax[1]) * 0.5)
+                        _crop_bbox_for_yaw = np.array(
+                            [
+                                max(0.0, _cx_k - _span),
+                                max(0.0, _cy_k - _span),
+                                min(float(_cw - 1), _cx_k + _span),
+                                min(float(_ch - 1), _cy_k + _span),
+                            ],
+                            dtype=np.float32,
+                        )
+                    else:
+                        _ypad = int(_cw * 0.025)
+                        _crop_bbox_for_yaw = np.array(
+                            [_ypad, _ypad, _cw - _ypad, _ch - _ypad], dtype=np.float32
+                        )
+                    _head_bboxes_crop = (
+                        self.worker.function_worker.run_detect_head_bboxes(
+                            item_data["face_crop_tensor"]
+                        )
+                    )
+                    _yaw_res = self.worker.function_worker.estimate_head_yaw(
+                        item_data["face_crop_tensor"],
+                        _crop_bbox_for_yaw,
+                        head_bboxes=_head_bboxes_crop,
+                        min_kappa=_yawnet_min_kappa,
+                    )
+                    if _yaw_res is not None:
+                        _crop_yawnet_deg = _yaw_res[0]
+
+                _persp_alpha_mask: torch.Tensor | None = None
+                if swap_button_is_checked_global or edit_button_is_checked_global:
+                    (
+                        processed_crop_for_stitching,
+                        vr_crop_swap_mask,
+                        _persp_alpha_mask,
+                    ) = self._process_single_vr_perspective_crop_multi(
                         item_data["face_crop_tensor"],
                         item_data["target_button"],
                         item_data["params"],
@@ -1171,36 +2030,135 @@ class VRProcessor:
                                 item_data["target_button"], "assigned_kv_map", None
                             )
                         ),
+                        yawnet_deg=_crop_yawnet_deg,
+                        precomputed_params_for_swap=_shared_pair_params,
+                        reuse_color_stats_ema=(len(_group_items) == 2 and _eye_idx > 0),
                     )
-                )
-            else:
-                processed_crop_for_stitching = item_data["face_crop_tensor"]
-                vr_crop_swap_mask = None
+                else:
+                    processed_crop_for_stitching = item_data["face_crop_tensor"]
+                    vr_crop_swap_mask = None
 
-            if compare_mode_active_vr and original_crop_for_compare is not None:
-                vr_compare_crops.append(
-                    (
-                        original_crop_for_compare,
+                # VR-F3b: Face Detailer post-pass on blended perspective crop
+                if (
+                    control.get("FaceDetailerEnableToggle", False)
+                    and not self.worker.is_view_face_mask
+                    and not self.worker.is_view_face_compare
+                ):
+                    try:
+                        _fd_runner = getattr(
+                            self.worker.models_processor, "face_detailer", None
+                        )
+                        if _fd_runner is not None and callable(
+                            getattr(_fd_runner, "apply", None)
+                        ):
+                            _detailed = _fd_runner.apply(
+                                processed_crop_for_stitching, control
+                            )
+                            if (
+                                isinstance(_detailed, torch.Tensor)
+                                and _detailed is not processed_crop_for_stitching
+                            ):
+                                processed_crop_for_stitching = _detailed
+                                _persp_alpha_mask = None
+                        elif hasattr(
+                            self.worker.function_worker, "apply_face_detailer"
+                        ):
+                            _detailed = self.worker.function_worker.apply_face_detailer(
+                                processed_crop_for_stitching, control
+                            )
+                            if (
+                                isinstance(_detailed, torch.Tensor)
+                                and _detailed is not processed_crop_for_stitching
+                            ):
+                                processed_crop_for_stitching = _detailed
+                                _persp_alpha_mask = None
+                    except Exception as e_fd:
+                        print(f"[ERROR] VR Face detailer pass failed: {e_fd}")
+
+                # VR-F3e: draw landmarks on perspective crop when ShowLandmarksEnableToggle is on
+                _drew_crop_overlay = False
+                if control.get("ShowLandmarksEnableToggle", False):
+                    _use_adj = item_data["params"].get(
+                        "LandmarksPositionAdjEnableToggle", False
+                    )
+                    _k_all = item_data.get("kps_all_on_crop")
+                    _k_5 = item_data.get("kps_on_crop")
+                    if _use_adj:
+                        _lm_pts = (
+                            keypoints_adjustments(_k_5, cast(dict, item_data["params"]))
+                            if _k_5 is not None
+                            else None
+                        )
+                        _lm_color = (255, 0, 0)
+                    elif _k_all is not None and len(_k_all) > 5:
+                        _lm_pts, _lm_color = _k_all, (0, 255, 255)
+                    else:
+                        _lm_pts, _lm_color = _k_5, (0, 255, 0)
+                    if _lm_pts is not None:
+                        _tmp_hwc = processed_crop_for_stitching.permute(1, 2, 0)
+                        _tmp_hwc = paint_landmarks_on_image(
+                            _tmp_hwc, [{"kps": _lm_pts, "color": _lm_color}]
+                        )
+                        processed_crop_for_stitching = _tmp_hwc.permute(2, 0, 1)
+                        _drew_crop_overlay = True
+
+                # VR-F3c: draw YawNet orientation ring on perspective crop when enabled
+                if (
+                    control.get("ShowYawNetRingToggle", False)
+                    and _yawnet_enabled
+                    and _crop_yawnet_deg is not None
+                    and _crop_bbox_for_yaw is not None
+                ):
+                    processed_crop_for_stitching = draw_head_yaw_ring_on_faces(
                         processed_crop_for_stitching,
-                        vr_crop_swap_mask,
+                        [{"bbox": _crop_bbox_for_yaw, "yawnet_deg": _crop_yawnet_deg}],
                     )
-                )
+                    _drew_crop_overlay = True
 
-            # VR-07: append (is_left_eye, tensor, theta, phi, fov) tuple instead of dict entry
-            processed_perspective_crops_details.append(
-                (
-                    item_data["is_left_eye"],
-                    processed_crop_for_stitching,
-                    item_data["theta"],
-                    item_data["phi"],
-                    item_data["fov_used_for_crop"],
+                if compare_mode_active_vr and original_crop_for_compare is not None:
+                    vr_compare_crops.append(
+                        (
+                            original_crop_for_compare,
+                            processed_crop_for_stitching,
+                            vr_crop_swap_mask,
+                        )
+                    )
+
+                # Skip P2E stitching when swap_core failed/no-op'd and no overlay was drawn
+                _crop_was_modified = (
+                    processed_crop_for_stitching is not item_data["face_crop_tensor"]
+                    or _persp_alpha_mask is not None
+                    or _drew_crop_overlay
                 )
-            )
-            del item_data["face_crop_tensor"]
+                if _crop_was_modified:
+                    # VR-07 / VR-Q1: append (is_left_eye, tensor, theta, phi, fov, persp_mask)
+                    processed_perspective_crops_details.append(
+                        (
+                            item_data["is_left_eye"],
+                            processed_crop_for_stitching,
+                            item_data["theta"],
+                            item_data["phi"],
+                            item_data["fov_used_for_crop"],
+                            None if _drew_crop_overlay else _persp_alpha_mask,
+                        )
+                    )
+                del item_data["face_crop_tensor"]
+
+        # N-M18: In Compare / Mask diagnostic view, return the compare grid directly
+        # BEFORE cloning the 8K equirectangular frame and running P2E stitching.
+        if compare_mode_active_vr and vr_compare_crops:
+            _compare_early = self._build_vr_compare_image(vr_compare_crops)
+            if _compare_early is not None:
+                return _compare_early
 
         # Stitch back
         # FW-PERF-12: skip PerspectiveConverter instantiation when there are no crops to stitch
         if not processed_perspective_crops_details:
+            # VR-F3f: still render unmatched_compare_crops in Compare/Mask view when 0 faces matched
+            if compare_mode_active_vr and vr_compare_crops:
+                _compare_early = self._build_vr_compare_image(vr_compare_crops)
+                if _compare_early is not None:
+                    return _compare_early
             _result_no_stitch = original_equirect_tensor_for_vr
             _det_faces_eq = [{"bbox": row[:4]} for row in bboxes_eq_np]
             if control.get("ShowAllDetectedFacesBBoxToggle", False) and _det_faces_eq:
@@ -1234,24 +2192,35 @@ class VRProcessor:
         p2e_converter = self._vr_p2e_converter
 
         # VR-15: check stop_event in stitching loop so we can abort early
-        # VR-07: iterate over list of (is_left_eye, tensor, theta, phi, fov) tuples
+        # VR-07 / VR-Q1: pass exact face persp_alpha_mask to stitch_single_perspective
         for (
             _is_left_eye,
             _crop_tensor,
             _theta,
             _phi,
             _fov,
+            _persp_mask,
         ) in processed_perspective_crops_details:
             if stop_event is not None and stop_event.is_set():
                 break
-            p2e_converter.stitch_single_perspective(
-                target_equirect_torch_cxhxw_rgb_uint8=final_equirect_torch_cxhxw_rgb_uint8,
-                processed_crop_torch_cxhxw_rgb_uint8=_crop_tensor,
-                theta=_theta,
-                phi=_phi,
-                fov=_fov,
-                is_left_eye=_is_left_eye,
-            )
+            _stitch_kwargs: dict[str, Any] = {
+                "target_equirect_torch_cxhxw_rgb_uint8": final_equirect_torch_cxhxw_rgb_uint8,
+                "processed_crop_torch_cxhxw_rgb_uint8": _crop_tensor,
+                "theta": _theta,
+                "phi": _phi,
+                "fov": _fov,
+                "is_left_eye": _is_left_eye,
+            }
+            if _persp_mask is not None:
+                try:
+                    p2e_converter.stitch_single_perspective(
+                        **_stitch_kwargs,
+                        persp_alpha_mask=_persp_mask,
+                    )
+                except TypeError:
+                    p2e_converter.stitch_single_perspective(**_stitch_kwargs)
+            else:
+                p2e_converter.stitch_single_perspective(**_stitch_kwargs)
             # FW-MEM-02: release the crop tensor immediately after stitching
             del _crop_tensor
 
@@ -1280,35 +2249,33 @@ class VRProcessor:
         # staggers flushes across 8 pool workers so they don't all flush simultaneously.
         # empty_cache() returns fragmented free blocks to CUDA; gc.collect() clears
         # Python cyclic garbage that may hold tensor references.
+        # Release per-frame 8K tensor references held by the zero-copy E2P converter
+        # so periodic GC / idle workers never pin ~100-400 MB VRAM between frames.
+        if isinstance(EquirectangularConverter, type) and isinstance(
+            self._vr_converter, EquirectangularConverter
+        ):
+            self._vr_converter.equirect_tensor_cxhxw_rgb_uint8 = None  # type: ignore[assignment]
+            if self._vr_converter.e2p_instance is not None:
+                self._vr_converter.e2p_instance._img_tensor_cxhxw_rgb_uint8 = None  # type: ignore[assignment]
+                self._vr_converter.e2p_instance._img_float = None
+
         self._vr_processed_count += 1
         if self._vr_processed_count % 300 == 0:
-            platform_support.empty_cache()
-            gc.collect()
+            fw = getattr(self.worker, "function_worker", None)
+            if fw is not None and hasattr(fw, "safe_empty_cuda_cache"):
+                try:
+                    fw.safe_empty_cuda_cache(run_gc=True)
+                except Exception:
+                    pass
+            else:
+                gc.collect()
+                platform_support.empty_cache()
 
         # --- VR Compare/Mask view ---
         # Build side-by-side crop strips when Face Compare or Face Mask is active.
         if compare_mode_active_vr and vr_compare_crops:
-            imgs_to_vstack = []
-            for original_chw, processed_chw, mask_1chw_float in vr_compare_crops:
-                imgs_to_cat: list[torch.Tensor] = []
-                if self.worker.is_view_face_compare:
-                    imgs_to_cat.append(original_chw)
-                    imgs_to_cat.append(processed_chw)
-                elif not self.worker.is_view_face_mask:
-                    # Neither compare nor mask — shouldn't reach here, but show processed
-                    imgs_to_cat.append(processed_chw)
-                if self.worker.is_view_face_mask and mask_1chw_float is not None:
-                    mask_display = torch.sub(1, mask_1chw_float).repeat(3, 1, 1)
-                    mask_display = torch.mul(mask_display, 255.0).type(torch.uint8)
-                    imgs_to_cat.append(mask_display)
-                if imgs_to_cat:
-                    imgs_to_vstack.append(torch.cat(imgs_to_cat, dim=2))
-            if imgs_to_vstack:
-                max_width = max(t.size(2) for t in imgs_to_vstack)
-                padded = [
-                    torch.nn.functional.pad(t, (0, max_width - t.size(2), 0, 0))
-                    for t in imgs_to_vstack
-                ]
-                return torch.cat(padded, dim=1)
+            _compare_img = self._build_vr_compare_image(vr_compare_crops)
+            if _compare_img is not None:
+                return _compare_img
 
         return processed_tensor_rgb_uint8

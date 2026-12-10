@@ -173,3 +173,110 @@ def test_faces_panel_cycles(window):
         app.processEvents()
         assert w._faces_list_offset_container.layout().indexOf(w.targetFacesList) >= 0
         assert w.controlButtonsLayout.contentsMargins().top() == top
+
+
+def test_embedding_editor_preserves_kv_map_roundtrip(tmp_path):
+    from collections import OrderedDict
+    import json
+    from unittest.mock import MagicMock, patch
+    from app.ui.widgets.advanced_embedding_editor import EmbeddingGUI, FileLoader
+
+    src = tmp_path / "embeddings.json"
+    original_payload = [
+        {
+            "name": "Alice",
+            "embedding_store": {"ArcFace": [0.1, 0.2, 0.3]},
+            "kv_map": {"layer0": [[1.0, 2.0]]},
+            "custom_tag": "keep-me",
+        },
+        {
+            "name": "Bob",
+            "embedding_store": {"ArcFace": [0.4, 0.5, 0.6]},
+        },
+    ]
+    src.write_text(json.dumps(original_payload), encoding="utf-8")
+
+    loader = FileLoader([str(src)])
+    captured: dict = {}
+
+    def on_finished(data, ftype):
+        captured["data"] = data
+        captured["ftype"] = ftype
+
+    loader.finished.connect(on_finished)
+    loader.run()
+
+    assert list(captured["data"].keys()) == ["Alice", "Bob"]
+    assert loader.embedding_metadata["Alice"]["kv_map"] == {"layer0": [[1.0, 2.0]]}
+    assert loader.embedding_metadata["Alice"]["custom_tag"] == "keep-me"
+    assert "Bob" not in loader.embedding_metadata
+
+    gui = EmbeddingGUI.__new__(EmbeddingGUI)
+    gui.embedding_data = captured["data"]
+    gui.original_embedding_data = OrderedDict(captured["data"])
+    gui.embedding_metadata = dict(loader.embedding_metadata)
+    gui.current_file_type = "json"
+    gui.undo_stack = []
+    gui.redo_stack = []
+    gui.populate_entries = MagicMock()
+    gui.update_button_visibility = MagicMock()
+    gui.sorting_combo = MagicMock()
+
+    gui._save_state_for_undo()
+    del gui.embedding_data["Alice"]
+    gui.embedding_metadata.pop("Alice", None)
+    assert "Alice" not in gui.embedding_metadata
+
+    gui.undo()
+    assert "Alice" in gui.embedding_data
+    assert gui.embedding_metadata["Alice"]["kv_map"] == {"layer0": [[1.0, 2.0]]}
+
+    out = tmp_path / "saved.json"
+    with patch("app.ui.widgets.advanced_embedding_editor.QMessageBox"):
+        gui._write_to_file(str(out), gui.embedding_data)
+
+    saved_payload = json.loads(out.read_text(encoding="utf-8"))
+    by_name = {item["name"]: item for item in saved_payload}
+    assert by_name["Alice"]["kv_map"] == {"layer0": [[1.0, 2.0]]}
+    assert by_name["Alice"]["custom_tag"] == "keep-me"
+    assert "kv_map" not in by_name["Bob"]
+
+
+def test_embedding_editor_rename_order_keys_only_and_bounded_undo_redo(qapp):
+    from collections import OrderedDict
+    from types import SimpleNamespace
+    import numpy as np
+    from app.ui.widgets.advanced_embedding_editor import EmbeddingGUI
+
+    gui = EmbeddingGUI()
+    try:
+        gui.embedding_data = OrderedDict([("a", [1.0]), ("b", [2.0])])
+        gui.original_embedding_data = OrderedDict([("a", [1.0]), ("b", [2.0])])
+        gui.rename_entry("a", "a_renamed")
+        assert list(gui.original_embedding_data.keys()) == ["a_renamed", "b"]
+    finally:
+        gui.close()
+
+    gui_snap = EmbeddingGUI.__new__(EmbeddingGUI)
+    arr_a = np.ones((512,), dtype=np.float32)
+    gui_snap.embedding_data = OrderedDict([("a", {"Inswapper128ArcFace": arr_a})])
+    gui_snap.original_embedding_data = OrderedDict([("a", None)])
+    gui_snap.embedding_metadata = {"a": {"tag": 1}}
+    gui_snap.undo_stack = []
+    gui_snap.redo_stack = []
+    gui_snap.populate_entries = lambda: None
+    gui_snap.update_button_visibility = lambda _v: None
+    gui_snap.sorting_combo = SimpleNamespace(setCurrentText=lambda _t: None)
+
+    snap_data, _snap_meta, snap_orig, _snap_type = gui_snap._snapshot_state()
+    assert snap_data["a"]["Inswapper128ArcFace"] is arr_a
+    assert list(snap_orig.keys()) == ["a"] and snap_orig["a"] is None
+
+    for _ in range(60):
+        gui_snap._save_state_for_undo()
+    assert len(gui_snap.undo_stack) == 50
+
+    for _ in range(55):
+        gui_snap.undo_stack.append(gui_snap._snapshot_state())
+        gui_snap.undo()
+    assert len(gui_snap.redo_stack) <= 50

@@ -123,33 +123,6 @@ class FrameEnhancers:
 
         _, _, height, width = img.shape
 
-        # --- 1. Calculate Tiling and Padding ---
-
-        # Calculate the number of tiles needed
-        tiles_x = math.ceil(width / tile_size)
-        tiles_y = math.ceil(height / tile_size)
-
-        # Calculate padding required to make the image dimensions divisible by tile_size
-        pad_right = (tile_size - (width % tile_size)) % tile_size
-        pad_bottom = (tile_size - (height % tile_size)) % tile_size
-
-        # Apply padding to the image if necessary
-        if pad_right != 0 or pad_bottom != 0:
-            # Use 'constant' padding (black pixels)
-            img = torch.nn.functional.pad(
-                img, (0, pad_right, 0, pad_bottom), "constant", 0
-            )
-
-        # --- 2. Prepare Output Tensor and Select Model ---
-
-        # Create an empty output tensor with the new scaled dimensions
-        b, c, h, w = img.shape  # Get new padded dimensions
-        output = torch.zeros(
-            (b, c, h * scale, w * scale),
-            dtype=torch.float32,
-            device=self.models_processor.device,
-        ).contiguous()
-
         # Select the upscaling function based on the enhancer_type
         upscaler_functions = {
             "RealEsrgan-x2-Plus": self.run_realesrganx2,
@@ -162,50 +135,106 @@ class FrameEnhancers:
         }
 
         fn_upscaler = upscaler_functions.get(enhancer_type)
-
-        if not fn_upscaler:  # If the enhancer type is not a valid upscaler
-            # Crop the original image back if padding was added, and return it
-            if pad_right != 0 or pad_bottom != 0:
-                img = v2.functional.crop(img, 0, 0, height, width)
+        if not fn_upscaler:
             return img
 
-        # --- 3. Process Tiles ---
-        # Pre-allocate a single reusable output tile (all tiles have the same size
-        # because the image was padded to an exact multiple of tile_size above).
+        # N-M09: Pre-check model load ONCE before tiling so a failed load does not
+        # thrash disk/logs on every single tile.
+        mp_models = getattr(self.models_processor, "models", None)
+        mp_load = getattr(self.models_processor, "load_model", None)
+        if isinstance(mp_models, dict) and callable(mp_load):
+            internal_model_name = self.model_map.get(enhancer_type, enhancer_type)
+            ort_session = mp_models.get(internal_model_name)
+            if not ort_session:
+                ort_session = mp_load(internal_model_name)
+            if not ort_session:
+                print(
+                    f"[WARN] Model {internal_model_name} failed to load; falling back to bilinear resize."
+                )
+                return torch.nn.functional.interpolate(
+                    img,
+                    size=(height * scale, width * scale),
+                    mode="bilinear",
+                    align_corners=False,
+                )
+
+        # --- 1. Calculate Overlapping Tiling and Padding (N-M09) ---
+        # Keep every tile fed to the model strictly (tile_size x tile_size) for
+        # TensorRT static-shape compatibility while adding tile_pad context overlap
+        # to eliminate 512px tile boundary seams.
+        tile_pad = 16 if tile_size >= 64 else 0
+        tile_step = max(1, tile_size - 2 * tile_pad)
+
+        tiles_x = math.ceil(width / tile_step)
+        tiles_y = math.ceil(height / tile_step)
+
+        pad_left = tile_pad
+        pad_top = tile_pad
+        needed_w = (tiles_x - 1) * tile_step + tile_size
+        needed_h = (tiles_y - 1) * tile_step + tile_size
+        pad_right = max(0, needed_w - width - pad_left)
+        pad_bottom = max(0, needed_h - height - pad_top)
+
+        if pad_left or pad_right or pad_top or pad_bottom:
+            img = torch.nn.functional.pad(
+                img, (pad_left, pad_right, pad_top, pad_bottom), mode="replicate"
+            )
+
+        # --- 2. Prepare Unpadded Output Tensor (MEM-07) ---
+        b, c, _, _ = img.shape
+        out_height = height * scale
+        out_width = width * scale
+        output = torch.empty(
+            (b, c, out_height, out_width),
+            dtype=torch.float32,
+            device=self.models_processor.device,
+        ).contiguous()
+
+        # --- 3. Process Overlapping Tiles ---
         output_tile = torch.zeros(
             (b, c, tile_size * scale, tile_size * scale),
             dtype=torch.float32,
             device=self.models_processor.device,
         ).contiguous()
 
-        # Process tiles
+        crop_pad = tile_pad * scale
+        crop_span = tile_step * scale
+
         for j in range(tiles_y):
             for i in range(tiles_x):
-                x_start, y_start = i * tile_size, j * tile_size
-                x_end, y_end = x_start + tile_size, y_start + tile_size
+                x_in = i * tile_step
+                y_in = j * tile_step
 
-                # Extract the input tile
-                input_tile = img[:, :, y_start:y_end, x_start:x_end].contiguous()
+                # Extract the (tile_size x tile_size) input tile with tile_pad halo on all sides
+                input_tile = img[
+                    :, :, y_in : y_in + tile_size, x_in : x_in + tile_size
+                ].contiguous()
 
                 # Run the selected upscaler function into the pre-allocated tile
                 fn_upscaler(input_tile, output_tile)
+                del input_tile
 
-                # --- 4. Reassemble Output ---
-                # Calculate coordinates to place the output tile in the main output tensor
-                output_y_start, output_x_start = y_start * scale, x_start * scale
-                output_y_end, output_x_end = (
-                    output_y_start + output_tile.shape[2],
-                    output_x_start + output_tile.shape[3],
-                )
-                # Place the processed tile into the output tensor
-                output[
-                    :, :, output_y_start:output_y_end, output_x_start:output_x_end
-                ] = output_tile
+                # --- 4. Reassemble Output (discard tile_pad halo, clip to unpadded bounds) ---
+                output_y_start = j * crop_span
+                output_x_start = i * crop_span
+                valid_h = min(crop_span, out_height - output_y_start)
+                valid_w = min(crop_span, out_width - output_x_start)
+                if valid_h > 0 and valid_w > 0:
+                    output[
+                        :,
+                        :,
+                        output_y_start : output_y_start + valid_h,
+                        output_x_start : output_x_start + valid_w,
+                    ].copy_(
+                        output_tile[
+                            :,
+                            :,
+                            crop_pad : crop_pad + valid_h,
+                            crop_pad : crop_pad + valid_w,
+                        ]
+                    )
 
-        # Crop the final output to remove the padding that was added
-        if pad_right != 0 or pad_bottom != 0:
-            output = v2.functional.crop(output, 0, 0, height * scale, width * scale)
-
+        del output_tile
         return output
 
     @torch.no_grad()
@@ -232,14 +261,21 @@ class FrameEnhancers:
         # Translate user-facing name to internal model key if applicable
         model_name = self.model_map.get(model_name, model_name)
 
-        # Lazy-load the model if it's not already in memory
-        # 1. Thread-safe loading
-        with self.models_processor.model_lock:
-            if not self.models_processor.models.get(model_name):
-                self.models_processor.models[model_name] = (
-                    self.models_processor.load_model(model_name)
-                )
-            ort_session = self.models_processor.models[model_name]
+        # Lazy-load the model if it's not already in memory (never hold model_lock across load_model)
+        ort_session = self.models_processor.models.get(model_name)
+        if not ort_session:
+            ort_session = self.models_processor.load_model(model_name)
+        if ort_session:
+            prev_model = None
+            with self.models_processor.model_lock:
+                if (
+                    self.current_enhancer_model
+                    and self.current_enhancer_model != model_name
+                ):
+                    prev_model = self.current_enhancer_model
+                self.current_enhancer_model = model_name
+            if prev_model:
+                self.models_processor.unload_model(prev_model)
 
         if not ort_session:
             # This fix ensures the output tensor is correctly populated instead
@@ -249,6 +285,9 @@ class FrameEnhancers:
             if image.shape == output.shape:
                 # For 1:1 models (like colorizers), just copy the input
                 output.copy_(image)
+            elif image.shape[1] != output.shape[1]:
+                # Channel-count mismatch (e.g., 3-ch RGB input -> 2-ch AB output)
+                output.zero_()
             else:
                 # For upscalers, use bilinear interpolation as a fallback
                 resized_image = torch.nn.functional.interpolate(
@@ -436,39 +475,50 @@ class FrameEnhancers:
                 else:
                     scale = 4
 
-                image = img.type(torch.float32)
-                if torch.max(image) > 255:  # 16-bit image
-                    max_range = 65535
-                else:
-                    max_range = 255
-
-                image = torch.div(image, max_range)
-                image = torch.unsqueeze(image, 0).contiguous()
-
-                image = self.run_enhance_frame_tile_process(
-                    image, enhancer_type, tile_size=tile_size, scale=scale
-                )
-
-                image = torch.squeeze(image)
-                image = torch.clamp(image, 0, 1)
-                image = torch.mul(image, max_range)
-
-                # --- Fused Hardware Lerp Blending ---
                 alpha = float(control["FrameEnhancerBlendSlider"]) / 100.0
-
-                t_scale = v2.Resize(
-                    (img.shape[1] * scale, img.shape[2] * scale),
-                    interpolation=v2.InterpolationMode.BILINEAR,
-                    antialias=False,
-                )
-                img_scaled = t_scale(img).to(dtype=torch.float32)
-
-                img = torch.lerp(img_scaled, image, alpha)
-
-                if max_range == 255:
-                    img = img.type(torch.uint8)
+                if img.dtype == torch.uint8:
+                    max_range = 255
                 else:
-                    img = img.type(torch.uint16)
+                    max_range = 65535 if bool(torch.max(img) > 255) else 255
+
+                if alpha <= 0.0:
+                    t_scale = v2.Resize(
+                        (img.shape[1] * scale, img.shape[2] * scale),
+                        interpolation=v2.InterpolationMode.BILINEAR,
+                        antialias=False,
+                    )
+                    out_f = t_scale(img).to(dtype=torch.float32)
+                else:
+                    image = img.to(dtype=torch.float32, copy=True)
+                    image.div_(float(max_range))
+                    image = torch.unsqueeze(image, 0).contiguous()
+
+                    image = self.run_enhance_frame_tile_process(
+                        image, enhancer_type, tile_size=tile_size, scale=scale
+                    )
+
+                    image = torch.squeeze(image, 0)
+                    image.clamp_(0.0, 1.0).mul_(float(max_range))
+
+                    if alpha >= 1.0:
+                        out_f = image
+                    else:
+                        t_scale = v2.Resize(
+                            (img.shape[1] * scale, img.shape[2] * scale),
+                            interpolation=v2.InterpolationMode.BILINEAR,
+                            antialias=False,
+                        )
+                        img_scaled = t_scale(img).to(dtype=torch.float32)
+                        image.mul_(alpha).add_(img_scaled, alpha=1.0 - alpha)
+                        del img_scaled
+                        out_f = image
+
+                out_f.clamp_(0.0, float(max_range))
+                if max_range == 255:
+                    img = out_f.to(torch.uint8)
+                else:
+                    img = out_f.to(torch.uint16)
+                del out_f
 
             case "DeOldify-Artistic" | "DeOldify-Stable" | "DeOldify-Video":
                 render_factor = 384  # 12 * 32 | highest quality = 20 * 32 == 640
@@ -510,7 +560,11 @@ class FrameEnhancers:
                 )
                 output = t_resize_o(output)
 
-                if output.max() <= 1.0:
+                # N-M09: Only scale [0, 1] normalized outputs to [0, 255] when the
+                # input frame itself wasn't near-black (avoids amplifying near-black
+                # [0, 255] frames by 255x and handles slight >1.0 bilinear overshoot).
+                out_max, in_max = torch.stack([output.max(), image_bw.max()]).tolist()
+                if out_max <= 1.05 and in_max > 5.0:
                     output = output * 255.0
                 output = torch.clamp(output, 0, 255)
 
@@ -597,6 +651,6 @@ class FrameEnhancers:
                 blended_img = torch.lerp(img.to(dtype=torch.float32), output_rgb, alpha)
 
                 # Converti in uint8
-                img = blended_img.type(torch.uint8)
+                img = torch.clamp(blended_img, 0, 255).to(torch.uint8)
 
         return img

@@ -311,16 +311,20 @@ def test_xseg_ratio_uses_binarized_area_not_soft_probability_mass():
 
 
 def test_clip_mask_is_not_silently_overridden():
-    """
-    ClipText is user-typed intent. A prompt that legitimately matches almost the
-    whole crop must still mask it -- no degradation fallback on this path.
-    """
-    import inspect
+    """ClipText is user-typed intent: a prompt matching almost the whole crop must still mask it."""
+    fm = _make_face_masks()
 
-    from app.processors.face_masks import FaceMasks
+    class _AlwaysMatchClip:
+        def parameters(self):
+            return iter(())
 
-    src = inspect.getsource(FaceMasks.run_CLIPs)
-    assert "0.05" not in src, "run_CLIPs must not re-introduce a silent mask override"
+        def __call__(self, _x, prompts):
+            return (torch.full((len(prompts), 1, 352, 352), 10.0, dtype=torch.float32),)
+
+    fm.models_processor.clip_session = _AlwaysMatchClip()
+    mask = fm.run_CLIPs(torch.zeros((3, 64, 64), dtype=torch.uint8), "face", 50)
+    assert mask.shape == (1, 352, 352)
+    assert float(mask.mean().item()) < 0.05
 
 
 def test_soft_oval_mask_zero_radius_protection():
@@ -423,23 +427,573 @@ def test_seg_guard_respects_lowered_min_face_area():
 
 
 def test_seg_guard_settings_are_exposed_in_the_ui():
-    """
-    These constants are uncalibrated, so they must stay reachable from the UI for
-    users to tune. Guards against a later refactor quietly dropping the widgets.
-    """
-    import ast
-    import io
+    """Guard against a refactor quietly dropping the Profile Safeguard UI widgets."""
+    from app.ui.widgets.swapper_layout_data import SWAPPER_LAYOUT_DATA
 
-    src = io.open("app/ui/widgets/swapper_layout_data.py", encoding="utf-8").read()
     keys = {
-        k.value
-        for node in ast.walk(ast.parse(src))
-        if isinstance(node, ast.Dict)
-        for k in node.keys
-        if isinstance(k, ast.Constant) and isinstance(k.value, str)
+        key
+        for section in SWAPPER_LAYOUT_DATA.values()
+        if isinstance(section, dict)
+        for key in section
     }
     assert {
         "SegGuardEnableToggle",
         "SegGuardMinYawSlider",
         "SegGuardMinFaceRatioSlider",
     } <= keys
+
+
+# ---------------------------------------------------------------------------
+# FaceMasks: FaceParser, morphology, CLIPSeg, XSeg2, mouth restoration, caches
+# ---------------------------------------------------------------------------
+
+
+def _make_full_face_masks():
+    import threading
+    from unittest.mock import MagicMock
+
+    from app.processors.face_masks import FaceMasks
+
+    mp = MagicMock()
+    mp.device = "cpu"
+    mp.device_type = "cpu"
+    mp.binding_device_id = 0
+    mp.model_lock = threading.Lock()
+    mp.models = {}
+    mp.clip_session = None
+    mp.check_and_clear_pending_build.return_value = False
+    fw = MagicMock()
+    return FaceMasks(mp, fw), mp, fw
+
+
+def test_faceparser_resizes_non_512_and_teeth_helper_aligns():
+    from unittest.mock import MagicMock
+
+    fm, mp, _fw = _make_full_face_masks()
+    mp.models["FaceParser"] = MagicMock()
+
+    img_256 = torch.zeros((3, 256, 256), dtype=torch.uint8)
+    labels = fm._faceparser_labels(img_256)
+    assert labels.shape == (512, 512)
+    assert "FaceParser" in fm.active_models
+
+    labels_512 = torch.zeros((512, 512), dtype=torch.long)
+    labels_512[200:240, 200:260] = 11
+    bright_256 = torch.full((3, 256, 256), 220, dtype=torch.uint8)
+    keep = fm._build_upper_teeth_keep_mask(labels_512, bright_256)
+    assert keep is not None and keep.shape == (512, 512)
+
+
+@pytest.mark.parametrize("mode", ["conv", "pool", "iter_pool"])
+def test_dilate_binary_erosion_vs_dilation(mode):
+    fm, _, _ = _make_full_face_masks()
+    m = torch.zeros((32, 32), dtype=torch.float32)
+    m[10:22, 10:22] = 1.0
+    dilated = fm._dilate_binary(m, 2, mode=mode)
+    eroded = fm._dilate_binary(m, -2, mode=mode)
+    assert dilated.sum() > m.sum()
+    assert eroded.sum() < m.sum()
+    assert eroded[16, 16] == 1.0
+    assert eroded[10, 10] == 0.0
+
+
+def test_clip_session_published_only_after_full_init_and_empty_prompt_guard():
+    from unittest.mock import patch
+
+    fm, mp, _ = _make_full_face_masks()
+
+    # Empty / whitespace CLIPText must return all-ones without loading CLIPSeg
+    clip_mask = fm.run_CLIPs(torch.zeros((3, 64, 64), dtype=torch.uint8), "   ,  ", 0.5)
+    assert clip_mask.shape == (1, 512, 512)
+    assert float(clip_mask.min().item()) == 1.0
+    assert mp.clip_session is None
+
+    observed_during_to: list = []
+
+    class _FakeClip:
+        def __init__(self, **_kwargs):
+            self.ready = False
+
+        def eval(self):
+            return self
+
+        def load_state_dict(self, _state, strict=False):
+            return self
+
+        def to(self, _device):
+            observed_during_to.append(mp.clip_session)
+            self.ready = True
+            return self
+
+        def __call__(self, _x, prompts):
+            return (torch.zeros((len(prompts), 1, 352, 352)),)
+
+    with (
+        patch("app.processors.face_masks.CLIPDensePredT", _FakeClip),
+        patch("app.processors.face_masks.torch.load", return_value={}),
+    ):
+        fm.run_CLIPs(torch.zeros((3, 64, 64), dtype=torch.uint8), "face", 50)
+
+    assert observed_during_to == [None]
+    assert mp.clip_session is not None and mp.clip_session.ready is True
+
+
+def test_apply_perceptual_diff_fallback_when_session_none():
+    fm, mp, _ = _make_full_face_masks()
+    mp.load_model.return_value = None
+    swapped = torch.zeros((3, 256, 256), dtype=torch.uint8)
+    orig = torch.zeros((3, 256, 256), dtype=torch.uint8)
+    mask = torch.ones((1, 128, 128), dtype=torch.float32)
+
+    res, diff = fm.apply_perceptual_diff_onnx(
+        swapped, orig, mask, 0.1, 0.5, 0.0, 0.5, 1.0, "combo_relu3_3_relu3_1", False
+    )
+    assert res.shape == (1, 128, 128) and float(res.abs().max()) == 0.0
+    assert diff.shape == (1, 128, 128) and float(diff.abs().max()) == 0.0
+
+
+def test_caches_lru_bounded_unload_clears_and_clipped_restore_mouth():
+    from collections import OrderedDict
+    import numpy as np
+
+    fm, _, _ = _make_full_face_masks()
+    assert isinstance(fm._meshgrid_cache, OrderedDict)
+    fm._meshgrid_cache_max_size = 3
+    for s in range(10, 15):
+        fm.soft_oval_mask(s, s, (s // 2, s // 2), 2, 2, device="cpu")
+    assert len(fm._meshgrid_cache) == 3
+
+    for r in range(1, 80):
+        fm._get_circle_kernel(r, "cpu")
+    assert len(fm._morph_kernels) == fm._morph_kernels_max_size
+
+    fm._kernel_cache[("3x3", "cpu")] = torch.ones((1, 1, 3, 3))
+    fm.unload_models()
+    assert len(fm._meshgrid_cache) == 0
+    assert fm._kernel_cache == {}
+    assert fm._morph_kernels == {}
+
+    # Off-screen mouth early-returns safely
+    img = torch.zeros((3, 64, 64), dtype=torch.float32)
+    kps = np.array([[0, 0], [0, 0], [0, 0], [-50, -50], [-40, -50]], dtype=np.float32)
+    out = fm.restore_mouth(img, img.clone(), kps)
+    assert out.shape == img.shape
+
+
+def test_xseg2_mouth_overlay_feathered_lerp():
+    fm, _, _ = _make_full_face_masks()
+
+    def fake_run_dfl_xseg(_img, outpred):
+        outpred.zero_()
+        outpred[48:208, 48:208] = 1.0
+
+    fm.run_dfl_xseg = fake_run_dfl_xseg  # type: ignore[method-assign]
+
+    img = torch.zeros((3, 256, 256), dtype=torch.uint8)
+    params = {"DFLXSeg2SizeSlider": 6, "XSeg2BlurSlider": 4}
+
+    out_scalar, _, _, _ = fm.apply_dfl_xseg(img, amount=0, mouth=0, parameters=params)
+    assert out_scalar.shape == (1, 256, 256)
+
+    mouth = torch.zeros((1, 1, 256, 256), dtype=torch.float32)
+    mouth[:, :, 96:160, 96:160] = 1.0
+    out_tensor, _, _, _ = fm.apply_dfl_xseg(
+        img, amount=0, mouth=mouth, parameters=params
+    )
+    assert out_tensor.shape == (1, 256, 256)
+    assert torch.isfinite(out_tensor).all()
+
+
+def test_enhance_and_align_original_mouth_coverage_gate_lip_cap_and_no_nan():
+    fm, _, _ = _make_full_face_masks()
+
+    labels_swap = torch.zeros((512, 512), dtype=torch.long)
+    labels_swap[240:280, 200:312] = 11  # inner mouth
+    labels_swap[220:240, 190:322] = 12  # upper lip
+    labels_swap[280:300, 190:322] = 13  # lower lip
+
+    labels_orig_empty = torch.zeros((512, 512), dtype=torch.long)
+    labels_orig_empty[220:240, 190:322] = 12
+    labels_orig_empty[280:300, 190:322] = 13
+
+    img_swap = torch.full((3, 512, 512), -10.0, dtype=torch.float32)
+    img_orig = torch.full((3, 512, 512), 180.0, dtype=torch.float32)
+
+    out_layer_empty, out_mask_empty = fm._enhance_and_align_original_mouth(
+        img_orig,
+        img_swap,
+        labels_orig_empty,
+        labels_swap,
+        {"RestoreTongueToggle": False},
+    )
+    assert out_layer_empty is None and out_mask_empty is None
+
+    # Completely misaligned inner_orig -> coverage gate forces final_mask == 0 and finite
+    labels_orig_misaligned = labels_orig_empty.clone()
+    labels_orig_misaligned[10:30, 10:30] = 11
+    out_layer, out_mask = fm._enhance_and_align_original_mouth(
+        img_orig,
+        img_swap,
+        labels_orig_misaligned,
+        labels_swap,
+        {"RestoreTongueToggle": False},
+    )
+    assert out_layer is not None and out_mask is not None
+    assert torch.isfinite(out_layer).all()
+    assert torch.isfinite(out_mask).all()
+    assert float(out_mask.max()) == 0.0
+
+    # Well-aligned inner_orig -> opaque interior, soft contour feather, bounded 3px lip brake
+    out_layer2, out_mask2 = fm._enhance_and_align_original_mouth(
+        img_orig,
+        img_swap,
+        labels_swap.clone(),
+        labels_swap,
+        {"RestoreTongueToggle": False},
+    )
+    assert out_layer2 is not None and out_mask2 is not None
+    assert torch.isfinite(out_layer2).all()
+    assert float(out_mask2[260, 256]) == pytest.approx(1.0, abs=1e-4)
+    assert 0.0 < float(out_mask2[240, 256]) < 1.0
+    assert (
+        float(out_mask2[240, 256])
+        > float(out_mask2[239, 256])
+        > float(out_mask2[238, 256])
+        > float(out_mask2[237, 256])
+        > 0.0
+    )
+    assert float(out_mask2[236, 256]) == 0.0
+
+
+def test_clipseg_batch1_visual_forward_broadcasts_across_prompts():
+    from types import SimpleNamespace
+    from app.processors.external.clipseg import CLIPDensePredT
+
+    class _StubClipSeg(CLIPDensePredT):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.extract_layers = (3, 6, 9)
+            self.cond_layer = 0
+            self.rev_activations = False
+            self.reduce_cond = None
+            self.n_tokens = None
+            self.upsample_proj = None
+            self.model = SimpleNamespace(positional_embedding=torch.zeros(1))
+            self.reduces = torch.nn.ModuleList(
+                [torch.nn.Linear(8, 4) for _ in range(3)]
+            )
+            self.blocks = torch.nn.ModuleList([torch.nn.Identity() for _ in range(3)])
+            self.extra_blocks = torch.nn.ModuleList([])
+            self.film_mul = torch.nn.Linear(4, 4)
+            self.film_add = torch.nn.Linear(4, 4)
+            self.trans_conv = torch.nn.ConvTranspose2d(4, 1, kernel_size=2, stride=2)
+            self.visual_batches: list[int] = []
+            self.visual_skips: list[bool] = []
+
+        def get_cond_vec(self, _conditional, batch_size):
+            return torch.ones((batch_size, 4), dtype=torch.float32)
+
+        def visual_forward(
+            self, x_inp, extract_layers=(), skip=False, mask=None, with_aff=False
+        ):
+            self.visual_batches.append(int(x_inp.shape[0]))
+            self.visual_skips.append(bool(skip))
+            assert with_aff is False
+            acts = [
+                torch.ones((5, x_inp.shape[0], 8), dtype=torch.float32)
+                for _ in extract_layers
+            ]
+            return None, acts, []
+
+    stub = _StubClipSeg()
+    inp = torch.zeros((1, 3, 4, 4), dtype=torch.float32)
+    (preds,) = stub(inp, ["glasses", "hat", "hand"])
+    assert stub.visual_batches == [1]
+    assert stub.visual_skips == [True]
+    assert tuple(preds.shape) == (3, 1, 4, 4)
+
+
+def test_background_parser_slider_modes_and_labels_orig_export():
+    from unittest.mock import MagicMock
+
+    masks, _, _ = _make_full_face_masks()
+    masks.models_processor.device = torch.device("cpu")
+
+    fake_labels_orig = torch.ones((512, 512), dtype=torch.int64)
+    fake_labels_orig[:128, :] = 0
+    fake_labels_orig[128:256, :] = 17
+    fake_labels_orig[384:, :] = 14
+
+    fake_labels_swap = fake_labels_orig.clone()
+    fake_labels_swap[256:266, :] = 17
+    fake_labels_swap[374:384, :] = 14
+
+    img = torch.zeros((3, 512, 512), dtype=torch.float32)
+
+    def _run(params):
+        masks._faceparser_labels = MagicMock(
+            side_effect=[fake_labels_swap, fake_labels_orig]
+        )
+        return masks.process_masks_and_masks(img, img, params, {})
+
+    # 1. BackgroundParserSlider == 0 is a no-op and still exports labels_orig
+    out_off = _run(
+        {
+            "FaceParserEnableToggle": True,
+            "BackgroundParserSlider": 0,
+            "BackgroundBlurParserSlider": 5,
+            "FaceParserSlider": 0,
+        }
+    )
+    assert float(out_off["FaceParser_mask"].min().item()) == 1.0
+    assert "labels_orig" in out_off
+
+    # 2. Positive (+10) grows swapped face silhouette outward while keeping orig hair/neck excluded
+    m_grow = _run(
+        {
+            "FaceParserEnableToggle": True,
+            "BackgroundParserSlider": 10,
+            "BackgroundBlurParserSlider": 0,
+            "FaceBlurParserSlider": 10,
+            "FaceParserSlider": 0,
+        }
+    )["FaceParser_mask"]
+    assert float(m_grow[0, 10, 256].item()) == 0.0
+    assert float(m_grow[0, 150, 256].item()) == 0.0
+    assert float(m_grow[0, 480, 256].item()) == 0.0
+    assert float(m_grow[0, 320, 256].item()) == 1.0
+    assert float(m_grow[0, 260, 256].item()) == 1.0
+    assert float(m_grow[0, 378, 256].item()) == 1.0
+    assert float(m_grow[0, 250, 256].item()) == 0.0
+    assert float(m_grow[0, 390, 256].item()) == 0.0
+
+    # 3. Negative (-10) shrinks swapped face silhouette inward
+    m_shrink = _run(
+        {
+            "FaceParserEnableToggle": True,
+            "BackgroundParserSlider": -10,
+            "BackgroundBlurParserSlider": 0,
+            "FaceParserSlider": 0,
+        }
+    )["FaceParser_mask"]
+    assert float(m_shrink[0, 270, 256].item()) == 0.0
+    assert float(m_shrink[0, 320, 256].item()) == 1.0
+    assert float(m_shrink[0, 370, 256].item()) == 0.0
+    assert float(m_grow.sum().item()) > float(m_shrink.sum().item())
+
+    # 4. BackgroundBlurParserSlider softens the background contour
+    m_blur = _run(
+        {
+            "FaceParserEnableToggle": True,
+            "BackgroundParserSlider": 5,
+            "BackgroundBlurParserSlider": 5,
+            "FaceBlurParserSlider": 0,
+            "FaceParserSlider": 0,
+        }
+    )["FaceParser_mask"]
+    edge_val = float(m_blur[0, 261, 256].item())
+    assert 0.0 < edge_val < 1.0
+
+
+# ---------------------------------------------------------------------------
+# P0 Coverage: cliplib ResidualAttentionBlock & SimpleTokenizer thread safety
+# ---------------------------------------------------------------------------
+
+
+def test_cliplib_residual_attention_block_concurrent_attention_thread_safety():
+    import threading
+    from app.processors.external.cliplib.model import ResidualAttentionBlock
+
+    torch.manual_seed(0)
+    mask = torch.triu(
+        torch.full((6, 6), float("-inf"), dtype=torch.float32), diagonal=1
+    )
+    block = ResidualAttentionBlock(d_model=8, n_head=2, attn_mask=mask)
+    block.eval()
+
+    x = torch.randn(6, 2, 8, dtype=torch.float32)
+    with torch.no_grad():
+        expected = block.attention(x)
+
+    errors: list[Exception] = []
+    outputs: list[torch.Tensor] = []
+    barrier = threading.Barrier(6)
+
+    def _worker():
+        try:
+            barrier.wait(timeout=5)
+            for _ in range(10):
+                with torch.no_grad():
+                    out = block.attention(x)
+                outputs.append(out)
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+
+    assert not errors
+    assert len(outputs) == 60
+    assert block.attn_mask is mask
+    for out in outputs:
+        assert torch.allclose(out, expected, atol=1e-6)
+
+
+def test_cliplib_simple_tokenizer_bpe_concurrent_cache_lock_safety():
+    import threading
+    from app.processors.external.cliplib.simple_tokenizer import SimpleTokenizer
+
+    tok = SimpleTokenizer.__new__(SimpleTokenizer)
+    tok._cache_lock = threading.Lock()
+    tok.cache = {}
+    tok.bpe_ranks = {
+        ("f", "a"): 0,
+        ("fa", "c"): 1,
+        ("fac", "e</w>"): 2,
+        ("m", "a"): 3,
+        ("ma", "s"): 4,
+        ("mas", "k</w>"): 5,
+    }
+
+    words = ["face", "mask", "faces", "masking", "x", "fmask"]
+    serial = {w: tok.bpe(w) for w in words}
+    tok.cache.clear()
+
+    errors: list[Exception] = []
+    results: list[tuple[str, str]] = []
+    barrier = threading.Barrier(6)
+
+    def _worker():
+        try:
+            barrier.wait(timeout=5)
+            for _ in range(20):
+                for w in words:
+                    results.append((w, tok.bpe(w)))
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+
+    assert not errors
+    assert len(results) == 6 * 20 * len(words)
+    for w, res in results:
+        assert res == serial[w]
+
+
+# ---------------------------------------------------------------------------
+# P1 Coverage: restore_eyes, get_mouth_overlay & _seg_guard_weight
+# ---------------------------------------------------------------------------
+
+
+def test_restore_eyes_blends_eye_regions_and_preserves_corners():
+    from types import SimpleNamespace
+    import numpy as np
+    from app.processors.face_masks import FaceMasks
+
+    fm = FaceMasks(SimpleNamespace(device="cpu", device_type="cpu"), SimpleNamespace())  # type: ignore[arg-type]
+    img_orig = torch.full((3, 256, 256), 200.0, dtype=torch.float32)
+    img_swap = torch.full((3, 256, 256), 40.0, dtype=torch.float32)
+    kpss = np.array([[80.0, 100.0], [176.0, 100.0]], dtype=np.float32)
+
+    out = fm.restore_eyes(
+        img_orig,
+        img_swap.clone(),
+        kpss,
+        blend_alpha=0.0,
+        feather_radius=4,
+        size_factor=4.0,
+    )
+    # Eye centers pulled toward original (200), corners remain swapped (40)
+    assert float(out[0, 100, 80].item()) > 150.0
+    assert float(out[0, 100, 176].item()) > 150.0
+    assert float(out[0, 5, 5].item()) == pytest.approx(40.0)
+
+
+def test_get_mouth_overlay_routes_by_toggle():
+    from unittest.mock import MagicMock
+    from app.processors.face_masks import FaceMasks
+
+    fm = FaceMasks.__new__(FaceMasks)
+    dummy_labels = torch.zeros((256, 256), dtype=torch.long)
+    fm._faceparser_labels = MagicMock(return_value=dummy_labels)
+    fm._enhance_and_align_original_mouth = MagicMock(return_value=("orig_m", "orig_k"))
+    fm._enhance_and_align_swapped_mouth = MagicMock(return_value=("swap_m", "swap_k"))
+
+    swap = torch.zeros((3, 512, 512), dtype=torch.uint8)
+    orig = torch.zeros((3, 512, 512), dtype=torch.uint8)
+
+    assert fm.get_mouth_overlay(swap, orig, {"MouthParserStretchToggle": False}) is None
+
+    res_swap = fm.get_mouth_overlay(
+        swap,
+        orig,
+        {"MouthParserStretchToggle": True, "MouthParserStretchOriginalToggle": False},
+    )
+    assert res_swap == ("swap_m", "swap_k")
+    fm._enhance_and_align_swapped_mouth.assert_called_once()
+
+    res_orig = fm.get_mouth_overlay(
+        swap,
+        orig,
+        {"MouthParserStretchToggle": True, "MouthParserStretchOriginalToggle": True},
+    )
+    assert res_orig == ("orig_m", "orig_k")
+    fm._enhance_and_align_original_mouth.assert_called_once()
+
+
+def test_seg_guard_weight_thresholds_and_smooth_ramp():
+    from app.processors.face_masks import FaceMasks
+
+    params_on = {
+        "SegGuardEnableToggle": True,
+        "SegGuardMinYawSlider": 45,
+        "SegGuardMinFaceRatioSlider": 10,
+    }
+    params_off = {**params_on, "SegGuardEnableToggle": False}
+
+    tiny_mask = torch.zeros((1, 64, 64), dtype=torch.float32)
+    tiny_mask[:, :4, :4] = 1.0  # area ratio ~0.0039 < 0.10
+    healthy_mask = torch.ones((1, 64, 64), dtype=torch.float32)
+
+    assert FaceMasks._seg_guard_weight(tiny_mask, 70.0, "XSeg", params_off) == 0.0
+    assert FaceMasks._seg_guard_weight(tiny_mask, None, "XSeg", params_on) == 0.0
+    assert FaceMasks._seg_guard_weight(tiny_mask, 20.0, "XSeg", params_on) == 0.0
+    assert FaceMasks._seg_guard_weight(healthy_mask, 75.0, "XSeg", params_on) == 0.0
+
+    w_degraded = FaceMasks._seg_guard_weight(tiny_mask, 70.0, "XSeg", params_on)
+    assert 0.5 < w_degraded <= 1.0
+    assert FaceMasks._seg_model_degraded(tiny_mask, 70.0, "XSeg", params_on) is True
+
+
+# --- Conditional mouth_debug regression test ---
+from types import SimpleNamespace
+import torch
+
+
+def test_face_masks_skips_mouth_debug_when_toggle_off():
+    from app.processors.face_masks import FaceMasks
+
+    fm = FaceMasks(SimpleNamespace(device="cpu"), SimpleNamespace())
+    fm._faceparser_labels = lambda _img: torch.full((512, 512), 11, dtype=torch.long)
+
+    crop = torch.zeros((3, 512, 512), dtype=torch.uint8)
+    base_params = {
+        "FaceParserEnableToggle": True,
+        "MouthParserSlider": 5,
+        "UpperLipParserSlider": 0,
+        "LowerLipParserSlider": 0,
+        "AutoMouthShowDebugOutlineToggle": False,
+    }
+    res_off = fm.process_masks_and_masks(crop, crop, base_params, {})
+    assert "mouth_debug" not in res_off
+
+    on_params = dict(base_params, AutoMouthShowDebugOutlineToggle=True)
+    res_on = fm.process_masks_and_masks(crop, crop, on_params, {})
+    assert "mouth_debug" in res_on

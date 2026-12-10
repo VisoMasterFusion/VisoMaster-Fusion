@@ -325,29 +325,62 @@ def _remove_target_items(
             ):
                 return
 
+    if to_trash:
+        tl = getattr(main_window, "timelineContainer", None)
+        thumb_track = getattr(tl, "thumbnail_track", None) if tl is not None else None
+        if thumb_track is not None and hasattr(thumb_track, "stop_workers"):
+            try:
+                thumb_track.stop_workers()
+            except Exception:
+                pass
+        vp = getattr(main_window, "video_processor", None)
+        media_pipeline = getattr(vp, "media_pipeline", None) if vp is not None else None
+        if media_pipeline is not None and hasattr(
+            media_pipeline, "release_live_sound_source"
+        ):
+            try:
+                media_pipeline.release_live_sound_source()
+            except Exception:
+                pass
+
     list_widget = getattr(main_window, "targetVideosList", None)
     use_batch = isinstance(list_widget, sortable_widgets.SortableListWidget)
     items_to_remove: list[sortable_widgets.SortableListWidgetItem] = []
     dropped_norms_to_remove: set[str] = set()
     touched_folder_keys: set[str] = set()
+    failed_trash_count = 0
 
     for item in list(items):
         btn = item.cardButton()
         if btn is None:
             continue
-        # Release any open video capture / deselect before trashing on Windows so
-        # open file handles do not cause a sharing violation in send2trash.
-        if main_window.selected_video_button is btn:
-            btn.deselect_currently_selected_video(main_window)
-        else:
+        is_selected_btn = main_window.selected_video_button is btn
+        # Release any open video capture handles BEFORE send2trash on Windows so
+        # open file handles do not cause sharing violations, while keeping the card
+        # selected/intact if send2trash fails.
+        if to_trash:
+            if is_selected_btn:
+                vp = getattr(main_window, "video_processor", None)
+                if vp is not None:
+                    try:
+                        if hasattr(vp, "stop_processing"):
+                            vp.stop_processing(refresh_current_frame=False)
+                    except Exception:
+                        pass
+                    vp_cap = getattr(vp, "media_capture", None)
+                    if vp_cap is not None and vp_cap is not False:
+                        try:
+                            misc_helpers.release_capture(vp_cap)
+                        except Exception:
+                            pass
+                        vp.media_capture = False
             cap = getattr(btn, "media_capture", None)
             if cap is not None and cap is not False:
                 try:
-                    cap.release()
+                    misc_helpers.release_capture(cap)
                 except Exception:
                     pass
                 btn.media_capture = False
-        if to_trash:
             if (
                 not getattr(btn, "is_webcam", False)
                 and btn.media_path
@@ -358,6 +391,21 @@ def _remove_target_items(
                     print(f"[INFO] {btn.media_path} has been sent to the trash.")
                 except Exception as exc:
                     print(f"[ERROR] Failed to trash {btn.media_path}: {exc}")
+                    failed_trash_count += 1
+                    continue
+        else:
+            if not is_selected_btn:
+                cap = getattr(btn, "media_capture", None)
+                if cap is not None and cap is not False:
+                    try:
+                        misc_helpers.release_capture(cap)
+                    except Exception:
+                        pass
+                    btn.media_capture = False
+
+        if is_selected_btn and main_window.selected_video_button is btn:
+            btn.deselect_currently_selected_video(main_window)
+
         if use_batch:
             main_window.target_videos.pop(btn.media_id, None)
             if (
@@ -371,10 +419,13 @@ def _remove_target_items(
                 touched_folder_keys.add(btn.folder_key)
             items_to_remove.append(item)
         else:
-            if to_trash:
-                btn.deleteLater()
-            else:
+            if hasattr(btn, "remove_target_media_from_list"):
                 btn.remove_target_media_from_list()
+            else:
+                media_id = getattr(btn, "media_id", None)
+                if media_id is not None:
+                    main_window.target_videos.pop(media_id, None)
+                btn.deleteLater()
 
     if isinstance(list_widget, sortable_widgets.SortableListWidget) and items_to_remove:
         list_widget.remove_media_items(items_to_remove)
@@ -402,6 +453,19 @@ def _remove_target_items(
                 list_view_actions._sync_target_path_line_edit(main_window)
         if not main_window.target_videos:
             main_window.placeholder_update_signal.emit(list_widget, False)
+
+    if failed_trash_count > 0:
+        try:
+            from app.ui.widgets.actions import common_actions as common_widget_actions
+
+            common_widget_actions.create_and_show_toast_message(
+                main_window,
+                "Delete Incomplete",
+                f"Could not move {failed_trash_count} file(s) to recycle bin; remaining cards were kept.",
+                style_type="warning",
+            )
+        except Exception:
+            pass
 
     refresh_target_dimension_slider_bounds(main_window)
     update_target_folder_button_tooltip(main_window)

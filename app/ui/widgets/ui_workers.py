@@ -1,3 +1,4 @@
+import copy
 import uuid
 from collections import deque
 from typing import TYPE_CHECKING, Dict, List, Tuple, Optional, Set
@@ -15,7 +16,6 @@ from PySide6.QtGui import QImage
 from app.helpers import miscellaneous as misc_helpers
 from app.ui.widgets.actions import common_actions as common_widget_actions
 from app.ui.widgets.actions import filter_actions
-from app.processors.video_utils.issue_scanner import IssueScanner
 
 if TYPE_CHECKING:
     from app.ui.main_ui import MainWindow
@@ -344,7 +344,10 @@ class TargetMediaLoaderWorker(qtc.QThread):
                     # Thread-safe signal emission to the main GUI thread
                     self.thumbnail_ready.emit(media_path, q_img, f_type, m_id, meta)
         finally:
-            executor.shutdown(wait=self._running, cancel_futures=not self._running)
+            try:
+                executor.shutdown(wait=True, cancel_futures=not self._running)
+            except TypeError:
+                executor.shutdown(wait=True)
 
     def load_webcams(self):
         from app.ui.widgets.settings_layout_data import CAMERA_BACKENDS
@@ -391,6 +394,7 @@ class IssueScanWorker(qtc.QThread):
     progress = qtc.Signal(int, int, int, float)
     completed = qtc.Signal(object, int, int, str, float, bool)
     issue_found = qtc.Signal(str, int)
+    issues_batch_found = qtc.Signal(object)
     cancelled = qtc.Signal()
     failed = qtc.Signal(str)
 
@@ -402,6 +406,8 @@ class IssueScanWorker(qtc.QThread):
         self._scan_scope_text = main_window.video_processor.describe_issue_scan_scope(
             self._scan_ranges
         )
+        from app.processors.video_utils.issue_scanner import IssueScanner
+
         self._base_control = IssueScanner._filter_scan_control(
             main_window.control.copy()
         )
@@ -419,13 +425,42 @@ class IssueScanWorker(qtc.QThread):
                 if widget_name in main_window.control
             }
         )
-        self._target_faces_snapshot = (
-            main_window.video_processor.prepare_issue_scan_target_faces_snapshot(
-                self._scan_ranges,
-                self._base_control,
-                self._base_params,
-                self._control_defaults_snapshot,
+        try:
+            self._target_faces_snapshot = (
+                main_window.video_processor.prepare_issue_scan_target_faces_snapshot(
+                    self._scan_ranges,
+                    self._base_control,
+                    self._base_params,
+                    self._control_defaults_snapshot,
+                    defer_missing_embeddings=True,
+                )
             )
+        except TypeError:
+            self._target_faces_snapshot = (
+                main_window.video_processor.prepare_issue_scan_target_faces_snapshot(
+                    self._scan_ranges,
+                    self._base_control,
+                    self._base_params,
+                    self._control_defaults_snapshot,
+                )
+            )
+        # N-H37: Snapshot shared dicts & Qt widget states on GUI thread before run()
+        self._markers_snapshot = copy.deepcopy(
+            getattr(main_window, "markers", {}) or {}
+        )
+        self._dropped_frames_snapshot = {
+            int(frame)
+            for frame in (getattr(main_window, "dropped_frames", set()) or set())
+        }
+        self._default_params_snapshot = copy.deepcopy(
+            getattr(getattr(main_window, "default_parameters", None), "data", {}) or {}
+        )
+        self._is_master_edit_snapshot = bool(
+            getattr(
+                getattr(main_window, "editFacesButton", None),
+                "isChecked",
+                lambda: False,
+            )()
         )
         self._reset_frame_number = int(main_window.videoSeekSlider.value())
 
@@ -438,21 +473,37 @@ class IssueScanWorker(qtc.QThread):
                 self.cancelled.emit()
                 return
 
-            if self._cancel_event.is_set():
-                self.cancelled.emit()
-                return
-
             start_time = time.monotonic()
+            last_progress_emit_t = start_time
+            pending_issues: list[tuple[str, int]] = []
+
+            def _flush_pending_issues() -> None:
+                if pending_issues:
+                    self.issues_batch_found.emit(list(pending_issues))
+                    pending_issues.clear()
 
             def progress_with_fps(
                 processed: int, total: int, frame_number: int
             ) -> None:
-                elapsed = time.monotonic() - start_time
-                scan_fps = (processed / elapsed) if elapsed > 0 else 0.0
-                self.progress.emit(processed, total, frame_number, scan_fps)
+                nonlocal last_progress_emit_t
+                # Call time.monotonic() ONCE per progress callback (also preserves
+                # unit tests that mock time.monotonic with a fixed-length iterator).
+                now = time.monotonic()
+                if (
+                    processed <= 1
+                    or processed >= total
+                    or (now - last_progress_emit_t) >= 0.05
+                ):
+                    _flush_pending_issues()
+                    elapsed = now - start_time
+                    scan_fps = (processed / elapsed) if elapsed > 0 else 0.0
+                    last_progress_emit_t = now
+                    self.progress.emit(processed, total, frame_number, scan_fps)
 
             def issue_found_callback(face_id: str, frame_number: int) -> None:
-                self.issue_found.emit(str(face_id), int(frame_number))
+                pending_issues.append((str(face_id), int(frame_number)))
+                if len(pending_issues) >= 64:
+                    _flush_pending_issues()
 
             result = self.main_window.video_processor.scan_issue_frames(
                 progress_callback=progress_with_fps,
@@ -464,7 +515,12 @@ class IssueScanWorker(qtc.QThread):
                 target_faces_snapshot=self._target_faces_snapshot,
                 control_defaults_snapshot=self._control_defaults_snapshot,
                 reset_frame_number=self._reset_frame_number,
+                markers_snapshot=self._markers_snapshot,
+                dropped_frames_snapshot_override=self._dropped_frames_snapshot,
+                default_params_snapshot=self._default_params_snapshot,
+                is_master_edit_snapshot=self._is_master_edit_snapshot,
             )
+            _flush_pending_issues()
             if result is None:
                 self.cancelled.emit()
                 return
@@ -478,6 +534,7 @@ class IssueScanWorker(qtc.QThread):
                 bool(result.get("cancelled", False)),
             )
         except Exception as exc:
+            _flush_pending_issues()
             print(f"[ERROR] IssueScanWorker Failed to run: {exc}")
             traceback.print_exc()
             self.failed.emit(str(exc))
@@ -651,10 +708,15 @@ class InputFacesLoaderWorker(qtc.QThread):
             if frame is None:
                 return image_path, f_id, folder_key, None, 0, 0
             src_h, src_w = int(frame.shape[0]), int(frame.shape[1])
-            # Swap channels from BGR to RGB concurrently
-            return image_path, f_id, folder_key, frame[..., ::-1], src_w, src_h
+            # Swap channels from BGR to RGB concurrently into a contiguous uint8 array
+            rgb = numpy.ascontiguousarray(frame[..., ::-1])
+            if rgb.dtype != numpy.uint8:
+                rgb = rgb.astype(numpy.uint8, copy=False)
+            del frame
+            return image_path, f_id, folder_key, rgb, src_w, src_h
 
-        max_workers = min(16, (os.cpu_count() or 1) + 4)
+        max_workers = min(6, (os.cpu_count() or 1) + 2)
+        max_in_flight = min(8, max_workers)
 
         executor = ThreadPoolExecutor(max_workers=max_workers)
         try:
@@ -669,7 +731,7 @@ class InputFacesLoaderWorker(qtc.QThread):
                 executor,
                 load_image_task,
                 paired_entries,
-                max_in_flight=max_workers * 2,
+                max_in_flight=max_in_flight,
                 is_running=lambda: self._running,
             ):
                 if not self._running:  # Check if the thread is still running
@@ -682,32 +744,30 @@ class InputFacesLoaderWorker(qtc.QThread):
                 # WORKER SAFETY: Wrap the entire GPU image processing in a try/except block.
                 # All CUDA tensor operations MUST execute here synchronously to prevent
                 # Context errors or GPU race conditions.
+                img = None
+                cropped_img = None
                 try:
-                    img = torch.from_numpy(frame.astype("uint8")).to(
+                    img = torch.from_numpy(frame).to(
                         self.main_window.models_processor.device
                     )
+                    frame = None
                     img = img.permute(2, 0, 1)
 
+                    # Always use the face detector's native 5-point kps_5 (no target-video
+                    # landmark refinement, no ByteTrack) so input face ArcFace embeddings
+                    # and Denoiser K/V crops stay consistent regardless of target-video
+                    # landmark/tracking settings.
                     _, kpss_5, _ = self.main_window.function_worker.run_detect(
                         img,
                         str(control.get("DetectorModelSelection", "RetinaFace")),
                         max_num=1,
                         score=float(control.get("DetectorScoreSlider", 50)) / 100.0,
                         input_size=(512, 512),
-                        use_landmark_detection=bool(
-                            control.get("LandmarkDetectToggle", False)
-                        ),
-                        landmark_detect_mode=str(
-                            control.get("LandmarkDetectModelSelection", "203")
-                        ),
-                        landmark_score=float(
-                            control.get("LandmarkDetectScoreSlider", 50)
-                        )
-                        / 100.0,
-                        from_points=bool(control.get("DetectFromPointsToggle", False)),
+                        use_landmark_detection=False,
                         rotation_angles=[0]
                         if not bool(control.get("AutoRotationToggle", False))
                         else [0, 90, 180, 270],
+                        bypass_bytetrack=True,
                     )
 
                     if kpss_5 is None or len(kpss_5) == 0:
@@ -770,8 +830,15 @@ class InputFacesLoaderWorker(qtc.QThread):
                     )
                     self.file_skipped.emit(folder_key)
                     continue  # Skip this specific corrupt image and continue the loop
+                finally:
+                    frame = None
+                    img = None
+                    cropped_img = None
         finally:
-            executor.shutdown(wait=self._running, cancel_futures=not self._running)
+            try:
+                executor.shutdown(wait=True, cancel_futures=not self._running)
+            except TypeError:
+                executor.shutdown(wait=True)
 
     def stop(self):
         # Stop the thread cooperatively (never call QThread.terminate(), which can

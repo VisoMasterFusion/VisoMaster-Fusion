@@ -357,6 +357,13 @@ class TestModelAPI:
         assert arr.dtype == np.float32
         assert pytest.approx(arr.max(), abs=1e-6) == 1.0
 
+    def test_to_input_t_does_not_mutate_caller(self):
+        recast = _make_recast()
+        src = torch.full((3, 16, 16), 255.0, dtype=torch.float32)
+        out = recast._to_input_t(src)
+        assert float(src.max()) == 255.0
+        assert float(out.max()) == pytest.approx(1.0)
+
     def test_prewarm_loads_all_models(self):
         recast = _make_recast()
         assert all(
