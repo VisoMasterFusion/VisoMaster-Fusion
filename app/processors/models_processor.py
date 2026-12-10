@@ -1702,10 +1702,17 @@ class ModelsProcessor(QtCore.QObject):
                 # complete single-subgraph match with identical ordered inputs & outputs
                 # (partial subgraphs and reordered multi-output graphs load onnx_path
                 # directly, which still reuses all cached .engine files via TRT cache).
+                # Also skip direct EPContext load when trt_context_memory_sharing_enable
+                # is True: ORT's EPContext path creates the TRT execution context without
+                # device memory but leaves the shared context buffer null, causing
+                # setDeviceMemory(nullptr) / enqueueV3 failures on the first run.
                 session_load_path = onnx_path
                 if (
                     is_tensorrt_load
                     and not model_trt_options.get("trt_dump_ep_context_model", False)
+                    and not model_trt_options.get(
+                        "trt_context_memory_sharing_enable", False
+                    )
                     and matched_ctx_path
                     and os.path.isfile(matched_ctx_path)
                     and self._is_ep_context_safe_for_direct_load(

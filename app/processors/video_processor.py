@@ -580,7 +580,10 @@ class VideoProcessor(QObject):
 
         cancel_sf = getattr(self, "_cancel_single_frame_preview_state", None)
         if callable(cancel_sf):
-            cancel_sf()
+            try:
+                cancel_sf(schedule_gc=False)
+            except TypeError:
+                cancel_sf()
 
         if not (self.media_capture and self.media_capture.isOpened()):
             # Attempt lazy reopen — the capture may have been released during finalization
@@ -1044,9 +1047,13 @@ class VideoProcessor(QObject):
                 print("[INFO] Playback mode. Starting playback.")
                 self.media_pipeline._start_synchronized_playback()
 
-    def _cancel_single_frame_preview_state(self, wait: bool = True):
+    def _cancel_single_frame_preview_state(
+        self, wait: bool = True, *, schedule_gc: bool = True
+    ):
         """Facade: Forwards single-frame cancellation to the WorkerPoolManager."""
-        self.worker_pool_manager.cancel_single_frame_preview_state(wait=wait)
+        self.worker_pool_manager.cancel_single_frame_preview_state(
+            wait=wait, schedule_gc=schedule_gc
+        )
 
     def _clear_single_frame_preview_caches(self):
         self._last_requested_frame_num = None
@@ -1316,15 +1323,27 @@ class VideoProcessor(QObject):
                 except Exception:
                     pass
 
-    def _release_media_capture_safely(self, feeder_still_alive: bool = False) -> None:
-        """Releases media_capture without blocking the GUI thread on an active feeder read lock."""
+    def _release_media_capture_safely(
+        self,
+        feeder_still_alive: bool = False,
+        *,
+        workers_still_alive: bool = False,
+    ) -> None:
+        """Releases media_capture without blocking the GUI thread on an active feeder read lock
+        or a GPU-backed decoder sync while workers remain live."""
         cap = self.media_capture
         self.media_capture = None
         if cap is None:
             return
-        if feeder_still_alive:
+        is_gpu_cap = bool(getattr(cap, "is_gpu_backed", False))
+        if feeder_still_alive or (workers_still_alive and is_gpu_cap):
+            reason = (
+                "Feeder thread still active after timeout"
+                if feeder_still_alive
+                else "Worker threads still active on GPU"
+            )
             print(
-                "[WARN] Feeder thread still active after timeout; releasing media capture asynchronously on a daemon thread to avoid GUI deadlock."
+                f"[WARN] {reason}; releasing media capture asynchronously on a daemon thread to avoid GUI deadlock."
             )
             threading.Thread(
                 target=misc_helpers.release_capture,
@@ -1439,13 +1458,9 @@ class VideoProcessor(QObject):
         self.detector_thread = None
         print("[INFO] Producer threads joined.")
 
-        # 3c. Release media capture safely AFTER feeder join (or asynchronously if
-        # feeder is wedged inside a read call so the GUI thread never deadlocks).
-        if self.media_capture:
-            print("[INFO] Releasing media capture...")
-            self._release_media_capture_safely(feeder_still_alive=feeder_still_alive)
-
-        # 3c. Clear display buffers and join worker threads.
+        # 3c. Clear display buffers and join worker threads BEFORE releasing media_capture
+        # so a GPU-backed NvVideoCapture.release() (cuvidDestroyDecoder) never synchronizes
+        # CUDA on the GUI thread while pool workers are still running or wedged on GPU.
         # VP-24: We clear the queue and then send poison pills to wake workers
         # blocked on queue.get().
         state_lock = getattr(self, "state_lock", None)
@@ -1484,6 +1499,15 @@ class VideoProcessor(QObject):
             if (wpm is not None and hasattr(wpm, "has_live_workers"))
             else bool(wpm is not None and getattr(wpm, "worker_threads", None))
         )
+
+        # 3d. Release media capture safely AFTER feeder & worker join (or asynchronously if
+        # feeder is wedged or workers remain live on a GPU-backed capture).
+        if self.media_capture:
+            print("[INFO] Releasing media capture...")
+            self._release_media_capture_safely(
+                feeder_still_alive=feeder_still_alive,
+                workers_still_alive=has_live,
+            )
         if not has_live:
             # Release page-locked ring buffers now that producer & worker threads have exited.
             if hasattr(self, "media_pipeline") and hasattr(
@@ -1619,15 +1643,20 @@ class VideoProcessor(QObject):
         layout_actions.enable_all_parameters_and_control_widget(self.main_window)
         video_control_actions.reset_media_buttons(self.main_window)
 
-        print("[INFO] Running garbage collection and clearing GPU Cache.")
-        gc.collect()
-        try:
-            if torch.cuda.is_available() and torch.cuda.is_initialized():
-                torch.cuda.empty_cache()
-        except ImportError:
-            pass
-        except Exception as e:
-            print(f"[WARN] Error clearing Torch cache: {e}")
+        if not has_live:
+            print("[INFO] Running garbage collection and clearing GPU Cache.")
+            gc.collect()
+            try:
+                if torch.cuda.is_available() and torch.cuda.is_initialized():
+                    torch.cuda.empty_cache()
+            except ImportError:
+                pass
+            except Exception as e:
+                print(f"[WARN] Error clearing Torch cache: {e}")
+        else:
+            print(
+                "[WARN] Skipping GPU cache clear after stop because worker threads are still live."
+            )
 
         try:
             self.disable_virtualcam()
@@ -3858,7 +3887,10 @@ class VideoProcessor(QObject):
 
         cancel_sf = getattr(self, "_cancel_single_frame_preview_state", None)
         if callable(cancel_sf):
-            cancel_sf()
+            try:
+                cancel_sf(schedule_gc=False)
+            except TypeError:
+                cancel_sf()
 
         for timer_attr in ("gpu_memory_update_timer", "preroll_timer"):
             t = getattr(self, timer_attr, None)
@@ -4275,7 +4307,10 @@ class VideoProcessor(QObject):
 
         cancel_sf = getattr(self, "_cancel_single_frame_preview_state", None)
         if callable(cancel_sf):
-            cancel_sf()
+            try:
+                cancel_sf(schedule_gc=False)
+            except TypeError:
+                cancel_sf()
 
         self._fatal_processing_error_latched = False
         self.last_processing_error = None
