@@ -1,6 +1,8 @@
 import queue
 import gc
+import sys
 import time
+import traceback
 from typing import TYPE_CHECKING, List, Optional, Tuple, Dict, Any
 
 import numpy
@@ -93,6 +95,12 @@ class WorkerPoolManager(QObject):
         print(
             f"[INFO] WorkerPoolManager: Starting {num_threads} persistent worker thread(s)..."
         )
+        # Disarm any pending single-frame idle GC timer so it cannot fire mid-playback
+        # and call bare torch.cuda.empty_cache() concurrently with active GPU workers.
+        idle_timer = getattr(self, "_vram_idle_cleanup_timer", None)
+        if idle_timer is not None:
+            idle_timer.stop()
+        self._single_frame_scrub_count = 0
         # N-H33: Preserve any still-alive workers from a previous join timeout in
         # _retiring_worker_threads instead of overwriting worker_threads and orphaning them.
         retiring = getattr(self, "_retiring_worker_threads", None)
@@ -268,6 +276,17 @@ class WorkerPoolManager(QObject):
                     if thread.is_alive():
                         print(f"[WARN] Thread {thread.name} did not join gracefully.")
                         still_alive.append(thread)
+                        tid = getattr(thread, "ident", None)
+                        if tid is not None:
+                            try:
+                                frame = sys._current_frames().get(tid)
+                                if frame is not None:
+                                    stack_txt = "".join(traceback.format_stack(frame))
+                                    print(
+                                        f"[WARN] Stack trace for stuck {thread.name}:\n{stack_txt}"
+                                    )
+                            except Exception:
+                                pass
             except Exception as e:
                 print(f"[WARN] Error joining thread {thread.name}: {e}")
 
@@ -286,28 +305,30 @@ class WorkerPoolManager(QObject):
                 fw.request_ort_arena_shrink()
 
         # 6. Strict VRAM Garbage Collection
-        # Synchronize streams only when all workers (active + retiring) exited cleanly
-        # so completed GPU blocks are actually returned to CUDA when empty_cache() runs.
+        # Synchronize streams and empty_cache ONLY when all workers (active + retiring)
+        # exited cleanly: calling torch.cuda.empty_cache() (cudaFree) while live/wedged
+        # workers still own GPU streams forces an implicit device-wide CUDA sync on the
+        # GUI thread and hangs the UI.
         mp = getattr(self.main_window, "models_processor", None)
         gpu_id = getattr(mp, "gpu_id", 0)
-        if (
-            not any_live
-            and getattr(mp, "device_type", "cuda") == "cuda"
-            and torch.cuda.is_available()
-            and torch.cuda.is_initialized()
-        ):
-            for stream in self.worker_streams:
-                try:
-                    stream.synchronize()
-                except Exception:
-                    pass
-            torch.cuda.synchronize(gpu_id)
+        if not any_live:
+            if (
+                getattr(mp, "device_type", "cuda") == "cuda"
+                and torch.cuda.is_available()
+                and torch.cuda.is_initialized()
+            ):
+                for stream in self.worker_streams:
+                    try:
+                        stream.synchronize()
+                    except Exception:
+                        pass
+                torch.cuda.synchronize(gpu_id)
 
-        gc.collect()
-        # PROTECTED: Only empty cache if CUDA is already awake.
-        # Calling empty_cache() on an asleep GPU forces a 2GB context initialization.
-        if torch.cuda.is_available() and torch.cuda.is_initialized():
-            torch.cuda.empty_cache()
+            gc.collect()
+            # PROTECTED: Only empty cache if CUDA is already awake.
+            # Calling empty_cache() on an asleep GPU forces a 2GB context initialization.
+            if torch.cuda.is_available() and torch.cuda.is_initialized():
+                torch.cuda.empty_cache()
 
     def _clear_module_vram_caches(self) -> None:
         """Purges all module-level LRU tensor caches and external VR reprojection tables."""
@@ -356,6 +377,33 @@ class WorkerPoolManager(QObject):
         """Executes full Python garbage collection and flushes the PyTorch CUDA memory cache."""
         self._vram_idle_cleanup_timer.stop()
         self._single_frame_scrub_count = 0
+
+        # Never run CUDA cache reclamation while playback, recording, or workers are active.
+        vp = getattr(self.main_window, "video_processor", None)
+        if vp is not None and (
+            getattr(vp, "processing", False)
+            or getattr(vp, "recording", False)
+            or getattr(vp, "is_processing_segments", False)
+            or getattr(vp, "_finalizing_depth", 0) > 0
+        ):
+            return
+
+        active_pool = getattr(self, "worker_threads", None) or []
+        if any(getattr(t, "is_alive", lambda: False)() for t in active_pool):
+            return
+
+        sf_worker = getattr(self, "current_single_frame_worker", None)
+        if sf_worker is not None and getattr(sf_worker, "is_alive", lambda: False)():
+            return
+
+        fw = getattr(self.main_window, "function_worker", None)
+        safe_empty = (
+            getattr(fw, "safe_empty_cuda_cache", None) if fw is not None else None
+        )
+        if callable(safe_empty):
+            safe_empty(run_gc=True)
+            return
+
         gc.collect()
         if torch.cuda.is_available() and torch.cuda.is_initialized():
             torch.cuda.empty_cache()
@@ -418,7 +466,9 @@ class WorkerPoolManager(QObject):
             request["generation"],
         )
 
-    def cancel_single_frame_preview_state(self, wait: bool = True) -> None:
+    def cancel_single_frame_preview_state(
+        self, wait: bool = True, *, schedule_gc: bool = True
+    ) -> None:
         """Immediately aborts any active or pending UI single-frame scrubs."""
         self.single_frame_request_generation += 1
         self.active_single_frame_request_generation = (
@@ -427,6 +477,11 @@ class WorkerPoolManager(QObject):
         self.pending_single_frame_request = None
         self.single_frame_handoff_timer.stop()
         self.fit_on_single_frame_request_generation = None
+        if not schedule_gc:
+            idle_timer = getattr(self, "_vram_idle_cleanup_timer", None)
+            if idle_timer is not None:
+                idle_timer.stop()
+            self._single_frame_scrub_count = 0
 
         worker = self.current_single_frame_worker
         if worker is not None:
@@ -435,7 +490,8 @@ class WorkerPoolManager(QObject):
                 if not wait:
                     # Let the worker finish asynchronously; _try_start_pending_single_frame_worker
                     # or a subsequent blocking cancel will clean it up once is_alive() is False.
-                    self._trigger_smart_single_frame_gc()
+                    if schedule_gc:
+                        self._trigger_smart_single_frame_gc()
                     return
                 worker.join(timeout=2.0)
                 if worker.is_alive():
@@ -448,7 +504,8 @@ class WorkerPoolManager(QObject):
         self.current_single_frame_worker = None
 
         # Smart VRAM Management: Replace heavy synchronous GC with debounced idle cleanup
-        self._trigger_smart_single_frame_gc()
+        if schedule_gc:
+            self._trigger_smart_single_frame_gc()
 
     def start_single_frame_worker(
         self,

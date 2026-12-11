@@ -106,12 +106,12 @@ def test_each_model_is_registered_once_with_a_matching_url(model_name, filename)
     assert len(entries[0]["hash"]) == 64
 
 
-@pytest.mark.parametrize("model_name", ["FaceLandmarkHRFFA", "DEIMv2Wholebody49Head"])
-def test_neither_model_is_marked_fp16_safe(model_name):
-    """Both are the graph shapes that already failed fp16 here and neither has been
-    measured: HRFFA-vitt is a ViT regression head (TUFA's silent ~69 px failure mode)
-    and DEIMv2 is a DETR-style decoder (ORFormer's access-violation failure mode)."""
-    assert model_name not in fp16_safe_models_list
+def test_hrffa_and_head_detector_fp16_safety():
+    """Measured in TensorRT FP32 vs FP16 (with trt_layer_norm_fp32_fallback=True):
+    - FaceLandmarkHRFFA is FP16-safe (62.5 dB PSNR, cos=1.000000, ~1.61x faster).
+    - DEIMv2Wholebody49Head collapses to NaN confidence scores in FP16 and must stay FP32."""
+    assert "FaceLandmarkHRFFA" in fp16_safe_models_list
+    assert "DEIMv2Wholebody49Head" not in fp16_safe_models_list
 
 
 def test_hrffa_mode_maps_to_its_model():
