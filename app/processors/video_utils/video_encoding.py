@@ -12,6 +12,7 @@ import torch
 from app.processors.video_utils.nv_video_codec import (
     NvVideoEncoder,
     bt709_vui_bsf_for_codec,
+    is_pynv_available,
 )
 
 
@@ -23,6 +24,7 @@ class FFmpegEncoder:
 
     def __init__(self) -> None:
         self.recording_sp: Optional[subprocess.Popen] = None
+        self._fragmented_output = False
         self._nv_encoder: Optional[NvVideoEncoder] = None
         self._last_nv_codec: Optional[str] = None
         self.frames_written: int = 0
@@ -248,6 +250,7 @@ class FFmpegEncoder:
         start_time_sec: float = 0.0,
         end_time_sec: float = 0.0,
         gpu_id: Optional[int] = None,
+        fragmented: bool = False,
     ) -> bool:
         """
         Builds the FFmpeg command and opens the subprocess.
@@ -304,12 +307,20 @@ class FFmpegEncoder:
         # Ensure any previous encoder session is cleanly closed
         self.close_process(abort=True)
         self._last_nv_codec = None
+        native_sdr_settings = (
+            fragmented
+            and not control.get("HDREncodeToggle")
+            and bool(control.get("PyNvVideoCodecEncodeToggle", True))
+            and out_width % 2 == 0
+            and out_height % 2 == 0
+            and is_pynv_available()
+        )
 
         # Primary path: encode directly from GPU VRAM using optional PyNvVideoCodec NVENC.
         # Automatically declines when disabled in Settings, for HDR (CPU libx265),
         # non-NVIDIA GPUs, macOS, odd dimensions, or missing PyNvVideoCodec,
         # falling back to FFmpeg below.
-        if bool(control.get("PyNvVideoCodecEncodeToggle", True)):
+        if not fragmented and bool(control.get("PyNvVideoCodecEncodeToggle", True)):
             nv_enc = NvVideoEncoder()
             if nv_enc.start(
                 output_filename=output_filename,
@@ -388,6 +399,8 @@ class FFmpegEncoder:
                 .strip()
                 .lower()
             )
+            sdr_preset = str(control.get("FFPresetsSDRSelection", "p5" if native_sdr_settings else "p4"))
+            sdr_pixel_format = "yuv420p" if native_sdr_settings else "yuv420p10le"
             use_nvenc = (
                 torch.cuda.is_available()
                 and getattr(torch.version, "hip", None) is None
@@ -415,7 +428,7 @@ class FFmpegEncoder:
                             "-gpu",
                             str(resolved_gpu_id),
                             "-preset",
-                            str(control.get("FFPresetsSDRSelection", "p4")),
+                            sdr_preset,
                             "-profile:v",
                             "high",
                             "-cq",
@@ -444,11 +457,11 @@ class FFmpegEncoder:
                             "-gpu",
                             str(resolved_gpu_id),
                             "-preset",
-                            str(control.get("FFPresetsSDRSelection", "p4")),
+                            sdr_preset,
                             "-cq",
                             str(ffquality),
                             "-pix_fmt",
-                            "yuv420p10le",
+                            sdr_pixel_format,
                             "-colorspace",
                             "bt709",
                             "-color_primaries",
@@ -471,13 +484,13 @@ class FFmpegEncoder:
                             "-gpu",
                             str(resolved_gpu_id),
                             "-preset",
-                            str(control.get("FFPresetsSDRSelection", "p4")),
+                            sdr_preset,
                             "-profile:v",
-                            "main10",
+                            "main" if native_sdr_settings else "main10",
                             "-cq",
                             str(ffquality),
                             "-pix_fmt",
-                            "yuv420p10le",
+                            sdr_pixel_format,
                             "-colorspace",
                             "bt709",
                             "-color_primaries",
@@ -610,13 +623,45 @@ class FFmpegEncoder:
             vf_filter = f"{vf_filter},pad=ceil(iw/2)*2:ceil(ih/2)*2"
         args.extend(["-vf", vf_filter])
 
+        if fragmented:
+            gop_seconds = 10
+            gop_frames = max(1, round(fps * gop_seconds))
+            if native_sdr_settings:
+                tuning = {
+                    "high_quality": "hq",
+                    "low_latency": "ll",
+                    "ultra_low_latency": "ull",
+                    "lossless": "lossless",
+                }.get(control.get("NvEncTuningSelection"), "hq")
+                if sdr_codec == "av1" and (tuning == "lossless" or ffquality == 0):
+                    args.extend(["-tune", "hq", "-rc", "constqp", "-qp", "1"])
+                else:
+                    args.extend(["-tune", tuning])
+                    if tuning == "lossless" or ffquality == 0:
+                        args.extend(["-rc", "constqp", "-qp", "0"])
+                args.extend(["-colorspace", "bt709"])
+                bsf = bt709_vui_bsf_for_codec(sdr_codec)
+                if bsf:
+                    args.extend(["-bsf:v", bsf])
+            args.extend([
+                "-g", str(gop_frames),
+                "-forced-idr", "1",
+                "-force_key_frames", f"expr:gte(t,n_forced*{gop_seconds})",
+                "-movflags", "+empty_moov+default_base_moof+frag_keyframe",
+                "-flush_packets", "1",
+            ])
         args.append(output_filename)
 
         try:
             self.recording_sp = subprocess.Popen(
                 args, stdin=subprocess.PIPE, bufsize=-1
             )
+            self._fragmented_output = fragmented
             self.frames_written = 0
+            if fragmented:
+                backend = args[args.index("-c:v") + 1]
+                print(f"[INFO] Recovery: FFmpeg fMP4 encoder {backend}, "
+                      f"{fps:.3f} fps, GOP {gop_frames} frame(s).", flush=True)
             return True
         except FileNotFoundError:
             print(
@@ -727,7 +772,12 @@ class FFmpegEncoder:
             except Exception as e:
                 print(f"[ERROR] Error waiting for FFmpeg subprocess: {e}")
 
+            exit_code = self.recording_sp.returncode
             self.recording_sp = None
+            fragmented = self._fragmented_output
+            self._fragmented_output = False
+            if fragmented and not abort and exit_code != 0:
+                raise RuntimeError(f"FFmpeg fMP4 encoder did not finish cleanly (exit code {exit_code})")
         finally:
             if lock is not None:
                 lock.release()

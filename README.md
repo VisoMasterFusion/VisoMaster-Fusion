@@ -202,6 +202,24 @@ python -m pytest -vv                 # show each test
 - If models are missing, run the launcher model check or `python download_models.py`.
 - If portable setup fails partway through, run `Start_Portable.bat` again from the same folder.
 
+### Recording recovery on Windows
+
+After an abnormal exit, the Windows watchdog can restart the app up to 1,000 times per launch
+and resume an active recording or Job Manager batch. Completed jobs are skipped.
+
+**Use Fragmented MP4 for Recording** is off by default in **Video Recording Settings**.
+Turn it on to use fragmented MP4 checkpoints for video recordings and Job Manager tasks,
+with or without an output FPS limit. Recovery resumes after the last complete
+fragment. Selected ranges keep their boundaries, and audio is added at export.
+Saved jobs use the current switch setting when you start them.
+With the switch off, recording uses its standard path and interrupted jobs
+restart from their original starting frame.
+
+Recovery uses the FFmpeg encoder path and requires FFmpeg and FFprobe on PATH.
+Keep the source and workspace files unchanged during recording and recovery.
+Recovery metadata is stored in `temp_files/recording_recovery`. Video work files
+stay in the existing `temp_files/default` and `temp_files/segments` folders.
+
 ## 💙 Support The Project
 
 This project was made possible by the combined efforts of **[@argenspin](https://github.com/argenspin)** and **[@Alucard24](https://github.com/alucard24)**, with support from many other members of the Discord community. If you would like to support the continued development of **VisoMaster**, you can donate to either of us.

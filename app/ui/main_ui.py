@@ -3,6 +3,7 @@ from pathlib import Path
 from functools import partial
 import copy
 import time
+import os
 
 from PySide6 import QtWidgets, QtGui
 from PySide6 import QtCore
@@ -81,7 +82,6 @@ _FACES_PANEL_ROW_HEIGHT = 147
 # Bottom (faces / embeddings) area. Only the detected-faces list is capped;
 # the embeddings list takes whatever width is left, so it follows the window.
 _FACES_LIST_MIN_WIDTH = 150
-_FACES_LIST_MAX_WIDTH = 250
 _EMBEDDINGS_LIST_MIN_WIDTH = 200
 _EMBEDDINGS_SEARCH_MAX_WIDTH = 320
 
@@ -557,11 +557,12 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         QtCore.QTimer.singleShot(0, self._install_dynamic_sizing)
         self.verticalSpacer.changeSize(
             20,
-            2,
+            0,
             QtWidgets.QSizePolicy.Policy.Minimum,
             QtWidgets.QSizePolicy.Policy.Fixed,
         )
-        self.gridLayout_2.setContentsMargins(9, 4, 9, 9)
+        self.verticalLayout.setSpacing(3)
+        self.gridLayout_2.setContentsMargins(9, 2, 9, 9)
         self.verticalLayout.invalidate()
         QtCore.QTimer.singleShot(0, self._normalize_media_control_button_sizes)
 
@@ -902,6 +903,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.buttonTargetVideosPath.setIconSize(QtCore.QSize(16, 16))
         self.buttonTargetVideosPath.setFixedHeight(26)
         self.buttonTargetVideosPath.setToolTip("Choose Target Media Folder")
+        self._set_compact_control_font(self.buttonTargetVideosPath)
         row1.addWidget(self.buttonTargetVideosPath)
 
         self.targetVideosSubfoldersCheckBox = QtWidgets.QCheckBox(
@@ -913,6 +915,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.targetVideosSubfoldersCheckBox.setToolTip(
             "Include media files from subfolders"
         )
+        self._set_compact_control_font(self.targetVideosSubfoldersCheckBox)
         row1.addWidget(self.targetVideosSubfoldersCheckBox)
 
         self.targetVideosKeepFoldersCheckBox = QtWidgets.QCheckBox(
@@ -924,6 +927,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.targetVideosKeepFoldersCheckBox.setToolTip(
             "Keep already loaded folders when selecting a new folder"
         )
+        self._set_compact_control_font(self.targetVideosKeepFoldersCheckBox)
         row1.addWidget(self.targetVideosKeepFoldersCheckBox)
 
         self.targetVideosSizeComboBox = QtWidgets.QComboBox(row1_widget)
@@ -1168,6 +1172,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.buttonInputFacesPath.setIconSize(QtCore.QSize(16, 16))
         self.buttonInputFacesPath.setFixedHeight(26)
         self.buttonInputFacesPath.setToolTip("Choose Input Faces Folder")
+        self._set_compact_control_font(self.buttonInputFacesPath)
         row1.addWidget(self.buttonInputFacesPath)
 
         self.inputFacesSubfoldersCheckBox = QtWidgets.QCheckBox(
@@ -1177,6 +1182,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.inputFacesSubfoldersCheckBox.setToolTip(
             "Include face images from subfolders"
         )
+        self._set_compact_control_font(self.inputFacesSubfoldersCheckBox)
         row1.addWidget(self.inputFacesSubfoldersCheckBox)
 
         self.inputFacesKeepFoldersCheckBox = QtWidgets.QCheckBox(
@@ -1188,6 +1194,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.inputFacesKeepFoldersCheckBox.setToolTip(
             "Keep already loaded folders when selecting a new folder"
         )
+        self._set_compact_control_font(self.inputFacesKeepFoldersCheckBox)
         row1.addWidget(self.inputFacesKeepFoldersCheckBox)
 
         self.inputFacesSizeComboBox = QtWidgets.QComboBox(row1_widget)
@@ -1698,7 +1705,10 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.initialize_variables()
         self._apply_runtime_window_title()
         self.initialize_widgets()
-        self.load_last_workspace()
+        if os.environ.get("VISOMASTER_RESUME_RECORDING") == "1":
+            save_load_actions.load_last_workspace_appearance(self, restore_layout=True)
+        else:
+            self.load_last_workspace()
 
     @QtCore.Slot(list)
     def handle_unload_request(self, model_names: list):
@@ -1980,6 +1990,12 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
     def closeEvent(self, event):
         print("[INFO] MainWindow: closeEvent called.")
 
+        job_processor = getattr(self, "job_processor", None)
+        cancelled_job = None
+        if job_processor and job_processor.isRunning() and hasattr(job_processor, "request_cancel"):
+            job_processor.request_cancel("Application window closed.", stop_processing=False)
+            cancelled_job = job_processor
+
         # Stop auto-watch timers / watchers first so no new folder scans trigger during shutdown
         for timer_attr in (
             "_target_folder_watch_timer",
@@ -2052,10 +2068,11 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                     job_procs.append(jp)
         for jp in job_procs:
             try:
-                if hasattr(jp, "request_cancel"):
-                    jp.request_cancel("Application closing.")
-                elif hasattr(jp, "requestInterruption"):
-                    jp.requestInterruption()
+                if jp is not cancelled_job:
+                    if hasattr(jp, "request_cancel"):
+                        jp.request_cancel("Application closing.")
+                    elif hasattr(jp, "requestInterruption"):
+                        jp.requestInterruption()
                 if hasattr(jp, "isRunning") and jp.isRunning():
                     jp.wait(5000)
             except Exception:
@@ -2142,12 +2159,8 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         """
         # Show the load workspace dialog if the file exists
         last_workspace_path = self.last_workspace_path
+        auto_load_workspace_toggle = save_load_actions.load_last_workspace_appearance(self)
         if last_workspace_path.is_file():
-            auto_load_workspace_toggle = (
-                save_load_actions.get_auto_load_workspace_toggle(
-                    self, str(last_workspace_path)
-                )
-            )
             if auto_load_workspace_toggle:
                 save_load_actions.load_saved_workspace(self, str(last_workspace_path))
             else:
@@ -2247,6 +2260,12 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             self._ensure_right_faces_strip()
             self._move_faces_strip_to_right()
 
+    @staticmethod
+    def _set_compact_control_font(widget):
+        # Set the size at the widget level so the application theme cannot
+        # restore the larger font and force the dock or toolbar wider again.
+        widget.setStyleSheet(widget.styleSheet() + "\nfont-size: 11px;")
+
     def _normalize_media_control_button_sizes(self):
         """Apply a consistent preferred size to the centered media controls."""
         play_size = self.buttonMediaPlay.sizeHint()
@@ -2254,16 +2273,6 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             return
 
         target_height = play_size.height()
-        scan_tools_button = getattr(self, "scanToolsToggleButton", None)
-        scan_tools_text_width = 0
-        if scan_tools_button is not None:
-            scan_tools_font_metrics = QtGui.QFontMetrics(scan_tools_button.font())
-            scan_tools_text_width = (
-                scan_tools_font_metrics.horizontalAdvance(scan_tools_button.text()) + 28
-            )
-
-        preferred_width = max(play_size.width() * 2 + 10, scan_tools_text_width + 8, 96)
-        target_size = QtCore.QSize(preferred_width, target_height)
         transport_icon_size = QtCore.QSize(22, 22)
         marker_icon_size = QtCore.QSize(20, 20)
         utility_icon_size = QtCore.QSize(22, 22)
@@ -2287,14 +2296,13 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         ]
         text_utility_buttons = [
             getattr(self, "scanToolsToggleButton", None),
+            getattr(self, "screenshotMenuButton", None),
         ]
 
         def style(buttons, min_width, icon_size=None):
             for button in buttons:
-                button.setMinimumHeight(target_size.height())
-                button.setMaximumHeight(target_size.height())
-                button.setMinimumWidth(min_width(button))
-                button.setMaximumWidth(target_size.width())
+                button.setFixedHeight(target_height)
+                button.setFixedWidth(min_width(button))
                 size_policy = button.sizePolicy()
                 size_policy.setHorizontalPolicy(QtWidgets.QSizePolicy.Minimum)
                 size_policy.setVerticalPolicy(QtWidgets.QSizePolicy.Fixed)
@@ -2304,28 +2312,29 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
         style(
             transport_buttons,
-            lambda _b: max(32, transport_icon_size.width() + 18),
+            lambda _b: transport_icon_size.width() + 12,
             transport_icon_size,
         )
         style(
             marker_buttons,
-            lambda _b: max(30, marker_icon_size.width() + 16),
+            lambda _b: marker_icon_size.width() + 12,
             marker_icon_size,
         )
         style(
             icon_utility_buttons,
-            lambda _b: max(30, utility_icon_size.width() + 16),
+            lambda b: 40 if b in (self.liveSoundButton, self.theatreModeButton) else utility_icon_size.width() + 12,
             utility_icon_size,
         )
         self.liveSoundButton.setIconSize(QtCore.QSize(24, 24))
         self.theatreModeButton.setIconSize(QtCore.QSize(28, 28))
-        style(
-            [b for b in text_utility_buttons if b is not None],
-            lambda b: QtGui.QFontMetrics(b.font()).horizontalAdvance(b.text()) + 28,
-        )
+        for button in text_utility_buttons:
+            if button is None:
+                continue
+            self._set_compact_control_font(button)
+            text_width = QtGui.QFontMetrics(button.font()).horizontalAdvance(button.text())
+            icon_width = 0 if button.icon().isNull() else button.iconSize().width() + 16
+            button.setFixedWidth(text_width + icon_width + 18)
 
-        if hasattr(self, "mediaControlsMainLayout"):
-            self.mediaControlsMainLayout.setSpacing(12)
         self._sync_media_controls_balance()
 
     def _install_media_controls_layout(self):
@@ -2367,7 +2376,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             self.mediaControlsCenterWidget
         )
         self.mediaControlsCenterLayout.setContentsMargins(0, 0, 0, 0)
-        self.mediaControlsCenterLayout.setSpacing(12)
+        self.mediaControlsCenterLayout.setSpacing(2)
         self.mediaControlsCenterLayout.setAlignment(QtCore.Qt.AlignmentFlag.AlignLeft)
         self.mediaControlsViewportLayout.addItem(
             QtWidgets.QSpacerItem(
@@ -2850,7 +2859,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             return
 
         def _make_separator(
-            name: str, height: int = 16, margin: int = 12
+            name: str, height: int = 16, margin: int = 3
         ) -> QtWidgets.QWidget:
             separator_container = QtWidgets.QWidget(self.mediaLayout)
             separator_container.setObjectName(f"{name}Container")
@@ -2894,13 +2903,14 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         if main_layout is None:
             return
 
-        main_spacing = 12
-        separator_margin = 12
+        main_spacing = 2
+        separator_margin = 3
 
         main_layout.setSpacing(main_spacing)
         for separator_name in (
             "_media_controls_separator",
             "_media_controls_view_separator",
+            "screenshotControlsSeparator",
         ):
             separator_container = getattr(self, separator_name, None)
             if separator_container is None or separator_container.layout() is None:
@@ -2921,7 +2931,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         ]
 
         self.gridLayout_2.setRowStretch(1, 1)
-        self.controlButtonsLayout.setSpacing(4)
+        self.controlButtonsLayout.setSpacing(3)
 
         if getattr(self, "_faces_list_offset_container", None) is None:
             self._faces_list_offset_container = QtWidgets.QWidget(self)
@@ -2929,9 +2939,12 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             offset_layout.setContentsMargins(0, 30, 0, 0)  # push list down 30px
             offset_layout.setSpacing(0)
             self.gridLayout_2.removeWidget(self.targetFacesList)
-            offset_layout.addWidget(self.targetFacesList)
+            offset_layout.addWidget(self.targetFacesList, 0, QtCore.Qt.AlignmentFlag.AlignLeft)
             self.gridLayout_2.addWidget(self._faces_list_offset_container, 1, 1, 1, 1)
 
+        batch_button = getattr(self, "batchImageButton", None)
+        if batch_button is not None:
+            self.targetFacesList.setFixedWidth(batch_button.parentWidget().layout().sizeHint().width())
         self.targetFacesList.setMinimumHeight(_FACES_PANEL_ROW_HEIGHT)
         self.targetFacesList.setMaximumHeight(_FACES_PANEL_ROW_HEIGHT)
 
@@ -3067,36 +3080,35 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             found[0].removeWidget(widget)
 
     # ------------------------------------------------------------------
-    # Bottom area: stacked batch buttons (left) + embedding controls (right)
+    # Bottom area: batch buttons (left) + embedding controls (right)
     # ------------------------------------------------------------------
     def _apply_custom_bottom_layout(self):
-        """Save Image | stacked batch buttons | embedding tools (+ the '+' button).
+        """Save Image | batch button row | embedding tools (+ the '+' button).
 
         Each group goes back into the grid cell its first widget used to occupy,
-        so the batch stack sits over the detected-faces list and the embedding
+        so the batch buttons sit over the detected-faces list and the embedding
         tools sit exactly over the embeddings list.
         """
         if getattr(self, "_custom_bottom_layout_applied", False):
             return
 
         self.targetFacesList.setMinimumWidth(_FACES_LIST_MIN_WIDTH)
-        self.targetFacesList.setMaximumWidth(_FACES_LIST_MAX_WIDTH)
         self.inputEmbeddingsList.setMinimumWidth(_EMBEDDINGS_LIST_MIN_WIDTH)
 
-        # Batch buttons, stacked.
+        # Batch buttons share a row above the detected-faces list.
         batch_widget = QtWidgets.QWidget(self)
-        batch_layout = QtWidgets.QVBoxLayout(batch_widget)
+        batch_layout = QtWidgets.QHBoxLayout(batch_widget)
         batch_layout.setContentsMargins(0, 0, 0, 0)
-        batch_layout.setSpacing(4)
+        batch_layout.setSpacing(3)
 
-        # Embedding tools: search box on top, button row (incl. '+') below.
+        # Embedding tools occupy one row; search shares the tab header below.
         embed_widget = QtWidgets.QWidget(self)
         embed_layout = QtWidgets.QVBoxLayout(embed_widget)
         embed_layout.setContentsMargins(0, 0, 0, 0)
-        embed_layout.setSpacing(4)
+        embed_layout.setSpacing(3)
         embed_btn_row = QtWidgets.QHBoxLayout()
         embed_btn_row.setContentsMargins(0, 0, 0, 0)
-        embed_btn_row.setSpacing(4)
+        embed_btn_row.setSpacing(3)
 
         if not self._place_container_at(self.batchImageButton, batch_widget):
             batch_widget.deleteLater()
@@ -3119,17 +3131,26 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
         batch_layout.addWidget(self.batchImageButton)
         batch_layout.addWidget(self.batchallImageButton)
+        batch_layout.addStretch()
+        for button in (self.batchImageButton, self.batchallImageButton):
+            self._set_compact_control_font(button)
+            policy = button.sizePolicy()
+            policy.setHorizontalPolicy(QtWidgets.QSizePolicy.Policy.Fixed)
+            button.setSizePolicy(policy)
+        self._set_compact_control_font(self.openEditorButton)
 
         self.inputEmbeddingsSearchBox.setMaximumWidth(_EMBEDDINGS_SEARCH_MAX_WIDTH)
-        embed_layout.addWidget(
-            self.inputEmbeddingsSearchBox, 0, QtCore.Qt.AlignmentFlag.AlignLeft
-        )
+        search = self.inputEmbeddingsSearchBox
+        placeholder_width = QtGui.QFontMetrics(search.font()).horizontalAdvance(search.placeholderText())
+        search.setMinimumWidth(min(_EMBEDDINGS_SEARCH_MAX_WIDTH, placeholder_width + 20))
         for btn in (
             self.openEditorButton,
             self.openEmbeddingButton,
             self.saveEmbeddingButton,
             self.saveEmbeddingAsButton,
         ):
+            if not btn.text():
+                btn.setFixedWidth(btn.iconSize().width() + 16)
             embed_btn_row.addWidget(btn)
         plus_button = self._find_embeddings_plus_button()
         if plus_button is not None:
@@ -3138,8 +3159,14 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             plus_button.show()
         embed_btn_row.addStretch()
         embed_layout.addLayout(embed_btn_row)
+        search_corner = QtWidgets.QWidget(self.embeddingTabs)
+        search_layout = QtWidgets.QHBoxLayout(search_corner)
+        search_layout.setContentsMargins(6, 0, 0, 0)
+        search_layout.addWidget(search)
+        self.embeddingTabs.setCornerWidget(search_corner, QtCore.Qt.Corner.TopRightCorner)
+        search.show()
 
-        # Save Image keeps its own cell, centered next to the stacked buttons.
+        # Save Image keeps its own cell, centered next to the batch buttons.
         save_loc = self._find_widget_layout(self.saveImageButton)
         if save_loc is not None:
             save_loc[0].setAlignment(
@@ -3204,8 +3231,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self._set_widget_stretch(self.graphicsViewFrame, 1, horizontal=False)
         self._set_widget_stretch(self.graphicsViewFrame, 1, horizontal=True)
 
-        # Embeddings list (and the tab widget / containers around it): only this
-        # column takes leftover width; the faces list column stays compact.
+        # Keep the faces column at its content width; embeddings take extra space.
         widget = self.inputEmbeddingsList
         while widget is not None and widget is not self.facesPanelGroupBox:
             self._set_expanding(widget, horizontal=True)
@@ -3257,6 +3283,8 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         Adding a widget to a new layout automatically removes it from the old one in Qt.
         """
         self._rightFacesFacesHolder.addWidget(self.targetFacesList)
+        self.targetFacesList.setMinimumWidth(_FACES_LIST_MIN_WIDTH)
+        self.targetFacesList.setMaximumWidth(16777215)
 
         sp = self.targetFacesList.sizePolicy()
         sp.setVerticalStretch(1)
@@ -3296,7 +3324,9 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
     def _restore_faces_strip_to_panel(self):
         """Restores widgets to their original left panel seamlessly."""
         if getattr(self, "_faces_list_offset_container", None) is not None:
-            self._faces_list_offset_container.layout().addWidget(self.targetFacesList)
+            self._faces_list_offset_container.layout().addWidget(
+                self.targetFacesList, 0, QtCore.Qt.AlignmentFlag.AlignLeft
+            )
             self.gridLayout_2.addWidget(self._faces_list_offset_container, 1, 1, 1, 1)
         else:
             self.gridLayout_2.addWidget(self.targetFacesList, 1, 1, 1, 1)

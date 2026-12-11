@@ -829,7 +829,7 @@ def get_arcface_template(image_size=112, mode="arcface112"):
 
 
 def _estimate_similarity_2d_batch(
-    lmk: np.ndarray, templates: np.ndarray
+    lmk: np.ndarray, templates: np.ndarray, *, strict: bool = False
 ) -> tuple[np.ndarray, int]:
     """Exact closed-form non-reflecting 2D Umeyama similarity across K templates.
 
@@ -837,6 +837,8 @@ def _estimate_similarity_2d_batch(
     without per-template Python loops or SVDs.
     """
     if not np.all(np.isfinite(lmk)):
+        if strict:
+            raise FaceAlignmentError("Expected five finite face landmarks")
         return np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32), 0
 
     P_raw = np.asarray(lmk, dtype=np.float64)  # (N, 2)
@@ -845,6 +847,8 @@ def _estimate_similarity_2d_batch(
     P = P_raw - src_mean  # (N, 2)
     denom = float(np.sum(P * P))
     if not np.isfinite(denom) or denom <= 1e-12:
+        if strict:
+            raise FaceAlignmentError("Could not estimate a similarity transform")
         return np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32), 0
 
     dst_mean = Q_raw.mean(axis=1)  # (K, 2)
@@ -871,7 +875,11 @@ def _estimate_similarity_2d_batch(
         & np.isfinite(ty)
         & np.isfinite(errors)
     )
+    if strict:
+        valid &= np.hypot(a, b) > 1e-12
     if not np.any(valid):
+        if strict:
+            raise FaceAlignmentError("Could not estimate a similarity transform")
         return np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32), 0
 
     errors_masked = np.where(valid, errors, np.inf)
@@ -892,9 +900,29 @@ def estimate_norm_arcface_template(lmk, src=arcface_src):
     return _estimate_similarity_2d_batch(lmk, src)
 
 
+class FaceAlignmentError(ValueError):
+    """The detected landmarks could not be aligned to a face template."""
+
+
+def _estimate_face_similarity(lmk, template):
+    if hasattr(trans.SimilarityTransform, "from_estimate"):
+        tform = trans.SimilarityTransform.from_estimate(lmk, template)
+        if not tform:
+            return None
+    else:
+        tform = trans.SimilarityTransform()
+        if not tform.estimate(lmk, template):
+            return None
+    matrix = tform.params[0:2, :]
+    if not np.isfinite(matrix).all() or not np.any(matrix[0, :2]):
+        return None
+    return tform
+
+
 # lmk is prediction; src is template
-def estimate_norm(lmk, image_size=112, mode="arcface112"):
-    assert lmk.shape == (5, 2)
+def estimate_norm(lmk, image_size=112, mode="arcface112", *, strict=False):
+    if lmk.shape != (5, 2):
+        raise FaceAlignmentError("Expected five finite face landmarks")
     if mode != "arcfacemap":
         if mode == "arcface112":
             src = float(image_size) / 112.0 * arcface_src
@@ -905,7 +933,11 @@ def estimate_norm(lmk, image_size=112, mode="arcface112"):
             src[:, :, 0] += factor * 8.0
     else:
         src = float(image_size) / 112.0 * src_map[112]
-    return _estimate_similarity_2d_batch(lmk, src)
+    try:
+        with np.errstate(over="raise", invalid="raise", divide="raise"):
+            return _estimate_similarity_2d_batch(lmk, src, strict=strict)
+    except FloatingPointError as exc:
+        raise FaceAlignmentError("Could not estimate a similarity transform") from exc
 
 
 def warp_face_by_bounding_box(img, bboxes, image_size=112):
@@ -969,7 +1001,7 @@ def warp_face_by_face_landmark_5(
     # pad image by image size
     img = pad_image_by_size(img, image_size)
 
-    M, pose_index = estimate_norm(kpss, image_size, mode=mode)
+    M, pose_index = estimate_norm(kpss, image_size, mode=mode, strict=True)
 
     mode_kgm = (
         "nearest" if interpolation == v2.InterpolationMode.NEAREST else "bilinear"
@@ -1669,20 +1701,18 @@ def detect_img_color(img):
 
 
 def get_face_orientation(face_size, lmk):
-    assert lmk.shape == (5, 2)
-    src = np.squeeze(arcface_src, axis=0)
-    src = float(face_size) / 112.0 * src
-
-    # Use instance-based estimate for compatibility
-    if hasattr(trans.SimilarityTransform, "from_estimate"):
-        tform = trans.SimilarityTransform.from_estimate(lmk, src)
-    else:
-        tform = trans.SimilarityTransform()
-        tform.estimate(lmk, src)
-
-    angle_deg_to_front = np.rad2deg(tform.rotation)
-
-    return angle_deg_to_front
+    if (
+        not np.isfinite(face_size) or face_size <= 0
+        or lmk.shape != (5, 2) or not np.isfinite(lmk).all()
+    ):
+        return None
+    try:
+        with np.errstate(over="raise", invalid="raise", divide="raise"):
+            template = (float(face_size) / 112.0) * arcface_src[0]
+            tform = _estimate_face_similarity(lmk, template)
+    except (FloatingPointError, np.linalg.LinAlgError):
+        return None
+    return np.rad2deg(tform.rotation) if tform is not None else None
 
 
 def rgb_to_yuv(image, normalize=False):

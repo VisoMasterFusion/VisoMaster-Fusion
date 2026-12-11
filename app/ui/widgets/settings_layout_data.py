@@ -275,7 +275,7 @@ SETTINGS_LAYOUT_DATA: Any = {
             "level": 1,
             "label": "Keep Controls Active",
             "default": False,
-            "help": "Keep the controls active during recording.",
+            "help": "Keep controls active during standard recording. Fragmented MP4 recording locks the controls so resumed frames use the same settings.",
         },
         "TrackMarkersToggle": {
             "level": 1,
@@ -410,11 +410,23 @@ SETTINGS_LAYOUT_DATA: Any = {
         },
     },
     "Video Recording Settings": {
+        "ForceFragmentedRecordingToggle": {
+            "level": 1,
+            "label": "Use Fragmented MP4 for Recording",
+            "default": False,
+            "help": "Save video recordings and Job Manager tasks as recoverable fragmented MP4 work files. After a crash, recording resumes from the last complete fragment. With this setting off, the watchdog restarts interrupted tasks from their original starting frame. Requires FFmpeg and FFprobe on Windows.",
+        },
         "ConfirmBeforeStoppingRecordingToggle": {
             "level": 1,
             "label": "Confirm Before Stopping Recording",
             "default": True,
             "help": "Show a confirmation prompt before manually stopping a recording.",
+        },
+        "ConfirmRecordingRecoveryToggle": {
+            "level": 1,
+            "label": "Confirm Before Resuming Interrupted Tasks",
+            "default": True,
+            "help": "Ask whether to continue an interrupted task when you launch the app. Watchdog restarts always recover automatically.",
         },
         "OutputFpsCapEnableToggle": {
             "level": 1,
@@ -569,6 +581,12 @@ SETTINGS_LAYOUT_DATA: Any = {
             "label": "Keep Selected Input Faces / Embeddings",
             "default": False,
             "help": "Keep the selected Input Faces Or Embeddings when switching Target Media.",
+        },
+        "KeepFoundFacesToggle": {
+            "level": 1,
+            "label": "Keep Found Faces",
+            "default": False,
+            "help": "Keep found faces and their swap assignments when switching target media.",
         },
         "SwapOnlyBestMatchEnableToggle": {
             "level": 1,

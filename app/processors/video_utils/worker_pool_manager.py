@@ -1,7 +1,7 @@
 import queue
 import gc
 import time
-from typing import TYPE_CHECKING, List, Optional, Tuple, Dict, Any
+from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Dict, Any
 
 import numpy
 import torch
@@ -9,6 +9,7 @@ from PySide6.QtCore import QObject, QTimer
 
 from app.processors.workers.frame_worker import FrameWorker
 from app.helpers.typing_helper import ControlTypes, FacesParametersTypes
+from app.processors.video_utils.recovery_session import exit_on_cuda_error
 
 if TYPE_CHECKING:
     from app.ui.main_ui import MainWindow
@@ -76,6 +77,14 @@ class WorkerPoolManager(QObject):
         self._vram_idle_cleanup_timer.timeout.connect(
             self._perform_debounced_vram_cleanup
         )
+
+    @staticmethod
+    def _run_cuda_cleanup(operation: Callable[[], None]) -> None:
+        try:
+            operation()
+        except Exception as exc:
+            exit_on_cuda_error(exc)
+            raise
 
     def recreate_queue(self, maxsize: int) -> None:
         """
@@ -207,7 +216,7 @@ class WorkerPoolManager(QObject):
                     fw.request_ort_arena_shrink()
                 gc.collect()
                 if torch.cuda.is_available() and torch.cuda.is_initialized():
-                    torch.cuda.empty_cache()
+                    self._run_cuda_cleanup(torch.cuda.empty_cache)
             return
 
         print(
@@ -299,15 +308,15 @@ class WorkerPoolManager(QObject):
             for stream in self.worker_streams:
                 try:
                     stream.synchronize()
-                except Exception:
-                    pass
-            torch.cuda.synchronize(gpu_id)
+                except Exception as e:
+                    exit_on_cuda_error(e)
+            self._run_cuda_cleanup(lambda: torch.cuda.synchronize(gpu_id))
 
         gc.collect()
         # PROTECTED: Only empty cache if CUDA is already awake.
         # Calling empty_cache() on an asleep GPU forces a 2GB context initialization.
         if torch.cuda.is_available() and torch.cuda.is_initialized():
-            torch.cuda.empty_cache()
+            self._run_cuda_cleanup(torch.cuda.empty_cache)
 
     def _clear_module_vram_caches(self) -> None:
         """Purges all module-level LRU tensor caches and external VR reprojection tables."""
@@ -333,6 +342,7 @@ class WorkerPoolManager(QObject):
             )
             platform_support.clear_all_vram_caches(device_type)
         except Exception as e:
+            exit_on_cuda_error(e)
             print(f"[WARN] WorkerPoolManager: Error clearing module VRAM caches: {e}")
 
     def _trigger_smart_single_frame_gc(self) -> None:
@@ -358,7 +368,7 @@ class WorkerPoolManager(QObject):
         self._single_frame_scrub_count = 0
         gc.collect()
         if torch.cuda.is_available() and torch.cuda.is_initialized():
-            torch.cuda.empty_cache()
+            self._run_cuda_cleanup(torch.cuda.empty_cache)
 
     def _launch_async_single_frame_worker(
         self, frame_number: int, frame: numpy.ndarray, generation: int

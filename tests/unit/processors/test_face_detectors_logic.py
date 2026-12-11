@@ -13,6 +13,20 @@ import torch
 from app.processors.external.yolox.tracker.byte_tracker import BYTETracker, STrack
 from app.processors.face_detectors import FaceDetectors
 
+def test_face_orientation_rejects_invalid_landmarks_without_raising():
+    from app.processors.utils import faceutil
+
+    template = faceutil.arcface_src[0]
+    rotated = template @ np.array([[0, 1], [-1, 0]], dtype=np.float32)
+    np.testing.assert_allclose(faceutil.get_face_orientation(112, rotated), -90, atol=1e-5)
+
+    with np.errstate(all="raise"):
+        assert faceutil.get_face_orientation(112, np.zeros_like(template)) is None
+        assert faceutil.get_face_orientation(112, np.full_like(template, np.nan)) is None
+        assert faceutil.get_face_orientation(112, template * np.float32(3e36)) is None
+
+
+
 
 def test_face_detectors_center_cache_lock_and_single_landmark_refinement():
     mp = MagicMock()

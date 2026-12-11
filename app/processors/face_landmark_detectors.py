@@ -308,13 +308,16 @@ class FaceLandmarkDetectors:
         )
 
         # Call the specific detection function with kwargs
-        kpss_5, kpss, scores = detection_function(
-            img,
-            bbox=bbox,
-            det_kpss=det_kpss,
-            from_points=effective_from_points,
-            **kwargs,
-        )
+        try:
+            kpss_5, kpss, scores = detection_function(
+                img,
+                bbox=bbox,
+                det_kpss=det_kpss,
+                from_points=effective_from_points,
+                **kwargs,
+            )
+        except faceutil.FaceAlignmentError:
+            return [], [], []
 
         # --- Filtering Logic ---
         # We check if detection produced a result.

@@ -1,5 +1,7 @@
 from types import SimpleNamespace
 
+import pytest
+
 from app.ui.widgets.actions import common_actions
 from app.ui.widgets.actions import card_actions, job_manager_actions, list_view_actions
 from app.ui.widgets.actions import save_load_actions
@@ -1726,7 +1728,9 @@ def test_scan_guard_restores_target_media_card_checked_state(monkeypatch):
     assert len(toast_calls) == 2
 
 
-def test_target_media_load_clears_single_frame_preview_caches(monkeypatch):
+@pytest.mark.parametrize("keep_faces", [False, True])
+@pytest.mark.parametrize("network_media", [False, True])
+def test_target_media_load_resets_media_state(monkeypatch, keep_faces, network_media):
     class _Capture:
         def __init__(self):
             self.released = False
@@ -1752,14 +1756,20 @@ def test_target_media_load_clears_single_frame_preview_caches(monkeypatch):
     clear_calls = []
     capture = _Capture()
     toggled = []
+    face = object()
+    marker_resets = []
+    input_resets = []
 
     main_window = SimpleNamespace(
         selected_video_button=SimpleNamespace(toggle=lambda: toggled.append(True)),
-        selected_target_face_id=None,
+        selected_target_face_id="face",
+        cur_selected_target_face_button=face,
+        target_faces={"face": face},
         current_widget_parameters={},
-        parameters={},
+        parameters={"face": {"setting": 10}},
         control={
             "AutoSwapToggle": False,
+            "KeepFoundFacesToggle": keep_faces,
             "SendVirtCamFramesEnableToggle": False,
         },
         video_processor=SimpleNamespace(
@@ -1791,24 +1801,39 @@ def test_target_media_load_clears_single_frame_preview_caches(monkeypatch):
         file_type="video",
         media_path="new.mp4",
         media_capture=None,
-        reset_related_widgets_and_values=lambda: None,
         _restore_pre_click_checked_state=lambda: None,
         _toggle_timeline_visibility=lambda *_args, **_kwargs: None,
     )
+    card.reset_related_widgets_and_values = (
+        widget_components.TargetMediaCardButton.reset_related_widgets_and_values.__get__(card)
+    )
 
+    video_actions = widget_components.video_control_actions
+    monkeypatch.setattr(video_actions, "set_up_video_seek_line_edit", lambda _: None)
+    monkeypatch.setattr(video_actions, "reset_media_buttons", lambda _: None)
+    monkeypatch.setattr(video_actions, "remove_all_markers", marker_resets.append)
+    monkeypatch.setattr(card_actions, "uncheck_all_input_faces", input_resets.append)
+    monkeypatch.setattr(card_actions, "uncheck_all_merged_embeddings", lambda _: None)
+    monkeypatch.setattr(
+        card_actions, "clear_target_faces", lambda window, **_: window.target_faces.clear()
+    )
     monkeypatch.setattr(
         "app.ui.widgets.widget_components.get_video_rotation", lambda *_args: 0
     )
-    monkeypatch.setattr(
-        "app.ui.widgets.widget_components.misc_helpers.check_and_warn_vfr",
-        lambda *_args, **_kwargs: None,
-    )
-    monkeypatch.setattr(
-        "app.ui.widgets.widget_components.cv2.VideoCapture", lambda *_args: capture
-    )
+    events = []
+    helpers = widget_components.misc_helpers
+    monkeypatch.setattr(helpers, "is_network_media_path", lambda _path: network_media)
+    monkeypatch.setattr(helpers, "check_and_warn_vfr", lambda _path: events.append("vfr"))
+    open_capture = MagicMock(side_effect=lambda *_a, **_kw: events.append("open") or capture)
+    monkeypatch.setattr(helpers, "open_video_capture", open_capture)
+
+    def read_first_frame(*_args, **_kwargs):
+        events.append("read")
+        return True, "frame0"
+
     monkeypatch.setattr(
         "app.ui.widgets.widget_components.misc_helpers.read_frame",
-        lambda *_args, **_kwargs: (True, "frame0"),
+        read_first_frame,
     )
     monkeypatch.setattr(
         "app.ui.widgets.widget_components.common_widget_actions.get_pixmap_from_frame",
@@ -1829,12 +1854,26 @@ def test_target_media_load_clears_single_frame_preview_caches(monkeypatch):
 
     widget_components.TargetMediaCardButton.load_media(card)
 
+    assert events == (["open", "read", "vfr"] if network_media else ["vfr", "open", "read"])
+    assert open_capture.call_args.kwargs["opencv_open_timeout_ms"] == (15000 if network_media else None)
+    assert capture.set_calls.count((widget_components.cv2.CAP_PROP_POS_FRAMES, 0)) == (1 if network_media else 2)
     assert toggled == [True]
     assert clear_calls == [True]
     assert refresh_calls == [{"synchronous": True}]
     assert main_window.video_processor.current_frame == "frame0"
     assert main_window.video_processor.media_capture is capture
     assert main_window.selected_video_button is card
+    assert marker_resets == [main_window]
+    assert input_resets == ([] if keep_faces else [main_window])
+    if keep_faces:
+        assert main_window.target_faces == {"face": face}
+        assert main_window.parameters == {"face": {"setting": 10}}
+        assert main_window.selected_target_face_id == "face"
+        assert main_window.cur_selected_target_face_button is face
+    else:
+        assert main_window.target_faces == {}
+        assert main_window.parameters == {}
+        assert main_window.selected_target_face_id is None
 
 
 def test_scan_guard_restores_input_face_card_checked_state(monkeypatch):
@@ -1957,6 +1996,9 @@ def test_target_face_context_menu_disables_mutating_actions_while_scan_is_active
         target_face_button.small_thumbnails_action = _DummyButton("Small Thumbnails")
         target_face_button.large_thumbnails_action = _DummyButton("Large Thumbnails")
         target_face_button.remove_action = _DummyButton("Remove from List")
+        target_face_button.remove_others_action = _DummyButton(
+            "Remove Other Faces from List"
+        )
 
     def exec_context_menu(point):
         menu_exec_calls.append(point)
@@ -1968,6 +2010,7 @@ def test_target_face_context_menu_disables_mutating_actions_while_scan_is_active
                 "load_parameters": target_face_button.load_parameters_action.enabled,
                 "load_parameters_and_settings": target_face_button.load_parameters_and_settings_action.enabled,
                 "remove": target_face_button.remove_action.enabled,
+                "remove_others": target_face_button.remove_others_action.enabled,
             }
         )
 
@@ -1979,6 +2022,7 @@ def test_target_face_context_menu_disables_mutating_actions_while_scan_is_active
     target_face_button.create_context_menu = create_context_menu
     target_face_button._exec_context_menu = exec_context_menu
     target_face_button._release_context_menu = release_context_menu
+    target_face_button.main_window.target_faces = {"first": object(), "second": object()}
     target_face_button.main_window.scan_issue_worker = object()
 
     widget_components.TargetFaceCardButton.on_context_menu(target_face_button, 12)
@@ -1990,6 +2034,7 @@ def test_target_face_context_menu_disables_mutating_actions_while_scan_is_active
         "load_parameters": False,
         "load_parameters_and_settings": False,
         "remove": False,
+        "remove_others": False,
     }
     assert menu_exec_calls == [12]
     assert target_face_button.remove_action is None
@@ -2006,9 +2051,16 @@ def test_target_face_context_menu_disables_mutating_actions_while_scan_is_active
         "load_parameters": True,
         "load_parameters_and_settings": True,
         "remove": True,
+        "remove_others": True,
     }
     assert menu_exec_calls == [12, 34]
     assert target_face_button.remove_action is None
+
+    target_face_button.main_window.target_faces.pop("second")
+    widget_components.TargetFaceCardButton.on_context_menu(target_face_button, 56)
+    assert menu_state_snapshots[-1]["remove"] is True
+    assert menu_state_snapshots[-1]["remove_others"] is False
+    assert target_face_button.remove_others_action is None
 
 
 def test_target_face_refresh_display_label_does_not_require_context_menu():

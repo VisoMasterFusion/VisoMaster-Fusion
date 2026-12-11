@@ -307,6 +307,13 @@ class TargetMediaLoaderWorker(qtc.QThread):
             else:
                 q_image, metadata = thumbnail_result, None
 
+            if (
+                (q_image is None or q_image.isNull()) and file_type == "video"
+                and misc_helpers.is_network_media_path(media_file_path)
+            ):
+                # Keep the file selectable if the network preview could not be read.
+                q_image = QImage(160, 90, QImage.Format.Format_RGB32)
+                q_image.fill(qtc.Qt.GlobalColor.darkGray)
             if q_image and not q_image.isNull():
                 q_image.setText("viso_folder_key", folder_key)
                 return (
@@ -323,6 +330,8 @@ class TargetMediaLoaderWorker(qtc.QThread):
 
         # Determine thread count safely, capping at 16 to avoid OS resource exhaustion
         max_workers = min(16, (os.cpu_count() or 1) + 4)
+        if any(misc_helpers.is_network_media_path(path) for path, _, _ in paired_entries):
+            max_workers = min(max_workers, 4)
 
         executor = ThreadPoolExecutor(max_workers=max_workers)
         try:

@@ -93,6 +93,15 @@ def create_control(main_window: "MainWindow", control_name, control_value):
     main_window.control[control_name] = control_value
 
 
+def recording_parameters_locked(main_window: "MainWindow") -> bool:
+    processor = getattr(main_window, "video_processor", None)
+    state = getattr(processor, "recovery_state", None)
+    return (
+        isinstance(state, dict) and state.get("strategy") == "resume"
+        and bool(getattr(processor, "recording", False) or getattr(processor, "is_processing_segments", False))
+    )
+
+
 def update_control(
     main_window: "MainWindow",
     control_name,
@@ -101,7 +110,7 @@ def update_control(
     exec_function_args: Optional[list] = None,
     enable_refresh_frame: bool = True,
 ):
-    if getattr(main_window, "_syncing_marker_widgets", False):
+    if getattr(main_window, "_syncing_marker_widgets", False) or recording_parameters_locked(main_window):
         return
     exec_function_args = exec_function_args or []
     current_position = main_window.videoSeekSlider.value()
@@ -170,7 +179,7 @@ def update_parameter(
     exec_function: Optional[Callable] = None,
     exec_function_args: Optional[list] = None,
 ):
-    if getattr(main_window, "_syncing_marker_widgets", False):
+    if getattr(main_window, "_syncing_marker_widgets", False) or recording_parameters_locked(main_window):
         return
     exec_function_args = exec_function_args or []
     current_position = main_window.videoSeekSlider.value()
@@ -781,14 +790,21 @@ def extract_frame_as_image(
     elif file_type == "video":
         # Get rotation for thumbnail
         rotation_angle = get_video_rotation(media_file_path)
+        network_media = misc_helpers.is_network_media_path(media_file_path)
+        from app.processors.video_utils.nv_video_codec import open_opencv_video_capture
+
         # Retry up to 3 times with a 500 ms backoff.  Freshly recorded output files
         # may still be held open by ffmpeg or the OS write cache when the media panel
         # first tries to generate a thumbnail, causing cap.isOpened() to fail or
         # CAP_PROP_FRAME_COUNT to return 0.  This is especially common on Windows 10.
         import time as _time
 
-        for _attempt in range(3):
-            cap = cv2.VideoCapture(media_file_path)
+        attempts = 1 if network_media else 3
+        for _attempt in range(attempts):
+            cap = open_opencv_video_capture(
+                media_file_path, open_timeout_ms=5000 if network_media else None,
+                thumbnail=network_media,
+            )
             ret = False
             try:
                 if cap.isOpened():
@@ -809,15 +825,15 @@ def extract_frame_as_image(
                         frame_rate=max(0.0, frame_rate),
                         bitrate_kbits=max(0.0, bitrate_kbits),
                     )
-                    if total_frames > 0:
-                        middle_frame_no = total_frames // 2
-                        cap.set(cv2.CAP_PROP_POS_FRAMES, middle_frame_no)
+                    if network_media or total_frames > 0:
+                        if not network_media:
+                            cap.set(cv2.CAP_PROP_POS_FRAMES, total_frames // 2)
                         ret, frame = misc_helpers.read_frame(cap, rotation_angle)
             finally:
                 misc_helpers.release_capture(cap)
             if ret:
                 break  # success — exit retry loop
-            if _attempt < 2:
+            if _attempt + 1 < attempts:
                 _time.sleep(0.5)  # wait before retry (file may still be flushed)
     elif file_type == "webcam":
         camera = cv2.VideoCapture(webcam_index, webcam_backend)
@@ -918,7 +934,11 @@ def set_widgets_values_using_face_id_parameters(
             refresh_frame(main_window)
 
 
-def set_control_widgets_values(main_window: "MainWindow", enable_exec_func=True):
+def set_control_widgets_values(
+    main_window: "MainWindow", enable_exec_func=True, *,
+    skip_keys: frozenset[str] = frozenset(),
+    skip_exec_keys: frozenset[str] = frozenset(),
+):
     """
     Set the values of control widgets based on the `control` data in the `main_window`.
 
@@ -939,6 +959,8 @@ def set_control_widgets_values(main_window: "MainWindow", enable_exec_func=True)
     try:
         # Iterate through control items and update widgets
         for control_name, control_value in control.items():
+            if control_name in skip_keys:
+                continue
             widget = parameter_widgets.get(control_name)
 
             if widget:
@@ -949,7 +971,7 @@ def set_control_widgets_values(main_window: "MainWindow", enable_exec_func=True)
                     # QUAL-05: Delegate to shared helper instead of inline isinstance chain
                     _set_single_widget_value(widget, control_value)
 
-                    if enable_exec_func:
+                    if enable_exec_func and control_name not in skip_exec_keys:
                         # Execute any associated function, if defined
                         widget_definition = all_widget_options.get(
                             control_name

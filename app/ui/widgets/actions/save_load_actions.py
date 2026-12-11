@@ -2,6 +2,7 @@ import os
 import json
 import hashlib
 import io
+import tempfile
 import threading
 from pathlib import Path
 import uuid
@@ -156,8 +157,14 @@ def _save_hashed_kv_payload(
 
         # 4. Only write to disk if the file doesn't already exist (Deduplication)
         if not kv_map_file.exists():
-            with open(kv_map_file, "wb") as f:
-                f.write(buffer_bytes)
+            f = tempfile.NamedTemporaryFile(dir=kv_data_dir, suffix=".tmp", delete=False)
+            temporary_path = Path(f.name)
+            try:
+                with f:
+                    f.write(buffer_bytes)
+                os.replace(temporary_path, kv_map_file)
+            finally:
+                temporary_path.unlink(missing_ok=True)
             print(f"[INFO] Saved new K/V map: {kv_map_file.name}")
         else:
             print(
@@ -197,9 +204,15 @@ def sanitize_markers_dictionary(
         marker_payload = copy.deepcopy(marker_data)
 
         # 1. Sanitize Control Settings
-        marker_payload["control"] = sanitize_state_dictionary(
-            marker_payload.get("control", {}), default_control
-        )
+        marker_control = marker_payload.get("control")
+        if isinstance(marker_control, misc_helpers.ParametersDict):
+            marker_control = marker_control.data
+        if isinstance(marker_control, dict):
+            marker_payload["control"] = {
+                key: value for key, value in marker_control.items()
+                if key in default_control
+                and key not in video_control_actions.PROTECTED_MARKER_CONTROL_KEYS
+            }
 
         # 2. Sanitize Parameters (mapped by face_id)
         if "parameters" in marker_payload:
@@ -369,6 +382,96 @@ def _apply_workspace_window_state(
     main_window.menuBar().show()
     main_window.is_full_screen = False
     return True
+
+
+def _restore_workspace_dock_layout(
+    main_window: "MainWindow", window_state: dict, dock_state: str
+) -> None:
+    if not dock_state:
+        if hasattr(main_window, "cancel_pending_dock_state_restore"):
+            main_window.cancel_pending_dock_state_restore()
+        return
+    try:
+        state = QtCore.QByteArray.fromBase64(dock_state.encode("utf-8"))
+        if hasattr(main_window, "schedule_dock_state_restore"):
+            maximized = bool(window_state.get("isMaximized", False))
+            main_window.schedule_dock_state_restore(
+                state,
+                expect_maximized=maximized,
+                expect_fullscreen=bool(window_state.get("isFullScreen", False)) and not maximized,
+                expected_width=window_state.get("width"),
+            )
+        else:
+            main_window.restoreState(state)
+            main_window._refresh_panel_visibility_state_from_widgets()
+    except Exception as exc:
+        print(f"[WARN] Failed to restore dock layout: {exc}")
+
+
+def load_last_workspace_appearance(
+    main_window: "MainWindow", *, restore_layout: bool = False
+) -> bool:
+    """Apply startup appearance and return the saved workspace auto-load preference."""
+    from app.ui.widgets.settings_layout_data import SETTINGS_LAYOUT_DATA
+
+    data = {}
+    try:
+        path = main_window.last_workspace_path
+        if path.is_file():
+            with path.open(encoding="utf-8") as workspace:
+                saved = json.load(workspace)
+            if isinstance(saved, dict):
+                data = saved
+    except (OSError, ValueError) as exc:
+        print(f"[WARN] Could not read the last workspace appearance: {exc}")
+
+    control = data.get("control")
+    control = control if isinstance(control, dict) else {}
+    theme_setting = SETTINGS_LAYOUT_DATA["Appearance"]["ThemeSelection"]
+    theme = control.get("ThemeSelection")
+    if theme not in theme_setting["options"]:
+        theme = theme_setting["default"]
+    main_window.control["ThemeSelection"] = theme
+    widget = main_window.parameter_widgets.get("ThemeSelection")
+    if widget is not None:
+        blocked = widget.blockSignals(True)
+        try:
+            widget.setCurrentText(theme)
+        finally:
+            widget.blockSignals(blocked)
+    try:
+        control_actions.change_theme(main_window, theme)
+    except (OSError, RuntimeError) as exc:
+        print(f"[WARN] Could not apply the saved theme: {exc}")
+
+    if restore_layout:
+        _restore_last_workspace_layout(main_window, data)
+    return bool(control.get("AutoLoadWorkspaceToggle", False))
+
+
+def _restore_last_workspace_layout(main_window: "MainWindow", data: dict) -> None:
+    if not data:
+        return
+    try:
+        window_state = data.get("window_state_data", {})
+        dock_state = window_state.get("dock_state", data.get("dock_state", ""))
+        if dock_state:
+            if _apply_workspace_window_state(main_window, window_state):
+                QtCore.QTimer.singleShot(
+                    0, partial(_clamp_window_frame_to_available_geometry, main_window)
+                )
+            _restore_workspace_dock_layout(main_window, window_state, dock_state)
+        if "scan_tools_expanded" in window_state and hasattr(main_window, "scanToolsToggleButton"):
+            video_control_actions.set_scan_tools_expanded(
+                main_window, window_state["scan_tools_expanded"]
+            )
+        section_states = window_state.get(
+            "parameter_section_states", data.get("parameter_section_states")
+        )
+        if isinstance(section_states, dict):
+            main_window.apply_parameter_section_states(section_states)
+    except (OSError, ValueError, AttributeError, TypeError, RuntimeError) as exc:
+        print(f"[WARN] Could not restore the last workspace layout: {exc}")
 
 
 def open_embeddings_from_file(main_window: "MainWindow"):
@@ -787,30 +890,6 @@ def load_parameters_and_settings(
                         )
 
         common_widget_actions.refresh_frame(main_window)
-
-
-def get_auto_load_workspace_toggle(
-    main_window: "MainWindow", data_filename: str | bool = False
-):
-    if not data_filename:
-        data_filename, _ = QtWidgets.QFileDialog.getOpenFileName(
-            main_window, filter="JSON (*.json)"
-        )
-    # Check if File exists (In cases when filename is passed as function argument instead of from the file picker)
-    if isinstance(data_filename, str) and not Path(data_filename).is_file():
-        data_filename = False
-    if data_filename:
-        try:
-            with open(data_filename, "r", encoding="utf-8") as data_file:
-                data = json.load(data_file)
-        except (OSError, json.JSONDecodeError):
-            return False
-        if not isinstance(data, dict):
-            return False
-        control = data.get("control")
-        if not isinstance(control, dict):
-            return False
-        return bool(control.get("AutoLoadWorkspaceToggle", False))
 
 
 def load_saved_workspace(
@@ -1725,30 +1804,9 @@ def load_saved_workspace(
                     partial(_clamp_window_frame_to_available_geometry, main_window),
                 )
 
-            # restore dock layout if it was saved
-            dock_state_str = window_state.get("dock_state", data.get("dock_state", ""))
-            if dock_state_str:
-                try:
-                    ba = QtCore.QByteArray.fromBase64(dock_state_str.encode("utf-8"))
-                    if hasattr(main_window, "schedule_dock_state_restore"):
-                        expect_maximized = bool(window_state.get("isMaximized", False))
-                        expect_fullscreen = (
-                            bool(window_state.get("isFullScreen", False))
-                            and not expect_maximized
-                        )
-                        main_window.schedule_dock_state_restore(
-                            ba,
-                            expect_maximized=expect_maximized,
-                            expect_fullscreen=expect_fullscreen,
-                            expected_width=window_state.get("width"),
-                        )
-                    else:
-                        main_window.restoreState(ba)
-                        main_window._refresh_panel_visibility_state_from_widgets()
-                except Exception as e:
-                    print(f"[WARN] Failed to restore dock layout: {e}")
-            elif hasattr(main_window, "cancel_pending_dock_state_restore"):
-                main_window.cancel_pending_dock_state_restore()
+            _restore_workspace_dock_layout(
+                main_window, window_state, window_state.get("dock_state", data.get("dock_state", ""))
+            )
             _workspace_load_succeeded = True
         except (json.JSONDecodeError, KeyError, TypeError) as e:
             QtWidgets.QMessageBox.critical(
@@ -1834,7 +1892,6 @@ def save_current_workspace(
         dock_state_data = dock_state_source.toBase64().data().decode("utf-8")
     except Exception:
         dock_state_data = ""
-
     def _widget_alive(obj: Any) -> TypeGuard[Any]:
         return obj is not None and (not isinstance(obj, QtCore.QObject) or isValid(obj))
 

@@ -741,6 +741,65 @@ def test_save_workspace_includes_inactive_tabs_and_stable_ids(tmp_path, monkeypa
     assert saved["embedding_tabs_state"]["tabs"][1]["embedding_ids"] == ["b"]
 
 
+@pytest.mark.parametrize("restore_layout", [False, True])
+def test_startup_applies_saved_theme_without_loading_workspace(
+    tmp_path, monkeypatch, restore_layout
+):
+    from PySide6 import QtCore
+    from app.ui.widgets.actions import save_load_actions
+
+    dock_state = QtCore.QByteArray(b"saved dock layout")
+    saved = {
+        "control": {"ThemeSelection": "Light", "AutoLoadWorkspaceToggle": False},
+        "window_state_data": {
+            "dock_state": dock_state.toBase64().data().decode("ascii"),
+            "width": 1200,
+            "isMaximized": True,
+            "scan_tools_expanded": True,
+            "parameter_section_states": {"swapper": False},
+        }
+    }
+    path = tmp_path / "last_workspace.json"
+    path.write_text(json.dumps(saved), encoding="utf-8")
+    theme_widget = MagicMock()
+    theme_widget.blockSignals.return_value = False
+    window = SimpleNamespace(
+        last_workspace_path=path,
+        control={"ThemeSelection": "Glass Studio"},
+        parameter_widgets={"ThemeSelection": theme_widget},
+        schedule_dock_state_restore=MagicMock(),
+        scanToolsToggleButton=MagicMock(),
+        apply_parameter_section_states=MagicMock(),
+    )
+    apply_geometry = MagicMock(return_value=False)
+    apply_theme = MagicMock()
+    load_workspace = MagicMock()
+    set_scan_tools = MagicMock()
+    monkeypatch.setattr(save_load_actions, "_apply_workspace_window_state", apply_geometry)
+    monkeypatch.setattr(save_load_actions, "load_saved_workspace", load_workspace)
+    monkeypatch.setattr(save_load_actions.control_actions, "change_theme", apply_theme)
+    monkeypatch.setattr(save_load_actions.video_control_actions, "set_scan_tools_expanded", set_scan_tools)
+
+    assert save_load_actions.load_last_workspace_appearance(
+        window, restore_layout=restore_layout
+    ) is False
+
+    assert window.control["ThemeSelection"] == "Light"
+    theme_widget.setCurrentText.assert_called_once_with("Light")
+    apply_theme.assert_called_once_with(window, "Light")
+    if restore_layout:
+        apply_geometry.assert_called_once_with(window, saved["window_state_data"])
+        window.schedule_dock_state_restore.assert_called_once_with(
+            dock_state, expect_maximized=True, expect_fullscreen=False, expected_width=1200
+        )
+        set_scan_tools.assert_called_once_with(window, True)
+        window.apply_parameter_section_states.assert_called_once_with({"swapper": False})
+    else:
+        apply_geometry.assert_not_called()
+        window.schedule_dock_state_restore.assert_not_called()
+    load_workspace.assert_not_called()
+
+
 def test_save_workspace_non_theatre_uses_live_window_state(tmp_path):
     save_path = tmp_path / "workspace.json"
     geometry = _FakeGeometry(5, 6, 700, 500)
@@ -1617,31 +1676,30 @@ def test_workspace_load_handles_malformed_json_and_non_dict_root(tmp_path, monke
     monkeypatch.setattr(
         video_control_actions, "block_if_issue_scan_active", lambda *_a, **_k: False
     )
-    mw = SimpleNamespace()
+    mw = SimpleNamespace(control={}, parameter_widgets={})
+    change_theme = MagicMock()
+    monkeypatch.setattr(real_save_load_actions.control_actions, "change_theme", change_theme)
 
     bad_json = tmp_path / "bad.json"
     bad_json.write_text("{not valid", encoding="utf-8")
-    assert (
-        real_save_load_actions.get_auto_load_workspace_toggle(mw, str(bad_json))
-        is False
-    )
+    mw.last_workspace_path = bad_json
+    assert real_save_load_actions.load_last_workspace_appearance(mw) is False
     real_save_load_actions.load_saved_workspace(mw, str(bad_json))
 
     list_json = tmp_path / "list.json"
     list_json.write_text("[1, 2, 3]", encoding="utf-8")
-    assert (
-        real_save_load_actions.get_auto_load_workspace_toggle(mw, str(list_json))
-        is False
-    )
+    mw.last_workspace_path = list_json
+    assert real_save_load_actions.load_last_workspace_appearance(mw) is False
     real_save_load_actions.load_saved_workspace(mw, str(list_json))
 
     bad_ctl = tmp_path / "bad_ctl.json"
     bad_ctl.write_text(json.dumps({"control": "not_a_dict"}), encoding="utf-8")
-    assert (
-        real_save_load_actions.get_auto_load_workspace_toggle(mw, str(bad_ctl)) is False
-    )
+    mw.last_workspace_path = bad_ctl
+    assert real_save_load_actions.load_last_workspace_appearance(mw) is False
     real_save_load_actions.load_saved_workspace(mw, str(bad_ctl))
 
+    assert mw.control["ThemeSelection"] == "Glass Studio"
+    change_theme.assert_called_with(mw, "Glass Studio")
     assert not hasattr(real_save_load_actions, "save_current_job")
 
 
