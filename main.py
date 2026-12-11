@@ -4,6 +4,7 @@ import argparse
 import traceback
 from datetime import datetime
 from pathlib import Path
+import uuid
 
 # --- PyTorch VRAM Optimization ---
 # MUST be set BEFORE importing torch (which occurs during _run_app).
@@ -40,7 +41,7 @@ def _write_crash_log(exc: BaseException) -> Path:
     return log_path
 
 
-def _run_app() -> None:
+def _run_app() -> int:
     """Boot the Qt app. Imports are inside the function so any startup error is
     captured by the outer try/except (otherwise a top-level import error would
     bypass the crash-log writer)."""
@@ -85,12 +86,76 @@ def _run_app() -> None:
     screenshot_actions.add_screenshot_controls(window)
     if not window.isVisible():
         window.show()
-    app.exec()
+    if os.environ.get("VISOMASTER_RESUME_RECORDING") == "1":
+        from PySide6.QtCore import QTimer
+        from app.processors.video_utils.recovery_bridge import restore_recording
+
+        QTimer.singleShot(0, lambda: restore_recording(window))
+    return app.exec()
+
+
+def _run_supervised() -> int:
+    from app.recording_watchdog import (
+        claim_recovery_directory,
+        pending_recovery_directories,
+        supervise,
+    )
+    from app.processors.video_utils.recovery_session import (
+        RECOVERY_DEFERRED_EXIT_CODE,
+        has_active_recovery,
+    )
+
+    root = (
+        Path(__file__).resolve().parent
+        / "temp_files"
+        / "recording_recovery"
+    )
+    environment = os.environ.copy()
+    environment["VISOMASTER_WATCHDOG_CHILD"] = "1"
+    command = [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]]
+    for directory in pending_recovery_directories(root):
+        with claim_recovery_directory(directory) as claimed:
+            if not claimed or not has_active_recovery(directory):
+                continue
+            environment["VISOMASTER_RECOVERY_DIR"] = str(directory)
+            result = supervise(
+                command, environment, directory,
+                lambda: has_active_recovery(directory), resume_on_start=True,
+            )
+            if result != RECOVERY_DEFERRED_EXIT_CODE:
+                return result
+            break
+
+    while True:
+        directory = root / uuid.uuid4().hex
+        with claim_recovery_directory(directory) as claimed:
+            if not claimed:
+                continue
+            environment["VISOMASTER_RECOVERY_DIR"] = str(directory)
+            try:
+                result = supervise(
+                    command, environment, directory, lambda: has_active_recovery(directory)
+                )
+                if result != RECOVERY_DEFERRED_EXIT_CODE:
+                    return result
+            finally:
+                if directory.is_dir() and not any(directory.iterdir()):
+                    directory.rmdir()
 
 
 if __name__ == "__main__":
     try:
-        _run_app()
+        if os.name == "nt" and os.environ.get("VISOMASTER_WATCHDOG_CHILD") != "1":
+            from app.recording_watchdog import WatchdogUnavailable
+
+            try:
+                sys.exit(_run_supervised())
+            except WatchdogUnavailable as exc:
+                print(f"[WARN] Recording watchdog unavailable; starting normally: {exc}", flush=True)
+        from app.recording_watchdog import wait_for_watchdog
+
+        wait_for_watchdog()
+        sys.exit(_run_app())
     except KeyboardInterrupt:
         pass
     except Exception as e:

@@ -2,11 +2,11 @@ import gc
 import json
 from collections.abc import Mapping
 from pathlib import Path
+import uuid
 import copy
 from functools import partial
 from typing import TYPE_CHECKING, Optional, Dict, Any, cast, TypedDict
 import os
-import shutil
 import tempfile
 import time
 import hashlib
@@ -37,6 +37,8 @@ from app.ui.widgets.actions import layout_actions
 from app.ui.widgets.actions import save_load_actions
 from app.ui.widgets import ui_workers
 from app.helpers.typing_helper import ParametersTypes, MarkerTypes
+from app.processors.video_utils.recovery_session import synchronized
+from app.processors.video_utils.recording_checkpoint import _resolve_path
 import app.helpers.miscellaneous as misc_helpers
 from app.ui.widgets import widget_components
 
@@ -47,7 +49,6 @@ if TYPE_CHECKING:
 # --- TypedDict for MasterData ---
 class MasterData(TypedDict):
     target_medias_data: list[dict[str, Any]]
-    input_faces_data: dict[str, dict[str, str]]
     embeddings_data: dict[str, dict[str, Any]]
 
 
@@ -124,11 +125,8 @@ def convert_markers_to_job_type(
                     )
                 )
 
-        # Also convert the control dict within the marker
-        if "control" in marker_data:
-            marker_data["control"] = convert_parameters_to_job_type(
-                main_window, marker_data["control"], convert_type
-            )
+        if isinstance(marker_data.get("control"), misc_helpers.ParametersDict):
+            marker_data["control"] = marker_data["control"].data.copy()
 
     if convert_type is dict:
         return converted_markers
@@ -458,6 +456,18 @@ def _load_job_input_faces(main_window: "MainWindow", data: dict):
     worker.start()
 
 
+def _load_embedding_kv(path):
+    import torch
+
+    payload = torch.load(path, map_location="cpu", weights_only=True)
+    if isinstance(payload, dict):
+        if "kv_map_list" in payload:
+            return "kv_map_list", payload["kv_map_list"]
+        if "kv_map" in payload:
+            return "kv_map", payload["kv_map"]
+    return "kv_map", payload
+
+
 def _load_job_embeddings(main_window: "MainWindow", data: dict):
     """Loads saved embeddings from the job data."""
     from app.ui.widgets.actions import list_view_actions
@@ -483,18 +493,8 @@ def _load_job_embeddings(main_window: "MainWindow", data: dict):
             kv_map_path = embedding_data.get("kv_map")
             if kv_map_path and os.path.exists(kv_map_path):
                 try:
-                    import torch
-
-                    payload = torch.load(
-                        kv_map_path, map_location="cpu", weights_only=True
-                    )
-                    if isinstance(payload, dict):
-                        if "kv_map_list" in payload:
-                            embed_button.kv_map_list = payload["kv_map_list"]
-                        else:
-                            embed_button.kv_map = payload.get("kv_map")
-                    else:
-                        embed_button.kv_map = payload
+                    field, payload = _load_embedding_kv(kv_map_path)
+                    setattr(embed_button, field, payload)
                     print(
                         f"[INFO] Restored K/V map for job embedding: {embedding_data['embedding_name']}"
                     )
@@ -508,6 +508,33 @@ def _load_job_embeddings(main_window: "MainWindow", data: dict):
         list_view_actions.restore_embedding_tabs_state(
             main_window, embedding_tabs_state
         )
+
+
+def _verify_required_job_kv(main_window: "MainWindow", data: dict) -> None:
+    definitions = data.get("embeddings_data", {})
+    required = {
+        asset for target in data.get("target_faces_data", {}).values()
+        for asset in target.get("assigned_merged_embeddings", [])
+        if definitions.get(asset, {}).get("kv_map")
+    }
+    if not required:
+        return
+    embeddings = list_view_actions.get_all_merged_embeddings(main_window)
+    for asset in required:
+        embedding = embeddings.get(asset)
+        if not (getattr(embedding, "kv_map", None) or getattr(embedding, "kv_map_list", None)):
+            raise RuntimeError(f"Could not load required K/V data for embedding {asset}")
+
+
+def _verify_job_face_assignments(main_window: "MainWindow", data: dict) -> None:
+    for face_id, entry in data.get("target_faces_data", {}).items():
+        face = main_window.target_faces.get(face_id)
+        if face is None:
+            raise RuntimeError(f"Could not restore target face {face_id}")
+        for key in ("assigned_input_faces", "assigned_merged_embeddings"):
+            if set(entry.get(key, ())) != set(getattr(face, key)):
+                raise RuntimeError(f"Could not restore {key} for target face {face_id}")
+    _verify_required_job_kv(main_window, data)
 
 
 def _load_job_target_faces_and_params(main_window: "MainWindow", data: dict):
@@ -588,18 +615,75 @@ def _load_job_target_faces_and_params(main_window: "MainWindow", data: dict):
             )
 
 
+_JOB_INPUT_SETTINGS = (
+    "ProvidersPrioritySelection", "PyNvVideoCodecDecodeToggle",
+    "DetectorModelSelection", "DetectorScoreSlider", "AutoRotationToggle", "RecognitionModelSelection",
+)
+
+
+def _apply_job_input_settings(main_window: "MainWindow", data: dict) -> None:
+    """Apply settings that the media and input-face loaders read at construction."""
+    saved = data.get("control") or {}
+    for key in _JOB_INPUT_SETTINGS:
+        if key in saved:
+            main_window.control[key] = saved[key]
+    provider = main_window.control.get("ProvidersPrioritySelection")
+    models = getattr(main_window, "models_processor", None)
+    if isinstance(provider, str) and models is not None and getattr(models, "provider_name", None) != provider:
+        control_actions.change_execution_provider(main_window, provider)
+
+
+def _load_batch_input_faces(main_window: "MainWindow", data: dict) -> None:
+    required = {
+        face_id for target in data.get("target_faces_data", {}).values()
+        for face_id in target.get("assigned_input_faces", [])
+    }
+    if not required:
+        return
+    source = data.get("input_faces_data", {})
+    undefined = required - source.keys()
+    if undefined:
+        raise RuntimeError(f"Could not restore assigned_input_faces: {', '.join(sorted(undefined))}")
+    expected = {face_id: source[face_id] for face_id in required}
+    processor = main_window.job_processor
+    signature = tuple(
+        main_window.control.get(key) for key in _JOB_INPUT_SETTINGS
+        if key != "PyNvVideoCodecDecodeToggle"
+    )
+    if getattr(processor, "input_face_settings", None) != signature:
+        card_actions.clear_input_faces(main_window)
+        processor.input_face_settings = signature
+    missing = {face_id: entry for face_id, entry in expected.items() if face_id not in main_window.input_faces}
+    if missing:
+        _load_job_input_faces(main_window, {"input_faces_data": missing})
+        _wait_for_input_faces_loader(main_window, abort_on_batch_cancel=True)
+    unavailable = required - main_window.input_faces.keys()
+    if unavailable:
+        raise RuntimeError(f"Could not load required input faces: {', '.join(sorted(unavailable))}")
+
+
 def _load_job_controls_and_state(
-    main_window: "MainWindow", data: dict, is_batch_load: bool = False
+    main_window: "MainWindow",
+    data: dict,
+    is_batch_load: bool = False,
+    *,
+    preserve_auto_swap: bool = False,
 ):
     """Loads global control settings and misc UI state."""
     raw_control = data.get("control", {})
     sanitized_control = save_load_actions.sanitize_state_dictionary(
         raw_control, main_window.control
     )
+    # Loading a saved job keeps the recording policy selected in Settings.
+    for key in video_control_actions.APPLICATION_CONTROL_KEYS | {"ForceFragmentedRecordingToggle"}:
+        sanitized_control.pop(key, None)
+    # Keep the provider that actually initialized the loaders, including a platform fallback.
+    sanitized_control.pop("ProvidersPrioritySelection", None)
     main_window.control.update(sanitized_control)
 
     # Ensure AutoSwap is off after loading a job
-    main_window.control["AutoSwapToggle"] = False
+    if not preserve_auto_swap:
+        main_window.control["AutoSwapToggle"] = False
 
     # Restore misc paths and settings
     main_window.last_target_media_folder_path = data.get(
@@ -620,9 +704,12 @@ def _load_job_controls_and_state(
     )
     main_window.loaded_embedding_filename = data.get("loaded_embedding_filename", "")
 
-    # Update all control widgets in the "Settings" tab FIRST
-    # (This triggers clear_gpu_memory)
-    common_widget_actions.set_control_widgets_values(main_window)
+    # The provider and decoder were already applied before opening media.
+    common_widget_actions.set_control_widgets_values(
+        main_window,
+        skip_keys=video_control_actions.APPLICATION_CONTROL_KEYS - {"ConfirmRecordingRecoveryToggle"},
+        skip_exec_keys=frozenset({"ProvidersPrioritySelection", "PyNvVideoCodecDecodeToggle"}),
+    )
 
     # Ensure output folder is set correctly
     output_folder = data.get("control", {}).get("OutputMediaFolder", "")
@@ -631,10 +718,18 @@ def _load_job_controls_and_state(
     )
     main_window.outputFolderLineEdit.setText(output_folder)
 
-    # Update parameter widgets to default (or first face's)
-    common_widget_actions.set_widgets_values_using_face_id_parameters(
-        main_window, face_id=None
-    )
+    # Display the selected face's saved settings without writing them back.
+    previous_sync = getattr(main_window, "_syncing_marker_widgets", False)
+    if is_batch_load:
+        main_window._syncing_marker_widgets = True
+    try:
+        common_widget_actions.set_widgets_values_using_face_id_parameters(
+            main_window,
+            face_id=main_window.selected_target_face_id if is_batch_load else None,
+        )
+    finally:
+        if is_batch_load:
+            main_window._syncing_marker_widgets = previous_sync
 
     # Restore swap faces button state LAST so it is not overwritten by VRAM clears
     swap_faces_state = data.get("swap_faces_enabled", True)
@@ -705,14 +800,6 @@ def _load_job_markers(main_window: "MainWindow", data: dict):
     # Update slider visuals to show markers
     main_window.videoSeekSlider.update()
     video_control_actions.update_drop_frame_button_label(main_window)
-    if hasattr(main_window, "scanToolsToggleButton"):
-        video_control_actions.set_scan_tools_expanded(
-            main_window, data.get("scan_tools_expanded", False)
-        )
-    parameter_section_states = (
-        data["parameter_section_states"] if "parameter_section_states" in data else None
-    )
-    main_window.apply_parameter_section_states(parameter_section_states)
 
 
 def _begin_batch_refresh_suppression(main_window: "MainWindow") -> bool:
@@ -889,7 +976,7 @@ def _validate_job_files_exist(data: dict) -> tuple[bool, str | None]:
                     skip_reason = f"Input face file not found: {face_path}"
                 break
 
-        # Check embeddings (just need to exist in the job data)
+        # Required K/V data is part of the embedding, even when its vector is inline.
         if is_job_valid:
             all_embeddings_in_job = data.get("embeddings_data", {})
             for embed_id in required_embed_ids:
@@ -898,6 +985,11 @@ def _validate_job_files_exist(data: dict) -> tuple[bool, str | None]:
                     skip_reason = (
                         f"Required embedding ID {embed_id} not found in job data."
                     )
+                    break
+                kv_path = all_embeddings_in_job[embed_id].get("kv_map")
+                if kv_path and not _path_exists_with_timeout(kv_path)[0]:
+                    is_job_valid = False
+                    skip_reason = f"Required K/V file for embedding {embed_id} is unavailable."
                     break
 
     # --- 3. Final decision ---
@@ -926,14 +1018,14 @@ def _wait_for_input_faces_loader(
     abort_on_batch_cancel: bool = False,
 ) -> None:
     worker = main_window.input_faces_loader_worker
-    if (
-        not isinstance(worker, ui_workers.InputFacesLoaderWorker)
-        or not worker.isRunning()
-    ):
+    if not isinstance(worker, ui_workers.InputFacesLoaderWorker):
         return
 
     wait_start = time.perf_counter()
-    while worker.isRunning():
+    while True:
+        QtWidgets.QApplication.processEvents()
+        if not worker.isRunning() and not list_view_actions._has_pending_input_face_thumbnail_work(main_window):
+            return
         if abort_on_batch_cancel:
             jp = getattr(main_window, "job_processor", None)
             cancel_ev = (
@@ -952,8 +1044,8 @@ def _wait_for_input_faces_loader(
                         except Exception:
                             pass
                 break
-        QtWidgets.QApplication.processEvents()
         if time.perf_counter() - wait_start > timeout_sec:
+            list_view_actions.clear_stop_loading_input_media(main_window, clear_list=False)
             raise TimeoutError(
                 f"InputFacesLoaderWorker did not finish within {timeout_sec:.0f}s."
             )
@@ -1027,6 +1119,7 @@ def load_job_workspace(main_window: "MainWindow", job_name: str):
         main_window.use_job_name_for_output = data.get("use_job_name_for_output", False)
         main_window.output_file_name = data.get("output_file_name", None)
 
+        _apply_job_input_settings(main_window, data)
         progress_dialog.update_progress(2, total_steps, steps[1])
         _load_job_target_media(main_window, data)
 
@@ -1036,6 +1129,7 @@ def load_job_workspace(main_window: "MainWindow", job_name: str):
 
         progress_dialog.update_progress(4, total_steps, steps[3])
         _load_job_embeddings(main_window, data)
+        _verify_required_job_kv(main_window, data)
 
         progress_dialog.update_progress(5, total_steps, steps[4])
         _load_job_target_faces_and_params(main_window, data)
@@ -1153,7 +1247,9 @@ def load_job_workspace(main_window: "MainWindow", job_name: str):
         progress_dialog.close()
 
 
-def _restore_workspace_from_snapshot(main_window: "MainWindow", data: dict):
+def _restore_workspace_from_snapshot(
+    main_window: "MainWindow", data: dict, *, strict: bool = False
+):
     """
     Restores the entire UI workspace from a saved snapshot dictionary.
     This is used after a job batch finishes to return to the pre-batch state.
@@ -1161,6 +1257,8 @@ def _restore_workspace_from_snapshot(main_window: "MainWindow", data: dict):
 
     print("[INFO] Restoring workspace from snapshot...")
     if not data:
+        if strict:
+            raise RuntimeError("Recovery workspace snapshot is empty")
         print("[ERROR] Workspace snapshot data is empty. Cannot restore.")
         QMessageBox.critical(
             main_window,
@@ -1200,6 +1298,7 @@ def _restore_workspace_from_snapshot(main_window: "MainWindow", data: dict):
         main_window.use_job_name_for_output = False
         main_window.output_file_name = None
 
+        _apply_job_input_settings(main_window, data)
         progress_dialog.update_progress(2, total_steps, steps[1])
         _load_job_target_media(main_window, data)
 
@@ -1216,7 +1315,9 @@ def _restore_workspace_from_snapshot(main_window: "MainWindow", data: dict):
 
         progress_dialog.update_progress(6, total_steps, steps[5])
         # Note: is_batch_load=False here ensures swap faces button logic runs if needed during restore
-        _load_job_controls_and_state(main_window, data, is_batch_load=False)
+        _load_job_controls_and_state(
+            main_window, data, is_batch_load=False, preserve_auto_swap=strict
+        )
 
         progress_dialog.update_progress(7, total_steps, steps[6])
         _load_job_markers(main_window, data)
@@ -1224,6 +1325,15 @@ def _restore_workspace_from_snapshot(main_window: "MainWindow", data: dict):
         # Calculate assigned_input_embedding here for KV injection
         for face_id, target_face_button in main_window.target_faces.items():
             target_face_button.calculate_assigned_input_embedding()
+
+        if strict:
+            _verify_job_face_assignments(main_window, data)
+            selected = data.get("selected_media_id")
+            if selected and getattr(main_window.selected_video_button, "media_id", None) != selected:
+                raise RuntimeError(f"Could not select recovery media {selected}")
+            selected_face = data.get("selected_target_face_id")
+            if selected_face is not None and selected_face not in main_window.target_faces:
+                raise RuntimeError(f"Could not restore selected target face {selected_face}")
 
         progress_dialog.update_progress(8, total_steps, steps[7])
 
@@ -1310,6 +1420,8 @@ def _restore_workspace_from_snapshot(main_window: "MainWindow", data: dict):
     except Exception as e:
         print(f"[ERROR] Error during workspace snapshot restoration: {e}")
         traceback.print_exc()
+        if strict:
+            raise
         QMessageBox.critical(
             main_window,
             "Restore Error",
@@ -1320,7 +1432,10 @@ def _restore_workspace_from_snapshot(main_window: "MainWindow", data: dict):
         progress_dialog.close()
 
 
-def _serialize_job_data(main_window: "MainWindow") -> dict:
+def _serialize_job_data(
+    main_window: "MainWindow", *, recovery_kv_dir: Path | None = None,
+    save_kv_maps: bool = True, assigned_kv_only: bool = False,
+) -> dict:
     """Serializes all necessary workspace data into a dictionary for saving."""
 
     target_faces_data = {}
@@ -1359,6 +1474,10 @@ def _serialize_job_data(main_window: "MainWindow") -> dict:
             },
         }
 
+    assigned_embeddings = {
+        key for target in target_faces_data.values() for key in target["assigned_merged_embeddings"]
+    } if assigned_kv_only else None
+
     # Serialize Merged Embeddings (across all embedding tabs)
     for embedding_id, embed_button in list_view_actions.get_all_merged_embeddings(
         main_window
@@ -1367,26 +1486,26 @@ def _serialize_job_data(main_window: "MainWindow") -> dict:
         kv_map_list = getattr(embed_button, "kv_map_list", None)
         kv_map = getattr(embed_button, "kv_map", None)
         kv_payload_to_save = kv_map_list or kv_map
-        if kv_payload_to_save is not None:
-            kv_data_dir = (
-                main_window.project_root_path / "model_assets" / "reference_kv_data"
+        if (
+            save_kv_maps and kv_payload_to_save is not None
+            and (assigned_embeddings is None or embedding_id in assigned_embeddings)
+        ):
+            payload = (
+                {"kv_map_list": kv_payload_to_save}
+                if kv_map_list
+                else {"kv_map": kv_payload_to_save}
             )
-            kv_data_dir.mkdir(parents=True, exist_ok=True)
-            kv_map_file = kv_data_dir / f"embedding_{embedding_id}.pt"
-            try:
+            if recovery_kv_dir is None:
+                kv_map_path = save_load_actions._save_hashed_kv_payload(main_window, payload)
+                if kv_map_path is None:
+                    raise RuntimeError(f"Could not save K/V map for Job embedding {embedding_id}")
+            else:
                 import torch
 
-                payload = (
-                    {"kv_map_list": kv_payload_to_save}
-                    if kv_map_list
-                    else {"kv_map": kv_payload_to_save}
-                )
+                recovery_kv_dir.mkdir(parents=True, exist_ok=True)
+                kv_map_file = recovery_kv_dir / f"embedding_{uuid.uuid4().hex}.pt"
                 torch.save(payload, str(kv_map_file))
                 kv_map_path = str(kv_map_file)
-            except Exception as e:
-                print(
-                    f"[ERROR] Error saving K/V map for job embedding {embedding_id}: {e}"
-                )
 
         embeddings_data[embedding_id] = {
             "embedding_store": {
@@ -1441,11 +1560,6 @@ def _serialize_job_data(main_window: "MainWindow") -> dict:
             for face_id, frames in main_window.issue_frames_by_face.items()
         },
         "dropped_frames": sorted(main_window.dropped_frames),
-        "scan_tools_expanded": getattr(main_window, "scan_tools_expanded", False),
-        "parameter_section_states": {
-            section_id: bool(expanded)
-            for section_id, expanded in main_window.parameter_section_states.items()
-        },
         "job_marker_pairs": copy.deepcopy(main_window.job_marker_pairs),
         "selected_media_id": selected_media_id,
         "selected_target_face_id": getattr(
@@ -1476,6 +1590,8 @@ def save_job_workspace(
 
     # Get all workspace data
     workspace_data = _serialize_job_data(main_window)
+    for key in video_control_actions.APPLICATION_CONTROL_KEYS | {"ForceFragmentedRecordingToggle"}:
+        workspace_data["control"].pop(key, None)
 
     # Add job-specific output settings
     workspace_data["use_job_name_for_output"] = use_job_name_for_output
@@ -1769,12 +1885,14 @@ def load_master_assets(main_window: "MainWindow", master_data: dict):
     This is a HEAVY load, but only runs ONCE per batch.
     """
     print("[INFO] Load master assets called.")
+    processor = main_window.job_processor
+    if processor is not None:
+        processor.master_assets_load_error = None
 
     # --- Show Progress Dialog ---
     steps = [
         "Clearing State",
         "Loading All Target Media",
-        "Loading All Input Faces",
         "Loading All Embeddings",
     ]
     total_steps = len(steps)
@@ -1791,6 +1909,7 @@ def load_master_assets(main_window: "MainWindow", master_data: dict):
 
     progress_dialog.show()
     QtWidgets.QApplication.processEvents()
+    previous_batch_flag = _begin_batch_refresh_suppression(main_window)
 
     main_window._loading_master_assets = True
     try:
@@ -1800,13 +1919,6 @@ def load_master_assets(main_window: "MainWindow", master_data: dict):
         progress_dialog.update_progress(2, total_steps, steps[1])
         _load_job_target_media(main_window, master_data)  # Loads all unique media
 
-        progress_dialog.update_progress(3, total_steps, steps[2])
-        _load_job_input_faces(main_window, master_data)  # Loads all unique faces
-
-        # We must wait for the InputFacesLoaderWorker to finish before proceeding,
-        # otherwise the next job_settings_load might clear its required models.
-        _wait_for_input_faces_loader(main_window, abort_on_batch_cancel=True)
-
         jp = getattr(main_window, "job_processor", None)
         cancel_ev = (
             getattr(jp, "cancel_requested_event", None) if jp is not None else None
@@ -1815,18 +1927,16 @@ def load_master_assets(main_window: "MainWindow", master_data: dict):
             print("[INFO] Master asset loading interrupted by batch cancellation.")
             return
 
-        progress_dialog.update_progress(4, total_steps, steps[3])
+        progress_dialog.update_progress(3, total_steps, steps[2])
         _load_job_embeddings(main_window, master_data)  # Loads all unique embeddings
 
         print("[INFO] Master assets loaded.")
-        if main_window.job_processor:
-            main_window.job_processor.master_assets_load_error = None
 
     except Exception as e:
         print(f"[ERROR] Error during master asset loading: {e}")
         traceback.print_exc()
-        if main_window.job_processor:
-            main_window.job_processor.master_assets_load_error = str(e)
+        if processor is not None:
+            processor.master_assets_load_error = str(e)
         else:
             QMessageBox.critical(
                 main_window,
@@ -1834,12 +1944,13 @@ def load_master_assets(main_window: "MainWindow", master_data: dict):
                 f"An error occurred while loading batch assets:\n{e}",
             )
     finally:
+        _restore_batch_refresh_state(main_window, previous_batch_flag)
         main_window._loading_master_assets = False
         progress_dialog.close()
         # Use the instance event from the job_processor
-        if main_window.job_processor:
-            main_window.job_processor.master_assets_loaded_event.set()
-        if getattr(main_window, "_pending_batch_completion", False):
+        if processor is not None:
+            processor.master_assets_loaded_event.set()
+        if getattr(main_window, "_pending_batch_completion", False) is True:
             main_window._pending_batch_completion = False
             QTimer.singleShot(0, lambda: handle_batch_completion(main_window))
 
@@ -1851,16 +1962,47 @@ def load_job_settings(main_window: "MainWindow", job_data: dict):
     Assumes master assets are already loaded.
     """
     print("[INFO] Load job settings called.")
-    if main_window.job_processor:
-        main_window.job_processor.job_settings_load_error = None
+    processor = main_window.job_processor
+    restoring = getattr(processor, "recovery_state", None) is not None
+    if processor is not None:
+        processor.restored_recording_snapshot = None
+        processor.job_settings_load_error = None
     previous_batch_flag = _begin_batch_refresh_suppression(main_window)
     try:
         # Store job name context for processing
         main_window.current_job_name = job_data.get("job_name_internal", "Unknown Job")
+        active_recording = (getattr(processor, "recovery_state", None) or {}).get(
+            "current_recording"
+        )
+        resuming_current_job = bool(
+            active_recording
+            and active_recording["status"] == "active"
+            and active_recording["job_name"] == main_window.current_job_name
+        )
+        if resuming_current_job:
+            from app.processors.video_utils.recovery_session import (
+                load_snapshot,
+                recovery_directory,
+            )
+
+            recorded = load_snapshot(
+                recovery_directory(), active_recording["snapshot"]
+            )
+            processor.restored_recording_snapshot = (active_recording["snapshot"], recorded)
+            main_window.control["ForceFragmentedRecordingToggle"] = (
+                active_recording["strategy"] == "resume"
+            )
+            effective_keys = (
+                "control", "selected_media_id", "selected_target_face_id", "target_faces_data",
+                "markers", "job_marker_pairs", "dropped_frames", "swap_faces_enabled", "edit_faces_enabled",
+            )
+            job_data = {**job_data, **{key: recorded[key] for key in effective_keys if key in recorded}}
         main_window.use_job_name_for_output = job_data.get(
             "use_job_name_for_output", False
         )
         main_window.output_file_name = job_data.get("output_file_name", None)
+
+        _apply_job_input_settings(main_window, job_data)
 
         # During job restore, suppress intermediate refreshes so the first processed
         # frame sees fully restored controls instead of stale pre-load state.
@@ -1874,25 +2016,24 @@ def load_job_settings(main_window: "MainWindow", job_data: dict):
         ):
             print(f"[INFO] Clicking target media: {selected_media_id}")
             main_window.target_videos[selected_media_id].click()
+            selected = getattr(main_window, "selected_video_button", None)
+            if restoring and getattr(selected, "media_id", None) != selected_media_id:
+                raise RuntimeError(f"Could not load target media {selected_media_id}")
         else:
-            print(f"[WARN] Could not select media_id {selected_media_id} for job.")
-            # Try to select the first available media
-            if main_window.target_videos:
-                first_media = next(iter(main_window.target_videos.values()))
-                print(
-                    f"[WARN] Selecting first available media instead: {first_media.media_id}"
-                )
-                first_media.click()
-            else:
-                print("[ERROR] No target media loaded, cannot proceed.")
-                # This job will likely fail, but we must continue
+            raise RuntimeError(f"Could not select target media {selected_media_id}")
+
+        # Build input-face embeddings under this job's provider and recognition settings.
+        _load_batch_input_faces(main_window, job_data)
 
         # 2. Load target faces and parameters.
         _load_job_target_faces_and_params(main_window, job_data)
+        _verify_job_face_assignments(main_window, job_data)
 
         # Restore the selected face used to resolve the output embedding subfolder.
         if main_window.target_faces:
             saved_face_id = job_data.get("selected_target_face_id")
+            if restoring and saved_face_id is not None and saved_face_id not in main_window.target_faces:
+                raise RuntimeError(f"Could not restore selected target face {saved_face_id}")
             selected_face_id = (
                 saved_face_id
                 if saved_face_id in main_window.target_faces
@@ -1908,7 +2049,12 @@ def load_job_settings(main_window: "MainWindow", job_data: dict):
             main_window.cur_selected_target_face_button = None
 
         # 3. Load controls/state.
-        _load_job_controls_and_state(main_window, job_data, is_batch_load=True)
+        _load_job_controls_and_state(
+            main_window,
+            job_data,
+            is_batch_load=True,
+            preserve_auto_swap=resuming_current_job,
+        )
 
         # 4. Load markers.
         _load_job_markers(main_window, job_data)
@@ -1936,8 +2082,8 @@ def load_job_settings(main_window: "MainWindow", job_data: dict):
     except Exception as e:
         print(f"[ERROR] Error during job settings loading: {e}")
         traceback.print_exc()
-        if main_window.job_processor:
-            main_window.job_processor.job_settings_load_error = str(e)
+        if processor is not None:
+            processor.job_settings_load_error = str(e)
         else:
             QMessageBox.critical(
                 main_window,
@@ -1949,8 +2095,9 @@ def load_job_settings(main_window: "MainWindow", job_data: dict):
         # Pump pending UI events BEFORE unblocking JobProcessor so queued recording
         # start/completion signals cannot execute re-entrantly inside load_job_settings.
         QtWidgets.QApplication.processEvents()
-        if main_window.job_processor:
-            main_window.job_processor.job_settings_loaded_event.set()
+        # Use the instance event from the job_processor
+        if processor is not None:
+            processor.job_settings_loaded_event.set()
 
 
 def _unload_unused_models_between_jobs(main_window: "MainWindow") -> int:
@@ -2017,6 +2164,9 @@ def clear_job_settings(main_window: "MainWindow"):
     leaving the master assets (media, input faces, embeddings) loaded.
     """
     print("[INFO] Clear job settings called.")
+    processor = main_window.job_processor
+    if processor is not None:
+        processor.job_settings_clear_error = None
     try:
         card_actions.clear_target_faces(
             main_window, refresh_frame=False
@@ -2037,10 +2187,12 @@ def clear_job_settings(main_window: "MainWindow"):
     except Exception as e:
         print(f"[ERROR] Error clearing job settings: {e}")
         traceback.print_exc()
+        if processor is not None:
+            processor.job_settings_clear_error = str(e)
     finally:
         # Use the instance event from the job_processor
-        if main_window.job_processor:
-            main_window.job_processor.job_settings_cleared_event.set()
+        if processor is not None:
+            processor.job_settings_cleared_event.set()
 
 
 @Slot()
@@ -2118,7 +2270,7 @@ def handle_batch_completion(main_window: "MainWindow"):
         QMessageBox.information(
             main_window,
             "Job Processing Complete",
-            "All valid jobs have finished processing.",
+            "The queue finished with skipped jobs." if skipped_jobs else "All jobs finished processing.",
         )
     else:
         # Batch failed
@@ -2233,7 +2385,13 @@ def start_processing_all_jobs(main_window: "MainWindow"):
     start_job_processor(main_window, jobs_to_process=None)  # None means all jobs
 
 
-def start_job_processor(main_window: "MainWindow", jobs_to_process: list[str] | None):
+def start_job_processor(
+    main_window: "MainWindow",
+    jobs_to_process: list[str] | None,
+    *,
+    recovery_state: dict | None = None,
+    recovery_snapshot: dict | None = None,
+):
     """
     Helper function to create, connect, and start the JobProcessor thread.
     """
@@ -2260,40 +2418,73 @@ def start_job_processor(main_window: "MainWindow", jobs_to_process: list[str] | 
     # Save the current workspace state before starting the batch (spilled to temp JSON to avoid
     # pinning the serialized workspace + embeddings in RAM during long batch runs — MEM-09).
     print("[INFO] Saving workspace snapshot before starting job processor...")
-    snapshot_dict = _serialize_job_data(main_window)
-    prev_snapshot = getattr(main_window, "workspace_snapshot_before_batch", None)
-    if isinstance(prev_snapshot, (str, os.PathLike)):
-        try:
-            os.unlink(prev_snapshot)
-        except OSError:
-            pass
-    tmp_snap_path: str | None = None
+    from app.processors.video_utils.recovery_session import recovery_directory
+
+    directory = recovery_directory()
+    pending_recovery_snapshot = None
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            prefix="vmf_batch_snapshot_",
-            suffix=".json",
-            delete=False,
-            encoding="utf-8",
-        ) as tmp_snap:
-            tmp_snap_path = tmp_snap.name
-            json.dump(snapshot_dict, tmp_snap)
-            main_window.workspace_snapshot_before_batch = tmp_snap_path
-    except Exception as e:
-        if tmp_snap_path:
+        if recovery_state is not None:
+            main_window.workspace_snapshot_before_batch = recovery_snapshot
+            saved_control = (recovery_snapshot or {}).get("control", {})
+            main_window.control["ConfirmRecordingRecoveryToggle"] = bool(
+                saved_control.get("ConfirmRecordingRecoveryToggle", True)
+            )
+            active = recovery_state.get("current_recording") or {}
+            key = "ForceFragmentedRecordingToggle"
+            if key in saved_control and active:
+                main_window.control[key] = active.get("strategy") == "resume"
+            else:
+                main_window.control[key] = bool(saved_control.get(key))
+        elif directory is not None:
+            snapshot = _serialize_job_data(main_window, recovery_kv_dir=directory / "kv")
+            pending_recovery_snapshot = snapshot
+            main_window.workspace_snapshot_before_batch = snapshot
+        else:
+            snapshot_dict = _serialize_job_data(main_window)
+            prev_snapshot = getattr(main_window, "workspace_snapshot_before_batch", None)
+            if isinstance(prev_snapshot, (str, os.PathLike)):
+                try:
+                    os.unlink(prev_snapshot)
+                except OSError:
+                    pass
+            tmp_snap_path: str | None = None
             try:
-                os.unlink(tmp_snap_path)
-            except OSError:
-                pass
-        print(
-            f"[WARN] Failed to spill workspace snapshot to temp file ({e}); keeping in-memory snapshot."
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    prefix="vmf_batch_snapshot_",
+                    suffix=".json",
+                    delete=False,
+                    encoding="utf-8",
+                ) as tmp_snap:
+                    tmp_snap_path = tmp_snap.name
+                    json.dump(snapshot_dict, tmp_snap)
+                    main_window.workspace_snapshot_before_batch = tmp_snap_path
+            except Exception as e:
+                if tmp_snap_path:
+                    try:
+                        os.unlink(tmp_snap_path)
+                    except OSError:
+                        pass
+                print(
+                    f"[WARN] Failed to spill workspace snapshot to temp file ({e}); keeping in-memory snapshot."
+                )
+                main_window.workspace_snapshot_before_batch = snapshot_dict
+            else:
+                del snapshot_dict
+    except Exception as exc:
+        traceback.print_exc()
+        QMessageBox.critical(
+            main_window, "Job Recovery Error", f"Could not save batch workspace:\n{exc}"
         )
-        main_window.workspace_snapshot_before_batch = snapshot_dict
-    else:
-        del snapshot_dict
+        return
 
     main_window.job_processor = JobProcessor(
         main_window, jobs_to_process=jobs_to_process
+    )
+    main_window.job_processor.pending_recovery_snapshot = pending_recovery_snapshot
+    main_window.job_processor.recovery_state = recovery_state
+    main_window.job_processor.recovered_batch = (
+        recovery_snapshot["batch"] if recovery_state is not None else None
     )
 
     # Connect signals from the worker thread to slots in the main thread
@@ -2350,6 +2541,10 @@ def _stop_processing_on_main_thread(
         vp.stop_processing()
 
 
+class RecordingTeardownTimeout(RuntimeError):
+    """A batch cannot advance until the active recording has stopped."""
+
+
 class JobProcessor(QThread):
     """
     A QThread worker responsible for processing a queue of jobs sequentially.
@@ -2383,7 +2578,7 @@ class JobProcessor(QThread):
     JOB_HEARTBEAT_WATCHDOG_TIMEOUT = 900  # (15 min - Heartbeat is every 500 frames) Max time between heartbeats before job is considered frozen
     MASTER_ASSETS_LOAD_TIMEOUT = 600  # Max time to load all batch assets (10 minutes)
     JOB_SETTINGS_LOAD_TIMEOUT = (
-        180  # Max time to load a single job's settings (3 minutes)
+        360  # Includes up to three minutes for input-face loading.
     )
     JOB_SETTINGS_CLEAR_TIMEOUT = 30  # Max time to clear a single job's settings
 
@@ -2417,6 +2612,8 @@ class JobProcessor(QThread):
         self.skipped_jobs: list[str] = []  # Store jobs that fail pre-flight checks
         self.master_assets_load_error: Optional[str] = None
         self.job_settings_load_error: Optional[str] = None
+        self.pending_recovery_snapshot: dict | None = None
+        self.job_file_hashes: dict[str, str] = {}
 
         self.completed_dir.mkdir(parents=True, exist_ok=True)
 
@@ -2428,6 +2625,7 @@ class JobProcessor(QThread):
         self.processing_stopped_event = threading.Event()
         self.processing_heartbeat_event = threading.Event()  # For watchdog
         self.cancel_requested_event = threading.Event()
+        self.job_settings_clear_error: str | None = None
 
         # Connect to the video processor's signals.
         # We MUST use DirectConnection:
@@ -2460,6 +2658,8 @@ class JobProcessor(QThread):
         """Slot to receive signal from VideoProcessor when recording/processing stops."""
         print("[INFO] JobProcessor received processing stopped signal.")
         self.processing_stopped_event.set()
+        if getattr(self.main_window.video_processor, "last_processing_error", None):
+            self.processing_started_event.set()  # Also release a failed startup.
 
     @Slot()
     def handle_processing_heartbeat(self):
@@ -2468,13 +2668,19 @@ class JobProcessor(QThread):
         # and sets the event that the Worker Thread is waiting on.
         self.processing_heartbeat_event.set()
 
-    def request_cancel(self, reason: str = ""):
+    def request_cancel(self, reason: str = "", *, stop_processing: bool = True):
         """Request batch cancellation and unblock any pending waits."""
         if self.cancel_requested_event.is_set():
             return
 
         self.batch_cancelled = True
         self.cancel_requested_event.set()
+        if getattr(self, "recovery_state", None) is not None:
+            try:
+                self._finish_recovery_batch(succeeded=False)
+            except Exception as exc:
+                print(f"[ERROR] Could not persist batch cancellation: {exc}")
+                traceback.print_exc()
         if reason:
             print(f"[INFO] JobProcessor cancellation requested: {reason}")
         else:
@@ -2489,10 +2695,11 @@ class JobProcessor(QThread):
         self.processing_heartbeat_event.set()
 
         # Stop active processing if one is running.
-        try:
-            self.main_window.video_processor.stop_processing()
-        except Exception as e:
-            print(f"[WARN] Error while stopping active processing for cancel: {e}")
+        if stop_processing:
+            try:
+                self.main_window.video_processor.stop_processing()
+            except Exception as e:
+                print(f"[WARN] Error while stopping active processing for cancel: {e}")
 
     def _read_job_file(self, job_name: str) -> dict | None:
         """Reads and parses a job's JSON file."""
@@ -2504,9 +2711,10 @@ class JobProcessor(QThread):
             )
             return None
         try:
-            with open(data_filename, "r") as data_file:
-                data = json.load(data_file)
+            payload = data_filename.read_bytes()
+            data = json.loads(payload)
             data["job_name_internal"] = job_name  # Add job name for reference
+            self.job_file_hashes[job_name] = hashlib.sha256(payload).hexdigest()
             return data
         except Exception as e:
             print(f"[ERROR] Failed to read or parse job file {data_filename}: {e}")
@@ -2521,28 +2729,16 @@ class JobProcessor(QThread):
         )
         embedding_store = embedding_data.get("embedding_store", {})
         kv_map_ref = embedding_data.get("kv_map")
-        kv_fingerprint: Any = None
-        if isinstance(kv_map_ref, str) and kv_map_ref.strip():
-            kv_p = Path(kv_map_ref)
-            if kv_p.is_file():
-                try:
-                    st = kv_p.stat()
-                    kv_fingerprint = [kv_p.name, int(st.st_size), int(st.st_mtime_ns)]
-                except OSError:
-                    kv_fingerprint = kv_p.name
-            else:
-                kv_fingerprint = kv_map_ref
-        elif kv_map_ref is not None:
-            kv_fingerprint = str(kv_map_ref)
+        kv_path = os.path.normcase(os.path.abspath(kv_map_ref)) if kv_map_ref else None
         payload = {
             "embedding_name": embedding_name,
             "embedding_store": embedding_store,
-            "kv_fingerprint": kv_fingerprint,
+            "kv_path": kv_path,
         }
         serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
-    def _analyze_job_batch(self) -> Optional[MasterData]:
+    def _analyze_job_batch(self) -> MasterData:
         """
         (SMART ANALYSIS & VALIDATION) Reads all job JSONs in the batch.
         1. Validates each job's files using the central validation function.
@@ -2552,15 +2748,28 @@ class JobProcessor(QThread):
         print("[INFO] Performing SMART analysis and VALIDATION of job batch...")
         master_data: MasterData = {
             "target_medias_data": [],
-            "input_faces_data": {},
             "embeddings_data": {},
         }
-        # Use sets to track what we've already added to the master list
-        seen_media_ids = set()
-        seen_face_ids = set()
-        seen_embed_ids = set()
+        # Each distinct asset needs its own runtime ID, even if saved IDs overlap.
+        media_by_id = {}
+        media_versions = {}
+        faces_by_id = {}
+        face_versions = {}
         seen_embed_signature_to_id: dict[str, str] = {}
-        embed_id_alias_map: dict[str, str] = {}
+
+        def media_signature(entry):
+            path = os.path.abspath(entry["media_path"])
+            folder = entry.get("folder_key")
+            if folder is None:
+                folder = os.path.dirname(path)
+            if folder and folder != "__drag_and_drop__":
+                folder = os.path.normcase(os.path.abspath(folder))
+            return os.path.normcase(path), folder
+
+        def reserve_id(original_id, signature, assets):
+            if original_id not in assets:
+                return original_id
+            return uuid.uuid5(uuid.NAMESPACE_URL, f"visomaster:asset:{original_id}:{signature}").hex
 
         valid_job_data_list = []  # List for jobs that pass validation
         self.skipped_jobs.clear()  # Clear skipped list for this batch
@@ -2589,12 +2798,18 @@ class JobProcessor(QThread):
 
             # Collect target media
             job_selected_media_id = data.get("selected_media_id")
-            if job_selected_media_id not in seen_media_ids:
-                for media in data.get("target_medias_data", []):
-                    if media.get("media_id") == job_selected_media_id:
-                        master_data["target_medias_data"].append(media)
-                        seen_media_ids.add(job_selected_media_id)
-                        break
+            for media in data.get("target_medias_data", []):
+                if media.get("media_id") != job_selected_media_id:
+                    continue
+                signature = media_signature(media)
+                media_id = media_versions.get(signature)
+                if media_id is None:
+                    media_id = reserve_id(job_selected_media_id, signature, media_by_id)
+                    media_versions[signature] = media_id
+                    media_by_id[media_id] = {**media, "media_id": media_id}
+                data["selected_media_id"] = media_id
+                data["target_medias_data"] = [media_by_id[media_id]]
+                break
 
             # Get required faces and embeddings for this job
             required_face_ids = set()
@@ -2609,57 +2824,55 @@ class JobProcessor(QThread):
             all_input_faces_in_job: Dict[str, Dict[str, str]] = data.get(
                 "input_faces_data", {}
             )
+            face_aliases = {}
             for face_id in required_face_ids:
-                if face_id not in seen_face_ids:
-                    # We know face_id exists in all_input_faces_in_job from validation
-                    master_data["input_faces_data"][face_id] = all_input_faces_in_job[
-                        face_id
-                    ]
-                    seen_face_ids.add(face_id)
+                face = all_input_faces_in_job[face_id]
+                signature = media_signature(face)
+                runtime_id = face_versions.get(signature)
+                if runtime_id is None:
+                    runtime_id = reserve_id(face_id, signature, faces_by_id)
+                    face_versions[signature] = runtime_id
+                    faces_by_id[runtime_id] = face
+                face_aliases[face_id] = runtime_id
+            data["input_faces_data"] = {
+                runtime_id: faces_by_id[runtime_id]
+                for runtime_id in face_aliases.values()
+            }
 
             # Collect embeddings
             all_embeddings_in_job = data.get("embeddings_data", {})
+            embedding_aliases = {}
             for embed_id in required_embed_ids:
-                if embed_id in seen_embed_ids:
-                    continue
-
                 embedding_payload = all_embeddings_in_job.get(embed_id)
                 if not embedding_payload:
                     continue
 
                 embed_signature = self._embedding_signature(embedding_payload)
-                if embed_signature in seen_embed_signature_to_id:
-                    canonical_embed_id = seen_embed_signature_to_id[embed_signature]
-                    embed_id_alias_map[embed_id] = canonical_embed_id
-                    seen_embed_ids.add(embed_id)
-                    continue
+                runtime_id = seen_embed_signature_to_id.get(embed_signature)
+                if runtime_id is None:
+                    runtime_id = reserve_id(embed_id, embed_signature, master_data["embeddings_data"])
+                    seen_embed_signature_to_id[embed_signature] = runtime_id
+                    master_data["embeddings_data"][runtime_id] = embedding_payload
+                embedding_aliases[embed_id] = runtime_id
+            data["embeddings_data"] = {
+                runtime_id: master_data["embeddings_data"][runtime_id]
+                for runtime_id in embedding_aliases.values()
+            }
 
-                # Keep the first occurrence, skip equivalent duplicates from other jobs.
-                master_data["embeddings_data"][embed_id] = embedding_payload
-                seen_embed_ids.add(embed_id)
-                seen_embed_signature_to_id[embed_signature] = embed_id
-
-            # Rewrite per-job embedding assignments to canonical IDs so lookups
-            # succeed even when equivalent embeddings were de-duplicated.
+            # Point each assignment at its job's version of the asset.
             for target_face in data.get("target_faces_data", {}).values():
-                assigned_embed_ids = target_face.get("assigned_merged_embeddings", [])
-                if not isinstance(assigned_embed_ids, list):
-                    continue
-
-                remapped_ids = []
-                seen_ids_for_face = set()
-                for assigned_id in assigned_embed_ids:
-                    mapped_id = embed_id_alias_map.get(assigned_id, assigned_id)
-                    if mapped_id in seen_ids_for_face:
-                        continue
-                    seen_ids_for_face.add(mapped_id)
-                    remapped_ids.append(mapped_id)
-
-                target_face["assigned_merged_embeddings"] = remapped_ids
+                for field, aliases in (
+                    ("assigned_input_faces", face_aliases),
+                    ("assigned_merged_embeddings", embedding_aliases),
+                ):
+                    target_face[field] = list(dict.fromkeys(
+                        aliases.get(asset_id, asset_id) for asset_id in target_face.get(field, [])
+                    ))
 
             # --- 3. Add valid job to processing list ---
             valid_job_data_list.append(data)
 
+        master_data["target_medias_data"] = list(media_by_id.values())
         print("[INFO] Smart Analysis complete:")
         print(f"  - {len(valid_job_data_list)} jobs are valid and will be processed.")
         print(f"  - {len(self.skipped_jobs)} jobs will be skipped due to errors.")
@@ -2667,12 +2880,41 @@ class JobProcessor(QThread):
             f"  - {len(master_data['target_medias_data'])} unique target media required."
         )
         print(
-            f"  - {len(master_data['input_faces_data'])} unique input faces required."
+            f"  - {len(faces_by_id)} unique input faces required."
         )
         print(f"  - {len(master_data['embeddings_data'])} unique embeddings required.")
 
         self.job_data_list = valid_job_data_list  # Store *only* the valid jobs
         return master_data
+
+    def _stop_failed_recording(self, job_name: str, error: str, *, untoggle: bool = False) -> None:
+        processor = self.main_window.video_processor
+        recovery = getattr(processor, "recovery_state", None)
+        recoverable = isinstance(recovery, dict) and recovery.get("strategy") == "resume"
+        writer = None
+        if recoverable:
+            pipeline = getattr(processor, "media_pipeline", None)
+            writer = getattr(pipeline, "_recording_writer_thread", None)
+            processor.last_processing_error = error
+        self.stop_processing_signal.emit(untoggle)
+        self.job_failed_signal.emit(job_name, error)
+        if not recoverable:
+            return
+        stopped = self.processing_stopped_event.wait(timeout=180)
+        if self.cancel_requested_event.is_set():
+            return
+        if stopped and (writer is None or not writer.is_alive()):
+            workers = getattr(processor, "worker_pool_manager", None)
+            if workers is None or not workers.has_live_workers():
+                return
+        if os.environ.get("VISOMASTER_WATCHDOG_CHILD") == "1":
+            from app.processors.video_utils.recovery_bridge import finish_batch_item
+            from app.processors.video_utils.recovery_session import RECORDING_TEARDOWN_EXIT_CODE
+
+            finish_batch_item(job_name)
+            print("[ERROR] Recording teardown stalled; restarting before the next job.", flush=True)
+            os._exit(RECORDING_TEARDOWN_EXIT_CODE)
+        raise RecordingTeardownTimeout("Recording threads did not stop; cannot safely start the next job.")
 
     def _trigger_and_wait_for_processing(self, job_name: str) -> bool:
         """
@@ -2700,15 +2942,20 @@ class JobProcessor(QThread):
             print("[INFO] Cancel requested before processing start wait.")
             return False
 
-        if not self.processing_started_event.wait(timeout=self.JOB_START_TIMEOUT):
+        # Recovery preparation hashes the workspace and inspects video timestamps
+        # before the processing-start signal can be emitted.
+        start_timeout = (
+            max(self.JOB_START_TIMEOUT, self.JOB_HEARTBEAT_WATCHDOG_TIMEOUT)
+            if getattr(self, "recovery_state", None) is not None
+            else self.JOB_START_TIMEOUT
+        )
+        if not self.processing_started_event.wait(timeout=start_timeout):
             if self.cancel_requested_event.is_set():
                 print("[INFO] Processing start wait interrupted by cancellation.")
                 return False
             error_msg = "Timeout waiting for processing to start signal."
             print(f"[ERROR] {error_msg}")
-            # Marshal record-button check/toggle and stop_processing to the main GUI thread
-            self.stop_processing_signal.emit(True)
-            self.job_failed_signal.emit(job_name, error_msg)
+            self._stop_failed_recording(job_name, error_msg, untoggle=True)
             return False  # Failure
 
         # --- Wait for Processing to Complete (with Heartbeat Watchdog) ---
@@ -2736,8 +2983,7 @@ class JobProcessor(QThread):
             except Exception as e:
                 error_msg = f"Heartbeat wait error: {e}"
                 print(f"[ERROR] {error_msg}")
-                self.stop_processing_signal.emit(False)
-                self.job_failed_signal.emit(job_name, error_msg)
+                self._stop_failed_recording(job_name, error_msg)
                 return False  # Failure
 
             # --- Check our 3 conditions ---
@@ -2759,8 +3005,7 @@ class JobProcessor(QThread):
                 # Watchdog timed out!
                 error_msg = f"Job frozen. No heartbeat received in {self.JOB_HEARTBEAT_WATCHDOG_TIMEOUT} seconds."
                 print(f"[ERROR] {error_msg}")
-                self.stop_processing_signal.emit(False)
-                self.job_failed_signal.emit(job_name, error_msg)
+                self._stop_failed_recording(job_name, error_msg)
                 return False  # Failure
 
             # No heartbeat, not stopped, watchdog OK. Loop again.
@@ -2771,6 +3016,8 @@ class JobProcessor(QThread):
             print("[INFO] Job stop signal received after cancellation request.")
             return False
 
+        if getattr(self.main_window.video_processor, "last_recording_incomplete", False):
+            return False
         processing_error = getattr(
             self.main_window.video_processor, "last_processing_error", None
         )
@@ -2781,169 +3028,271 @@ class JobProcessor(QThread):
         print("[INFO] JobProcessor received stop signal.")
         return True  # Success
 
+    @synchronized
+    def _prepare_recovery_queue(self) -> None:
+        from app.processors.video_utils.job_recovery_queue import JobRecoveryQueue
+        from app.processors.video_utils.recovery_session import recovery_directory, save_snapshot
+
+        workspace = getattr(self, "pending_recovery_snapshot", None)
+        if workspace is None or self.cancel_requested_event.is_set():
+            return
+        directory = recovery_directory()
+        if directory is None:
+            raise RuntimeError("Recovery directory disappeared")
+        reference = save_snapshot(directory, {**workspace, "batch": {"jobs": self.job_data_list}})
+        queue = JobRecoveryQueue.create(
+            directory,
+            self.jobs_dir,
+            [job["job_name_internal"] for job in self.job_data_list],
+            reference,
+            job_hashes=self.job_file_hashes,
+        )
+        print(
+            "[INFO] Batch recovery queue prepared; "
+            "target media integrity is verified when each job starts."
+        )
+        self.pending_recovery_snapshot = None
+        self.recovery_state = queue.data
+
+    @synchronized
+    def _finish_recovery_batch(self, *, succeeded: bool) -> None:
+        from app.processors.video_utils.job_recovery_queue import JobRecoveryQueue
+        from app.processors.video_utils.recovery_session import load_session, recovery_directory
+
+        if getattr(self, "recovery_state", None) is None:
+            return
+        directory = recovery_directory()
+        if directory is None:
+            raise RuntimeError("Recovery directory disappeared")
+        state = load_session(directory)
+        if state is None or state.get("kind") != "batch" or state["status"] != "active":
+            return
+        current = state.get("current_recording") or {}
+        if (
+            not succeeded
+            and (current.get("status") == "active" or state["completed"])
+            and not self.cancel_requested_event.is_set()
+        ):
+            print("[INFO] Recovery: interrupted job can be retried on the next launch.")
+            return
+        JobRecoveryQueue(directory, state).finish(cancelled=not succeeded)
+
     def run(self):
+        try:
+            self._run_batch()
+        except Exception as exc:
+            self.batch_succeeded = False
+            print(f"[ERROR] Job batch failed: {exc}")
+            traceback.print_exc()
+            self.job_failed_signal.emit("Batch", str(exc))
+        finally:
+            try:
+                self._finish_recovery_batch(succeeded=self.batch_succeeded)
+            except Exception as exc:
+                self.batch_succeeded = False
+                print(f"[ERROR] Could not finalize batch recovery journal: {exc}")
+                traceback.print_exc()
+                self.job_failed_signal.emit("Batch Recovery", str(exc))
+            self.all_jobs_done_signal.emit()
+
+    def _run_batch(self):
         """
         Main thread loop: Performs batch analysis, loads assets, and processes jobs.
         """
+        from app.processors.video_utils.job_recovery_queue import archive_completed_job
+
         print("[INFO] Entering JobProcessor.run()...")
         self.batch_succeeded = False  # Default to False
 
-        try:
-            if not self.jobs:
-                print("[INFO] No jobs to process. Exiting run().")
-                return
+        if not self.jobs:
+            print("[INFO] No jobs to process. Exiting run().")
+            return
 
-            # --- 1. Analyze all jobs in the batch ---
+        # --- 1. Analyze all jobs in the batch ---
+        if getattr(self, "recovery_state", None) is not None:
+            saved = self.recovered_batch
+            self.job_file_hashes = {
+                job["name"]: job["sha256"] for job in self.recovery_state["jobs"]
+            }
+            selected = set(self.jobs)
+            self.job_data_list = [
+                job for job in saved["jobs"] if job["job_name_internal"] in selected
+            ]
+            if [job["job_name_internal"] for job in self.job_data_list] != self.jobs:
+                raise RuntimeError("Recovered jobs do not match the saved batch order")
+            # Older snapshots kept the canonical assets only in the master list.
+            assets = saved.get("master_data")
+            if assets is None:
+                assets = {
+                    "target_medias_data": [
+                        entry for job in self.job_data_list for entry in job.get("target_medias_data", ())
+                    ],
+                    "embeddings_data": {
+                        key: value for job in self.job_data_list
+                        for key, value in job.get("embeddings_data", {}).items()
+                    },
+                }
+            selected_media = {job["selected_media_id"] for job in self.job_data_list}
+            assigned_embeddings = {
+                key for job in self.job_data_list for face in job.get("target_faces_data", {}).values()
+                for key in face.get("assigned_merged_embeddings", ())
+            }
+            media = {entry["media_id"]: entry for entry in assets["target_medias_data"]
+                     if entry["media_id"] in selected_media}
+            master_data = {
+                "target_medias_data": list(media.values()),
+                "embeddings_data": {
+                    key: value for key, value in assets["embeddings_data"].items() if key in assigned_embeddings
+                },
+            }
+        else:
             master_data = self._analyze_job_batch()
-            if master_data is None:
-                print(
-                    "[ERROR] Failed to analyze job batch (master_data is None). Aborting."
-                )
+
+        # Check if any valid jobs remain after analysis
+        if not self.job_data_list:
+            print(
+                "[WARN] No valid jobs found in batch after analysis. Skipping processing."
+            )
+            self.batch_succeeded = True  # No processing failed
+            return
+
+        if getattr(self, "pending_recovery_snapshot", None) is not None:
+            self._prepare_recovery_queue()
+        if self.cancel_requested_event.is_set():
+            return
+
+        # --- 2. Load all master assets ONCE ---
+        print("[INFO] Emitting load master assets signal...")
+        self.master_assets_load_error = None
+        self.master_assets_loaded_event.clear()  # Use instance event
+        self.load_master_assets_signal.emit(master_data)
+
+        # Wait for the main thread to finish loading all assets
+        if not self.master_assets_loaded_event.wait(
+            timeout=self.MASTER_ASSETS_LOAD_TIMEOUT
+        ):  # Use instance event
+            if self.cancel_requested_event.is_set():
+                print("[INFO] Batch cancelled while waiting for master assets.")
                 return
+            error_msg = "Timeout waiting for master assets to load."
+            print(f"[ERROR] {error_msg}")
+            self.job_failed_signal.emit("Batch Load", error_msg)
+            return
 
-            # Check if any valid jobs remain after analysis
-            if not self.job_data_list:
-                print(
-                    "[WARN] No valid jobs found in batch after analysis. Skipping processing."
-                )
-                self.batch_succeeded = True  # No processing failed
-                return
+        if self.cancel_requested_event.is_set():
+            print("[INFO] Batch cancelled after master assets load.")
+            return
+        if self.master_assets_load_error:
+            self.job_failed_signal.emit("Batch Load", self.master_assets_load_error)
+            return
 
-            # --- 2. Load all master assets ONCE ---
-            print("[INFO] Emitting load master assets signal...")
-            self.master_assets_load_error = None
-            self.master_assets_loaded_event.clear()  # Use instance event
-            self.load_master_assets_signal.emit(master_data)
+        print("[INFO] Master assets loaded event received, load complete.")
 
-            # Wait for the main thread to finish loading all assets
-            if not self.master_assets_loaded_event.wait(
-                timeout=self.MASTER_ASSETS_LOAD_TIMEOUT
+        # --- 3. Process each job with lightweight loading ---
+        for job_data in self.job_data_list:
+            if self.cancel_requested_event.is_set():
+                print("[INFO] Batch cancellation detected before starting next job.")
+                break
+
+            job_name = job_data.get("job_name_internal", "Unknown")
+            self.current_job_name = job_name
+            print(f"[INFO] Beginning processing on job: {job_name}")
+
+            # --- 3a. Load lightweight settings for this job ---
+            print(f"[INFO] Emitting load job settings signal for '{job_name}'")
+            self.job_settings_load_error = None
+            self.job_settings_loaded_event.clear()  # Use instance event
+            self.load_job_settings_signal.emit(job_data)
+
+            if not self.job_settings_loaded_event.wait(
+                timeout=self.JOB_SETTINGS_LOAD_TIMEOUT
             ):  # Use instance event
                 if self.cancel_requested_event.is_set():
-                    print("[INFO] Batch cancelled while waiting for master assets.")
-                    return
-                error_msg = "Timeout waiting for master assets to load."
-                print(f"[ERROR] {error_msg}")
-                self.job_failed_signal.emit("Batch Load", error_msg)
-                return  # <-- Fails, batch_succeeded remains False
-
-            if self.cancel_requested_event.is_set():
-                print("[INFO] Batch cancelled after master assets load.")
-                return
-
-            if self.master_assets_load_error:
-                error_msg = f"Master asset load failed: {self.master_assets_load_error}"
-                print(f"[ERROR] {error_msg}")
-                self.job_failed_signal.emit("Batch Load", error_msg)
-                return
-
-            print("[INFO] Master assets loaded event received, load complete.")
-
-            # --- 3. Process each job with lightweight loading ---
-            for job_data in self.job_data_list:
-                if self.cancel_requested_event.is_set():
                     print(
-                        "[INFO] Batch cancellation detected before starting next job."
+                        f"[INFO] Batch cancelled while waiting settings load for '{job_name}'."
                     )
                     break
+                self.job_settings_load_error = "Timed out loading job settings."
 
-                job_name = job_data.get("job_name_internal", "Unknown")
-                self.current_job_name = job_name
-                print(f"[INFO] Beginning processing on job: {job_name}")
+            if self.cancel_requested_event.is_set():
+                break
+            # --- 3b. Trigger video processing and wait ---
+            succeeded = incomplete = False
+            item_error = self.job_settings_load_error
+            if not item_error:
+                processor = self.main_window.video_processor
+                processor.last_recording_incomplete = False
+                processor.last_processing_error = None
+                try:
+                    succeeded = self._trigger_and_wait_for_processing(job_name)
+                except RecordingTeardownTimeout:
+                    raise
+                except Exception as exc:
+                    processor.last_processing_error = str(exc)
+                    self._stop_failed_recording(job_name, processor.last_processing_error)
+                incomplete = processor.last_recording_incomplete
+                item_error = processor.last_processing_error
+            if self.cancel_requested_event.is_set():
+                print(f"[INFO] Batch cancelled during processing of job '{job_name}'.")
+                break
+            if getattr(self, "recovery_state", None) is not None:
+                from app.processors.video_utils.recovery_bridge import finish_batch_item
 
-                # --- 3a. Load lightweight settings for this job ---
-                print(f"[INFO] Emitting load job settings signal for '{job_name}'")
-                self.job_settings_load_error = None
-                self.job_settings_loaded_event.clear()  # Use instance event
-                self.load_job_settings_signal.emit(job_data)
-
-                if not self.job_settings_loaded_event.wait(
-                    timeout=self.JOB_SETTINGS_LOAD_TIMEOUT
-                ):  # Use instance event
-                    if self.cancel_requested_event.is_set():
-                        print(
-                            f"[INFO] Batch cancelled while waiting settings load for '{job_name}'."
-                        )
-                        break
-                    error_msg = (
-                        f"Timeout waiting for job settings '{job_name}' to load."
-                    )
-                    print(f"[ERROR] {error_msg}")
-                    self.job_failed_signal.emit(job_name, error_msg)
-                    break  # Abort batch, batch_succeeded remains False
-
-                if self.job_settings_load_error:
-                    error_msg = (
-                        f"Job settings load failed: {self.job_settings_load_error}"
-                    )
-                    print(f"[ERROR] {error_msg}")
-                    self.job_failed_signal.emit(job_name, error_msg)
-                    break  # Abort batch, batch_succeeded remains False
-
-                # --- 3b. Trigger video processing and wait ---
-                if not self._trigger_and_wait_for_processing(job_name):
-                    if self.cancel_requested_event.is_set():
-                        print(
-                            f"[INFO] Batch cancelled during processing of job '{job_name}'."
-                        )
-                        break
-                    # Job failed (timeout or other error)
-                    print(
-                        f"[ERROR] Job '{job_name}' failed during processing. Aborting batch."
-                    )
-                    # job_failed_signal was already emitted in the helper function
-                    break  # Abort batch, batch_succeeded remains False
-
+                succeeded = finish_batch_item(job_name)
+            if incomplete:
+                print(f"[WARN] Job '{job_name}' stopped after a video input error. Continuing the batch.")
+                self.skipped_jobs.append(f"{job_name}: incomplete video")
+            elif not succeeded:
+                error = item_error or "Video processing failed."
+                print(f"[ERROR] Job '{job_name}': {error} Continuing the batch.")
+                self.skipped_jobs.append(f"{job_name}: {error}")
+            else:
                 print(f"[INFO] Processing finished for job: {self.current_job_name}")
 
                 # --- 3c. Move job file to 'completed' ---
-                job_path = os.path.join(self.jobs_dir, f"{job_name}.json")
-                completed_path = os.path.join(self.completed_dir, f"{job_name}.json")
-                if os.path.exists(job_path):
-                    try:
-                        shutil.move(job_path, completed_path)
+                job_path = self.jobs_dir / f"{job_name}.json"
+                try:
+                    if archive_completed_job(
+                        job_path, self.completed_dir / job_path.name, self.job_file_hashes[job_name]
+                    ):
                         print(f"[INFO] Moved job '{job_name}' to completed folder.")
                         self.job_completed_signal.emit(job_name)
-                    except Exception as e:
-                        error_msg = f"Failed to move job {job_name} to completed: {e}"
-                        print(f"[ERROR] {error_msg}")
-                        self.job_failed_signal.emit(job_name, error_msg)
-                        break  # Abort batch, batch_succeeded remains False
-                else:
-                    print(
-                        f"[WARN] Job file not found after processing: {job_path}. Skipping move."
-                    )
-
-                # --- 3d. Clear lightweight settings ---
-                print(f"[INFO] Emitting clear job settings signal for '{job_name}'")
-                self.job_settings_cleared_event.clear()  # Use instance event
-                self.clear_job_settings_signal.emit()
-                if not self.job_settings_cleared_event.wait(
-                    timeout=self.JOB_SETTINGS_CLEAR_TIMEOUT
-                ):  # Use instance event
-                    if self.cancel_requested_event.is_set():
-                        print(
-                            f"[INFO] Batch cancelled while waiting settings clear for '{job_name}'."
-                        )
-                        break
-                    error_msg = (
-                        f"Timeout waiting for job settings '{job_name}' to clear."
-                    )
+                except OSError as e:
+                    error_msg = f"Failed to move job {job_name} to completed: {e}"
                     print(f"[ERROR] {error_msg}")
-                    self.job_failed_signal.emit(job_name, error_msg)
-                    break  # Abort batch, batch_succeeded remains False
+                    self.skipped_jobs.append(f"{job_name}: {error_msg}")
 
-                print(f"[INFO] Job '{job_name}' fully completed. Moving to next.")
-                self.msleep(1000)  # Small delay between jobs
-            else:
-                # This 'else' block executes ONLY if the 'for' loop
-                # completes without a 'break' statement.
-                if not self.cancel_requested_event.is_set():
-                    print("[INFO] JobProcessor loop completed without errors.")
-                    self.batch_succeeded = True
+            # --- 3d. Clear lightweight settings ---
+            print(f"[INFO] Emitting clear job settings signal for '{job_name}'")
+            self.job_settings_clear_error = None
+            self.job_settings_cleared_event.clear()  # Use instance event
+            self.clear_job_settings_signal.emit()
+            if not self.job_settings_cleared_event.wait(
+                timeout=self.JOB_SETTINGS_CLEAR_TIMEOUT
+            ):  # Use instance event
+                if self.cancel_requested_event.is_set():
+                    print(
+                        f"[INFO] Batch cancelled while waiting settings clear for '{job_name}'."
+                    )
+                    break
+                error_msg = f"Timeout waiting for job settings '{job_name}' to clear."
+                print(f"[ERROR] {error_msg}")
+                self.skipped_jobs.append(f"{job_name}: {error_msg}")
+                continue
 
-            print("[INFO] Finished processing all jobs loop.")
-        finally:
-            # --- 4. Finished ---
-            # Always emit all_jobs_done_signal so UI cleanup & button re-enable never hang
-            self.all_jobs_done_signal.emit()
+            if self.cancel_requested_event.is_set():
+                break
+            if self.job_settings_clear_error:
+                self.skipped_jobs.append(f"{job_name}: {self.job_settings_clear_error}")
+
+            print(f"[INFO] Job '{job_name}' fully completed. Moving to next.")
+            self.msleep(1000)  # Small delay between jobs
+        else:
+            # This 'else' block executes ONLY if the 'for' loop
+            # completes without a 'break' statement.
+            if not self.cancel_requested_event.is_set():
+                print("[INFO] JobProcessor loop completed without errors.")
+                self.batch_succeeded = True
+
+        # --- 4. Finished ---
+        print("[INFO] Finished processing all jobs loop.")

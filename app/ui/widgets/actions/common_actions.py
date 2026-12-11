@@ -93,6 +93,15 @@ def create_control(main_window: "MainWindow", control_name, control_value):
     main_window.control[control_name] = control_value
 
 
+def recording_parameters_locked(main_window: "MainWindow") -> bool:
+    processor = getattr(main_window, "video_processor", None)
+    state = getattr(processor, "recovery_state", None)
+    return (
+        isinstance(state, dict) and state.get("strategy") == "resume"
+        and bool(getattr(processor, "recording", False) or getattr(processor, "is_processing_segments", False))
+    )
+
+
 def update_control(
     main_window: "MainWindow",
     control_name,
@@ -101,7 +110,7 @@ def update_control(
     exec_function_args: Optional[list] = None,
     enable_refresh_frame: bool = True,
 ):
-    if getattr(main_window, "_syncing_marker_widgets", False):
+    if getattr(main_window, "_syncing_marker_widgets", False) or recording_parameters_locked(main_window):
         return
     exec_function_args = exec_function_args or []
     current_position = main_window.videoSeekSlider.value()
@@ -170,7 +179,7 @@ def update_parameter(
     exec_function: Optional[Callable] = None,
     exec_function_args: Optional[list] = None,
 ):
-    if getattr(main_window, "_syncing_marker_widgets", False):
+    if getattr(main_window, "_syncing_marker_widgets", False) or recording_parameters_locked(main_window):
         return
     exec_function_args = exec_function_args or []
     current_position = main_window.videoSeekSlider.value()
@@ -918,7 +927,11 @@ def set_widgets_values_using_face_id_parameters(
             refresh_frame(main_window)
 
 
-def set_control_widgets_values(main_window: "MainWindow", enable_exec_func=True):
+def set_control_widgets_values(
+    main_window: "MainWindow", enable_exec_func=True, *,
+    skip_keys: frozenset[str] = frozenset(),
+    skip_exec_keys: frozenset[str] = frozenset(),
+):
     """
     Set the values of control widgets based on the `control` data in the `main_window`.
 
@@ -939,6 +952,8 @@ def set_control_widgets_values(main_window: "MainWindow", enable_exec_func=True)
     try:
         # Iterate through control items and update widgets
         for control_name, control_value in control.items():
+            if control_name in skip_keys:
+                continue
             widget = parameter_widgets.get(control_name)
 
             if widget:
@@ -949,7 +964,7 @@ def set_control_widgets_values(main_window: "MainWindow", enable_exec_func=True)
                     # QUAL-05: Delegate to shared helper instead of inline isinstance chain
                     _set_single_widget_value(widget, control_value)
 
-                    if enable_exec_func:
+                    if enable_exec_func and control_name not in skip_exec_keys:
                         # Execute any associated function, if defined
                         widget_definition = all_widget_options.get(
                             control_name

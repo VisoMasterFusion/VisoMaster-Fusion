@@ -920,7 +920,7 @@ def _estimate_face_similarity(lmk, template):
 
 
 # lmk is prediction; src is template
-def estimate_norm(lmk, image_size=112, mode="arcface112"):
+def estimate_norm(lmk, image_size=112, mode="arcface112", *, strict=False):
     if lmk.shape != (5, 2):
         raise FaceAlignmentError("Expected five finite face landmarks")
     if mode != "arcfacemap":
@@ -935,7 +935,7 @@ def estimate_norm(lmk, image_size=112, mode="arcface112"):
         src = float(image_size) / 112.0 * src_map[112]
     try:
         with np.errstate(over="raise", invalid="raise", divide="raise"):
-            return _estimate_similarity_2d_batch(lmk, src, strict=True)
+            return _estimate_similarity_2d_batch(lmk, src, strict=strict)
     except FloatingPointError as exc:
         raise FaceAlignmentError("Could not estimate a similarity transform") from exc
 
@@ -1001,7 +1001,7 @@ def warp_face_by_face_landmark_5(
     # pad image by image size
     img = pad_image_by_size(img, image_size)
 
-    M, pose_index = estimate_norm(kpss, image_size, mode=mode)
+    M, pose_index = estimate_norm(kpss, image_size, mode=mode, strict=True)
 
     mode_kgm = (
         "nearest" if interpolation == v2.InterpolationMode.NEAREST else "bilinear"

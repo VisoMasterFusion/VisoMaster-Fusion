@@ -1040,6 +1040,7 @@ def _make_panel_harness():
     harness = _PanelHarness()
     harness.setupUi(harness)
     harness._make_toggle_icon = MainWindow._make_toggle_icon.__get__(harness)
+    harness._set_compact_control_font = MainWindow._set_compact_control_font
     return harness, MainWindow
 
 

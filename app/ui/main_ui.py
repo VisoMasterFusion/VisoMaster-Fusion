@@ -3,6 +3,7 @@ from pathlib import Path
 from functools import partial
 import copy
 import time
+import os
 
 from PySide6 import QtWidgets, QtGui
 from PySide6 import QtCore
@@ -1704,7 +1705,10 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.initialize_variables()
         self._apply_runtime_window_title()
         self.initialize_widgets()
-        self.load_last_workspace()
+        if os.environ.get("VISOMASTER_RESUME_RECORDING") == "1":
+            save_load_actions.load_last_workspace_appearance(self, restore_layout=True)
+        else:
+            self.load_last_workspace()
 
     @QtCore.Slot(list)
     def handle_unload_request(self, model_names: list):
@@ -1986,6 +1990,12 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
     def closeEvent(self, event):
         print("[INFO] MainWindow: closeEvent called.")
 
+        job_processor = getattr(self, "job_processor", None)
+        cancelled_job = None
+        if job_processor and job_processor.isRunning() and hasattr(job_processor, "request_cancel"):
+            job_processor.request_cancel("Application window closed.", stop_processing=False)
+            cancelled_job = job_processor
+
         # Stop auto-watch timers / watchers first so no new folder scans trigger during shutdown
         for timer_attr in (
             "_target_folder_watch_timer",
@@ -2058,10 +2068,11 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                     job_procs.append(jp)
         for jp in job_procs:
             try:
-                if hasattr(jp, "request_cancel"):
-                    jp.request_cancel("Application closing.")
-                elif hasattr(jp, "requestInterruption"):
-                    jp.requestInterruption()
+                if jp is not cancelled_job:
+                    if hasattr(jp, "request_cancel"):
+                        jp.request_cancel("Application closing.")
+                    elif hasattr(jp, "requestInterruption"):
+                        jp.requestInterruption()
                 if hasattr(jp, "isRunning") and jp.isRunning():
                     jp.wait(5000)
             except Exception:
@@ -2148,12 +2159,8 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         """
         # Show the load workspace dialog if the file exists
         last_workspace_path = self.last_workspace_path
+        auto_load_workspace_toggle = save_load_actions.load_last_workspace_appearance(self)
         if last_workspace_path.is_file():
-            auto_load_workspace_toggle = (
-                save_load_actions.get_auto_load_workspace_toggle(
-                    self, str(last_workspace_path)
-                )
-            )
             if auto_load_workspace_toggle:
                 save_load_actions.load_saved_workspace(self, str(last_workspace_path))
             else:
