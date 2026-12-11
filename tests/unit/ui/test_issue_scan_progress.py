@@ -1729,7 +1729,8 @@ def test_scan_guard_restores_target_media_card_checked_state(monkeypatch):
 
 
 @pytest.mark.parametrize("keep_faces", [False, True])
-def test_target_media_load_resets_media_state(monkeypatch, keep_faces):
+@pytest.mark.parametrize("network_media", [False, True])
+def test_target_media_load_resets_media_state(monkeypatch, keep_faces, network_media):
     class _Capture:
         def __init__(self):
             self.released = False
@@ -1819,16 +1820,20 @@ def test_target_media_load_resets_media_state(monkeypatch, keep_faces):
     monkeypatch.setattr(
         "app.ui.widgets.widget_components.get_video_rotation", lambda *_args: 0
     )
-    monkeypatch.setattr(
-        "app.ui.widgets.widget_components.misc_helpers.check_and_warn_vfr",
-        lambda *_args, **_kwargs: None,
-    )
-    monkeypatch.setattr(
-        "app.ui.widgets.widget_components.cv2.VideoCapture", lambda *_args: capture
-    )
+    events = []
+    helpers = widget_components.misc_helpers
+    monkeypatch.setattr(helpers, "is_network_media_path", lambda _path: network_media)
+    monkeypatch.setattr(helpers, "check_and_warn_vfr", lambda _path: events.append("vfr"))
+    open_capture = MagicMock(side_effect=lambda *_a, **_kw: events.append("open") or capture)
+    monkeypatch.setattr(helpers, "open_video_capture", open_capture)
+
+    def read_first_frame(*_args, **_kwargs):
+        events.append("read")
+        return True, "frame0"
+
     monkeypatch.setattr(
         "app.ui.widgets.widget_components.misc_helpers.read_frame",
-        lambda *_args, **_kwargs: (True, "frame0"),
+        read_first_frame,
     )
     monkeypatch.setattr(
         "app.ui.widgets.widget_components.common_widget_actions.get_pixmap_from_frame",
@@ -1849,6 +1854,9 @@ def test_target_media_load_resets_media_state(monkeypatch, keep_faces):
 
     widget_components.TargetMediaCardButton.load_media(card)
 
+    assert events == (["open", "read", "vfr"] if network_media else ["vfr", "open", "read"])
+    assert open_capture.call_args.kwargs["opencv_open_timeout_ms"] == (15000 if network_media else None)
+    assert capture.set_calls.count((widget_components.cv2.CAP_PROP_POS_FRAMES, 0)) == (1 if network_media else 2)
     assert toggled == [True]
     assert clear_calls == [True]
     assert refresh_calls == [{"synchronous": True}]

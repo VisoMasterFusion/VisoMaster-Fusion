@@ -26,6 +26,7 @@ import os
 import shutil
 import subprocess
 import threading
+from time import perf_counter
 from typing import Any, Mapping, Optional, Tuple, Union
 
 import cv2
@@ -640,10 +641,31 @@ class NvVideoCapture:
             pass
 
 
+def open_opencv_video_capture(
+    media_path: str, *, open_timeout_ms: int | None = None, thumbnail: bool = False,
+) -> cv2.VideoCapture:
+    open_timeout = getattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC", None)
+    registry = getattr(cv2, "videoio_registry", None)
+    if open_timeout_ms is None or open_timeout is None or not (
+        registry and registry.hasBackend(cv2.CAP_FFMPEG)
+    ):
+        return cv2.VideoCapture(media_path)
+
+    params = [open_timeout, open_timeout_ms]
+    if thumbnail:
+        if hasattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC"):
+            params.extend([cv2.CAP_PROP_READ_TIMEOUT_MSEC, open_timeout_ms])
+        if hasattr(cv2, "CAP_PROP_N_THREADS"):
+            params.extend([cv2.CAP_PROP_N_THREADS, 1])
+    return cv2.VideoCapture(media_path, cv2.CAP_FFMPEG, params)
+
+
 def open_video_capture(
     media_path: str,
     prefer_gpu: bool = True,
     gpu_id: Optional[int] = None,
+    *,
+    opencv_open_timeout_ms: int | None = None,
 ) -> Union[NvVideoCapture, cv2.VideoCapture]:
     """Opens a video file using NVDEC (``NvVideoCapture``) with OpenCV fallback.
 
@@ -653,15 +675,16 @@ def open_video_capture(
     - The file uses an unsupported codec/pixel format/container (e.g., ProRes, FFV1)
     """
     if prefer_gpu and media_path and is_pynv_available():
+        start = perf_counter()
         try:
             return NvVideoCapture(media_path, gpu_id=gpu_id)
         except Exception as e:
             print(
                 f"[INFO] PyNvVideoCodec unavailable for '{os.path.basename(str(media_path))}' "
-                f"({e}); falling back to OpenCV VideoCapture."
+                f"after {perf_counter() - start:.3f}s ({e}); falling back to OpenCV VideoCapture."
             )
 
-    cap_cv = cv2.VideoCapture(media_path)
+    cap_cv = open_opencv_video_capture(media_path, open_timeout_ms=opencv_open_timeout_ms)
     if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
         cap_cv.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
     return cap_cv

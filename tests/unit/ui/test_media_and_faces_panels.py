@@ -13,6 +13,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from app.helpers.miscellaneous import MediaMetadata, ThumbnailManager
 from app.ui.widgets import widget_components
 from app.ui.widgets.actions import (
+    common_actions,
     filter_actions,
     input_faces_list_actions,
     list_view_actions,
@@ -36,6 +37,49 @@ from app.ui.widgets.sortable_widgets import (
     SortingMode,
     TargetVideosListWidget,
 )
+
+
+def test_network_video_thumbnail_reads_first_frame(qapp, monkeypatch):
+    from app.processors.video_utils import nv_video_codec
+
+    capture = MagicMock()
+    capture.is_gpu_backed = False
+    capture.get.return_value = 20
+    capture.read.return_value = (True, np.zeros((16, 32, 3), dtype=np.uint8))
+    open_capture = MagicMock(return_value=capture)
+    monkeypatch.setattr(nv_video_codec, "open_opencv_video_capture", open_capture)
+    monkeypatch.setattr(common_actions.misc_helpers, "is_network_media_path", lambda _path: True)
+    monkeypatch.setattr(common_actions, "get_video_rotation", lambda _path: 0)
+    manager = MagicMock()
+    manager.find_existing_thumbnail.return_value = None
+    path = r"\\server\share\video.mp4"
+
+    image, metadata = common_actions.extract_frame_as_image(
+        SimpleNamespace(thumbnail_manager=manager), path, "video", return_metadata=True,
+    )
+
+    open_capture.assert_called_once_with(path, open_timeout_ms=5000, thumbnail=True)
+    capture.read.assert_called_once_with()
+    assert all(args[0] != common_actions.cv2.CAP_PROP_POS_FRAMES for args, _ in capture.set.call_args_list)
+    assert not image.isNull() and metadata.total_frames == 20
+
+
+def test_network_video_stays_selectable_without_a_thumbnail(qapp, monkeypatch, tmp_path):
+    from app.ui.widgets.ui_workers import TargetMediaLoaderWorker
+
+    path = tmp_path / "slow.mp4"
+    path.touch()
+    monkeypatch.setattr(common_actions.misc_helpers, "is_network_media_path", lambda _path: True)
+    monkeypatch.setattr(common_actions, "extract_frame_as_image", lambda *_a, **_kw: (None, None))
+    worker = TargetMediaLoaderWorker(main_window=SimpleNamespace(control={}), folder_name=False)
+    ready = MagicMock()
+    worker.thumbnail_ready.connect(ready)
+
+    worker._process_media_concurrently([(str(path), "video-id", str(tmp_path))])
+
+    preview_path, image, file_type, media_id, metadata = ready.call_args.args
+    assert (preview_path, file_type, media_id, metadata) == (str(path), "video", "video-id", None)
+    assert not image.isNull()
 
 
 def _make_dummy_pixmap(

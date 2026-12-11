@@ -1560,6 +1560,11 @@ def select_target_medias(
         if files_list
         else None
     )
+    watch_enabled = bool(main_window.control.get("AutoLoadTargetFolderToggle", False))
+    if folder_name and source_type == "folder":
+        # Bind before the loader enumerates the folder so changes are observed
+        # without a second initial scan on the GUI thread.
+        set_target_folder_auto_watch(main_window, watch_enabled, scan_on_bind=False)
     _start_target_media_worker(
         main_window,
         folder_name=folder_name,
@@ -1567,11 +1572,8 @@ def select_target_medias(
         folder_keys=folder_keys,
     )
 
-    # Re-bind auto-watch to the newly selected folder
-    set_target_folder_auto_watch(
-        main_window,
-        bool(main_window.control.get("AutoLoadTargetFolderToggle", False)),
-    )
+    if not folder_name or source_type != "folder":
+        set_target_folder_auto_watch(main_window, watch_enabled)
 
 
 def load_dropped_target_media(
@@ -3012,6 +3014,13 @@ def scan_and_append_new_target_media(main_window: "MainWindow"):
     ):
         return
 
+    worker = getattr(main_window, "video_loader_worker", None)
+    if worker is not None and worker.isRunning():
+        timer = getattr(main_window, "_target_folder_watch_timer", None)
+        if timer is not None:
+            timer.start()
+        return
+
     folder = _get_target_folder_path(main_window)
     if not folder:
         return
@@ -3109,15 +3118,6 @@ def scan_and_append_new_target_media(main_window: "MainWindow"):
             timer.start()
 
     if not ready_files:
-        return
-
-    if (
-        main_window.video_loader_worker is not None
-        and main_window.video_loader_worker.isRunning()
-    ):
-        timer = getattr(main_window, "_target_folder_watch_timer", None)
-        if timer is not None:
-            timer.start()
         return
 
     for p in ready_files:
@@ -3283,7 +3283,7 @@ def _clear_auto_loaded_target_media(main_window: "MainWindow") -> None:
             pass
 
 
-def set_target_folder_auto_watch(main_window: "MainWindow", enabled: bool):
+def set_target_folder_auto_watch(main_window: "MainWindow", enabled: bool, *, scan_on_bind: bool = True):
     watcher = getattr(main_window, "_target_folder_watcher", None)
     timer = getattr(main_window, "_target_folder_watch_timer", None)
 
@@ -3375,7 +3375,8 @@ def set_target_folder_auto_watch(main_window: "MainWindow", enabled: bool):
         poll.stop()
         _remove_subfolder_target_media(main_window, folder)
 
-    scan_and_append_new_target_media(main_window)
+    if scan_on_bind:
+        scan_and_append_new_target_media(main_window)
 
 
 class _SmoothWheelFilter(QtCore.QObject):

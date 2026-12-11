@@ -1210,13 +1210,36 @@ def open_video_capture(
     media_path: str,
     prefer_gpu: bool = True,
     gpu_id: Optional[int] = None,
+    *,
+    opencv_open_timeout_ms: int | None = None,
 ) -> Any:
     """Opens a video capture using optional PyNvVideoCodec NVDEC with OpenCV fallback."""
     from app.processors.video_utils.nv_video_codec import (
         open_video_capture as _open_nv_or_cv,
     )
 
-    return _open_nv_or_cv(media_path, prefer_gpu=prefer_gpu, gpu_id=gpu_id)
+    return _open_nv_or_cv(
+        media_path, prefer_gpu=prefer_gpu, gpu_id=gpu_id,
+        opencv_open_timeout_ms=opencv_open_timeout_ms,
+    )
+
+
+def is_network_media_path(path: str) -> bool:
+    """Identify Windows UNC paths and mapped network drives without opening the file."""
+    if os.name != "nt":
+        return False
+    drive, _ = os.path.splitdrive(os.path.normpath(path))
+    if drive.startswith(("\\\\?\\", "\\\\.\\")):
+        drive = drive[4:]
+        if drive.upper().startswith("UNC\\"):
+            return True
+    elif drive.startswith("\\\\"):
+        return True
+    if not drive.endswith(":"):
+        return False
+    from ctypes import c_wchar_p, windll
+
+    return windll.kernel32.GetDriveTypeW(c_wchar_p(drive + "\\")) == 4  # DRIVE_REMOTE
 
 
 def read_frame_gpu(
