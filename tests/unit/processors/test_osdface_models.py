@@ -691,3 +691,75 @@ def test_face_restorers_active_slot_tracking_and_gpen_codeformer_resizing():
     assert ("CodeFormer", (1, 3, 512, 512)) in seen_shapes
     assert tuple(out_gpen.shape) == (3, 512, 512)
     assert tuple(out_cf.shape) == (3, 512, 512)
+
+
+def test_facerestorer_gpen256_antialias_and_hybrid_reference_alignment():
+    from unittest.mock import MagicMock, patch
+    import numpy as np
+    import pytest
+    import torch
+    from torchvision.transforms import v2
+    from app.processors.face_restorers import FaceRestorers
+
+    mp = MagicMock()
+    mp.device = torch.device("cpu")
+    mp.device_type = "cpu"
+    mp.binding_device_id = 0
+    mp.FFHQ_kps = np.array(
+        [
+            [192.98, 239.95],
+            [318.90, 240.19],
+            [256.63, 314.02],
+            [201.26, 371.41],
+            [313.09, 371.15],
+        ],
+        dtype=np.float32,
+    )
+    mp.arcface_dst = mp.FFHQ_kps / 4.0
+    fw = MagicMock()
+    fw.run_detect.return_value = (
+        np.array([[10, 10, 500, 500]], dtype=np.float32),
+        np.array([mp.FFHQ_kps], dtype=np.float32),
+        None,
+    )
+    fr = FaceRestorers(mp, fw)
+    fr.run_GPEN_256 = lambda _inp, out: (out.zero_(), True)[1]  # type: ignore[method-assign]
+    fr._set_active_model = lambda *_a, **_kw: None  # type: ignore[method-assign]
+
+    aa_flags: list[bool | None] = []
+    orig_resize = v2.functional.resize
+
+    def _spy_resize(*args, **kwargs):
+        if len(args) >= 2 and args[1] == [256, 256]:
+            aa_flags.append(kwargs.get("antialias"))
+        return orig_resize(*args, **kwargs)
+
+    face = torch.full((3, 512, 512), 128, dtype=torch.uint8)
+    with patch.object(v2.functional, "resize", side_effect=_spy_resize):
+        # redetect_reference=False -> keeps fast target_kps without calling run_detect
+        fr.apply_facerestorer(
+            face,
+            "Reference",
+            "GPEN-256",
+            100.0,
+            0.5,
+            50.0,
+            target_kps=mp.FFHQ_kps,
+            redetect_reference=False,
+        )
+        assert fw.run_detect.call_count == 0
+        # redetect_reference=True -> re-detects 5-pt landmarks with normalized score (0.5)
+        fr.apply_facerestorer(
+            face,
+            "Reference",
+            "GPEN-256",
+            100.0,
+            0.5,
+            50.0,
+            target_kps=mp.FFHQ_kps,
+            redetect_reference=True,
+        )
+        assert fw.run_detect.call_count == 1
+        assert fw.run_detect.call_args.kwargs["score"] == pytest.approx(0.5)
+
+    assert aa_flags == [True, True]

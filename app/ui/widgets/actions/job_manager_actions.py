@@ -1994,7 +1994,9 @@ def _unload_unused_models_between_jobs(main_window: "MainWindow") -> int:
 
     if unloaded_count > 0:
         fw = getattr(main_window, "function_worker", None)
-        safe_empty = getattr(fw, "safe_empty_cuda_cache", None) if fw is not None else None
+        safe_empty = (
+            getattr(fw, "safe_empty_cuda_cache", None) if fw is not None else None
+        )
         if callable(safe_empty):
             safe_empty(run_gc=True)
         else:

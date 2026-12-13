@@ -169,9 +169,6 @@ def test_clear_reload_tracking():
 
 
 # --- Integer label isfinite fast-path regression test ---
-import threading
-from types import SimpleNamespace
-import torch
 
 
 def test_face_mattings_integer_labels_succeeds_without_float_isfinite():

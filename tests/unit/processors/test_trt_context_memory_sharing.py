@@ -326,8 +326,8 @@ def test_trt_cache_spaces_sibling_isolation_and_multi_engine(tmp_path):
         },
     )
 
-    eng1 = "InStyleSwapper256 Version A_0.engine"
-    eng2 = "InStyleSwapper256 Version A_1.engine"
+    eng1 = f"{mp.get_trt_engine_cache_prefix('InStyleSwapper256 Version A')}_0.engine"
+    eng2 = f"{mp.get_trt_engine_cache_prefix('InStyleSwapper256 Version A')}_1.engine"
     (cache_dir / "InStyleSwapper256 Version A_ctx.onnx").write_bytes(
         b"\x00\x12"
         + eng1.encode("utf-8")
@@ -363,7 +363,7 @@ def test_trt_cache_spaces_sibling_isolation_and_multi_engine(tmp_path):
     )[2] == str(nested_dir)
 
     # LivePortraitWarping ctx must not match or be deleted by PerformRecastWarping
-    lp_eng = "LivePortraitWarping_0.engine"
+    lp_eng = f"{mp.get_trt_engine_cache_prefix('LivePortraitWarping')}_0.engine"
     (cache_dir / "warping_module_ctx.onnx").write_bytes(lp_eng.encode("utf-8"))
     (cache_dir / lp_eng).write_bytes(b"lp")
     assert (
@@ -408,7 +408,13 @@ def test_trt_cache_rejects_fp16_fp32_precision_mismatch_and_preserves_ctx_path(
         },
     )
 
-    stale_fp16 = "FaceLandmark203_4493959673861177345_0_fp16_sm89.engine"
+    from app.helpers.trt_engine_versioning import TrtRuntimeEnv
+
+    mp.get_trt_runtime_env = lambda: TrtRuntimeEnv("1.32.0", "10.16.1.11", "sm89")  # type: ignore[method-assign]
+    lm_prefix = mp.get_trt_engine_cache_prefix("FaceLandmark203")
+    fp_prefix = mp.get_trt_engine_cache_prefix("FaceParser")
+
+    stale_fp16 = f"{lm_prefix}_4493959673861177345_0_fp16_sm89.engine"
     ctx_landmark = cache_dir / "landmark_ctx.onnx"
     ctx_landmark.write_bytes(stale_fp16.encode("utf-8"))
     (nested_dir / stale_fp16).write_bytes(b"fp16")
@@ -417,7 +423,7 @@ def test_trt_cache_rejects_fp16_fp32_precision_mismatch_and_preserves_ctx_path(
         is None
     )
 
-    valid_fp32 = "FaceLandmark203_4493959673861177345_0_sm89.engine"
+    valid_fp32 = f"{lm_prefix}_4493959673861177345_0_sm89.engine"
     ctx_landmark.write_bytes(valid_fp32.encode("utf-8"))
     (nested_dir / valid_fp32).write_bytes(b"fp32")
     state, matched_ctx = mp._find_valid_tensorrt_cache(
@@ -426,7 +432,7 @@ def test_trt_cache_rejects_fp16_fp32_precision_mismatch_and_preserves_ctx_path(
     assert state == "EXPLICIT"
     assert matched_ctx == str(ctx_landmark)
 
-    stale_fp32 = "FaceParser_999_0_sm89.engine"
+    stale_fp32 = f"{fp_prefix}_999_0_sm89.engine"
     ctx_parser = cache_dir / "faceparser_resnet34_ctx.onnx"
     ctx_parser.write_bytes(stale_fp32.encode("utf-8"))
     (cache_dir / stale_fp32).write_bytes(b"fp32")
@@ -492,25 +498,30 @@ def test_trt_load_model_uses_nested_engine_dir_for_cached_and_new_builds(tmp_pat
         ):
             return mp_inst.load_model(model_name)
 
-    # 1. EXPLICIT cached in nested_dir
-    eng_explicit = "FaceLandmark203_4424938932807390152_0_sm120.engine"
+    from app.helpers.trt_engine_versioning import TrtRuntimeEnv
+
+    # 1. EXPLICIT cached in nested_dir (version-matched)
+    mp1 = _make_mp("FaceLandmark203", "model_assets/landmark.onnx")
+    mp1.get_trt_runtime_env = lambda: TrtRuntimeEnv("1.32.0", "10.16.1.11", "sm120")  # type: ignore[method-assign]
+    lm_ver_prefix = mp1.get_trt_engine_cache_prefix("FaceLandmark203")
+    eng_explicit = f"{lm_ver_prefix}_4424938932807390152_0_sm120.engine"
     (cache_dir / "landmark_ctx.onnx").write_bytes(eng_explicit.encode("utf-8"))
     (nested_dir / eng_explicit).write_bytes(b"nested-engine")
     (cache_dir / eng_explicit).write_bytes(b"stray-root-engine")
-    mp1 = _make_mp("FaceLandmark203", "model_assets/landmark.onnx")
     mp1._run_build_probe = MagicMock(return_value=0)
     assert _run_load(mp1, "FaceLandmark203") is not None
     mp1._run_build_probe.assert_not_called()
     assert captured[-1]["trt_dump_ep_context_model"] is False
     assert "trt_ep_context_file_path" not in captured[-1]
     assert captured[-1]["trt_engine_cache_path"] == str(nested_dir)
-    assert captured[-1]["trt_engine_cache_prefix"] == "FaceLandmark203"
+    assert captured[-1]["trt_engine_cache_prefix"] == lm_ver_prefix
 
-    # 2. LEGACY cached in nested_dir
-    eng_legacy = "TensorrtExecutionProvider_TRTKernel_graph_123_0_sm120.engine"
+    # 2. LEGACY cached in nested_dir when runtime env has no version constraints
+    eng_legacy = "TensorrtExecutionProvider_TRTKernel_graph_123_0_fp16_sm120.engine"
     (cache_dir / "det_10g_ctx.onnx").write_bytes(eng_legacy.encode("utf-8"))
     (nested_dir / eng_legacy).write_bytes(b"legacy-engine")
     mp2 = _make_mp("RetinaFace", "model_assets/det_10g.onnx")
+    mp2.get_trt_runtime_env = lambda: TrtRuntimeEnv(None, None, None)  # type: ignore[method-assign]
     mp2._run_build_probe = MagicMock(return_value=0)
     assert _run_load(mp2, "RetinaFace") is not None
     mp2._run_build_probe.assert_not_called()
@@ -518,34 +529,44 @@ def test_trt_load_model_uses_nested_engine_dir_for_cached_and_new_builds(tmp_pat
     assert "trt_engine_cache_prefix" not in captured[-1]
     assert captured[-1]["trt_engine_cache_path"] == str(nested_dir)
 
-    # 3. Brand-new probe build -> ctx in root, engine in nested_dir, post-probe non-dumping load
+    # 3. Brand-new probe build -> ctx & versioned engine inside precision folder (engine-fp16),
+    #    followed by post-probe non-dumping load
     probe_opts_seen: list[dict[str, Any]] = []
-    eng_new = "FaceParser_999_0_fp16_sm120.engine"
+    fp16_dir = cache_dir / "engine-fp16"
+
+    mp3 = _make_mp("FaceParser", "model_assets/faceparser_resnet34.onnx")
+    mp3.get_trt_runtime_env = lambda: TrtRuntimeEnv("1.32.0", "10.16.1.11", "sm120")  # type: ignore[method-assign]
+    eng_new = f"{mp3.get_trt_engine_cache_prefix('FaceParser')}_999_0_fp16_sm120.engine"
 
     def _fake_probe_builds(_onnx, _providers, trt_opts, *_rest, **_kw):
         probe_opts_seen.append(dict(trt_opts))
-        (cache_dir / "FaceParser_ctx.onnx").write_bytes(eng_new.encode("utf-8"))
-        (nested_dir / eng_new).write_bytes(b"new-engine")
+        fp16_dir.mkdir(parents=True, exist_ok=True)
+        (fp16_dir / "FaceParser_ctx.onnx").write_bytes(eng_new.encode("utf-8"))
+        (fp16_dir / eng_new).write_bytes(b"new-engine")
         return 0
 
-    mp3 = _make_mp("FaceParser", "model_assets/faceparser_resnet34.onnx")
     mp3._run_build_probe = MagicMock(side_effect=_fake_probe_builds)
     assert _run_load(mp3, "FaceParser") is not None
     assert len(probe_opts_seen) == 1
     assert probe_opts_seen[0]["trt_dump_ep_context_model"] is True
     assert probe_opts_seen[0]["trt_ep_context_file_path"] == os.path.join(
-        str(cache_dir), "FaceParser_ctx.onnx"
+        str(fp16_dir), "FaceParser_ctx.onnx"
     )
-    assert probe_opts_seen[0]["trt_engine_cache_path"] == "tensorrt-engines"
+    assert (
+        probe_opts_seen[0]["trt_engine_cache_path"]
+        == ModelsProcessor.PRECISION_ENGINE_SUBDIR
+    )
     assert captured[-1]["trt_dump_ep_context_model"] is False
-    assert captured[-1]["trt_engine_cache_path"] == str(nested_dir)
+    assert captured[-1]["trt_engine_cache_path"] == str(fp16_dir)
 
     # 4. Lazy-build (probe exits 0 without writing .engine) -> marks model pending lazy build
     mp4 = _make_mp("Occluder", "model_assets/occluder.onnx")
     mp4._run_build_probe = MagicMock(return_value=0)
     assert _run_load(mp4, "Occluder") is not None
     assert captured[-1]["trt_dump_ep_context_model"] is True
-    assert captured[-1]["trt_engine_cache_path"] == "tensorrt-engines"
+    assert (
+        captured[-1]["trt_engine_cache_path"] == ModelsProcessor.PRECISION_ENGINE_SUBDIR
+    )
     assert "Occluder" in mp4.models_pending_build
 
 
@@ -1009,12 +1030,18 @@ def test_onnx_probe_runner_fails_when_trt_provider_missing(tmp_path, monkeypatch
 
 
 def test_models_data_fp16_safe_and_dead_model_removed():
-    from app.processors.models_data import fp16_safe_models_list, models_list
+    from app.processors.models_data import (
+        bf16_safe_models_list,
+        fp16_safe_models_list,
+        models_list,
+    )
 
     model_names = {entry["model_name"] for entry in models_list}
-    assert "PerformRecastSpadeGenerator" not in fp16_safe_models_list
+    assert "PerformRecastMotionExtractor" not in fp16_safe_models_list
+    assert "PerformRecastMotionExtractor" not in bf16_safe_models_list
     assert "LivePortraitWarpingSpadeFix" not in model_names
     assert "LivePortraitWarpingSpadeFix" not in fp16_safe_models_list
+    assert "LivePortraitWarpingSpadeFix" not in bf16_safe_models_list
 
 
 # ---------------------------------------------------------------------------
@@ -1035,7 +1062,11 @@ def test_models_data_schema_and_cross_reference_consistency():
         assert isinstance(entry["local_path"], str) and entry["local_path"].strip()
 
     model_names = set(names_list)
-    assert set(md.fp16_safe_models_list) <= model_names
+    known_onnx_models = model_names | {"MouthActionDetector"}
+    assert set(md.fp16_safe_models_list) <= known_onnx_models
+    assert set(md.bf16_safe_models_list) <= known_onnx_models
+    assert set(md.fp16_mild_drift_models) <= set(md.fp16_safe_models_list)
+    assert set(md.bf16_mild_drift_models) <= set(md.bf16_safe_models_list)
     assert set(md.trt_context_memory_sharing_models) <= model_names
     assert set(md.landmark_model_mapping.values()) <= model_names
     assert set(md.detection_model_mapping.values()) <= model_names

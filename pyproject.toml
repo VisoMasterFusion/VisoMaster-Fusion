@@ -5,8 +5,7 @@
 index-strategy = "unsafe-best-match"
 extra-index-url = [
     "https://pypi.nvidia.com",
-    "https://download.pytorch.org/whl/cu130",
-    "https://aiinfra.pkgs.visualstudio.com/PublicPackages/_packaging/ort-cuda-13-nightly/pypi/simple/",
+    "https://download.pytorch.org/whl/cu132",
     "https://pypi.org/simple"
 ]
 
@@ -45,7 +44,6 @@ module = [
     "onnxruntime.*",
     "insightface.*",
     "send2trash.*",
-    "qdarkstyle.*",
     "qdarktheme.*",
     "pyqttoast.*",
     "numpy.*",

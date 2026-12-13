@@ -11,7 +11,138 @@ import json
 import math
 import os
 import tempfile
+from collections.abc import Sequence
 from typing import Optional
+
+# --- Probe failure diagnostics -----------------------------------------------
+#
+# TensorRT engine compilation runs inside an isolated child process
+# (``onnx_probe_runner.py``). When TensorRT or CUDA hits a native crash on
+# Windows, the process exits with a raw 32-bit NTSTATUS code (for example
+# ``3221225477`` == ``0xC0000005``). Mapping common codes to plain-English
+# names and actionable hints makes failure diagnosis immediately clear to users.
+
+WINDOWS_EXIT_CODE_INFO: dict[int, tuple[str, str]] = {
+    0xC0000005: (
+        "Access Violation",
+        "Native TensorRT/CUDA memory crash — commonly triggered by an aggressive "
+        "graph fusion or tactic at high optimization levels. Try lowering this "
+        "model's Opt Level (e.g. to 1 or 0) or switching precision (e.g. BF16).",
+    ),
+    0xC0000409: (
+        "Stack Buffer Overrun / Fast-Fail",
+        "Native TensorRT/CUDA abort during compilation. Try lowering this "
+        "model's Opt Level (e.g. to 1 or 0).",
+    ),
+    0xC00000FD: (
+        "Stack Overflow",
+        "Native stack overflow during graph optimization. Try lowering this "
+        "model's Opt Level.",
+    ),
+    0xC000041D: (
+        "Unhandled User Callback Exception",
+        "Native driver/CUDA exception during engine compilation. Try lowering "
+        "Opt Level or freeing GPU VRAM before retrying.",
+    ),
+    0xC0000135: (
+        "Missing DLL",
+        "A required CUDA or TensorRT runtime DLL could not be loaded by the "
+        "build probe process.",
+    ),
+    0xC000001D: (
+        "Illegal Instruction",
+        "Unsupported CPU/GPU instruction encountered during compilation.",
+    ),
+}
+
+_DIAGNOSTIC_ERROR_TOKENS: tuple[str, ...] = (
+    "[e:",
+    "[f:",
+    "error",
+    "out of memory",
+    "oom",
+    "traceback",
+    "runtimeerror",
+    "assertion failed",
+    "cuda error",
+    "myelin",
+)
+
+
+def describe_probe_exit_code(exit_code: int) -> str:
+    """Translate a probe subprocess exit code into a human-readable diagnosis."""
+    code_int = int(exit_code)
+    code_u32 = code_int & 0xFFFFFFFF
+
+    if code_u32 in WINDOWS_EXIT_CODE_INFO:
+        name, hint = WINDOWS_EXIT_CODE_INFO[code_u32]
+        return f"Exit code {code_int} (0x{code_u32:08X} — {name}): {hint}"
+
+    if code_int == 1:
+        return (
+            "Exit code 1 (ONNX Runtime / Python error during engine build — "
+            "check captured log lines below)."
+        )
+
+    if code_int < 0 or code_u32 >= 0x80000000:
+        return (
+            f"Exit code {code_int} (0x{code_u32:08X} — Native crash/signal "
+            "inside TensorRT or CUDA). Try lowering Opt Level or freeing VRAM."
+        )
+
+    return f"Exit code {code_int} (unexpected probe termination)."
+
+
+def is_diagnostic_error_line(line: str) -> bool:
+    """Return True if a streamed probe log line looks like a real error message."""
+    stripped = line.strip()
+    if not stripped:
+        return False
+    lowered = stripped.lower()
+    # Skip ordinary ONNX Runtime / TensorRT warnings unless they explicitly say ERROR.
+    if "[w:" in lowered and "error" not in lowered and "out of memory" not in lowered:
+        return False
+    return any(token in lowered for token in _DIAGNOSTIC_ERROR_TOKENS)
+
+
+def summarize_probe_failure(
+    *,
+    model_name: str,
+    exit_code: int,
+    precision: str,
+    opt_level: int,
+    attempts: int,
+    error_lines: Sequence[str] = (),
+    timing_cache_cleared: bool = False,
+) -> str:
+    """Build a clear, actionable failure diagnosis for a failed TensorRT engine build."""
+    parts: list[str] = [
+        f"{model_name} ({precision.upper()}, opt_level={opt_level}) failed after "
+        f"{attempts} attempt(s).",
+        describe_probe_exit_code(exit_code),
+    ]
+
+    # Append up to 3 unique recent error lines captured from the probe stream.
+    unique_errors: list[str] = []
+    seen_errors: set[str] = set()
+    for raw_line in error_lines:
+        clean = str(raw_line).strip()
+        if not clean or clean in seen_errors:
+            continue
+        seen_errors.add(clean)
+        unique_errors.append(clean)
+    if unique_errors:
+        tail = unique_errors[-3:]
+        parts.append("Captured probe errors:\n  - " + "\n  - ".join(tail))
+
+    if timing_cache_cleared:
+        parts.append(
+            "Cleared the shared TensorRT timing cache so your next retry "
+            "builds fresh tactic timings."
+        )
+
+    return "\n".join(parts)
+
 
 # --- Build stage detection ---------------------------------------------------
 #

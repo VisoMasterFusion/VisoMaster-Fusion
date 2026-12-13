@@ -1,6 +1,6 @@
 from collections import deque
 from functools import partial
-from typing import TYPE_CHECKING, Dict, Type, cast
+from typing import TYPE_CHECKING, Any, Dict, Type, cast
 from pathlib import Path
 import gc
 import sys
@@ -608,7 +608,13 @@ def add_webcam_thumbnail_to_target_videos_list(
 
 @QtCore.Slot()
 def add_media_thumbnail_to_target_faces_list(
-    main_window: "MainWindow", cropped_face, embedding_store, image_data, face_id
+    main_window: "MainWindow",
+    cropped_face,
+    embedding_store,
+    image_data,
+    face_id,
+    source_roi=None,
+    source_kps_5=None,
 ):
     add_media_thumbnail_button(
         main_window,
@@ -619,6 +625,8 @@ def add_media_thumbnail_to_target_faces_list(
         cropped_face=cropped_face,
         embedding_store=embedding_store,
         face_id=face_id,
+        source_roi=source_roi,
+        source_kps_5=source_kps_5,
     )
 
 
@@ -698,7 +706,7 @@ def add_media_thumbnail_button(
         return
 
     # Standard setItemWidget path (TargetFaceCardButton + legacy test mocks)
-    extra_kwargs = {}
+    extra_kwargs: dict[str, Any] = {}
     if buttonClass == widget_components.TargetMediaCardButton:
         extra_kwargs["use_item_widget"] = True
         constructor_args = [
@@ -724,6 +732,11 @@ def add_media_thumbnail_button(
             kwargs.get("embedding_store"),
             kwargs.get("face_id"),
         ]
+        if buttonClass == widget_components.TargetFaceCardButton:
+            if kwargs.get("source_roi") is not None:
+                extra_kwargs["source_roi"] = kwargs.get("source_roi")
+            if kwargs.get("source_kps_5") is not None:
+                extra_kwargs["source_kps_5"] = kwargs.get("source_kps_5")
 
     if buttonClass == widget_components.TargetMediaCardButton:
         button_size = QtCore.QSize(*_get_target_button_size(main_window))

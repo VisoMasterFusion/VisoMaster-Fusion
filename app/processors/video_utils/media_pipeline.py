@@ -391,9 +391,7 @@ class MediaPipeline(QObject):
                         and (linear_tail_start is None or k < linear_tail_start)
                     ]
                 else:
-                    stale_keys = [
-                        k for k in self.frames_to_display.keys() if k < curr
-                    ]
+                    stale_keys = [k for k in self.frames_to_display.keys() if k < curr]
 
                 while (
                     len(self.frames_to_display) > self.max_frames_to_display_size
@@ -1342,6 +1340,7 @@ class MediaPipeline(QObject):
                     or local_control_for_worker.get("ShowByteTrackBBoxToggle", False)
                 )
                 precomputed_face_embs = None
+                precomputed_face_meta = None
                 if (
                     len(self.main_window.target_faces) > 0
                     and (is_swap_active or is_edit_active)
@@ -1358,6 +1357,11 @@ class MediaPipeline(QObject):
                     precomputed_face_embs = getattr(
                         self.vp.sequential_detector,
                         "_last_frame_face_embeddings",
+                        None,
+                    )
+                    precomputed_face_meta = getattr(
+                        self.vp.sequential_detector,
+                        "_last_frame_face_metadata",
                         None,
                     )
                 else:
@@ -1387,6 +1391,7 @@ class MediaPipeline(QObject):
                     kpss,
                     kpss_203,
                     precomputed_face_embs,
+                    precomputed_face_meta,
                 )
 
                 # 5. Feed WorkerPool
@@ -1603,6 +1608,7 @@ class MediaPipeline(QObject):
                         )
                     )
                     precomputed_face_embs = None
+                    precomputed_face_meta = None
                     if (
                         len(self.main_window.target_faces) > 0
                         and (is_swap_active or is_edit_active)
@@ -1620,6 +1626,11 @@ class MediaPipeline(QObject):
                         precomputed_face_embs = getattr(
                             self.vp.sequential_detector,
                             "_last_frame_face_embeddings",
+                            None,
+                        )
+                        precomputed_face_meta = getattr(
+                            self.vp.sequential_detector,
+                            "_last_frame_face_metadata",
                             None,
                         )
                     else:
@@ -1642,6 +1653,7 @@ class MediaPipeline(QObject):
                         kpss,
                         kpss_203,
                         precomputed_face_embs,
+                        precomputed_face_meta,
                     )
                     while self.vp.processing:
                         try:
@@ -2693,11 +2705,7 @@ class MediaPipeline(QObject):
 
                     preview_tensor = resize_gpu_chw(preview_tensor, 960)
                 preview_bgr = (
-                    preview_tensor.flip(0)
-                    .permute(1, 2, 0)
-                    .contiguous()
-                    .cpu()
-                    .numpy()
+                    preview_tensor.flip(0).permute(1, 2, 0).contiguous().cpu().numpy()
                 )
                 self.vp.current_frame = preview_bgr
                 pixmap = common_widget_actions.get_pixmap_from_frame(
@@ -2752,10 +2760,7 @@ class MediaPipeline(QObject):
                         self.main_window, pixmap, slider_display_frame
                     )
                 else:
-                    if (
-                        self.main_window.videoSeekSlider.value()
-                        != slider_display_frame
-                    ):
+                    if self.main_window.videoSeekSlider.value() != slider_display_frame:
                         self.main_window.videoSeekSlider.blockSignals(True)
                         self.main_window.videoSeekSlider.setValue(slider_display_frame)
                         self.main_window.videoSeekSlider.blockSignals(False)

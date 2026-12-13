@@ -824,6 +824,10 @@ class SortableListWidget(QtWidgets.QListWidget):
                 btn._kv_map_list = None
             if hasattr(btn, "assigned_kv_map"):
                 btn.assigned_kv_map = None
+            if hasattr(btn, "_assigned_kv_average_mode"):
+                btn._assigned_kv_average_mode = None
+            if hasattr(btn, "_kv_state"):
+                btn._kv_state = None
             if hasattr(btn, "aged_kv_map"):
                 btn.aged_kv_map = None
             if hasattr(btn, "cropped_face"):

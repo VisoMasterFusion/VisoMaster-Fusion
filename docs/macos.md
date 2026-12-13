@@ -22,7 +22,7 @@ runtime; `Start_mac.sh` replaces both.
 
 ## Why a separate requirements file
 
-`requirements_cu13.txt` cannot be installed on macOS. It pins `torch==2.11.0+cu130`,
+`requirements_cu13.txt` cannot be installed on macOS. It pins `torch==2.15.0+cu132`,
 `onnxruntime-gpu`, `tensorrt-cu13`, and the `nvidia-*` CUDA runtime wheels, none
 of which publish macOS builds.
 
@@ -38,7 +38,7 @@ platforms:
 The app already treats TensorRT as optional (`[WARN] No TensorRT Found`), so its
 absence is not fatal.
 
-`lightning` appears in `requirements_cu13.txt` but is not used by the macOS
+`pytorch-lightning` appears in `requirements_cu13.txt` but is not used by the macOS
 runtime path, so it is omitted here.
 
 ## Execution providers

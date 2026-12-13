@@ -324,30 +324,66 @@ restorer_model_mapping: dict[str, str] = {
 # YawNet is absent on the same unmeasured grounds: it is a tiny CNN, but its output is
 # a unit biternion whose ANGLE is the product, so a small fp16 drift in (cos, sin) is a
 # silently wrong pose rather than a visible artefact. It costs ~0.3 ms in fp32.
+# Authoritative cross-GPU FP16 whitelist (models allowed to run with trt_fp16_enable=True).
+# Derived from the safe intersection of:
+#   - RTX 5070 Ti (Blackwell sm_120, ORT 1.32, TensorRT 10.16, opt_level=5, real swap fixtures)
+#   - RTX 4090 (Ada sm_89, ORT 1.26, TensorRT 10, trt_layer_norm_fp32_fallback=True)
+#
+# Models with cross-GPU NaNs/corruption (TUFA98/314, ORFormer98, DEIMv2Wholebody49Head,
+# GFPGAN*, GPEN*, OSDFacePromptEncoder, XSeg, LivePortraitMotionExtractor,
+# PerformRecastMotionExtractor, Inswapper128, SimSwap512) or no speed gain are excluded.
 fp16_safe_models_list = [
-    # --- LivePortrait & PerformRecast (Appearance & 2D SPADE Only) ---
-    "LivePortraitAppearanceFeatureExtractor",
-    "LivePortraitWarpingSpade",
-    "PerformRecastAppearanceFeatureExtractor",
-    # --- Detectors & Pose ---
+    # --- Detectors ---
+    "RetinaFace",
     "SCRFD2.5g",
     "YoloFace8n",
+    "YunetN",  # Minor Drift — optional (default FP32)
     "YoloFace11nVR180",
     "YoloFace12nVR180",
-    "YawNet",
-    # --- Landmarks (FP16-verified; TUFA98/314 & DEIMv2 excluded due to FP16 corruption/NaN) ---
+    # --- ArcFace Recognizers ---
+    "Inswapper128ArcFace",
+    "SimSwapArcFace",  # Minor Drift — optional (default FP32)
+    "GhostArcFace",
+    "CSCSArcFace",
+    "CSCSIDArcFace",
+    # --- Face Swappers (Inswapper128 & SimSwap512 excluded: FP16 corruption/NaN -> use BF16) ---
+    "AlphaFace",
+    "InStyleSwapper256 Version A",
+    "InStyleSwapper256 Version B",
+    "InStyleSwapper256 Version C",
+    "GhostFacev1",
+    "GhostFacev2",
+    "GhostFacev3",
+    "CSCS",
+    # --- Landmarks (TUFA98/314, ORFormer98 & DEIMv2 excluded: FP16 corruption/NaN) ---
+    "FaceLandmark5",
     "FaceLandmark68",
+    "FaceLandmark3d68",
+    "FaceLandmark98",
     "FaceLandmark106",
     "FaceLandmark478",
     "FaceLandmarkHRFFA",
-    # --- ArcFace Recognizers (FP16-verified >=60 dB, cos >=0.99998) ---
-    "Inswapper128ArcFace",
-    "GhostArcFace",
-    "CSCSIDArcFace",
-    # --- Masking & Matting ---
-    "FaceParser",
+    # --- Face Restorers (GFPGAN*, GPEN* & OSDFacePromptEncoder excluded) ---
+    "CodeFormer",  # Minor Drift — optional (default FP32)
+    "VQFRv2",
+    "RestoreFormerPlusPlus",
+    "OSDFaceVAEEncoder",
+    "OSDFaceUNet",
+    "OSDFaceVAEDecoder",
+    # --- Masking & Matting (XSeg excluded) ---
     "Occluder",
+    "FaceParser",
     "MODNet",
+    # --- LivePortrait & PerformRecast ---
+    "LivePortraitAppearanceFeatureExtractor",
+    "LivePortraitWarpingSpade",
+    "PerformRecastAppearanceFeatureExtractor",
+    "PerformRecastWarpingModule",  # Minor Drift — optional (default FP32)
+    "PerformRecastSpadeGenerator",
+    # --- Denoiser (ReF-LDM) ---
+    "RefLDMVAEEncoder",
+    "RefLDMVAEDecoder",
+    "RefLDM_UNET_EXTERNAL_KV",
     # --- Upscaling ---
     "RealEsrganx2Plus",
     "RealEsrganx4Plus",
@@ -356,38 +392,110 @@ fp16_safe_models_list = [
     "BSRGANx4",
     "UltraSharpx4",
     "UltraMixx4",
-    # --- Colors ---
+    # --- Colorizers ---
     "DeoldifyArt",
     "DeoldifyStable",
     "DeoldifyVideo",
     "DDColorArt",
     "DDcolor",
-    # --- Restorers (GFPGAN*, GPENBFR256/1024/2048 & OSDFacePromptEncoder excluded due to FP16 degradation/NaN) ---
-    "GPENBFR512",
-    "CodeFormer",
-    "VQFRv2",
-    "RestoreFormerPlusPlus",
-    "OSDFaceVAEEncoder",
-    "OSDFaceUNet",
-    "OSDFaceVAEDecoder",
-    # --- Denoiser ---
-    "RefLDMVAEEncoder",
-    "RefLDMVAEDecoder",
-    "RefLDM_UNET_EXTERNAL_KV",
-    # --- Texture & Re-aging ---
+    # --- Texture, Re-aging & Other ---
     "combo_relu3_3_relu3_1",
     "FaceReaging",
-    # --- Swappers ---
+    "MouthActionDetector",
+]
+
+# Authoritative cross-GPU BF16 whitelist (requires NVIDIA Ampere+ sm_80+ GPUs).
+# Derived from the safe intersection of RTX 5070 Ti (TRT 10.16, opt_level=5) and RTX 4090.
+# Models that fail to build/run in TRT 10.16 BF16 (GhostFacev1/2/3, CSCS, GPEN*, XSeg,
+# FaceLandmarkORFormer98, PerformRecastAppearanceFeatureExtractor, FaceReaging) or drift
+# significantly on either GPU (RetinaFace, SCRFD2.5g, YunetN, SimSwapArcFace,
+# FaceLandmark3d68/TUFA98/TUFA314, DEIMv2, CodeFormer, VQFRv2, OSDFacePromptEncoder,
+# MODNet, LivePortraitMotionExtractor, PerformRecastMotionExtractor/WarpingModule,
+# DDColorArt) are excluded.
+# Models in NEITHER fp16_safe_models_list NOR bf16_safe_models_list are strictly locked to FP32.
+bf16_safe_models_list = [
+    # --- Detectors ---
+    "YoloFace8n",
+    "YoloFace12nVR180",
+    # --- ArcFace Recognizers ---
+    "Inswapper128ArcFace",  # Minor Drift — optional
+    "GhostArcFace",  # Minor Drift — optional
+    "CSCSArcFace",  # Minor Drift — optional
+    "CSCSIDArcFace",
+    # --- Face Swappers (Inswapper128 & SimSwap512 recommended BF16 default on sm_80+) ---
+    "Inswapper128",
     "AlphaFace",
     "InStyleSwapper256 Version A",
     "InStyleSwapper256 Version B",
     "InStyleSwapper256 Version C",
     "SimSwap512",
-    "GhostFacev1",
-    "GhostFacev2",
-    "GhostFacev3",
-    "CSCS",
+    # --- Landmarks ---
+    "FaceLandmark5",
+    "FaceLandmark68",
+    "FaceLandmark98",  # BF16 faster than FP16 (Lossless)
+    "FaceLandmark106",
+    "FaceLandmarkHRFFA",
+    # --- Face Restorers (GFPGANv1.4 & GFPGAN1024 recommended BF16 default on sm_80+) ---
+    "GFPGANv1.4",
+    "GFPGAN1024",
+    "RestoreFormerPlusPlus",  # Minor Drift — optional
+    "OSDFaceVAEEncoder",  # Minor Drift — optional
+    "OSDFaceUNet",  # Minor Drift — optional
+    "OSDFaceVAEDecoder",
+    # --- Masking & Matting ---
+    "Occluder",  # BF16 faster than FP16 (Lossless)
+    "FaceParser",
+    # --- LivePortrait & PerformRecast ---
+    "LivePortraitAppearanceFeatureExtractor",  # Minor Drift — optional
+    "LivePortraitWarpingSpade",  # Minor Drift — optional
+    "PerformRecastSpadeGenerator",
+    # --- Denoiser (ReF-LDM) ---
+    "RefLDMVAEEncoder",  # Minor Drift — optional
+    "RefLDMVAEDecoder",
+    "RefLDM_UNET_EXTERNAL_KV",
+    # --- Upscaling ---
+    "RealEsrganx2Plus",
+    "RealEsrganx4Plus",
+    "RealEsrx4v3",
+    "BSRGANx2",
+    "BSRGANx4",
+    "UltraSharpx4",
+    "UltraMixx4",
+    # --- Colorizers ---
+    "DeoldifyArt",
+    "DeoldifyStable",
+    "DeoldifyVideo",
+    "DDcolor",  # Minor Drift — optional
+    # --- Texture ---
+    "combo_relu3_3_relu3_1",  # Minor Drift — optional
 ]
+
+# Models whose whitelisted FP16 or BF16 precision exhibits Minor Drift (0 NaNs, small shift).
+# These remain selectable in the Engine Manager for speed, but are NEVER auto-defaulted.
+fp16_mild_drift_models: frozenset[str] = frozenset(
+    {
+        "YunetN",
+        "SimSwapArcFace",
+        "CodeFormer",
+        "PerformRecastWarpingModule",
+    }
+)
+
+bf16_mild_drift_models: frozenset[str] = frozenset(
+    {
+        "Inswapper128ArcFace",
+        "GhostArcFace",
+        "CSCSArcFace",
+        "RestoreFormerPlusPlus",
+        "OSDFaceVAEEncoder",
+        "OSDFaceUNet",
+        "LivePortraitAppearanceFeatureExtractor",
+        "LivePortraitWarpingSpade",
+        "RefLDMVAEEncoder",
+        "DDcolor",
+        "combo_relu3_3_relu3_1",
+    }
+)
 
 # Heavy activation models that share a single TensorRT execution context buffer
 # (trt_context_memory_sharing_enable=True) when TrtContextMemorySharingToggle is enabled.
@@ -471,6 +579,24 @@ trt_context_memory_sharing_models = [
 tensorrt_shape_infer_models = [
     "PerformRecastWarpingModule",
     "AlphaFace",
+]
+
+# Models whose dynamic input tensor dimensions legitimately vary across runtime
+# invocations (for example RefLDM_UNET_EXTERNAL_KV, whose external K/V sequence
+# length is 1 for unconditional/CFG passes, 1x for single/averaged sources, and
+# Nx for N concatenated prioritized sources; and RetinaFace / SCRFD2.5g, whose
+# spatial input switches between 512x512 and 640x640).
+#
+# Loading a pre-dumped EPContext wrapper (*_ctx.onnx) locks TensorRT to a single
+# frozen optimization profile and crashes with setInputShape() whenever a runtime
+# shape falls outside [min, max]. Loading the original ONNX graph with
+# trt_engine_cache_enable=True still reuses the cached .engine on every in-range
+# shape while letting ONNX Runtime transparently expand the profile if a larger
+# shape arrives later.
+trt_dynamic_shape_models = [
+    "RetinaFace",
+    "SCRFD2.5g",
+    "RefLDM_UNET_EXTERNAL_KV",
 ]
 
 models_list: list[dict[str, Any]] = [

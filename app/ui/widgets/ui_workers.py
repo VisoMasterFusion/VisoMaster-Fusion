@@ -757,12 +757,18 @@ class InputFacesLoaderWorker(qtc.QThread):
                     # landmark refinement, no ByteTrack) so input face ArcFace embeddings
                     # and Denoiser K/V crops stay consistent regardless of target-video
                     # landmark/tracking settings.
+                    detect_mode = str(
+                        control.get("DetectorModelSelection", "RetinaFace")
+                    )
+                    detector_input_size = misc_helpers.resolve_detector_input_size(
+                        control, detect_mode
+                    )
                     _, kpss_5, _ = self.main_window.function_worker.run_detect(
                         img,
-                        str(control.get("DetectorModelSelection", "RetinaFace")),
+                        detect_mode,
                         max_num=1,
                         score=float(control.get("DetectorScoreSlider", 50)) / 100.0,
-                        input_size=(512, 512),
+                        input_size=detector_input_size,
                         use_landmark_detection=False,
                         rotation_angles=[0]
                         if not bool(control.get("AutoRotationToggle", False))

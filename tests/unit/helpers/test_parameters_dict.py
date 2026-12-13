@@ -2,6 +2,7 @@
 PD-* tests for app.helpers.miscellaneous.ParametersDict
 """
 
+import numpy as np
 import pytest
 from app.helpers.miscellaneous import ParametersDict, copy_mapping_data
 
@@ -118,7 +119,6 @@ def test_getitem_deep_copies_mutable_defaults_without_mutating_data_and_copy():
 
 
 # --- Fast copy regression test ---
-import numpy as np
 
 
 def test_parameters_dict_fast_copy_deep_copies_mutables():

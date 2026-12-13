@@ -355,9 +355,6 @@ def test_synthesize_kps_from_bboxes_and_reset_tracker():
 
 
 # --- CPU NMS & filtered anchor decode regression test ---
-from types import SimpleNamespace
-import numpy as np
-import torch
 
 
 def test_face_detectors_filter_detections_cpu_path_matches_expected():
@@ -395,3 +392,331 @@ def test_face_detectors_filter_detections_cpu_path_matches_expected():
     assert np.allclose(score_out, [0.95, 0.90])
     assert np.allclose(det[0], [20.0, 20.0, 220.0, 220.0])
     assert kpss_out.shape == (2, 5, 2)
+
+
+def test_prepare_detection_image_avoids_1px_portrait_truncation_drift():
+    fd = FaceDetectors.__new__(FaceDetectors)
+    fd.models_processor = SimpleNamespace(device="cpu")
+
+    # 4K portrait pre-downscaled to 288x512 -> _prepare_detection_image must NOT truncate width to 287
+    img = torch.zeros((3, 512, 288), dtype=torch.uint8)
+    det_img, det_scale, final_size = fd._prepare_detection_image(
+        img, (512, 512), "retinaface"
+    )
+    assert final_size == (512, 512)
+    assert det_img.shape == (3, 512, 512)
+    assert det_scale.numel() == 2
+    assert abs(float(det_scale[0].item()) - 1.0) < 1e-6
+    assert abs(float(det_scale[1].item()) - 1.0) < 1e-6
+
+
+def test_filter_detections_keeps_profile_secondary_face_without_rotations():
+    fd = FaceDetectors.__new__(FaceDetectors)
+    fd.models_processor = SimpleNamespace(device="cpu")
+
+    scores = [np.array([[0.95], [0.85]], dtype=np.float32)]
+    bboxes = [
+        np.array(
+            [
+                [10.0, 10.0, 110.0, 110.0],
+                [200.0, 200.0, 300.0, 300.0],
+            ],
+            dtype=np.float32,
+        )
+    ]
+    # Face 1 has one profile nose keypoint 22% outside its tight bbox
+    kpss = [
+        np.array(
+            [
+                [[30, 40], [80, 40], [55, 65], [35, 85], [75, 85]],
+                [[230, 240], [280, 240], [322, 265], [235, 285], [275, 285]],
+            ],
+            dtype=np.float32,
+        )
+    ]
+
+    det_upright, _, _ = fd._filter_detections_gpu(
+        scores,
+        bboxes,
+        kpss,
+        512,
+        512,
+        torch.tensor([1.0, 1.0]),
+        max_num=10,
+        has_rotations=False,
+    )
+    assert det_upright is not None and len(det_upright) == 2
+
+    det_rot, _, _ = fd._filter_detections_gpu(
+        scores,
+        bboxes,
+        kpss,
+        512,
+        512,
+        torch.tensor([1.0, 1.0]),
+        max_num=10,
+        has_rotations=True,
+    )
+    # Side-profile secondary face must also survive when AutoRotation (has_rotations=True) is ON
+    assert det_rot is not None and len(det_rot) == 2
+
+    # Grossly corrupted keypoints (4+ points far outside bbox) are still dropped
+    corrupted_kpss = [
+        np.array(
+            [
+                [[30, 40], [80, 40], [55, 65], [35, 85], [75, 85]],
+                [[10, 10], [15, 10], [12, 15], [10, 20], [15, 20]],
+            ],
+            dtype=np.float32,
+        )
+    ]
+    det_corrupt, _, _ = fd._filter_detections_gpu(
+        scores,
+        bboxes,
+        corrupted_kpss,
+        512,
+        512,
+        torch.tensor([1.0, 1.0]),
+        max_num=10,
+        has_rotations=True,
+    )
+    assert det_corrupt is not None and len(det_corrupt) == 1
+
+
+def test_landmark_detector_degenerate_check_only_on_5pt_and_drops_bad_eyes_in_bbox_fallback():
+    from app.processors.face_landmark_detectors import FaceLandmarkDetectors
+
+    fld = FaceLandmarkDetectors.__new__(FaceLandmarkDetectors)
+    fld._cache_lock = threading.Lock()
+    fld.active_landmark_models = set()
+    fld.models_processor = SimpleNamespace(
+        models={"FaceLandmark203": object()},
+        load_model=lambda _name: object(),
+    )
+
+    seen_calls: list[tuple[bool, object]] = []
+
+    def _fake_203(img, bbox=None, det_kpss=None, from_points=False, **_kw):
+        seen_calls.append((from_points, det_kpss))
+        return (
+            np.zeros((5, 2), dtype=np.float32),
+            np.zeros((203, 2), dtype=np.float32),
+            np.array([]),
+        )
+
+    fld.detector_map = {"203": {"model_name": "FaceLandmark203", "function": _fake_203}}
+
+    img = torch.zeros((3, 128, 128), dtype=torch.uint8)
+    bbox = np.array([10.0, 10.0, 100.0, 100.0], dtype=np.float32)
+
+    # 1. >5-point input (e.g. 68 points) must NOT trigger _kps5_is_degenerate
+    kps_68 = np.zeros((68, 2), dtype=np.float32)
+    fld.run_detect_landmark(img, bbox, kps_68, detect_mode="203", from_points=True)
+    assert seen_calls[-1][0] is True
+    assert seen_calls[-1][1] is kps_68
+
+    # 2. Collapsed 5-point profile must force from_points=False AND pass det_kpss=None
+    collapsed_5 = np.array(
+        [[50.0, 40.0], [51.0, 40.5], [75.0, 60.0], [48.0, 80.0], [52.0, 80.0]],
+        dtype=np.float32,
+    )
+    fld.run_detect_landmark(img, bbox, collapsed_5, detect_mode="203", from_points=True)
+    assert seen_calls[-1][0] is False
+    assert seen_calls[-1][1] is None
+
+
+def test_keypoint_aware_nms_preserves_embracing_faces_and_suppresses_duplicates():
+    # Two embracing faces overlapping with IoU ~0.52 but clearly separated 5-pt centroids
+    boxes = torch.tensor(
+        [
+            [100.0, 100.0, 200.0, 200.0],  # Person A
+            [132.0, 100.0, 232.0, 200.0],  # Person B (IoU ~ 0.515 with A)
+            [104.0, 102.0, 204.0, 202.0],  # Duplicate of A (IoU ~ 0.88)
+        ],
+        dtype=torch.float32,
+    )
+    scores = torch.tensor([0.95, 0.90, 0.85], dtype=torch.float32)
+    kps_a = torch.tensor(
+        [
+            [120.0, 135.0],
+            [150.0, 135.0],
+            [135.0, 150.0],
+            [125.0, 170.0],
+            [145.0, 170.0],
+        ],
+        dtype=torch.float32,
+    )
+    kps_b = kps_a + torch.tensor([50.0, 0.0], dtype=torch.float32)
+    kpss = torch.stack([kps_a, kps_b, kps_a + 1.0], dim=0)
+
+    keep = FaceDetectors.apply_keypoint_aware_nms(boxes, scores, kpss)
+    assert keep.tolist() == [0, 1]
+
+
+def test_apply_keypoint_aware_nms_preserves_second_face_under_high_anchor_count():
+    # Regression test: Person A generates 400 raw high-scoring overlapping anchors
+    # (0.95-0.99) while non-overlapping Person B next to A has anchors at 0.85.
+    # Pre-NMS truncation to 256 anchors would delete Person B before NMS runs.
+    n_anchors_a = 400
+    jitter = torch.linspace(-2.0, 2.0, n_anchors_a).unsqueeze(1)
+    boxes_a = torch.tensor([[40.0, 60.0, 180.0, 200.0]], dtype=torch.float32).repeat(
+        n_anchors_a, 1
+    ) + torch.cat([jitter, jitter, jitter, jitter], dim=1)
+    scores_a = torch.linspace(0.99, 0.95, n_anchors_a, dtype=torch.float32)
+    kps_a = (
+        torch.tensor(
+            [
+                [75.0, 105.0],
+                [145.0, 105.0],
+                [110.0, 130.0],
+                [85.0, 165.0],
+                [135.0, 165.0],
+            ],
+            dtype=torch.float32,
+        )
+        .unsqueeze(0)
+        .repeat(n_anchors_a, 1, 1)
+    )
+
+    boxes_b = torch.tensor(
+        [[260.0, 60.0, 400.0, 200.0], [262.0, 62.0, 402.0, 202.0]],
+        dtype=torch.float32,
+    )
+    scores_b = torch.tensor([0.86, 0.84], dtype=torch.float32)
+    kps_b = (
+        (kps_a[0] + torch.tensor([220.0, 0.0], dtype=torch.float32))
+        .unsqueeze(0)
+        .repeat(2, 1, 1)
+    )
+
+    all_boxes = torch.cat([boxes_a, boxes_b], dim=0)
+    all_scores = torch.cat([scores_a, scores_b], dim=0)
+    all_kpss = torch.cat([kps_a, kps_b], dim=0)
+
+    keep = FaceDetectors.apply_keypoint_aware_nms(all_boxes, all_scores, all_kpss)
+    kept_list = keep.tolist()
+    assert len(kept_list) == 2
+    assert kept_list[0] < n_anchors_a
+    assert kept_list[1] == n_anchors_a
+
+
+def test_bytetracker_handles_exact_threshold_and_no_init_dead_zone():
+    from app.processors.external.yolox.tracker.byte_tracker import BYTETracker
+    from app.processors.external.yolox.tracker.basetrack import BaseTrack
+
+    BaseTrack._count = 0
+    args = SimpleNamespace(
+        track_thresh=0.40, match_thresh=0.80, track_buffer=30, mot20=False
+    )
+    tracker = BYTETracker(args, frame_rate=30)
+    assert abs(tracker.det_thresh - 0.40) < 1e-6
+
+    # Detection right at track_thresh == 0.40 must not fall into > / < gap
+    dets = np.array([[50.0, 50.0, 150.0, 150.0, 0.40]], dtype=np.float32)
+    tracks = tracker.update(dets, [512, 512], [512, 512])
+    assert len(tracks) == 1
+
+
+def test_bytetrack_reassociation_is_exclusive_and_translates_coasted_kps():
+    class _TwoTrackTracker:
+        def __init__(self, _args, frame_rate=30):
+            self.call = 0
+            self.tracked_stracks = []
+
+        def update(self, dets, img_hw, _img_size):
+            self.call += 1
+            if self.call == 1:
+                t1 = SimpleNamespace(
+                    tlwh=np.array([10.0, 10.0, 100.0, 100.0], dtype=np.float32),
+                    track_id=1,
+                    score=0.95,
+                    is_activated=True,
+                )
+                t2 = SimpleNamespace(
+                    tlwh=np.array([80.0, 10.0, 100.0, 100.0], dtype=np.float32),
+                    track_id=2,
+                    score=0.90,
+                    is_activated=True,
+                )
+                self.tracked_stracks = [t1, t2]
+                return [t1, t2]
+            # Frame 2: only track 1 moves right by +20px while coasting (0 raw detections)
+            t1 = SimpleNamespace(
+                tlwh=np.array([30.0, 10.0, 100.0, 100.0], dtype=np.float32),
+                track_id=1,
+                score=0.95,
+                is_activated=True,
+            )
+            self.tracked_stracks = [t1]
+            return [t1]
+
+    kps_1 = np.array(
+        [[40, 40], [80, 40], [60, 60], [45, 80], [75, 80]], dtype=np.float32
+    )
+    kps_2 = kps_1 + np.array([70.0, 0.0], dtype=np.float32)
+    frame_dets = [
+        (
+            np.array(
+                [[10.0, 10.0, 110.0, 110.0], [80.0, 10.0, 180.0, 110.0]],
+                dtype=np.float32,
+            ),
+            np.stack([kps_1, kps_2], axis=0),
+            np.stack([kps_1, kps_2], axis=0),
+            np.array([0.95, 0.90], dtype=np.float32),
+        ),
+        (
+            np.empty((0, 4), dtype=np.float32),
+            np.empty((0, 5, 2), dtype=np.float32),
+            np.empty((0, 5, 2), dtype=np.float32),
+            np.empty((0,), dtype=np.float32),
+        ),
+    ]
+    idx = {"n": 0}
+
+    def _fake_det(**_kw):
+        out = frame_dets[idx["n"]]
+        idx["n"] += 1
+        return out
+
+    fd = FaceDetectors.__new__(FaceDetectors)
+    fd.models_processor = SimpleNamespace(
+        models={"RetinaFace": object()}, load_model=lambda _n: object()
+    )
+    fd.function_worker = SimpleNamespace()
+    fd.detector_map = {
+        "RetinaFace": {"model_name": "RetinaFace", "function": _fake_det}
+    }
+    fd._ort_model_lock = threading.Lock()
+    fd._tracker_lock = threading.Lock()
+    fd._track_history_lock = threading.Lock()
+    fd.current_detector_model = "RetinaFace"
+    fd.tracker = None
+    fd.track_history = {}
+    fd._tracker_frame_seq = 0
+    fd._low_match_streak = 0
+    fd._scene_cut_baseline_ids = set()
+    fd.last_track_ids = []
+    fd.lambda_s = 0.3
+
+    control = {
+        "FaceTrackingEnableToggle": True,
+        "ByteTrackTrackThreshSlider": 40,
+        "ByteTrackMatchThreshSlider": 80,
+        "ByteTrackTrackBufferSlider": 30,
+    }
+    img = torch.zeros((3, 256, 256), dtype=torch.uint8)
+
+    with patch("app.processors.face_detectors.BYTETracker", _TwoTrackTracker):
+        det1, kps1_out, _ = fd.run_detect(img, "RetinaFace", control_override=control)
+        assert len(det1) == 2
+        assert fd.last_track_ids == [1, 2]
+        np.testing.assert_allclose(kps1_out[0], kps_1)
+        np.testing.assert_allclose(kps1_out[1], kps_2)
+
+        # Frame 2 coasted track 1 moved +20px in X -> kps must also shift +20px in X
+        det2, kps2_out, _ = fd.run_detect(img, "RetinaFace", control_override=control)
+        assert len(det2) == 1
+        assert fd.last_track_ids == [1]
+        np.testing.assert_allclose(
+            kps2_out[0], kps_1 + np.array([20.0, 0.0], dtype=np.float32)
+        )

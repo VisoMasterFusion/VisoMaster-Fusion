@@ -64,9 +64,9 @@ The first launch downloads the portable runtime, dependencies, FFmpeg, and model
 ## 💻 System Requirements
 
 - **Operating system:** Windows 10 or Windows 11, 64-bit
-- **GPU:** Nvidia GPU recommended (CUDA 13 / PyTorch 2.11 requires Compute Capability `>= 7.5` — GTX 16-series / RTX 20-series or newer; older Pascal cards such as GTX 1060/1080 must use CPU mode)
+- **GPU:** Nvidia GPU recommended (CUDA 13.2 / PyTorch 2.15 requires Compute Capability `>= 7.5` — GTX 16-series / RTX 20-series or newer; older Pascal cards such as GTX 1060/1080 must use CPU mode)
 - **VRAM:** 6 GB minimum for basic use; 8-12 GB or more recommended for heavier workflows
-- **Driver:** Nvidia driver `>=580` recommended for CUDA 13.0 support
+- **Driver:** Nvidia driver `>=595` recommended (`>=580` minimum) for CUDA 13.2 support
 - **Internet:** Required on first run to download dependencies and models
 - **Disk space:** 20-30 GB free space recommended
 
@@ -179,7 +179,7 @@ The project has a test suite covering core pipeline logic such as VR math, face 
 ```sh
 uv venv --python 3.12 .venv-test
 .venv-test\Scripts\activate
-uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130
+uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cu132
 uv pip install numpy scipy scikit-image opencv-python pillow pytest pytest-mock
 ```
 

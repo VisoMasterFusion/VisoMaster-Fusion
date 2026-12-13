@@ -57,6 +57,12 @@ class FaceMasks:
     Handles FaceParser, Occluder, XSeg, CLIP, and VGG-based differencing.
     """
 
+    # CelebAMask-HQ semantic classes representing visible facial features
+    # (skin, brows, eyes, glasses, nose, inner mouth, upper/lower lip).
+    # Excludes background (0), ears/earring (7-9), neck (14), necklace (15),
+    # clothing (16), hair (17), and hat (18).
+    _ORIGINAL_FACE_SEMANTIC_CLASSES = [1, 2, 3, 4, 5, 6, 10, 11, 12, 13]
+
     def __init__(
         self,
         models_processor: "ModelsProcessor",
@@ -502,7 +508,7 @@ class FaceMasks:
         )
 
         # DARKENING: Non-linear Gamma Correction (Controlled by UI Slider)
-        cavity_gamma = parameters.get("MouthOriginalCavityDarkenDecimalSlider", 1.5)
+        cavity_gamma = parameters.get("MouthOriginalCavityDarkenDecimalSlider", 1.30)
         blurred_swap_norm = (blurred_swap / 255.0).clamp_(0.0, 1.0)
         dark_cavity = torch.pow(blurred_swap_norm, cavity_gamma) * 255.0
 
@@ -543,7 +549,7 @@ class FaceMasks:
 
         # PHASE 2: ALIGNED TONGUE OVERRIDE
         tongue_alpha = None
-        if parameters.get("RestoreTongueToggle", True):
+        if parameters.get("RestoreTongueToggle", False):
             candidate_orig = ((labels_orig == 11) | (labels_orig == 13)).float()
             candidate_orig_transformed = v2.functional.affine(
                 candidate_orig.unsqueeze(0),
@@ -644,7 +650,7 @@ class FaceMasks:
                         )
 
                         # Blur blending
-                        blend_val = parameters.get("TongueBlurDecimalSlider", 0.40)
+                        blend_val = parameters.get("TongueBlurDecimalSlider", 0.35)
                         if blend_val > 1.0:
                             blend_val = blend_val / 100.0
 
@@ -726,13 +732,11 @@ class FaceMasks:
             combined_mask_256 = (occ_mask > 0.5).squeeze(0)
 
         if need_xseg:
-            # Dummy mouth in 3D [1, 256, 256] shape to prevent PyTorch dimension crashes
-            dummy_mouth = torch.zeros((1, 256, 256), device=device)
-
             # apply_dfl_xseg INVERTS its mask internally (outpred = 1.0 - outpred).
             # It returns 1 for Obstacle/Background and 0 for Face. We keep areas < 0.5.
+            # Pass mouth=0 so the secondary mouth XSeg pass is skipped here.
             xseg_mask, _, _, _ = self.apply_dfl_xseg(
-                img_256, amount=1, mouth=dummy_mouth, parameters=parameters
+                img_256, amount=1, mouth=0, parameters=parameters
             )
             xseg_bool_mask = (xseg_mask < 0.5).squeeze(0)
 
@@ -762,6 +766,8 @@ class FaceMasks:
         original_face_512: torch.Tensor,
         parameters: dict,
         control: dict,
+        labels_orig: torch.Tensor | None = None,
+        skip_face_parser_mask: bool = False,
     ) -> dict:
         """
         Generates all necessary masks (FaceParser, Mouth, Texture) based on settings.
@@ -771,6 +777,9 @@ class FaceMasks:
             original_face_512: The original face tensor.
             parameters: Global parameters.
             control: UI controls.
+            labels_orig: Optional precomputed 512x512 FaceParser labels for original_face_512.
+            skip_face_parser_mask: When True, skips building ``FaceParser_mask`` (used when
+                ``FaceParserEndToggle`` defers the FaceParser mask to pipeline end).
 
         Returns:
             Dictionary containing the generated masks.
@@ -796,66 +805,46 @@ class FaceMasks:
             )
 
         # --- Check Requirements ---
-        need_mouth_stretch = parameters.get("MouthParserStretchToggle", False)
-        need_xseg_mouth_protection = parameters.get(
-            "XSegExcludeInnerMouthToggle", False
+        need_face_parser_mask = (
+            bool(parameters.get("FaceParserEnableToggle", False))
+            and not skip_face_parser_mask
         )
-        need_parser = parameters.get("FaceParserEnableToggle", False) or (
-            (
-                parameters.get("TransferTextureEnableToggle", False)
-                or parameters.get("DifferencingEnableToggle", False)
-            )
+        need_texture_exclude_mask = bool(
+            parameters.get("TransferTextureEnableToggle", False)
             and parameters.get("ExcludeMaskEnableToggle", False)
         )
-        need_parser_mouth = (
+        need_xseg_mouth_protection = bool(
+            parameters.get("DFLXSegEnableToggle", False)
+            and parameters.get("XSegExcludeInnerMouthToggle", False)
+        )
+        need_xseg_mouth_mask = bool(
             parameters.get("DFLXSegEnableToggle", False)
             and parameters.get("XSegMouthEnableToggle", False)
-            and parameters.get("DFLXSegSizeSlider", 0)
-            != parameters.get("DFLXSeg2SizeSlider", 0)
+            and (
+                parameters.get("DFLXSegSizeSlider", 0)
+                != parameters.get("DFLXSeg2SizeSlider", 0)
+                or parameters.get("OccluderXSegBlurSlider", 0)
+                != parameters.get("XSeg2BlurSlider", 0)
+            )
         )
 
         labels_swap = None
-        labels_orig = None
 
-        # Determine if we need to run FaceParser
+        # Run FaceParser on swapped face only if at least one active mask consumes it
         if (
-            need_parser
-            or need_parser_mouth
-            or need_mouth_stretch
+            need_face_parser_mask
+            or need_texture_exclude_mask
+            or need_xseg_mouth_mask
             or need_xseg_mouth_protection
         ):
             labels_swap = self._faceparser_labels(swap_restorecalc)
 
-        # We need Original labels if Parser/MouthStretch/ExcludeMask is active
-        should_get_orig_labels = need_mouth_stretch or (
-            need_parser
-            and (
-                parameters.get("FaceParserEnableToggle", False)
-                or parameters.get("ExcludeMaskEnableToggle", False)
-            )
-        )
-
-        if should_get_orig_labels:
+        # Run FaceParser on original face only when needed and not already cached
+        need_orig_labels = need_face_parser_mask or need_texture_exclude_mask
+        if need_orig_labels and labels_orig is None:
             labels_orig = self._faceparser_labels(original_face_512)
 
-        # FM-12: removed dead code (was triple-quoted string acting as a comment)
-        # ---------- 1. MOUTH FIT & ALIGN LOGIC ----------
-        # if need_mouth_stretch and labels_swap is not None:
-        #     overlay, overlay_mask = self._enhance_swapped_mouth(
-        #         swap_restorecalc, labels_swap, parameters
-        #     )
-        #
-        #     if overlay is not None:
-        #         if overlay.shape[1] != target_h:
-        #             overlay = resize_to_target(overlay)
-        #             overlay_mask = v2.Resize(
-        #                 (target_h, target_w), interpolation=v2.InterpolationMode.NEAREST
-        #             )(overlay_mask.unsqueeze(0)).squeeze(0)
-        #
-        #         result["mouth_overlay_info"] = (overlay, overlay_mask)
-        #         if control.get("CommandLineDebugEnableToggle", False):
-        #             print("[INFO] Mouth Align: Applied Enhanced Swapped Mouth.")
-        # ---------- 1.5 XSEG MOUTH PROTECTION (NEW) ----------
+        # ---------- 1. XSEG MOUTH PROTECTION ----------
         if need_xseg_mouth_protection and labels_swap is not None:
             # Class 11: Inner Mouth, 12: Upper Lip, 13: Lower Lip
             # We include lips to ensure XSeg doesn't cut into the lip boundaries.
@@ -876,7 +865,7 @@ class FaceMasks:
             )
 
         # ---------- 2. MOUTH MASK (Grouped Optimization) ----------
-        if need_parser_mouth:
+        if need_xseg_mouth_mask and labels_swap is not None:
             mouth = torch.zeros((512, 512), device=device, dtype=torch.float32)
             mouth_groups: dict = {}
             mouth_specs = {
@@ -900,7 +889,7 @@ class FaceMasks:
             result["mouth"] = resize_to_target(mouth.unsqueeze(0)).clamp(0, 1).squeeze()
 
         # ---------- 3. FACEPARSER MASK (Grouped Optimization) ----------
-        if parameters.get("FaceParserEnableToggle", False):
+        if need_face_parser_mask and labels_swap is not None:
             fp = torch.zeros((512, 512), device=device, dtype=torch.float32)
             fp_groups: dict = {}
             face_classes = {
@@ -946,15 +935,17 @@ class FaceMasks:
 
             for (val, is_min), classes in fp_groups.items():
                 m1 = self._mask_from_labels_lut(labels_swap, classes)
-                m1 = self._dilate_binary(m1, val, mode)
-
                 if labels_orig is not None:
                     m2 = self._mask_from_labels_lut(labels_orig, classes)
+                    m_pair = torch.stack([m1, m2], dim=0).unsqueeze(1)
+                    m_pair = self._dilate_binary(m_pair, val, mode)
+                    m1, m2 = m_pair[0, 0], m_pair[1, 0]
                     if is_min:
                         comb = torch.minimum(m1, m2)
                     else:
                         comb = torch.maximum(m1, m2)
                 else:
+                    m1 = self._dilate_binary(m1, val, mode)
                     comb = m1
 
                 if upper_teeth_keep_mask is not None and 11 in classes:
@@ -999,24 +990,32 @@ class FaceMasks:
 
             mask_high_res = (1.0 - fp).clamp(0.0, 1.0)
 
+            # Apply FaceParserBlendSlider strictly to facial-part exclusions (1.0 - fp)
+            # BEFORE background and original-occlusion gating so blending brows/eyes/lips
+            # never lifts occluded shoulders, hands, hair, or background above 0.0.
+            face_blend = float(parameters.get("FaceParserBlendSlider", 0) or 0)
+            if face_blend > 0.0:
+                mask_high_res = (mask_high_res + face_blend / 100.0).clamp(0.0, 1.0)
+
             # BackgroundParserSlider + BackgroundBlurParserSlider:
-            # Behaves like the other FaceParser parts: morphologically adjusts the
-            # swapped-face background mask (classes 0=bg, 14=neck, 15=necklace,
-            # 16=cloth, 17=hair, 18=hat) with -bg_val (positive grows face / erodes bg,
-            # negative shrinks face / dilates bg), then unions with undilated
-            # labels_orig background via torch.maximum(m1, m2).
+            # Morphologically adjusts both swapped-face and original-face background
+            # masks (classes 0=bg, 14=neck, 15=necklace, 16=cloth, 17=hair, 18=hat)
+            # symmetrically with -bg_val (positive grows face / erodes bg, negative
+            # shrinks face / dilates bg), then unions via torch.maximum(bg_m1, bg_m2).
             # Blurred independently with BackgroundBlurParserSlider.
             # Strict no-op when BackgroundParserSlider == 0.
             bg_val = int(parameters.get("BackgroundParserSlider", 0) or 0)
             if bg_val != 0:
                 bg_classes = [0, 14, 15, 16, 17, 18]
                 bg_m1 = self._mask_from_labels_lut(labels_swap, bg_classes)
-                bg_m1 = self._dilate_binary(bg_m1, -bg_val, mode)
                 if labels_orig is not None:
                     bg_m2 = self._mask_from_labels_lut(labels_orig, bg_classes)
+                    bg_pair = torch.stack([bg_m1, bg_m2], dim=0).unsqueeze(1)
+                    bg_pair = self._dilate_binary(bg_pair, -bg_val, mode)
+                    bg_m1, bg_m2 = bg_pair[0, 0], bg_pair[1, 0]
                     bg_comb = torch.maximum(bg_m1, bg_m2)
                 else:
-                    bg_comb = bg_m1
+                    bg_comb = self._dilate_binary(bg_m1, -bg_val, mode)
                 fg_mask = 1.0 - bg_comb
                 bg_blur = int(parameters.get("BackgroundBlurParserSlider", 0) or 0)
                 if bg_blur > 0:
@@ -1031,19 +1030,34 @@ class FaceMasks:
                     )
                 mask_high_res = mask_high_res * fg_mask
 
-            mask_final = resize_to_target(mask_high_res.unsqueeze(0))
+            # When Semantic Occlusion Gate is active (with Occluder or XSeg), let it take
+            # precedence so its Size slider controls the visible-face gate without double-feathering.
+            semantic_gate_active = bool(
+                parameters.get("SemanticOcclusionGateToggle", False)
+                and (
+                    parameters.get("OccluderEnableToggle", False)
+                    or parameters.get("DFLXSegEnableToggle", False)
+                )
+            )
+            if (
+                parameters.get("FaceParserRespectOcclusionsToggle", False)
+                and not semantic_gate_active
+                and labels_orig is not None
+            ):
+                occ_blur = max(
+                    2, int(parameters.get("BackgroundBlurParserSlider", 0) or 0)
+                )
+                orig_face_gate = self.build_original_face_occlusion_gate(
+                    labels_orig, dilate_px=2, blur_radius=occ_blur, mode=mode
+                )
+                if orig_face_gate is not None:
+                    mask_high_res = mask_high_res * orig_face_gate
 
-            if parameters.get("FaceParserBlendSlider", 0) > 0:
-                mask_final = (
-                    mask_final + parameters["FaceParserBlendSlider"] / 100.0
-                ).clamp(0, 1)
+            mask_final = resize_to_target(mask_high_res.unsqueeze(0)).clamp(0.0, 1.0)
             result["FaceParser_mask"] = mask_final
 
-        # ---------- 4. TEXTURE / DIFFERENCING EXCLUDE ----------
-        if (
-            parameters.get("TransferTextureEnableToggle", False)
-            or parameters.get("DifferencingEnableToggle", False)
-        ) and parameters.get("ExcludeMaskEnableToggle", False):
+        # ---------- 4. TEXTURE EXCLUDE ----------
+        if need_texture_exclude_mask and labels_swap is not None:
             tex = torch.zeros((512, 512), device=device, dtype=torch.float32)
             tex_o = torch.zeros((512, 512), device=device, dtype=torch.float32)
 
@@ -1080,35 +1094,46 @@ class FaceMasks:
                     tex_groups[val] = []
                 tex_groups[val].append(cls)
 
+            blend_scale = max(
+                0.0,
+                min(
+                    1.0,
+                    1.0
+                    + float(parameters.get("FaceParserBlendTextureSlider", 0)) / 100.0,
+                ),
+            )
+
+            # Deterministic two-pass application: all positive additions (d > 0) first,
+            # then all negative subtractions (d < 0), scaling only active feature pixels.
             for d, classes in tex_groups.items():
+                if d <= 0:
+                    continue
                 m_s = self._mask_from_labels_lut(labels_swap, classes)
                 m_o = (
                     self._mask_from_labels_lut(labels_orig, classes)
                     if labels_orig is not None
                     else torch.zeros_like(m_s)
                 )
+                m_s = self._dilate_binary(m_s, d, mode) * blend_scale
+                m_o = self._dilate_binary(m_o, d, mode) * blend_scale
+                tex = torch.maximum(tex, m_s)
+                tex_o = torch.maximum(tex_o, m_o)
 
-                if d > 0:
-                    m_s = self._dilate_binary(m_s, d, mode)
-                    m_o = self._dilate_binary(m_o, d, mode)
-                    if parameters.get("FaceParserBlendTextureSlider", 0):
-                        bl = parameters["FaceParserBlendTextureSlider"] / 100.0
-                        m_s = (m_s + bl).clamp(0, 1)
-                        m_o = (m_o + bl).clamp(0, 1)
-                    tex = torch.maximum(tex, m_s)
-                    tex_o = torch.maximum(tex_o, m_o)
-
-                elif d < 0:
-                    d_abs = abs(d)
-                    m_s = self._dilate_binary(m_s, d_abs, mode)
-                    m_o = self._dilate_binary(m_o, d_abs, mode)
-                    if parameters.get("FaceParserBlendTextureSlider", 0):
-                        bl = parameters["FaceParserBlendTextureSlider"] / 100.0
-                        m_s = (m_s + bl).clamp(0, 1)
-                        m_o = (m_o + bl).clamp(0, 1)
-                    sub = torch.maximum(m_s, m_o)
-                    tex = (tex - sub).clamp_min(0)
-                    tex_o = (tex_o - sub).clamp_min(0)
+            for d, classes in tex_groups.items():
+                if d >= 0:
+                    continue
+                d_abs = abs(d)
+                m_s = self._mask_from_labels_lut(labels_swap, classes)
+                m_o = (
+                    self._mask_from_labels_lut(labels_orig, classes)
+                    if labels_orig is not None
+                    else torch.zeros_like(m_s)
+                )
+                m_s = self._dilate_binary(m_s, d_abs, mode) * blend_scale
+                m_o = self._dilate_binary(m_o, d_abs, mode) * blend_scale
+                sub = torch.maximum(m_s, m_o)
+                tex = (tex - sub).clamp_min(0)
+                tex_o = (tex_o - sub).clamp_min(0)
 
             comb = torch.minimum(1.0 - tex.clamp(0, 1), 1.0 - tex_o.clamp(0, 1))
             result["texture_mask"] = comb.unsqueeze(0).clamp(0, 1)
@@ -1258,6 +1283,133 @@ class FaceMasks:
         keep = torch.minimum(keep, inner_swap)
 
         return keep
+
+    @torch.no_grad()
+    def build_original_face_occlusion_gate(
+        self,
+        labels_orig: torch.Tensor,
+        dilate_px: int = 3,
+        blur_radius: int = 2,
+        mode: str = "conv",
+    ) -> torch.Tensor | None:
+        """Build a soft [512, 512] visible-face gate from original-frame FaceParser labels.
+
+        Returns ``None`` if FaceParser detected < 2% visible face pixels (collapse
+        guard so extreme profiles never blank out a swap).
+        """
+        orig_face = self._mask_from_labels_lut(
+            labels_orig, self._ORIGINAL_FACE_SEMANTIC_CLASSES
+        )
+        if float(orig_face.mean().item()) < 0.02:
+            return None
+
+        gate = orig_face
+        effective_dilate = max(-45, min(45, int(dilate_px)))
+        if effective_dilate != 0:
+            gate = self._dilate_binary(gate, effective_dilate, mode=mode)
+        if int(blur_radius) > 0:
+            radius = min(12, int(blur_radius))
+            k_size = radius * 2 + 1
+            sigma = (radius + 1) * 0.25
+            gate = (
+                v2.functional.gaussian_blur(
+                    gate.unsqueeze(0).unsqueeze(0), [k_size, k_size], [sigma, sigma]
+                )
+                .squeeze()
+                .clamp(0.0, 1.0)
+            )
+        return gate.clamp(0.0, 1.0)
+
+    @torch.no_grad()
+    def compute_semantic_occlusion_gate(
+        self,
+        original_face_512: torch.Tensor,
+        target_shape: tuple[int, int],
+        parameters: dict,
+        control: dict | None = None,
+        labels_orig: torch.Tensor | None = None,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype = torch.float32,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Compute the [1, H, W] semantic visible-face gate from original-frame FaceParser labels.
+
+        Returns ``(gate_mask, labels_orig)``. ``gate_mask`` is ``None`` if FaceParser
+        collapsed (< 2% visible face pixels) so callers can safely leave masks unchanged.
+        """
+        if labels_orig is None:
+            labels_orig = self._faceparser_labels(original_face_512)
+        if labels_orig is None:
+            return None, None
+
+        blur_radius = max(
+            2, min(12, int(parameters.get("OccluderXSegBlurSlider", 0) or 0))
+        )
+        size_slider = int(parameters.get("SemanticOcclusionGateSizeSlider", 0) or 0)
+        dilate_px = 3 + size_slider * 2
+        mode = (control or {}).get("DilatationTypeSelection", "conv")
+        gate_512 = self.build_original_face_occlusion_gate(
+            labels_orig, dilate_px=dilate_px, blur_radius=blur_radius, mode=mode
+        )
+        if gate_512 is None:
+            return None, labels_orig
+
+        gate_tensor = gate_512.unsqueeze(0)
+        target_h, target_w = int(target_shape[0]), int(target_shape[1])
+        if gate_tensor.shape[-2:] != (target_h, target_w):
+            gate_tensor = v2.functional.resize(
+                gate_tensor,
+                [target_h, target_w],
+                interpolation=v2.InterpolationMode.BILINEAR,
+                antialias=False,
+            )
+        target_device = device if device is not None else gate_tensor.device
+        gate_tensor = gate_tensor.to(device=target_device, dtype=dtype).clamp(0.0, 1.0)
+        return gate_tensor, labels_orig
+
+    @torch.no_grad()
+    def apply_semantic_occlusion_gate(
+        self,
+        swap_mask: torch.Tensor,
+        original_face_512: torch.Tensor,
+        parameters: dict,
+        control: dict | None = None,
+        labels_orig: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Gate ``swap_mask`` using original-frame FaceParser semantic face classes.
+
+        Blocks skin-colored occluders (shoulders, hands, arms) that can fool
+        Occluder/XSeg while reusing already-computed ``labels_orig`` when available.
+        """
+        gate_tensor, labels_orig = self.compute_semantic_occlusion_gate(
+            original_face_512,
+            (int(swap_mask.shape[-2]), int(swap_mask.shape[-1])),
+            parameters,
+            control=control,
+            labels_orig=labels_orig,
+            device=swap_mask.device,
+            dtype=swap_mask.dtype,
+        )
+        if gate_tensor is None:
+            return swap_mask, labels_orig
+        return swap_mask * gate_tensor, labels_orig
+
+    @staticmethod
+    def apply_xseg_confidence_threshold(
+        raw_face_prob: torch.Tensor, threshold_pct: float = 10.0
+    ) -> torch.Tensor:
+        """Suppress low-confidence XSeg bleed with a continuous, monotonic ramp.
+
+        Zeroes probabilities at or below ``threshold`` and smoothly ramps up to
+        ``raw_face_prob`` over a 20% knee without ever amplifying pixels above XSeg's
+        predicted probability. At the default ``10%``, matches legacy soft behavior
+        for all visible face probabilities (>= 0.125) without hard discontinuities.
+        """
+        threshold = max(0.0, min(0.95, float(threshold_pct) / 100.0))
+        if threshold <= 0.0:
+            return raw_face_prob.clone()
+        ramp_width = min(0.20, max(0.05, 1.0 - threshold))
+        soft_ramp = torch.clamp((raw_face_prob - threshold) / ramp_width, 0.0, 1.0)
+        return torch.minimum(raw_face_prob, soft_ramp)
 
     # --- Occluder & XSeg ---
 
@@ -1541,18 +1693,17 @@ class FaceMasks:
         self.run_dfl_xseg(img, outpred)
 
         outpred = torch.clamp(outpred, min=0.0, max=1.0)
-        outpred[outpred < 0.1] = 0
 
-        # Reinforce a collapsed XSeg on extreme profiles (see _seg_guard_weight). The raw
-        # output is a probability map, so it must be thresholded before measuring area --
-        # mean() over soft values is probability mass, not the fraction of face pixels.
-        # Instead of early-returning four all-zero square tensors (which skips Size/Blur/
-        # Mouth/BgExclude and causes AutoColor/TransferTexture/Differencing to sample the
-        # outer background corners), blend the collapsed prediction toward a soft inner-face
-        # oval before running the normal XSeg pipeline.
+        # Measure profile collapse on the raw XSeg output BEFORE applying the user's
+        # confidence threshold so raising the threshold never falsely triggers SegGuard.
         guard_weight = self._seg_guard_weight(
             (outpred > 0.5).type(torch.float32), yaw_deg, "DFL XSeg", parameters
         )
+
+        # Suppress low-confidence XSeg occlusion bleed before dilation/inversion
+        threshold_pct = float(parameters.get("DFLXSegThresholdSlider", 10))
+        outpred = self.apply_xseg_confidence_threshold(outpred, threshold_pct)
+
         if guard_weight > 0.0:
             fallback_face = (
                 self.soft_oval_mask(
@@ -1572,12 +1723,18 @@ class FaceMasks:
         outpred = 1.0 - outpred
         outpred = torch.unsqueeze(outpred, 0).type(torch.float32)
 
-        if amount2 != amount:
-            outpred2 = outpred.clone()
+        blur_amount = int(parameters.get("OccluderXSegBlurSlider", 0) or 0)
+        blur_amount2 = int(parameters.get("XSeg2BlurSlider", 0) or 0)
+        has_mouth_override = isinstance(mouth, torch.Tensor) or float(mouth) > 0.01
+        need_mouth_xseg = has_mouth_override and (
+            amount2 != amount or blur_amount2 != blur_amount
+        )
+
+        outpred2 = outpred.clone() if need_mouth_xseg else None
 
         # --- HPC OPTIMIZATION: Hybrid Smart Face Expansion ---
         needs_smart_expand_1 = (amount < 0) and exclude_obstacles
-        needs_smart_expand_2 = (amount2 != amount and amount2 < 0) and exclude_obstacles
+        needs_smart_expand_2 = need_mouth_xseg and (amount2 < 0) and exclude_obstacles
 
         true_obstacles = None
         if needs_smart_expand_1 or needs_smart_expand_2:
@@ -1660,7 +1817,6 @@ class FaceMasks:
         # This ensures color stats never sample excluded background pixels.
         outpred_calc = torch.where(outpred < 0.5, 0.0, 1.0).float()
         outpred_calc_dill = outpred_calc.clone()
-        blur_amount = parameters.get("OccluderXSegBlurSlider", 0)
         if blur_amount > 0:
             k_size = blur_amount * 2 + 1
             sigma = (blur_amount + 1) * 0.2
@@ -1670,8 +1826,8 @@ class FaceMasks:
 
         outpred_noFP = outpred.clone()
 
-        # ---------- AMOUNT2 PROCESSING ----------
-        if amount2 != amount:
+        # ---------- AMOUNT2 PROCESSING (Mouth XSeg Override) ----------
+        if need_mouth_xseg and outpred2 is not None:
             if amount2 > 0:
                 # Slider2 is Negative -> Shrink Face
                 r2 = int(amount2)
@@ -1712,7 +1868,6 @@ class FaceMasks:
                     outpred2 = 1.0 - outpred2
                     outpred2 = outpred2.clamp(0.0, 1.0)
 
-            blur_amount2 = parameters.get("XSeg2BlurSlider", 0)
             if blur_amount2 > 0:
                 # OPTIMIZED: Zero-overhead functional blur
                 k_size2 = blur_amount2 * 2 + 1
@@ -1746,8 +1901,9 @@ class FaceMasks:
                 outpred_noFP = outpred_noFP.unsqueeze(0)
             outpred_noFP = outpred_noFP * (1.0 - inner_mouth_mask)
 
-        # Background exclusion
-        if parameters.get("BgExcludeEnableToggle", False) and amount_calc != 0:
+        # Background exclusion (applies size adjustment and/or BG blur independently)
+        if parameters.get("BgExcludeEnableToggle", False):
+            bg_blur = int(parameters.get("BGExcludeBlurAmountSlider", 0) or 0)
             if amount_calc > 0:
                 r2 = int(amount_calc)
                 k2 = 2 * r2 + 1
@@ -1755,7 +1911,6 @@ class FaceMasks:
                     outpred_calc_dill, kernel_size=k2, stride=1, padding=r2
                 )
                 outpred_calc_dill = outpred_calc_dill.clamp(0.0, 1.0)
-                bg_blur = parameters.get("BGExcludeBlurAmountSlider", 0)
                 if bg_blur > 0:
                     k_bg = bg_blur * 2 + 1
                     s_bg = (bg_blur + 1) * 0.2
@@ -1773,7 +1928,6 @@ class FaceMasks:
                     outpred_calc_dill, kernel_size=k2, stride=1, padding=r2
                 )
                 outpred_calc_dill = 1.0 - outpred_calc_dill
-                bg_blur = parameters.get("BGExcludeBlurAmountSlider", 0)
                 if bg_blur > 0:
                     orig = outpred_calc_dill.clone()
                     k_bg = bg_blur * 2 + 1
@@ -1785,6 +1939,14 @@ class FaceMasks:
                     )
                     outpred_calc_dill = torch.max(outpred_calc_dill, orig)
                 outpred_calc_dill = outpred_calc_dill.clamp(0.0, 1.0)
+            elif bg_blur > 0:
+                k_bg = bg_blur * 2 + 1
+                s_bg = (bg_blur + 1) * 0.2
+                outpred_calc_dill = v2.functional.gaussian_blur(
+                    outpred_calc_dill.type(torch.float32),
+                    [k_bg, k_bg],
+                    [s_bg, s_bg],
+                ).clamp(0.0, 1.0)
 
         return outpred, outpred_calc, outpred_calc_dill, outpred_noFP
 

@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING, Callable, Optional, cast
+from typing import TYPE_CHECKING, Any, Callable, Optional, cast
 
 import cv2
 import numpy as np
@@ -223,6 +223,45 @@ def update_parameter(
     if main_window.current_widget_parameters:
         main_window.current_widget_parameters[parameter_name] = parameter_value
 
+    # Lazily extract missing source embeddings when switching to a swapper family
+    # that uses a different ArcFace recognition model (e.g. SimSwap / GhostFace / CSCS).
+    if (
+        parameter_name
+        in (
+            "SwapModelSelection",
+            "SecondarySwapModelSelection",
+            "SecondarySwapperEnableToggle",
+        )
+        and main_window.target_faces
+        and face_id
+        and face_id in main_window.target_faces
+    ):
+        target_face = main_window.target_faces[face_id]
+        if getattr(target_face, "assigned_input_faces", None) and hasattr(
+            target_face, "calculate_assigned_input_embedding"
+        ):
+            from app.processors.models_data import arcface_mapping_model_dict
+
+            face_params: Any = main_window.parameters.get(face_id, {})
+            needed_models: set[str] = set()
+            primary_m = arcface_mapping_model_dict.get(
+                str(face_params.get("SwapModelSelection", ""))
+            )
+            if primary_m:
+                needed_models.add(primary_m)
+            if face_params.get("SecondarySwapperEnableToggle", False):
+                sec_m = arcface_mapping_model_dict.get(
+                    str(face_params.get("SecondarySwapModelSelection", ""))
+                )
+                if sec_m:
+                    needed_models.add(sec_m)
+            assigned_embs = getattr(target_face, "assigned_input_embedding", None) or {}
+            if any(
+                m not in assigned_embs or getattr(assigned_embs[m], "size", 0) == 0
+                for m in needed_models
+            ):
+                target_face.calculate_assigned_input_embedding()
+
     # --- Trigger actions ---
 
     # Refresh the frame if needed
@@ -413,15 +452,25 @@ def _is_widget_layout_visible(
 
     # 1. Check Selection Condition (ALL parent selections must match AND be visible)
     parent_selections = layout_info.get("parentSelection", [])
+    required_values = layout_info.get("requiredSelectionValue", [])
     if isinstance(parent_selections, str):
         parent_selections = [parent_selections]
-    required_values = layout_info.get("requiredSelectionValue", [])
-    if isinstance(required_values, str):
+        if isinstance(required_values, (list, tuple, set)):
+            required_values = [tuple(required_values)]
+        else:
+            required_values = [required_values]
+    elif isinstance(required_values, str):
         required_values = [required_values]
 
     for p_sel, req_val in zip(parent_selections, required_values):
         sel_widget = main_window.parameter_widgets.get(p_sel)
-        if not sel_widget or sel_widget.currentText() != req_val:
+        if not sel_widget:
+            return False
+        current_text = sel_widget.currentText()
+        if isinstance(req_val, (list, tuple, set)):
+            if current_text not in req_val:
+                return False
+        elif current_text != req_val:
             return False
         if p_sel in group_layout_data and not _is_widget_layout_visible(
             main_window, group_layout_data, p_sel, _visited
@@ -979,6 +1028,10 @@ def set_control_widgets_values(main_window: "MainWindow", enable_exec_func=True)
                 for target_face in target_faces.values():
                     if hasattr(target_face, "assigned_kv_map"):
                         target_face.assigned_kv_map = None
+                    if hasattr(target_face, "_assigned_kv_average_mode"):
+                        target_face._assigned_kv_average_mode = None
+                    if hasattr(target_face, "_kv_state"):
+                        target_face._kv_state = None
                     if hasattr(target_face, "aged_kv_map"):
                         target_face.aged_kv_map = None
                     if hasattr(target_face, "calculate_assigned_input_embedding"):

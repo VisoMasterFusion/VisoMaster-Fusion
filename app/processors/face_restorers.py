@@ -11,6 +11,8 @@ from torchvision.transforms import v2
 from skimage import transform as trans
 import kornia.geometry.transform as kgm
 
+from app.helpers.miscellaneous import resolve_detector_input_size
+
 if TYPE_CHECKING:
     from app.processors.models_processor import ModelsProcessor
     from app.processors.workers.function_worker import FunctionWorker
@@ -231,6 +233,7 @@ class FaceRestorers:
         slot_id: int = 1,
         osdface_timestep: int = 399,
         osdface_latent_strength: float = 1.0,
+        redetect_reference: bool = False,
     ) -> torch.Tensor:
         model_name_to_load = self.model_map.get(restorer_type)
         if not model_name_to_load:
@@ -247,13 +250,45 @@ class FaceRestorers:
                 dst[:, 0] += 32.0
 
             elif restorer_det_type == "Reference":
-                # Instead of re-detecting landmarks, use the target_kps passed to the function.
-                if target_kps is None or len(target_kps) == 0:
-                    print(
-                        "[WARN] 'Reference' alignment selected, but no target landmarks (target_kps) were provided. Skipping restoration."
-                    )
-                    return swapped_face_upscaled
-                dst = target_kps
+                # Hybrid Reference alignment: keep fast, jitter-free target_kps on
+                # normal swaps, and re-detect 5-pt landmarks when geometry edits
+                # (Expression Restorer, Face Editor, Face Shaping) shifted features.
+                dst = None
+                if redetect_reference or target_kps is None or len(target_kps) == 0:
+                    try:
+                        score_01 = (
+                            float(detect_score) / 100.0
+                            if float(detect_score) > 1.0
+                            else float(detect_score)
+                        )
+                        detector_input_size = resolve_detector_input_size(
+                            getattr(
+                                getattr(self.models_processor, "main_window", None),
+                                "control",
+                                None,
+                            ),
+                            "RetinaFace",
+                        )
+                        _, kpss_5_det, _ = self.function_worker.run_detect(
+                            swapped_face_upscaled,
+                            detect_mode="RetinaFace",
+                            max_num=1,
+                            score=score_01,
+                            input_size=detector_input_size,
+                            use_landmark_detection=False,
+                            bypass_bytetrack=True,
+                        )
+                        if kpss_5_det is not None and len(kpss_5_det) > 0:
+                            dst = kpss_5_det[0]
+                    except Exception:
+                        dst = None
+                if dst is None:
+                    if target_kps is None or len(target_kps) == 0:
+                        print(
+                            "[WARN] 'Reference' alignment selected, but no target landmarks (target_kps) were provided. Skipping restoration."
+                        )
+                        return swapped_face_upscaled
+                    dst = target_kps
 
             try:
                 # Use from_estimate constructor instead of .estimate()
@@ -325,7 +360,7 @@ class FaceRestorers:
                 temp,
                 [256, 256],
                 interpolation=v2.InterpolationMode.BICUBIC,
-                antialias=False,
+                antialias=True,
             )
             temp.clamp_(0.0, 1.0)
         elif (temp.shape[-2], temp.shape[-1]) != (512, 512):
@@ -335,7 +370,7 @@ class FaceRestorers:
                 temp,
                 [512, 512],
                 interpolation=v2.InterpolationMode.BILINEAR,
-                antialias=False,
+                antialias=True,
             )
             temp.clamp_(0.0, 1.0)
 
@@ -825,9 +860,7 @@ class FaceRestorers:
         self._run_model_with_lazy_build_check(model_name, ort_session, io_binding)
         return True
 
-    def _get_ref_ldm_kv_specs(
-        self, ort_session: Any
-    ) -> Dict[str, Tuple[int, ...]]:
+    def _get_ref_ldm_kv_specs(self, ort_session: Any) -> Dict[str, Tuple[int, ...]]:
         """Caches RefLDM UNet external K/V input name -> static shape mapping per ORT session."""
         cache_lock = getattr(self, "_ref_ldm_cache_lock", None)
         spec_cache = getattr(self, "_ref_ldm_kv_spec_cache", None)

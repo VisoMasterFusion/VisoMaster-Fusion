@@ -148,6 +148,21 @@ def supports_fp16(device_type: str) -> bool:
     return device_type == "cuda"
 
 
+def supports_trt_bf16(gpu_id: int = 0) -> bool:
+    """Return True when the target CUDA GPU natively supports TensorRT BF16 (sm_80+).
+
+    TensorRT BF16 Tensor Cores require NVIDIA Ampere (RTX 30-series, sm_80/86),
+    Ada Lovelace (RTX 40-series, sm_89), Blackwell (RTX 50-series, sm_120), or newer.
+    """
+    if not has_cuda():
+        return False
+    try:
+        major, _minor = torch.cuda.get_device_capability(gpu_id)
+        return int(major) >= 8
+    except Exception:
+        return False
+
+
 # --- CUDA host-sync policy ---------------------------------------------------
 #
 # ``cudaStreamSynchronize`` spin-waits under CUDA's default

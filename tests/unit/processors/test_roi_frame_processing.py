@@ -444,12 +444,6 @@ def test_shift_points_preserves_all_zero_landmark_sentinels():
 
 
 # --- ROI CPU makeup fallback & single BGR conversion regression tests ---
-import threading
-from types import SimpleNamespace
-from unittest.mock import patch
-import numpy as np
-import torch
-from app.processors.workers.frame_worker_standard import StandardProcessor
 
 
 def test_roi_cpu_preserves_swapped_face_when_makeup_fails():
@@ -477,10 +471,8 @@ def test_roi_cpu_preserves_swapped_face_when_makeup_fails():
 
     sp._compute_swap_union_roi = lambda *_a, **_kw: (16, 16, 48, 48)
     sp._upload_cpu_roi = lambda *_a, **_kw: torch.zeros((3, 32, 32), dtype=torch.uint8)
-    sp._shift_points = (
-        lambda pts, dx, dy: None
-        if pts is None
-        else pts + np.array([dx, dy], dtype=np.float32)
+    sp._shift_points = lambda pts, dx, dy: (
+        None if pts is None else pts + np.array([dx, dy], dtype=np.float32)
     )
 
     params = {
@@ -558,13 +550,13 @@ def test_process_standard_frame_roi_cpu_single_bgr_conversion():
     frame_rgb = np.zeros((h, w, 3), dtype=np.uint8)
     frame_rgb[:, :, 0] = 200  # R
     frame_rgb[:, :, 1] = 100  # G
-    frame_rgb[:, :, 2] = 50   # B
+    frame_rgb[:, :, 2] = 50  # B
 
     # Paint a distinct swapped color inside the ROI
     def fake_swap_core(roi_gpu, *_args, **_kwargs):
         out = roi_gpu.clone()
-        out[0] = 10   # R
-        out[1] = 20   # G
+        out[0] = 10  # R
+        out[1] = 20  # G
         out[2] = 240  # B
         return out, None, None
 
@@ -581,7 +573,9 @@ def test_process_standard_frame_roi_cpu_single_bgr_conversion():
     }
     tf = SimpleNamespace(
         face_id="1",
-        assigned_input_embedding={"Inswapper128ArcFace": np.ones(512, dtype=np.float32)},
+        assigned_input_embedding={
+            "Inswapper128ArcFace": np.ones(512, dtype=np.float32)
+        },
         assigned_kv_map=None,
         assigned_input_faces={},
         get_embedding=lambda _m: np.ones(512, dtype=np.float32),
@@ -589,7 +583,15 @@ def test_process_standard_frame_roi_cpu_single_bgr_conversion():
 
     det_bboxes = np.array([[80.0, 60.0, 200.0, 180.0]], dtype=np.float32)
     det_kpss_5 = np.array(
-        [[[115.0, 100.0], [165.0, 100.0], [140.0, 120.0], [120.0, 145.0], [160.0, 145.0]]],
+        [
+            [
+                [115.0, 100.0],
+                [165.0, 100.0],
+                [140.0, 120.0],
+                [120.0, 145.0],
+                [160.0, 145.0],
+            ]
+        ],
         dtype=np.float32,
     )
 
@@ -645,7 +647,9 @@ def test_process_standard_frame_roi_cpu_single_bgr_conversion():
         return orig_cvt(src, code, *args, **kwargs)
 
     with patch.object(cv2, "cvtColor", side_effect=spy_cvt):
-        out_bgr = proc.process_standard_frame_roi_cpu(frame_rgb, control, threading.Event())
+        out_bgr = proc.process_standard_frame_roi_cpu(
+            frame_rgb, control, threading.Event()
+        )
 
     assert out_bgr.shape == (h, w, 3) and out_bgr.dtype == np.uint8
     # Exactly one full-frame RGB->BGR conversion (lazy single-pass)
@@ -655,3 +659,155 @@ def test_process_standard_frame_roi_cpu_single_bgr_conversion():
     assert tuple(int(v) for v in out_bgr[0, 0]) == (50, 100, 200)
     # Center inside ROI: RGB (10, 20, 240) -> BGR (240, 20, 10)
     assert tuple(int(v) for v in out_bgr[120, 140]) == (240, 20, 10)
+
+
+def test_frame_worker_unpacks_10_element_and_legacy_9_element_tasks():
+    import queue as py_queue
+
+    seen_meta: list[object] = []
+
+    def _make_worker(task_tuple):
+        q: py_queue.Queue = py_queue.Queue()
+        q.put(task_tuple)
+        q.put(None)
+        fw = FrameWorker.__new__(FrameWorker)
+        threading.Thread.__init__(fw, name="TestWorker")
+        fw.is_pool_worker = True
+        fw.frame_queue = q
+        fw.stop_event = threading.Event()
+        fw.main_window = SimpleNamespace(
+            models_processor=SimpleNamespace(device_type="cpu", gpu_id=0)
+        )
+        fw.precomputed_embeddings = None
+        fw.precomputed_face_metadata = None
+        fw.parameters = {}
+        fw.local_control_state_from_feeder = {}
+        fw.process_and_emit_task = lambda: seen_meta.append(
+            fw.precomputed_face_metadata
+        )
+        fw._cleanup_worker_caches = lambda: None
+        return fw
+
+    meta_payload = [{"track_id": 7, "locked_target_id": "2", "match_status": "matched"}]
+    task_10 = (0, None, {}, {}, None, None, None, None, None, meta_payload)
+    task_9 = (1, None, {}, {}, None, None, None, None, None)
+
+    _make_worker(task_10).run()
+    _make_worker(task_9).run()
+    assert seen_meta == [meta_payload, None]
+
+
+def test_sequential_playback_with_precomputed_face_metadata_does_not_raise_unbound_mapping():
+    """Regression: Mapping must not be shadowed by local imports inside the else branch."""
+    h, w = 540, 960
+    frame_rgb = np.full((h, w, 3), 80, dtype=np.uint8)
+    kps_5 = np.array(
+        [
+            [440.0, 230.0],
+            [520.0, 230.0],
+            [480.0, 275.0],
+            [450.0, 320.0],
+            [510.0, 320.0],
+        ],
+        dtype=np.float32,
+    )
+    bbox = np.array([400.0, 190.0, 560.0, 360.0], dtype=np.float32)
+
+    default_params = {
+        "SwapModelSelection": "Inswapper128",
+        "DFMModelSelection": "",
+        "FaceAdjEnableToggle": False,
+        "FaceScaleAmountSlider": 0,
+        "FaceMakeupEnableToggle": False,
+        "HairMakeupEnableToggle": False,
+        "EyeBrowsMakeupEnableToggle": False,
+        "LipsMakeupEnableToggle": False,
+        "SimilarityThresholdSlider": 50,
+    }
+    target_face = SimpleNamespace(
+        face_id=1,
+        display_name="Face 1",
+        assigned_kv_map=None,
+        assigned_input_faces={},
+        assigned_input_embedding={
+            "Inswapper128ArcFace": np.ones(512, dtype=np.float32)
+        },
+        get_embedding=lambda _m: np.ones(512, dtype=np.float32),
+    )
+
+    def _build_worker():
+        worker = FrameWorker.__new__(FrameWorker)
+        worker.is_single_frame = False
+        worker.is_view_face_mask = False
+        worker.is_view_face_compare = False
+        worker.lock = threading.Lock()
+        worker._MIN_FACE_PIXELS = 20
+        worker.precomputed_bboxes = np.array([bbox], dtype=np.float32)
+        worker.precomputed_kpss_5 = np.array([kps_5], dtype=np.float32)
+        worker.precomputed_kpss = None
+        worker.precomputed_kpss_203 = None
+        worker.precomputed_embeddings = None
+        worker.precomputed_face_metadata = [
+            {
+                "track_id": 42,
+                "locked_target_id": "1",
+                "match_status": "matched",
+                "match_score": 0.92,
+                "landmarks_rejected": False,
+            }
+        ]
+        worker.parameters = {"1": ParametersDict(default_params, default_params)}
+        worker.models_processor = SimpleNamespace(
+            device=torch.device("cpu"), device_type="cpu", model_lock=threading.RLock()
+        )
+        worker.video_processor = SimpleNamespace(
+            state_lock=threading.Lock(), max_threads=1
+        )
+        worker.main_window = SimpleNamespace(
+            swapfacesButton=SimpleNamespace(isChecked=lambda: True),
+            editFacesButton=SimpleNamespace(isChecked=lambda: False),
+            target_faces={"1": target_face},
+            default_parameters=SimpleNamespace(data=default_params),
+        )
+        worker.function_worker = SimpleNamespace(
+            run_recognize_direct=lambda *_a, **_kw: (
+                np.ones(512, dtype=np.float32),
+                None,
+            ),
+            get_arcface_model=lambda _m: "Inswapper128ArcFace",
+        )
+        worker._find_best_target_match = lambda *_a, **_kw: (
+            target_face,
+            ParametersDict(default_params, default_params),
+            0.92,
+        )
+        worker._apply_auto_mouth = lambda p, *_a, **_kw: p
+        worker.swap_core = lambda img_t, *_a, **_kw: (img_t.clone(), None, None)
+        return worker
+
+    control = {
+        "RecognitionModelSelection": "Inswapper128ArcFace",
+        "SwapOnlyBestMatchEnableToggle": False,
+        "ForceSwapToggle": True,
+        "ManualRotationEnableToggle": False,
+        "ManualRotationAngleSlider": 0,
+        "LandmarkDetectToggle": False,
+        "YawNetEnableToggle": False,
+        "ShowAllDetectedFacesBBoxToggle": False,
+        "ShowByteTrackBBoxToggle": False,
+        "ShowLandmarksEnableToggle": False,
+        "ShowYawNetRingToggle": False,
+    }
+
+    # 1. CPU-resident ROI fast path (process_standard_frame_roi_cpu)
+    out_bgr = StandardProcessor(_build_worker()).process_standard_frame_roi_cpu(
+        frame_rgb, control, threading.Event()
+    )
+    assert out_bgr.shape == (h, w, 3)
+
+    # 2. Full-frame GPU/tensor path (process_standard_frame)
+    img_tensor = torch.from_numpy(frame_rgb).permute(2, 0, 1).contiguous()
+    out_tensor = StandardProcessor(_build_worker()).process_standard_frame(
+        img_tensor, control, threading.Event()
+    )
+    assert tuple(out_tensor.shape) == (3, h, w)

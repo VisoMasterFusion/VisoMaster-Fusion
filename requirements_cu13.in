@@ -1,0 +1,50 @@
+# Direct dependencies for VisoMaster Fusion (Windows/Linux NVIDIA CUDA 13.2).
+#
+# Regenerate requirements_cu13.txt with:
+#   uv pip compile requirements_cu13.in -o requirements_cu13.txt --upgrade --python-version 3.12 --python-platform x86_64-pc-windows-msvc --no-annotate --no-header
+# (extra-index-url and index-strategy are configured in pyproject.toml)
+
+# --- Core ML / CUDA 13.2 / Inference ---
+torch==2.15.0+cu132
+torchvision==0.29.2+cu132
+cuda-toolkit>=13.2,<13.3
+nvidia-cudnn-cu13>=9,<10
+nvidia-cublas>=13.2,<13.3
+nvidia-cuda-nvrtc>=13.2,<13.3
+onnx
+onnxruntime-gpu
+onnxsim
+# Keep TensorRT 10.x: prebuilt onnxruntime-gpu 1.32.x links against TensorRT 10 (not 11).
+tensorrt-cu13==10.16.1.11
+tensorrt-cu13-bindings==10.16.1.11
+tensorrt-cu13-libs==10.16.1.11
+# Optional GPU VRAM video decode/encode (auto-falls back to OpenCV/FFmpeg if unavailable).
+PyNvVideoCodec==3.0.0
+
+# --- Vision / Scientific / Model Support ---
+numpy
+# Keep OpenCV 4.x until VideoCapture.get() == 0 vs -1 checks are audited for OpenCV 5.
+opencv-python<5
+pillow
+scikit-image
+scipy
+kornia
+einops
+ftfy
+regex
+omegaconf
+pytorch-lightning
+pyvirtualcam
+
+# --- UI ---
+pyside6
+pyqtdarktheme-fork
+pyqt-toast-notification
+
+# --- Utilities ---
+certifi
+packaging
+psutil
+requests
+send2trash
+tqdm

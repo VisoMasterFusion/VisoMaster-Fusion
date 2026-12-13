@@ -599,7 +599,9 @@ class IssueScanner:
             for recognition_model, similarity_type in pending_modes:
                 if is_cancelled is not None and is_cancelled():
                     return False
-                model_embeddings = dict(embeddings_by_model.get(recognition_model) or {})
+                model_embeddings = dict(
+                    embeddings_by_model.get(recognition_model) or {}
+                )
                 embeddings_by_model[recognition_model] = model_embeddings
                 existing = model_embeddings.get(similarity_type)
                 if isinstance(existing, numpy.ndarray) and existing.size > 0:
@@ -859,6 +861,11 @@ class IssueScanner:
             previous_last_frame_face_embeddings = getattr(
                 self.sequential_detector, "_last_frame_face_embeddings", None
             )
+            previous_tracking_state_snapshot = (
+                self.sequential_detector.snapshot_tracking_state()
+                if hasattr(self.sequential_detector, "snapshot_tracking_state")
+                else None
+            )
             vr_ema_lock = getattr(self.sequential_detector, "_vr_kps_ema_lock", None)
             if vr_ema_lock is not None:
                 with vr_ema_lock:
@@ -1109,10 +1116,9 @@ class IssueScanner:
                                 skip_tiles_if_all_matched=_all_targets_matched,
                             )
                         except TypeError as exc:
-                            if (
-                                "is_cancelled" not in str(exc)
-                                and "skip_tiles_if_all_matched" not in str(exc)
-                            ):
+                            if "is_cancelled" not in str(
+                                exc
+                            ) and "skip_tiles_if_all_matched" not in str(exc):
                                 raise
                             vr_detections = detect_and_embed_vr_faces(
                                 self.main_window.function_worker,
@@ -1321,6 +1327,12 @@ class IssueScanner:
                 if hasattr(self.sequential_detector, "_last_frame_face_embeddings"):
                     self.sequential_detector._last_frame_face_embeddings = (
                         previous_last_frame_face_embeddings
+                    )
+                if previous_tracking_state_snapshot is not None and hasattr(
+                    self.sequential_detector, "restore_tracking_state"
+                ):
+                    self.sequential_detector.restore_tracking_state(
+                        previous_tracking_state_snapshot
                     )
                 if hasattr(self.sequential_detector, "_vr_kps_ema"):
                     if vr_ema_lock is not None:

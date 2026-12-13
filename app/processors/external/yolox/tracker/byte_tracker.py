@@ -155,8 +155,9 @@ class BYTETracker(object):
 
         self.frame_id = 0
         self.args = args
-        #self.det_thresh = args.track_thresh
-        self.det_thresh = args.track_thresh + 0.1
+        # Allow detections meeting track_thresh (or explicit det_thresh) to initialize
+        # tracks directly without the hidden +0.1 dead zone.
+        self.det_thresh = float(getattr(args, "det_thresh", args.track_thresh))
         self.buffer_size = int(frame_rate / 30.0 * args.track_buffer)
         self.max_time_lost = self.buffer_size
         self.kalman_filter = KalmanFilter()
@@ -190,7 +191,7 @@ class BYTETracker(object):
         scale = min(img_size[0] / float(img_h), img_size[1] / float(img_w))
         bboxes = bboxes / scale  # non-in-place: safe even when input is reused after ByteTracker
 
-        remain_inds = scores > self.args.track_thresh
+        remain_inds = scores >= self.args.track_thresh
         inds_low = scores > 0.1
         inds_high = scores < self.args.track_thresh
 

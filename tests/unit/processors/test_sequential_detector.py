@@ -9,10 +9,12 @@ early exit, and the temporal-smoothing pass over matched faces.
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
+import torch
 
+from app.helpers.miscellaneous import ParametersDict
 from app.processors.video_utils.sequential_detector import SequentialDetector
 
 FIND_BEST_MATCH_PATH = (
@@ -153,7 +155,7 @@ def test_run_smooths_matched_faces_and_keeps_the_dense_counts_aligned():
     # hits the count-mismatch guard.
     assert out_kpss.shape == (2, 68, 2)
     assert out_kpss_203.shape == (0, 203, 2)
-    assert set(detector._smoothed_kps) == {0, 1}
+    assert set(detector._smoothed_kps) == {"tid_1", "tid_2"}
     assert not [line for line in printed if "Dense KPS" in line]
 
 
@@ -189,9 +191,9 @@ def test_run_ema_handles_dense_shape_mismatch_and_all_zero_203_kps():
         findCosineDistance=lambda _a, _b: 95.0,
     )
     detector = _make_detector(fw, {"face_1": SimpleNamespace()})
-    # Seed cached 68-pt dense kps on track 0 before current frame produces 106-pt kps.
-    detector._smoothed_kps[0] = kps_5[0].copy()
-    detector._smoothed_dense_kps[0] = np.ones((68, 2), dtype=np.float32)
+    # Seed cached 68-pt dense kps on track tid_1 before current frame produces 106-pt kps.
+    detector._smoothed_kps["tid_1"] = kps_5[0].copy()
+    detector._smoothed_dense_kps["tid_1"] = np.ones((68, 2), dtype=np.float32)
 
     with patch(
         FIND_BEST_MATCH_PATH,
@@ -212,8 +214,8 @@ def test_run_ema_handles_dense_shape_mismatch_and_all_zero_203_kps():
     assert out_bboxes.shape == (1, 4)
     assert out_kps5.shape == (1, 5, 2)
     assert out_dense.shape == (1, 106, 2)
-    assert detector._smoothed_dense_kps[0].shape == (106, 2)
-    assert 0 not in detector._smoothed_dense_kps_203
+    assert detector._smoothed_dense_kps["tid_1"].shape == (106, 2)
+    assert "tid_1" not in detector._smoothed_dense_kps_203
 
 
 def test_smooth_vr_crop_landmarks_ema_isolation_and_reset():
@@ -376,12 +378,6 @@ def test_vr_kps_ema_spherical_invariance_seam_wrap_and_frame_order():
 
 
 # --- SequentialDetector single rotation matrix & uint8 GPU downscale tests ---
-from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
-import numpy as np
-import torch
-from app.helpers.miscellaneous import ParametersDict
-from app.processors.video_utils.sequential_detector import SequentialDetector
 
 
 def test_sequential_detector_single_rotation_and_uint8_downscale():
@@ -456,3 +452,155 @@ def test_sequential_detector_single_rotation_and_uint8_downscale():
     passed_tensor = mw.function_worker.run_detect.call_args.args[0]
     assert passed_tensor.dtype == torch.uint8
     assert max(passed_tensor.shape[1], passed_tensor.shape[2]) <= 640
+
+
+def test_sequential_detector_respects_landmark_score_gate():
+    bbox = np.array([[10.0, 10.0, 50.0, 50.0]], dtype=np.float32)
+    orig_kps5 = np.array(
+        [[[20.0, 20.0], [40.0, 20.0], [30.0, 30.0], [22.0, 40.0], [38.0, 40.0]]],
+        dtype=np.float32,
+    )
+    # 1. Wildly drifted refined kps_5 (shifted +25px outside bbox) must be rejected
+    drifted_lm5 = orig_kps5[0] + 25.0
+    dense_68 = np.full((68, 2), 25.0, dtype=np.float32)
+
+    fw = SimpleNamespace(
+        run_detect=lambda *_a, **_k: (
+            bbox.copy(),
+            orig_kps5.copy(),
+            None,
+            np.array([0.95], dtype=np.float32),
+        ),
+        run_recognize_direct=lambda *_a, **_k: (np.ones(4, dtype=np.float32), None),
+        run_detect_landmark=lambda *_a, **_k: (
+            drifted_lm5.copy(),
+            dense_68.copy(),
+            np.array([0.99], dtype=np.float32),
+        ),
+        findCosineDistance=lambda _a, _b: 95.0,
+    )
+    det = _make_detector(fw, {"face_1": SimpleNamespace()})
+    with patch(FIND_BEST_MATCH_PATH, return_value=(object(), None, 95.0)):
+        _, out_kps5, _, _ = det.run(
+            np.zeros((64, 64, 3), dtype=np.uint8),
+            _base_control(LandmarkDetectToggle=True, LandmarkDetectModelSelection="68"),
+            {},
+            frame_number=0,
+        )
+    np.testing.assert_allclose(out_kps5[0], orig_kps5[0])
+    assert det._last_frame_face_metadata[0]["landmarks_rejected"] is True
+
+    # 2. Good heatmap landmarks at 0.70 score (< 0.95 detector score) MUST be accepted
+    good_lm5 = orig_kps5[0] + 1.5
+    fw_good = SimpleNamespace(
+        run_detect=fw.run_detect,
+        run_recognize_direct=fw.run_recognize_direct,
+        run_detect_landmark=lambda *_a, **_k: (
+            good_lm5.copy(),
+            dense_68.copy(),
+            np.array([0.70], dtype=np.float32),
+        ),
+        findCosineDistance=fw.findCosineDistance,
+    )
+    det2 = _make_detector(fw_good, {"face_1": SimpleNamespace()})
+    with patch(FIND_BEST_MATCH_PATH, return_value=(object(), None, 95.0)):
+        _, out_kps5_good, _, _ = det2.run(
+            np.zeros((64, 64, 3), dtype=np.uint8),
+            _base_control(LandmarkDetectToggle=True, LandmarkDetectModelSelection="68"),
+            {},
+            frame_number=0,
+        )
+    np.testing.assert_allclose(out_kps5_good[0], good_lm5)
+
+
+def test_sequential_detector_post_landmark_retry_and_track_keyed_ema_isolation():
+    class _Target:
+        def __init__(self, face_id, emb):
+            self.face_id = face_id
+            self._emb = emb
+
+        def get_embedding(self, _model):
+            return self._emb
+
+    emb_t1 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    emb_t2 = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+    emb_bad = np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float32)
+    t1 = _Target("1", emb_t1)
+    t2 = _Target("2", emb_t2)
+
+    bbox_a = np.array([10.0, 10.0, 90.0, 90.0], dtype=np.float32)
+    bbox_b = np.array([120.0, 10.0, 200.0, 90.0], dtype=np.float32)
+    kps_a_coarse = np.array(
+        [[30.0, 35.0], [70.0, 35.0], [50.0, 50.0], [35.0, 70.0], [65.0, 70.0]],
+        dtype=np.float32,
+    )
+    kps_a_refined = kps_a_coarse + np.array([2.0, 0.0], dtype=np.float32)
+    kps_b = kps_a_coarse + np.array([110.0, 0.0], dtype=np.float32)
+
+    # Frame 0: Face A has coarse kps that fails ArcFace (emb_bad), then refined kps succeeds (emb_t1)!
+    # Frame 1: Detector returns [B, A] in SWAPPED order -> track-keyed EMA must NOT blend A and B!
+    frames = [
+        (np.stack([bbox_a, bbox_b]), np.stack([kps_a_coarse, kps_b])),
+        (np.stack([bbox_b, bbox_a]), np.stack([kps_b + 1.0, kps_a_refined + 1.0])),
+    ]
+    call_idx = {"n": 0}
+
+    def _run_detect(*_a, **_k):
+        b, k = frames[call_idx["n"]]
+        call_idx["n"] += 1
+        return b.copy(), k.copy(), None, np.array([0.95, 0.94], dtype=np.float32)
+
+    def _run_rec(_img, kps, *_a, **_k):
+        cx = float(np.mean(kps[:, 0]))
+        if cx < 100.0:
+            # Coarse kps_a (cx==50) fails; refined kps_a (cx>=52) matches t1!
+            return (emb_t1.copy() if cx >= 51.5 else emb_bad.copy()), None
+        return emb_t2.copy(), None
+
+    def _run_lm(_img, bbox, _kps, **_k):
+        if float(bbox[0]) < 100.0:
+            return (
+                kps_a_refined.copy(),
+                np.tile(kps_a_refined[2], (68, 1)),
+                np.full(5, 0.8, dtype=np.float32),
+            )
+        return (
+            kps_b.copy(),
+            np.tile(kps_b[2], (68, 1)),
+            np.full(5, 0.8, dtype=np.float32),
+        )
+
+    fw = SimpleNamespace(
+        run_detect=_run_detect,
+        run_recognize_direct=_run_rec,
+        run_detect_landmark=_run_lm,
+        findCosineDistance=lambda a, b: float(np.dot(a, b) * 100.0),
+    )
+    det = _make_detector(fw, {"1": t1, "2": t2})
+    ctrl = _base_control(
+        LandmarkDetectToggle=True,
+        LandmarkDetectModelSelection="68",
+        KPSSmoothingEnableToggle=True,
+        KPSEmaAlphaSlider=35,
+    )
+    frame = np.zeros((256, 256, 3), dtype=np.uint8)
+
+    # Frame 0: Post-landmark retry rescues Face A -> both targets matched
+    b0, k0, _, _ = det.run(frame, ctrl, {}, frame_number=0)
+    assert len(b0) == 2
+    assert det._last_frame_face_metadata[0]["locked_target_id"] == "1"
+    assert det._last_frame_face_metadata[1]["locked_target_id"] == "2"
+
+    # Snapshot / restore round-trip
+    snap = det.snapshot_tracking_state()
+
+    # Frame 1 (swapped order [B, A]): Face B stays near x~160, Face A stays near x~52 (NO midpoint x~106!)
+    b1, k1, _, _ = det.run(frame, ctrl, {}, frame_number=1)
+    assert len(b1) == 2
+    assert float(np.mean(k1[0][:, 0])) > 145.0
+    assert float(np.mean(k1[1][:, 0])) < 65.0
+
+    det.reset_state()
+    assert len(det._track_identity_memory) == 0
+    det.restore_tracking_state(snap)
+    assert len(det._track_identity_memory) == 2

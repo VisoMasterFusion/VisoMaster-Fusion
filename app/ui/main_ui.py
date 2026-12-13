@@ -1674,6 +1674,19 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         Slot to show or update the TensorRT build progress dialog.
         This function is guaranteed to run in the main GUI thread.
         """
+        # During a batch build driven by TrtEngineManagerDialog, route lazy-build
+        # stage text to the manager's inline progress UI instead of popping up a
+        # competing modal QProgressDialog.
+        batch_hooks = getattr(
+            getattr(self, "models_processor", None), "_batch_build_callbacks", None
+        )
+        if isinstance(batch_hooks, dict):
+            on_stage = batch_hooks.get("on_stage")
+            if callable(on_stage):
+                first_line = str(text or title).splitlines()[0].strip()
+                on_stage(first_line or str(title))
+            return
+
         if self.build_progress_dialog:
             self.build_progress_dialog.setWindowTitle(title)
             self.build_progress_dialog.setLabelText(text)
@@ -1687,12 +1700,163 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         Slot to hide the TensorRT build progress dialog.
         This function is guaranteed to run in the main GUI thread.
         """
+        batch_hooks = getattr(
+            getattr(self, "models_processor", None), "_batch_build_callbacks", None
+        )
+        if isinstance(batch_hooks, dict):
+            return
         if self.build_progress_dialog:
             self.build_progress_dialog.close()
+
+    def open_trt_engine_manager_dialog(self, *, initial_setup: bool = False) -> None:
+        """Open the Models -> TensorRT Engine Manager dialog safely."""
+        if video_control_actions.block_if_issue_scan_active(
+            self, "open the TensorRT Engine Manager"
+        ):
+            return
+        if getattr(self, "video_processor", None) is not None and getattr(
+            self.video_processor, "processing", False
+        ):
+            self.video_processor.stop_processing()
+
+        from app.ui.widgets.trt_engine_manager_dialog import TrtEngineManagerDialog
+
+        dialog = TrtEngineManagerDialog(self, initial_setup=initial_setup, parent=self)
+        dialog.exec()
+        common_widget_actions.update_gpu_memory_progressbar(self)
+
+    def open_trt_engines_folder(self) -> None:
+        """Open the root tensorrt-engines cache folder in the system file explorer."""
+        import os
+
+        cache_dir = os.path.abspath(self.models_processor.get_base_tensorrt_cache_dir())
+        os.makedirs(cache_dir, exist_ok=True)
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(cache_dir))
+
+    def _prompt_initial_trt_engine_setup(self, selected_provider: str) -> None:
+        """On a clean workspace with TensorRT selected, offer to pre-build engines."""
+        if selected_provider not in ("TensorRT", "TensorRT-Engine"):
+            return
+
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Icon.Question)
+        box.setWindowTitle("TensorRT Engine Setup")
+        box.setText(f"You selected '{selected_provider}' as your execution provider.")
+        box.setInformativeText(
+            "Would you like to open the Models TensorRT Engine Manager now to "
+            "review FP16/FP32 precision settings and pre-build your TensorRT engines?\n\n"
+            "You can also skip this and let engines build on demand later, or open "
+            "Models → TensorRT Engine Manager at any time."
+        )
+        btn_open = box.addButton(
+            "Open Engine Manager", QtWidgets.QMessageBox.ButtonRole.AcceptRole
+        )
+        box.addButton("Skip for Now", QtWidgets.QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(btn_open)
+        box.exec()
+
+        if box.clickedButton() == btn_open:
+            self.open_trt_engine_manager_dialog(initial_setup=True)
+
+    def _check_trt_engines_on_startup(self) -> bool:
+        """Prompt at launch if TensorRT is active and cached engines need attention.
+
+        Runs at most once per launch, BEFORE workspace input faces or primary
+        models load. Detects outdated/incompatible engines (ORT, TRT, or GPU SM
+        mismatch), legacy caches in the old ``tensorrt-engines/`` layout, and
+        untagged caches in precision subfolders.
+
+        Returns:
+            True if a startup prompt was displayed to the user, False otherwise.
+        """
+        if getattr(self, "_trt_startup_audit_done", False):
+            return False
+
+        mp = getattr(self, "models_processor", None)
+        if mp is None or getattr(mp, "provider_name", None) not in (
+            "TensorRT",
+            "TensorRT-Engine",
+        ):
+            return False
+
+        self._trt_startup_audit_done = True
+        scanner = getattr(mp, "scan_tensorrt_engine_cache", None)
+        if not callable(scanner):
+            return False
+
+        try:
+            audit = scanner()
+        except Exception as exc:
+            print(f"[WARN] Startup TensorRT engine audit failed: {exc}")
+            return False
+
+        if not getattr(audit, "needs_attention", False):
+            return False
+
+        bullets: list[str] = []
+        if audit.outdated_entries:
+            sample_reasons = list(
+                dict.fromkeys(
+                    e.compatibility.reason
+                    for e in audit.outdated_entries
+                    if e.compatibility.reason
+                )
+            )[:2]
+            detail = f" ({'; '.join(sample_reasons)})" if sample_reasons else ""
+            bullets.append(
+                f"• {len(audit.outdated_entries)} cached engine(s) are incompatible "
+                f"with the current environment{detail} and need rebuilding."
+            )
+        if audit.legacy_entries or audit.orphan_legacy_files:
+            legacy_count = len(audit.legacy_entries)
+            if legacy_count > 0:
+                bullets.append(
+                    f"• {legacy_count} legacy engine(s) in the old tensorrt-engines/ "
+                    "folder can be migrated into engine-fp16 / engine-bf16 / engine-fp32."
+                )
+            elif audit.orphan_legacy_files:
+                bullets.append(
+                    f"• {len(audit.orphan_legacy_files)} leftover legacy cache file(s) "
+                    "were found in the old tensorrt-engines/ folder."
+                )
+        if audit.untagged_in_precision_entries:
+            bullets.append(
+                f"• {len(audit.untagged_in_precision_entries)} existing engine(s) in "
+                "precision folders are missing ORT/TRT version tags (can be verified "
+                "and tagged or rebuilt)."
+            )
+
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(
+            QtWidgets.QMessageBox.Icon.Warning
+            if audit.has_outdated
+            else QtWidgets.QMessageBox.Icon.Information
+        )
+        box.setWindowTitle("TensorRT Engines Need Attention")
+        box.setText(
+            f"TensorRT engine cache check ({audit.current_env.format_summary()})"
+        )
+        box.setInformativeText(
+            "\n".join(bullets)
+            + "\n\nOpen the TensorRT Engine Manager now to migrate, tag, or rebuild "
+            "them?\n\nIf you skip for now, any model loaded at runtime will "
+            "automatically rebuild with a progress notice."
+        )
+        btn_open = box.addButton(
+            "Open Engine Manager", QtWidgets.QMessageBox.ButtonRole.AcceptRole
+        )
+        box.addButton("Skip for Now", QtWidgets.QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(btn_open)
+        box.exec()
+
+        if box.clickedButton() == btn_open:
+            self.open_trt_engine_manager_dialog(initial_setup=False)
+        return True
 
     def __init__(self, gpu_id=0):
         super(MainWindow, self).__init__()
         self.gpu_id = gpu_id
+        self._trt_startup_audit_done = False
         self.setupUi(self)
         self._base_window_title = self.windowTitle()
         self.initialize_variables()
@@ -2149,13 +2313,17 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                 )
             )
             if auto_load_workspace_toggle:
-                save_load_actions.load_saved_workspace(self, str(last_workspace_path))
+                save_load_actions.load_saved_workspace(
+                    self, str(last_workspace_path), is_startup=True
+                )
             else:
                 load_dialog = widget_components.LoadLastWorkspaceDialog(self)
                 if load_dialog.exec_() == QtWidgets.QDialog.DialogCode.Accepted:
                     save_load_actions.load_saved_workspace(
-                        self, str(last_workspace_path)
+                        self, str(last_workspace_path), is_startup=True
                     )
+                else:
+                    self._check_trt_engines_on_startup()
         else:
             # First launch or no workspace: Prompt for execution provider
             options = platform_support.available_execution_providers()
@@ -2194,12 +2362,21 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                     provider_widget.setCurrentText(provider)
 
                 # 3. Execute the function to apply the provider changes system-wide
+                provider_applied = False
                 try:
                     control_actions.change_execution_provider(self)
+                    provider_applied = True
                 except Exception as e:
                     print(
                         f"[ERROR] Failed to apply execution provider during startup: {e}"
                     )
+
+                # 4. If TensorRT was chosen on a clean workspace, check for
+                #    existing outdated/legacy engines first; otherwise offer
+                #    the initial setup Engine Manager prompt.
+                if provider_applied and provider in ("TensorRT", "TensorRT-Engine"):
+                    if not self._check_trt_engines_on_startup():
+                        self._prompt_initial_trt_engine_setup(provider)
 
         # Re-populate and set current selection for dynamic widgets like DenoiserUNetModelSelection
         self._populate_denoiser_unet_models()

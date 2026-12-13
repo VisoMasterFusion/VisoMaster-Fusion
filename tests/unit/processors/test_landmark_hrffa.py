@@ -391,3 +391,48 @@ def test_hrffa_survives_a_failed_crop():
     )
 
     assert result == ([], [], [])
+
+
+def test_assign_head_bboxes_to_faces_is_exclusive_1to1():
+    from app.processors.face_landmark_detectors import assign_head_bboxes_to_faces
+
+    # Two overlapping heads covering two closely embracing faces
+    head_bboxes = np.array(
+        [
+            [50.0, 20.0, 210.0, 220.0, 0.95],  # Head 0 (left person)
+            [140.0, 20.0, 300.0, 220.0, 0.92],  # Head 1 (right person)
+        ],
+        dtype=np.float32,
+    )
+    face_bboxes = np.array(
+        [
+            [90.0, 70.0, 170.0, 170.0],  # Face 0
+            [160.0, 70.0, 240.0, 170.0],  # Face 1
+        ],
+        dtype=np.float32,
+    )
+    assigned = assign_head_bboxes_to_faces(head_bboxes, face_bboxes)
+    assert len(assigned) == 2
+    assert assigned[0] is not None and assigned[1] is not None
+    # Exclusive 1-to-1: Face 0 gets Head 0, Face 1 gets Head 1 (never the same head!)
+    np.testing.assert_allclose(assigned[0], head_bboxes[0])
+    np.testing.assert_allclose(assigned[1], head_bboxes[1])
+
+
+def test_mask_neighbor_faces_in_crop_suppresses_neighbor_and_preserves_target_core():
+    from app.processors.face_landmark_detectors import mask_neighbor_faces_in_crop
+
+    crop = torch.full((3, 200, 200), 100, dtype=torch.uint8)
+    # Paint bright neighbor face pixels on the right side
+    crop[:, 40:140, 110:190] = 240
+    target_bbox = np.array([20.0, 40.0, 100.0, 140.0], dtype=np.float32)
+    neighbor_bbox = np.array([110.0, 40.0, 190.0, 140.0], dtype=np.float32)
+
+    # Single-face (empty neighbors) returns identical tensor untouched
+    untouched = mask_neighbor_faces_in_crop(crop.clone(), target_bbox, None)
+    assert torch.equal(untouched, crop)
+
+    masked = mask_neighbor_faces_in_crop(crop.clone(), target_bbox, [neighbor_bbox])
+    # Target core stays untouched (100), neighbor interior is suppressed away from 240
+    assert int(masked[0, 90, 60].item()) == 100
+    assert int(masked[0, 90, 150].item()) < 200

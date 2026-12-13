@@ -238,9 +238,11 @@ def test_alphaface_uses_pose_aware_target_alignment() -> None:
 
 def test_alphaface_excludes_scale_popping_pitch_templates() -> None:
     worker = FrameWorker.__new__(FrameWorker)
-    pitch_up_landmarks = faceutil.get_arcface_template(
-        image_size=512, mode="arcfacemap"
-    )[5]
+    # src6 is excluded from src_map (which keeps only the 5 canonical yaw templates)
+    assert (
+        faceutil.get_arcface_template(image_size=512, mode="arcfacemap").shape[0] == 5
+    )
+    pitch_up_landmarks = faceutil.src6 * (512.0 / 112.0)
 
     alphaface = worker.get_face_similarity_tform("AlphaFace", pitch_up_landmarks)
 

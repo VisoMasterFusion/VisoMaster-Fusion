@@ -8,16 +8,17 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 import torch
 import torchvision
-from torchvision.transforms import v2
 
 from app.helpers.miscellaneous import (
     ParametersDict,
+    build_target_face_display_names,
     draw_bounding_boxes_on_detected_faces,
     draw_head_yaw_ring_on_faces,
     get_grid_for_pasting,
     is_detected_face_eligible_for_matching,
     keypoints_adjustments,
     paint_landmarks_on_image,
+    resolve_detector_input_size,
 )
 from app.helpers.vr_geometry import (
     VRGeometry,
@@ -26,6 +27,9 @@ from app.helpers.vr_geometry import (
 )
 from app.helpers.vr_utils import EquirectangularConverter, PerspectiveConverter
 from app.processors.utils import faceutil, platform_support
+from app.processors.video_utils.vr_detection import (
+    project_frame_bbox_to_perspective_crop,
+)
 from .frame_worker_pipeline import ensure_target_face_kv_map
 
 if TYPE_CHECKING:
@@ -263,6 +267,9 @@ class VRProcessor:
                 control["DetectorModelSelection"],
                 max_num=control["MaxFacesToDetectSlider"],
                 score=det_score,
+                input_size=resolve_detector_input_size(
+                    control, str(control["DetectorModelSelection"])
+                ),
                 use_landmark_detection=False,
                 landmark_detect_mode=control["LandmarkDetectModelSelection"],
                 landmark_score=control["LandmarkDetectScoreSlider"] / 100.0,
@@ -301,6 +308,28 @@ class VRProcessor:
 
         return found
 
+    @staticmethod
+    def _estimate_neighbor_kps5_from_bbox(bbox: np.ndarray) -> np.ndarray | None:
+        """Estimate canonical 5-point landmarks from a projected neighbor crop bbox [x1,y1,x2,y2]."""
+        arr = np.asarray(bbox, dtype=np.float32)
+        if arr.size < 4 or not np.all(np.isfinite(arr[:4])):
+            return None
+        x1, y1, x2, y2 = float(arr[0]), float(arr[1]), float(arr[2]), float(arr[3])
+        w = x2 - x1
+        h = y2 - y1
+        if w < 4.0 or h < 4.0:
+            return None
+        return np.array(
+            [
+                [x1 + 0.30 * w, y1 + 0.36 * h],  # left eye
+                [x1 + 0.70 * w, y1 + 0.36 * h],  # right eye
+                [x1 + 0.50 * w, y1 + 0.55 * h],  # nose
+                [x1 + 0.34 * w, y1 + 0.74 * h],  # left mouth
+                [x1 + 0.66 * w, y1 + 0.74 * h],  # right mouth
+            ],
+            dtype=np.float32,
+        )
+
     def _process_single_vr_perspective_crop_multi(
         self,
         perspective_crop_torch_rgb_uint8: torch.Tensor,
@@ -317,6 +346,7 @@ class VRProcessor:
         yawnet_deg: float | None = None,
         precomputed_params_for_swap: dict[str, Any] | None = None,
         reuse_color_stats_ema: bool = False,
+        neighbor_faces_kps5: list[np.ndarray] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Processes a single perspective crop extracted from a VR frame.
 
@@ -357,6 +387,20 @@ class VRProcessor:
                 s_e_for_swap_np = target_face_button.assigned_input_embedding.get(
                     arcface_model_for_swap
                 )
+                if (
+                    (
+                        s_e_for_swap_np is None
+                        or getattr(s_e_for_swap_np, "size", 0) == 0
+                    )
+                    and getattr(target_face_button, "assigned_input_faces", None)
+                    and hasattr(
+                        target_face_button, "calculate_assigned_input_embedding"
+                    )
+                ):
+                    target_face_button.calculate_assigned_input_embedding()
+                    s_e_for_swap_np = target_face_button.assigned_input_embedding.get(
+                        arcface_model_for_swap
+                    )
             if (
                 s_e_for_swap_np is None
                 or not isinstance(s_e_for_swap_np, np.ndarray)
@@ -500,6 +544,9 @@ class VRProcessor:
             _swap_core_succeeded = True
             diag_mask_1x512x512_from_swap_core: torch.Tensor | None = None
             try:
+                vr_swap_extra_kwargs: dict[str, Any] = {}
+                if neighbor_faces_kps5:
+                    vr_swap_extra_kwargs["neighbor_faces_kps5"] = neighbor_faces_kps5
                 (
                     swapped_face_512_torch_rgb_uint8,
                     comprehensive_mask_1x512x512_from_swap_core,
@@ -517,6 +564,7 @@ class VRProcessor:
                     is_perspective_crop=True,
                     kv_map=kv_map_for_swap,
                     yawnet_deg=yawnet_deg,
+                    **vr_swap_extra_kwargs,
                 )
             except Exception as e_swap_core:
                 _swap_core_succeeded = False
@@ -788,13 +836,16 @@ class VRProcessor:
                         )
                     )
                     if _needs_editor_fallback or _needs_makeup:
+                        _vr_det_mode = str(control_global["DetectorModelSelection"])
                         _, _, kps_all_for_editor_list = (
                             self.worker.function_worker.run_detect(
                                 processed_crop_torch_rgb_uint8,
-                                control_global["DetectorModelSelection"],
+                                _vr_det_mode,
                                 max_num=1,
                                 score=control_global["DetectorScoreSlider"] / 100.0,
-                                input_size=(512, 512),
+                                input_size=resolve_detector_input_size(
+                                    control_global, _vr_det_mode
+                                ),
                                 use_landmark_detection=True,
                                 landmark_detect_mode="203",
                                 landmark_score=control_global[
@@ -1041,6 +1092,7 @@ class VRProcessor:
 
         _det_score = control["DetectorScoreSlider"] / 100.0
         _det_mode = control["DetectorModelSelection"]
+        _det_input_size = resolve_detector_input_size(control, str(_det_mode))
         _det_max = control["MaxFacesToDetectSlider"]
         _lm_mode = control["LandmarkDetectModelSelection"]
         _lm_score = control["LandmarkDetectScoreSlider"] / 100.0
@@ -1052,6 +1104,7 @@ class VRProcessor:
                 _det_mode,
                 max_num=_det_max,
                 score=_det_score,
+                input_size=_det_input_size,
                 use_landmark_detection=False,
                 landmark_detect_mode=_lm_mode,
                 landmark_score=_lm_score,
@@ -1078,7 +1131,7 @@ class VRProcessor:
             _dp = getattr(self.worker.main_window, "default_parameters", None)
             default_params_snapshot = (
                 dict(_dp.data)
-                if hasattr(_dp, "data")
+                if _dp is not None and hasattr(_dp, "data")
                 else (dict(_dp) if isinstance(_dp, dict) else None)
             )
 
@@ -1196,7 +1249,7 @@ class VRProcessor:
                                 ).clamp(min=0.0)
                             )
                             _t_keep = torchvision.ops.nms(
-                                _tile_boxes_t, _t_scores, iou_threshold=0.3
+                                _tile_boxes_t, _t_scores, iou_threshold=0.45
                             )
                             _tile_arr = _tile_arr[_t_keep.numpy()]
                             _tile_boxes_t = torch.from_numpy(
@@ -1205,10 +1258,10 @@ class VRProcessor:
 
                         # Step 2 — suppress tile detections that already have a
                         # corresponding equirect detection.  If a tile bbox overlaps any
-                        # equirect bbox by IoU ≥ 0.3, it represents the same face and
+                        # equirect bbox by IoU ≥ 0.45, it represents the same face and
                         # adding it would cause double-processing (two swaps stitched on
                         # top of each other → artifacts, wrong size, colour shift).
-                        # Only genuinely NEW detections (IoU < 0.3 with all equirect
+                        # Only genuinely NEW detections (IoU < 0.45 with all equirect
                         # bboxes) are merged into the candidate list.
                         if bboxes_eq_np.ndim == 2 and bboxes_eq_np.shape[0] > 0:
                             _eq_boxes_t = torch.from_numpy(
@@ -1219,7 +1272,7 @@ class VRProcessor:
                                 _tile_boxes_t, _eq_boxes_t
                             )
                             _novel_mask = (
-                                _iou_tile_vs_eq.max(dim=1).values < 0.3
+                                _iou_tile_vs_eq.max(dim=1).values < 0.45
                             ).numpy()
                             _novel_tile = _tile_arr[_novel_mask]
                             if _novel_tile.shape[0] > 0:
@@ -1386,7 +1439,7 @@ class VRProcessor:
         # from the partner eye view before discarding.
         _crop_landmark_results: list[dict] = []
         try:
-            for bbox_eq_single in bboxes_eq_np:
+            for bbox_idx, bbox_eq_single in enumerate(bboxes_eq_np):
                 if stop_event.is_set():
                     break
 
@@ -1452,21 +1505,66 @@ class VRProcessor:
                 if face_crop_tensor is None or face_crop_tensor.numel() == 0:
                     continue
 
-                # Landmark detection on the crop
+                # Landmark detection on the perspective crop using the projected
+                # face bbox (and any same-eye neighbor bboxes) instead of a full-crop
+                # dummy box so embracing neighbors cannot hijack landmark alignment.
                 padding = int(crop_size * 0.025)
-                dummy_bbox_on_crop = np.array(
-                    [padding, padding, crop_size - padding, crop_size - padding]
+                fallback_bbox_on_crop = np.array(
+                    [padding, padding, crop_size - padding, crop_size - padding],
+                    dtype=np.float32,
                 )
+                projected_crop_bbox = project_frame_bbox_to_perspective_crop(
+                    bbox_eq_single,
+                    theta,
+                    phi,
+                    dynamic_fov_for_crop,
+                    crop_size,
+                    geometry,
+                    _is_left_eye,
+                )
+                target_bbox_on_crop = (
+                    projected_crop_bbox
+                    if projected_crop_bbox is not None
+                    else fallback_bbox_on_crop
+                )
+
+                neighbor_crop_bboxes: list[np.ndarray] = []
+                for other_idx, other_eq_bbox in enumerate(bboxes_eq_np):
+                    if other_idx == bbox_idx:
+                        continue
+                    other_is_left = geometry.eye_of_pixel(
+                        (float(other_eq_bbox[0]) + float(other_eq_bbox[2])) / 2.0,
+                        (float(other_eq_bbox[1]) + float(other_eq_bbox[3])) / 2.0,
+                    )
+                    if other_is_left != _is_left_eye:
+                        continue
+                    nb_proj = project_frame_bbox_to_perspective_crop(
+                        other_eq_bbox,
+                        theta,
+                        phi,
+                        dynamic_fov_for_crop,
+                        crop_size,
+                        geometry,
+                        _is_left_eye,
+                    )
+                    if nb_proj is not None:
+                        neighbor_crop_bboxes.append(nb_proj)
+
+                lm_call_kwargs: dict[str, Any] = {
+                    "use_mean_eyes": control.get("LandmarkMeanEyesToggle", False),
+                }
+                if neighbor_crop_bboxes:
+                    lm_call_kwargs["neighbor_bboxes"] = neighbor_crop_bboxes
 
                 kpss_5_crop_list, kpss_crop_list, _ = (
                     self.worker.function_worker.run_detect_landmark(
                         img=face_crop_tensor,
-                        bbox=dummy_bbox_on_crop,
+                        bbox=target_bbox_on_crop,
                         det_kpss=[],
                         detect_mode=control["LandmarkDetectModelSelection"],
                         score=control["LandmarkDetectScoreSlider"] / 100.0,
                         from_points=False,
-                        use_mean_eyes=control.get("LandmarkMeanEyesToggle", False),
+                        **lm_call_kwargs,
                     )
                 )
 
@@ -1494,6 +1592,7 @@ class VRProcessor:
                         "kps_all_on_crop": (
                             kpss_crop[0] if (landmark_ok and kpss_crop) else None
                         ),
+                        "neighbor_crop_bboxes": neighbor_crop_bboxes,
                     }
                 )
         finally:
@@ -1723,6 +1822,7 @@ class VRProcessor:
 
             _recognized_faces.append(
                 {
+                    "bbox_eq": _fd.get("bbox_eq"),
                     "theta": theta,
                     "phi": phi,
                     "original_eye_side": original_eye_side,
@@ -1737,6 +1837,7 @@ class VRProcessor:
                     else -1.0,
                     "embedding": face_emb_crop,
                     "fov_used_for_crop": dynamic_fov_for_crop,
+                    "neighbor_crop_bboxes": _fd.get("neighbor_crop_bboxes") or [],
                     "pair_id": None,
                 }
             )
@@ -1999,6 +2100,14 @@ class VRProcessor:
 
                 _persp_alpha_mask: torch.Tensor | None = None
                 if swap_button_is_checked_global or edit_button_is_checked_global:
+                    vr_neighbor_kps5: list[np.ndarray] = []
+                    for _nb_box in item_data.get("neighbor_crop_bboxes") or []:
+                        _nb_k5 = self._estimate_neighbor_kps5_from_bbox(_nb_box)
+                        if _nb_k5 is not None:
+                            vr_neighbor_kps5.append(_nb_k5)
+                    vr_crop_extra_kwargs: dict[str, Any] = {}
+                    if vr_neighbor_kps5:
+                        vr_crop_extra_kwargs["neighbor_faces_kps5"] = vr_neighbor_kps5
                     (
                         processed_crop_for_stitching,
                         vr_crop_swap_mask,
@@ -2025,6 +2134,7 @@ class VRProcessor:
                         yawnet_deg=_crop_yawnet_deg,
                         precomputed_params_for_swap=_shared_pair_params,
                         reuse_color_stats_ema=(len(_group_items) == 2 and _eye_idx > 0),
+                        **vr_crop_extra_kwargs,
                     )
                 else:
                     processed_crop_for_stitching = item_data["face_crop_tensor"]
@@ -2152,7 +2262,9 @@ class VRProcessor:
                 if _compare_early is not None:
                     return _compare_early
             _result_no_stitch = original_equirect_tensor_for_vr
-            _det_faces_eq = [{"bbox": row[:4]} for row in bboxes_eq_np]
+            _det_faces_eq = self._build_vr_bbox_overlay_entries(
+                bboxes_eq_np, _recognized_faces, target_faces_snapshot
+            )
             if control.get("ShowAllDetectedFacesBBoxToggle", False) and _det_faces_eq:
                 _result_no_stitch = draw_bounding_boxes_on_detected_faces(
                     _result_no_stitch, _det_faces_eq
@@ -2219,7 +2331,9 @@ class VRProcessor:
         processed_tensor_rgb_uint8 = final_equirect_torch_cxhxw_rgb_uint8
 
         # --- Bounding box overlays on the stitched equirectangular image ---
-        _det_faces_eq = [{"bbox": row[:4]} for row in bboxes_eq_np]
+        _det_faces_eq = self._build_vr_bbox_overlay_entries(
+            bboxes_eq_np, _recognized_faces, target_faces_snapshot
+        )
         if control.get("ShowAllDetectedFacesBBoxToggle", False) and _det_faces_eq:
             processed_tensor_rgb_uint8 = draw_bounding_boxes_on_detected_faces(
                 processed_tensor_rgb_uint8, _det_faces_eq
@@ -2271,3 +2385,56 @@ class VRProcessor:
                 return _compare_img
 
         return processed_tensor_rgb_uint8
+
+    @staticmethod
+    def _build_vr_bbox_overlay_entries(
+        bboxes_eq_np: Any,
+        recognized_faces: list[dict[str, Any]],
+        target_faces_snapshot: dict[Any, Any] | None,
+    ) -> list[dict[str, Any]]:
+        """Build bbox overlay entries with friendly target names or Unknown 1/2 labels."""
+        if bboxes_eq_np is None or len(bboxes_eq_np) == 0:
+            return []
+
+        target_display_names = build_target_face_display_names(target_faces_snapshot)
+        entries: list[dict[str, Any]] = []
+        unmatched_entries: list[tuple[float, int, dict[str, Any]]] = []
+
+        for idx, row in enumerate(bboxes_eq_np):
+            bbox_coords = row[:4]
+            entry: dict[str, Any] = {"bbox": bbox_coords, "matched_target": None}
+
+            matched_rec = None
+            for rec in recognized_faces:
+                rec_bbox = rec.get("bbox_eq")
+                if rec_bbox is None or len(rec_bbox) < 4:
+                    continue
+                if np.allclose(
+                    np.asarray(bbox_coords, dtype=np.float32),
+                    np.asarray(rec_bbox[:4], dtype=np.float32),
+                    atol=2.0,
+                ):
+                    matched_rec = rec
+                    break
+
+            if matched_rec is not None and matched_rec.get("target_button") is not None:
+                tgt = matched_rec["target_button"]
+                tgt_fid = str(getattr(tgt, "face_id", ""))
+                fallback_name = (
+                    str(getattr(tgt, "display_name", "") or "").strip() or "Face"
+                )
+                entry["matched_target"] = tgt
+                entry["display_name"] = target_display_names.get(tgt_fid, fallback_name)
+                rec_score = matched_rec.get("match_score")
+                if rec_score is not None and float(rec_score) >= 0.0:
+                    entry["match_score"] = float(rec_score)
+            else:
+                unmatched_entries.append((float(bbox_coords[0]), idx, entry))
+
+            entries.append(entry)
+
+        unmatched_entries.sort(key=lambda item: (item[0], item[1]))
+        for unknown_idx, (_, _, entry) in enumerate(unmatched_entries, start=1):
+            entry["display_name"] = f"Unknown {unknown_idx}"
+
+        return entries

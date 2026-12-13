@@ -21,6 +21,176 @@ if TYPE_CHECKING:
     from .frame_worker import FrameWorker
 
 
+def _compute_face_oval_frame(
+    kps_crop: np.ndarray,
+) -> tuple[float, float, float, float, float, float, float, float, float]:
+    """Compute center, oriented axes, scale, and oval radii from 5-pt crop landmarks.
+
+    Returns ``(cx, cy, right_x, right_y, down_x, down_y, face_scale, rx, ry)``.
+    Uses eye-to-mouth height and inter-ocular width so scale remains stable across
+    both frontal and extreme side-profile poses.
+    """
+    eye_mid = 0.5 * (kps_crop[0] + kps_crop[1])
+    mouth_mid = 0.5 * (kps_crop[3] + kps_crop[4])
+    # Center sits slightly below the eyes (~38% toward the mouth) so the oval
+    # matches forehead-to-chin and cheek-to-cheek anatomy in ArcFace space.
+    cx = float(0.62 * eye_mid[0] + 0.38 * mouth_mid[0])
+    cy = float(0.62 * eye_mid[1] + 0.38 * mouth_mid[1])
+
+    down_vec_x = float(mouth_mid[0] - eye_mid[0])
+    down_vec_y = float(mouth_mid[1] - eye_mid[1])
+    eye_mouth_dist = float(math.hypot(down_vec_x, down_vec_y))
+
+    eye_vec_x = float(kps_crop[1, 0] - kps_crop[0, 0])
+    eye_vec_y = float(kps_crop[1, 1] - kps_crop[0, 1])
+    eye_dist = float(math.hypot(eye_vec_x, eye_vec_y))
+
+    if eye_mouth_dist >= 1e-3:
+        down_x = down_vec_x / eye_mouth_dist
+        down_y = down_vec_y / eye_mouth_dist
+        right_x = down_y
+        right_y = -down_x
+    elif eye_dist >= 1e-3:
+        right_x = eye_vec_x / eye_dist
+        right_y = eye_vec_y / eye_dist
+        down_x = -right_y
+        down_y = right_x
+    else:
+        right_x, right_y = 1.0, 0.0
+        down_x, down_y = 0.0, 1.0
+
+    face_scale = max(eye_mouth_dist, eye_dist, 15.0)
+    rx = 0.85 * face_scale
+    ry = 1.05 * face_scale
+    return cx, cy, right_x, right_y, down_x, down_y, face_scale, rx, ry
+
+
+def build_neighbor_face_exclusion_mask(
+    own_kps5: np.ndarray,
+    neighbor_kps5_list: list[np.ndarray],
+    similarity_tform: Any,
+    mask_size: int = 512,
+    device: torch.device | str = "cpu",
+) -> torch.Tensor:
+    """Build a smooth [1, mask_size, mask_size] shield blocking mask bleed onto adjacent faces.
+
+    Projects ``own_kps5`` and each neighbor's 5-point landmarks into the aligned
+    512x512 crop space via ``similarity_tform``. For every neighbor whose face
+    oval reaches inside the crop:
+    - Gates exclusion strictly to the neighbor's oriented face oval (no infinite
+      half-plane slicing diagonally across empty space or own forehead).
+    - Splits equal-depth contact zones using scale-normalized oval distance so
+      larger faces are never carved in half by an unweighted 50/50 midpoint.
+    - Respects foreground/background depth inferred from relative face scale:
+      a clearly larger foreground face keeps its full face oval intact while
+      still preventing bleed onto a smaller background face peeking out behind it,
+      and a smaller background face cleanly yields to a larger foreground face.
+    """
+    shield = torch.ones((1, mask_size, mask_size), dtype=torch.float32, device=device)
+    if not neighbor_kps5_list or own_kps5 is None or similarity_tform is None:
+        return shield
+
+    own_arr = np.asarray(own_kps5, dtype=np.float32)
+    if own_arr.shape != (5, 2) or not np.all(np.isfinite(own_arr)):
+        return shield
+
+    own_crop = np.asarray(similarity_tform(own_arr), dtype=np.float32)
+    if not np.all(np.isfinite(own_crop)):
+        return shield
+
+    yy = torch.arange(mask_size, device=device, dtype=torch.float32).view(
+        1, mask_size, 1
+    )
+    xx = torch.arange(mask_size, device=device, dtype=torch.float32).view(
+        1, 1, mask_size
+    )
+
+    (
+        own_cx,
+        own_cy,
+        own_rx_x,
+        own_rx_y,
+        own_dx,
+        own_dy,
+        own_scale,
+        own_rx,
+        own_ry,
+    ) = _compute_face_oval_frame(own_crop)
+    own_rel_x = xx - own_cx
+    own_rel_y = yy - own_cy
+    own_u = (own_rel_x * own_rx_x + own_rel_y * own_rx_y) / own_rx
+    own_v = (own_rel_x * own_dx + own_rel_y * own_dy) / own_ry
+    own_oval_dist = torch.sqrt(own_u * own_u + own_v * own_v + 1e-6)
+
+    for nb_raw in neighbor_kps5_list:
+        if nb_raw is None:
+            continue
+        nb_arr = np.asarray(nb_raw, dtype=np.float32)
+        if nb_arr.shape != (5, 2) or not np.all(np.isfinite(nb_arr)):
+            continue
+        nb_crop = np.asarray(similarity_tform(nb_arr), dtype=np.float32)
+        if not np.all(np.isfinite(nb_crop)):
+            continue
+
+        nb_cx, nb_cy, nb_rx_x, nb_rx_y, nb_dx, nb_dy, nb_scale, nb_rx, nb_ry = (
+            _compute_face_oval_frame(nb_crop)
+        )
+
+        # Skip neighbors whose face oval cannot reach inside this crop
+        nb_reach = 1.25 * max(nb_rx, nb_ry)
+        if (
+            nb_cx < -nb_reach
+            or nb_cx > (mask_size + nb_reach)
+            or nb_cy < -nb_reach
+            or nb_cy > (mask_size + nb_reach)
+        ):
+            continue
+
+        center_dist = float(math.hypot(nb_cx - own_cx, nb_cy - own_cy))
+        if center_dist < 12.0:
+            continue
+
+        nb_rel_x = xx - nb_cx
+        nb_rel_y = yy - nb_cy
+        nb_u = (nb_rel_x * nb_rx_x + nb_rel_y * nb_rx_y) / nb_rx
+        nb_v = (nb_rel_x * nb_dx + nb_rel_y * nb_dy) / nb_ry
+        nb_oval_dist = torch.sqrt(nb_u * nb_u + nb_v * nb_v + 1e-6)
+
+        # 1. Locality gate: exclude only inside/bordering the neighbor's actual face oval
+        inside_neighbor_oval = torch.clamp((1.12 - nb_oval_dist) / 0.22, 0.0, 1.0)
+
+        # 2. Scale-normalized ownership split (slightly favors own face at exact seam)
+        neighbor_closer = torch.clamp(
+            ((own_oval_dist - nb_oval_dist) - 0.04) / 0.22 + 0.5, 0.0, 1.0
+        )
+
+        # 3. Foreground/background depth priority inferred from relative face scale
+        size_ratio = own_scale / max(nb_scale, 1e-3)
+        own_is_foreground = max(0.0, min(1.0, (size_ratio - 1.10) / 0.30))
+        neighbor_is_foreground = max(
+            0.0, min(1.0, ((1.0 / max(size_ratio, 1e-3)) - 1.10) / 0.30)
+        )
+
+        if neighbor_is_foreground > 0.0:
+            neighbor_ownership = neighbor_closer + neighbor_is_foreground * (
+                1.0 - neighbor_closer
+            )
+        else:
+            neighbor_ownership = neighbor_closer
+
+        if own_is_foreground > 0.0:
+            # Protect foreground own face out to its full cheek/jaw contour
+            own_face_protect = torch.clamp((1.18 - own_oval_dist) / 0.18, 0.0, 1.0)
+            neighbor_ownership = neighbor_ownership * (
+                1.0 - own_is_foreground * own_face_protect
+            )
+
+        exclude_weight = inside_neighbor_oval * neighbor_ownership
+        shield = shield * (1.0 - exclude_weight)
+
+    return shield
+
+
 def ensure_target_face_kv_map(
     worker: Any, target_face: Any, control: dict[str, Any]
 ) -> None:
@@ -44,14 +214,17 @@ def ensure_target_face_kv_map(
     desired_avg_mode = bool(control.get("AverageKVToggle", True))
 
     def _needs_promotion() -> bool:
+        current_kv = getattr(target_face, "assigned_kv_map", None)
         kv_state = getattr(target_face, "_kv_state", None)
         if isinstance(kv_state, tuple) and len(kv_state) == 2:
             existing_kv, existing_avg_mode = kv_state
         else:
-            existing_kv = getattr(target_face, "assigned_kv_map", None)
+            existing_kv = current_kv
             existing_avg_mode = getattr(target_face, "_assigned_kv_average_mode", None)
-        return existing_kv is None or (
-            existing_avg_mode is not None and existing_avg_mode != desired_avg_mode
+        return (
+            current_kv is None
+            or existing_kv is None
+            or (existing_avg_mode is not None and existing_avg_mode != desired_avg_mode)
         )
 
     if not _needs_promotion():
@@ -70,7 +243,10 @@ def ensure_target_face_kv_map(
         input_keys = ()
         embed_keys = ()
     absent_sig = (input_keys, embed_keys) if (input_keys or embed_keys) else None
-    if absent_sig is not None and getattr(target_face, "_kv_absent_sig", None) == absent_sig:
+    if (
+        absent_sig is not None
+        and getattr(target_face, "_kv_absent_sig", None) == absent_sig
+    ):
         return
 
     # O(1) guard against per-frame retry loops when assigned sources are known
@@ -108,9 +284,7 @@ def ensure_target_face_kv_map(
             input_faces_map = getattr(mw, "input_faces", None)
             if isinstance(input_faces_map, dict):
                 matched_input_btns = [
-                    input_faces_map[iid]
-                    for iid in input_keys
-                    if iid in input_faces_map
+                    input_faces_map[iid] for iid in input_keys if iid in input_faces_map
                 ]
                 if (
                     matched_input_btns
@@ -157,60 +331,20 @@ class PipelineProcessor:
     def __init__(self, worker: "FrameWorker"):
         self.worker = worker
 
-        # Q-QUAL-03: EMA alpha for AutoColor reference statistics
-        self._COLOR_EMA_ALPHA: float = 0.30
-
         # FW-MEM-01: Gabor kernel cache as strictly typed LRU-bounded OrderedDict
         self._gabor_kernels_expanded_cache: OrderedDict[tuple, torch.Tensor] = (
             OrderedDict()
         )
         self._gabor_kernels_cache: OrderedDict[tuple, torch.Tensor] = OrderedDict()
 
-        # Q-QUAL-03: EMA over per-face AutoColor reference statistics to reduce flicker.
-        # Share across FrameWorker threads on models_processor so multi-worker playback
-        # builds a single coherent temporal history per target face.
-        self._COLOR_STATS_EMA_MAX: int = 32
-        mp = getattr(self.worker, "models_processor", None)
-        mp_lock = getattr(mp, "model_lock", None) if mp is not None else None
-        if mp is not None and mp_lock is not None:
-            with mp_lock:
-                shared_ema = getattr(mp, "_shared_color_stats_ema", None)
-                shared_lock = getattr(mp, "_shared_color_stats_ema_lock", None)
-                if not (isinstance(shared_ema, OrderedDict) and hasattr(shared_lock, "__enter__")):
-                    shared_ema = OrderedDict()
-                    shared_lock = threading.Lock()
-                    try:
-                        mp._shared_color_stats_ema = shared_ema
-                        mp._shared_color_stats_ema_lock = shared_lock
-                    except Exception:
-                        pass
-            self._color_stats_ema: OrderedDict[Any, dict[str, Any]] = shared_ema
-            self._color_stats_ema_lock: threading.Lock = shared_lock
-        else:
-            shared_ema = getattr(mp, "_shared_color_stats_ema", None) if mp is not None else None
-            shared_lock = (
-                getattr(mp, "_shared_color_stats_ema_lock", None) if mp is not None else None
-            )
-            if isinstance(shared_ema, OrderedDict) and hasattr(shared_lock, "__enter__"):
-                self._color_stats_ema = shared_ema
-                self._color_stats_ema_lock = shared_lock
-            else:
-                self._color_stats_ema = OrderedDict()
-                self._color_stats_ema_lock = threading.Lock()
-                if mp is not None:
-                    try:
-                        mp._shared_color_stats_ema = self._color_stats_ema
-                        mp._shared_color_stats_ema_lock = self._color_stats_ema_lock
-                    except Exception:
-                        pass
-        # Per-worker snapshot of Left-eye AutoColor EMA so VR stereo Right eye reuses
-        # the exact same frame's stats without racing sibling worker threads.
+        # Per-worker snapshot of Left-eye AutoColor masked stats so VR stereo Right eye
+        # matches the exact same frame's color tone without cross-frame temporal lag.
         self._vr_last_color_stats_ema: dict[Any, tuple[torch.Tensor, torch.Tensor]] = {}
 
         # LRU cache for deterministic 128x128 border masks keyed by slider values + device
-        self._border_mask_cache: OrderedDict[tuple, tuple[torch.Tensor, torch.Tensor]] = (
-            OrderedDict()
-        )
+        self._border_mask_cache: OrderedDict[
+            tuple, tuple[torch.Tensor, torch.Tensor]
+        ] = OrderedDict()
 
         # OPTIMIZATION: Cached Convolution Kernels (VRAM)
         self._kernel_lap: torch.Tensor | None = None
@@ -820,9 +954,9 @@ class PipelineProcessor:
             base_M = cache["base_M"]
 
             # --- 1. ROBUST SUB-PIXEL DRIFT CORRECTION ---
-            both_gray = (
-                torch.cat([curr_bchw, first_bchw], dim=0) * weights
-            ).sum(dim=1, keepdim=True)
+            both_gray = (torch.cat([curr_bchw, first_bchw], dim=0) * weights).sum(
+                dim=1, keepdim=True
+            )
 
             padding = blob_kernel_h.shape[-1] // 2
             both_blob = F.conv2d(
@@ -2107,6 +2241,8 @@ class PipelineProcessor:
         is_perspective_crop: bool = False,
         kv_map: dict[str, Any] | None = None,
         yawnet_deg: float | None = None,
+        source_img_for_crop: torch.Tensor | None = None,
+        neighbor_faces_kps5: list[np.ndarray] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """
         Core function for face swapping. Handles:
@@ -2174,9 +2310,12 @@ class PipelineProcessor:
             not sec_enabled or sec_model == "AlphaFace"
         )
 
+        crop_source_img = (
+            source_img_for_crop if source_img_for_crop is not None else img
+        )
         original_face_512, original_face_384, original_face_256, original_face_128 = (
             self.worker.get_transformed_and_scaled_faces(
-                tform, img, interp_mode=_face_interp, only_256=_only_256
+                tform, crop_source_img, interp_mode=_face_interp, only_256=_only_256
             )
         )
         # Preserve unscaled target crops so target-frame masks (Occluder/XSeg/CLIPs/
@@ -2686,46 +2825,315 @@ class PipelineProcessor:
             border_mask_calc = side_mask
 
         # BLEND MASKS (Soft edges, Alpha compositing)
+        # border_mask is applied once during final mask post-processing so neither
+        # swap_mask nor swap_mask_noFP ever squares border_mask.
+        mask_device = self.worker.models_processor.device
         swap_mask = torch.ones(
             (1, current_swap_h, current_swap_w),
             dtype=torch.float32,
-            device=self.worker.models_processor.device,
+            device=mask_device,
         )
         need_swap_mask_noFP = bool(
             parameters.get("FaceEditorEnableToggle", False)
             and self.worker.local_control_state_from_feeder.get("edit_enabled", True)
         )
-        swap_mask_noFP = border_mask.clone() if need_swap_mask_noFP else None
-        # CORE STATS MASKS (Hard edges, inner face isolation only)
+        swap_mask_noFP = (
+            torch.ones(
+                (1, current_swap_h, current_swap_w),
+                dtype=torch.float32,
+                device=mask_device,
+            )
+            if need_swap_mask_noFP
+            else None
+        )
+        # CORE STATS MASKS (Hard binary inner-face mask for AutoColor, VGG, AutoRestorer, Denoiser)
+        # Do NOT clip core_stats_mask by the unblurred rectangular border_mask_calc, or
+        # Transfer Texture / Differencing inherit a hard horizontal top-border cutoff inside
+        # the blurred border feather zone; border_mask is applied softly to swap_mask at the end.
         core_stats_mask = torch.ones(
             (1, current_swap_h, current_swap_w),
             dtype=torch.float32,
-            device=self.worker.models_processor.device,
+            device=mask_device,
         )
 
         # Removed shared tensor 'BgExclude' which was causing state bleeding
         # (Race Conditions) between unconnected features. Explicit allocation is safer.
         base_shape = (1, 512, 512)
-        diff_mask = torch.ones(
-            base_shape, dtype=torch.float32, device=self.worker.models_processor.device
-        )
+        diff_mask = torch.ones(base_shape, dtype=torch.float32, device=mask_device)
         texture_mask_view = torch.ones(
-            base_shape, dtype=torch.float32, device=self.worker.models_processor.device
+            base_shape, dtype=torch.float32, device=mask_device
         )
         texture_exclude_512 = torch.ones(
-            base_shape, dtype=torch.float32, device=self.worker.models_processor.device
+            base_shape, dtype=torch.float32, device=mask_device
         )
 
-        # Legacy pointers mapped to our clean core mask to prevent crashing the rest of the pipeline
-        calc_mask = core_stats_mask
-        calc_mask_dill = core_stats_mask
-        mask_forcalc_512 = core_stats_mask
+        # Stats mask pointers updated as Occluder, XSeg, and Semantic Occlusion Gate run
+        calc_mask = core_stats_mask.clone()
+        calc_mask_dill = core_stats_mask.clone()
+        mask_forcalc_512 = core_stats_mask.clone()
+
+        # Track single-execution mask stages so pre-restorer Denoiser can reuse
+        # Occluder / XSeg masks without running duplicate neural inferences.
+        occluder_applied = False
+        xseg_applied = False
+        semantic_gate_applied = False
+        labels_orig_512: torch.Tensor | None = None
+
+        def _apply_occluder_stage() -> None:
+            nonlocal swap_mask, swap_mask_noFP, core_stats_mask
+            nonlocal calc_mask, calc_mask_dill, mask_forcalc_512, occluder_applied
+            if occluder_applied or not parameters.get("OccluderEnableToggle", False):
+                return
+            if mask_orig_face_256 is not None:
+                occ_input_256 = mask_orig_face_256
+            else:
+                t256_local = self.worker.t256
+                assert t256_local is not None, (
+                    "t256 must be initialized via set_scaling_transforms"
+                )
+                occ_input_256 = t256_local(mask_orig_face_512)
+            occ_raw_mask = self.worker.function_worker.apply_occlusion(
+                occ_input_256,
+                parameters["OccluderSizeSlider"],
+                parameters=parameters,
+                original_face_512=mask_orig_face_512,
+                yaw_deg=guard_yaw_deg,
+            )
+            if occ_raw_mask.shape[-1] != swap_mask.shape[-1]:
+                occ_raw_mask = _resize_func(
+                    occ_raw_mask,
+                    (swap_mask.shape[-2], swap_mask.shape[-1]),
+                    is_mask=True,
+                )
+
+            # Constrain core stats mask using the sharp pre-blur Occluder mask
+            # so AutoColor, VGG, AutoRestorer, and Denoiser ignore occluded objects.
+            occ_core_binary = (occ_raw_mask > 0.5).float()
+            candidate_core = core_stats_mask * occ_core_binary
+            core_stats_mask = torch.where(
+                candidate_core.sum() >= 10.0,
+                candidate_core,
+                core_stats_mask,
+            )
+            calc_mask = core_stats_mask.clone()
+            calc_mask_dill = core_stats_mask.clone()
+            mask_forcalc_512 = core_stats_mask.clone()
+
+            # Blur only the Occluder mask itself (never downstream FaceParser/RestoreEyes)
+            occ_blur = int(parameters.get("OccluderXSegBlurSlider", 0) or 0)
+            if occ_blur > 0:
+                occ_k_size = occ_blur * 2 + 1
+                occ_sigma = float((occ_blur + 1) * 0.2)
+                occ_blend_mask = faceutil.gaussian_blur_fast(
+                    occ_raw_mask, kernel_size=occ_k_size, sigma=occ_sigma
+                )
+            else:
+                occ_blend_mask = occ_raw_mask
+
+            swap_mask.mul_(occ_blend_mask)
+            if swap_mask_noFP is not None:
+                if swap_mask_noFP.shape[-1] != occ_blend_mask.shape[-1]:
+                    swap_mask_noFP = _resize_func(
+                        swap_mask_noFP,
+                        (occ_blend_mask.shape[-2], occ_blend_mask.shape[-1]),
+                        is_mask=True,
+                    )
+                swap_mask_noFP.mul_(occ_blend_mask)
+            occluder_applied = True
+
+        def _apply_xseg_stage(
+            mouth_mask_512: torch.Tensor | None = None,
+            inner_mouth_prot_512: torch.Tensor | None = None,
+        ) -> None:
+            nonlocal swap_mask, swap_mask_noFP
+            nonlocal calc_mask, calc_mask_dill, mask_forcalc_512, xseg_applied
+            if xseg_applied or not parameters.get("DFLXSegEnableToggle", False):
+                return
+
+            t256_near_local = self.worker.t256_near
+            assert t256_near_local is not None, (
+                "t256_near must be initialized via set_scaling_transforms"
+            )
+            if mask_orig_face_256 is not None:
+                img_xseg_256 = mask_orig_face_256
+            else:
+                t256_local = self.worker.t256
+                assert t256_local is not None, (
+                    "t256 must be initialized via set_scaling_transforms"
+                )
+                img_xseg_256 = t256_local(mask_orig_face_512)
+            mouth_256 = None
+            inner_mouth_prot_256 = None
+            xseg_mouth_active = bool(
+                parameters.get("XSegMouthEnableToggle", False)
+                and (
+                    parameters.get("DFLXSegSizeSlider", 0)
+                    != parameters.get("DFLXSeg2SizeSlider", 0)
+                    or parameters.get("OccluderXSegBlurSlider", 0)
+                    != parameters.get("XSeg2BlurSlider", 0)
+                )
+            )
+            if xseg_mouth_active and mouth_mask_512 is not None:
+                mouth_256 = t256_near_local(mouth_mask_512.unsqueeze(0))
+            if (
+                parameters.get("XSegExcludeInnerMouthToggle", False)
+                and inner_mouth_prot_512 is not None
+            ):
+                inner_mouth_prot_256 = t256_near_local(
+                    inner_mouth_prot_512.unsqueeze(0)
+                ).squeeze(0)
+
+            (
+                img_mask_256,
+                mask_forcalc_256,
+                mask_forcalc_dill_256,
+                outpred_noFP_256,
+            ) = self.worker.function_worker.apply_dfl_xseg(
+                img_xseg_256,
+                -parameters["DFLXSegSizeSlider"],
+                mouth_256 if mouth_256 is not None else 0,
+                parameters,
+                inner_mouth_mask=inner_mouth_prot_256,
+                yaw_deg=guard_yaw_deg,
+            )
+
+            # 1. Update Blend Masks (swap_mask and swap_mask_noFP)
+            # XSeg blurs its own mask internally; do NOT re-blur swap_mask here,
+            # as swap_mask may already hold FaceParser / RestoreEyes masks.
+            if img_mask_256.shape[-1] != swap_mask.shape[-1]:
+                img_mask_res = _resize_func(
+                    img_mask_256,
+                    (swap_mask.shape[-2], swap_mask.shape[-1]),
+                    is_mask=True,
+                )
+                outpred_noFP_res = (
+                    _resize_func(
+                        outpred_noFP_256,
+                        (swap_mask.shape[-2], swap_mask.shape[-1]),
+                        is_mask=True,
+                    )
+                    if swap_mask_noFP is not None
+                    else None
+                )
+            else:
+                img_mask_res = img_mask_256
+                outpred_noFP_res = (
+                    outpred_noFP_256 if swap_mask_noFP is not None else None
+                )
+
+            if (
+                swap_mask_noFP is not None
+                and outpred_noFP_res is not None
+                and swap_mask_noFP.shape[-1] != outpred_noFP_res.shape[-1]
+            ):
+                swap_mask_noFP = _resize_func(
+                    swap_mask_noFP,
+                    (outpred_noFP_res.shape[-2], outpred_noFP_res.shape[-1]),
+                    is_mask=True,
+                )
+
+            # apply_dfl_xseg returns inverted masks (0=Face, 1=BG).
+            # Multiply by (1 - mask) to keep the face and carve out background/obstacles.
+            if swap_mask_noFP is not None and outpred_noFP_res is not None:
+                swap_mask_noFP.mul_(1.0 - outpred_noFP_res)
+            swap_mask.mul_(1.0 - img_mask_res)
+
+            # 2. Update Core Stats Masks (Strictly for statistics/color/texture/auto-restore)
+            mask_forcalc_res = t512_mask(mask_forcalc_256)
+            mask_forcalc_dill_res = t512_mask(mask_forcalc_dill_256)
+
+            # Re-invert XSeg core masks so 1 = Face, 0 = BG
+            xseg_core = 1.0 - mask_forcalc_res
+            xseg_core_dill = 1.0 - mask_forcalc_dill_res
+
+            # Intersect XSeg core with core_stats_mask (border + pre-blur Occluder)
+            calc_mask = core_stats_mask * xseg_core
+            calc_mask_dill = core_stats_mask * xseg_core_dill
+            mask_forcalc_512 = calc_mask.clone()
+            xseg_applied = True
+
+        def _apply_semantic_occlusion_gate_stage() -> None:
+            nonlocal swap_mask, swap_mask_noFP, labels_orig_512
+            nonlocal calc_mask, calc_mask_dill, mask_forcalc_512, semantic_gate_applied
+            if semantic_gate_applied:
+                return
+            if not (
+                parameters.get("SemanticOcclusionGateToggle", False)
+                and (
+                    parameters.get("OccluderEnableToggle", False)
+                    or parameters.get("DFLXSegEnableToggle", False)
+                )
+            ):
+                return
+            try:
+                fw = self.worker.function_worker
+                compute_gate_fn = getattr(fw, "compute_semantic_occlusion_gate", None)
+                gate_mask: torch.Tensor | None = None
+                if callable(compute_gate_fn):
+                    gate_res = compute_gate_fn(
+                        mask_orig_face_512,
+                        (int(swap_mask.shape[-2]), int(swap_mask.shape[-1])),
+                        parameters,
+                        control=control,
+                        labels_orig=labels_orig_512,
+                        device=swap_mask.device,
+                        dtype=swap_mask.dtype,
+                    )
+                    if isinstance(gate_res, tuple) and len(gate_res) == 2:
+                        gate_mask, labels_orig_512 = gate_res
+
+                if isinstance(gate_mask, torch.Tensor):
+                    swap_mask = swap_mask * gate_mask
+                    if swap_mask_noFP is not None:
+                        gate_for_nofp = (
+                            _resize_func(
+                                gate_mask,
+                                (swap_mask_noFP.shape[-2], swap_mask_noFP.shape[-1]),
+                                is_mask=True,
+                            )
+                            if gate_mask.shape[-2:] != swap_mask_noFP.shape[-2:]
+                            else gate_mask
+                        )
+                        swap_mask_noFP.mul_(gate_for_nofp)
+
+                    # Also constrain core stats masks so bare-skin occluders blocked
+                    # by the semantic gate never pollute AutoColor / VGG / AutoRestorer.
+                    gate_core_binary = (gate_mask > 0.5).float()
+                    if gate_core_binary.shape[-2:] != calc_mask.shape[-2:]:
+                        gate_core_binary = _resize_func(
+                            gate_core_binary,
+                            (calc_mask.shape[-2], calc_mask.shape[-1]),
+                            is_mask=True,
+                        )
+                        gate_core_binary = (gate_core_binary > 0.5).float()
+                    gated_calc = calc_mask * gate_core_binary
+                    calc_mask = torch.where(
+                        gated_calc.sum() >= 10.0, gated_calc, calc_mask
+                    )
+                    gated_calc_dill = calc_mask_dill * gate_core_binary
+                    calc_mask_dill = torch.where(
+                        gated_calc_dill.sum() >= 10.0, gated_calc_dill, calc_mask_dill
+                    )
+                    mask_forcalc_512 = calc_mask.clone()
+                elif not callable(compute_gate_fn):
+                    # Fallback for callers/mocks that only implement apply_semantic_occlusion_gate
+                    swap_mask, labels_orig_512 = fw.apply_semantic_occlusion_gate(
+                        swap_mask,
+                        mask_orig_face_512,
+                        parameters,
+                        control=control,
+                        labels_orig=labels_orig_512,
+                    )
+            except Exception as e:
+                print(f"[WARN] Semantic occlusion gate skipped: {e}")
+            semantic_gate_applied = True
 
         M_ref = cast(np.ndarray, tform.params)[0:2]
         ones_column_ref = np.ones((kps_5.shape[0], 1), dtype=np.float32)
         kps_ref = np.hstack([kps_5, ones_column_ref]) @ M_ref.T
 
         swap = torch.clamp(swap, 0.0, 255.0)
+        geometry_modified = bool(apply_pre_swap_shaping)
 
         # --- FACE EDITING (Beginning) ---
         # Expression Restorer beginning
@@ -2757,6 +3165,7 @@ class PipelineProcessor:
                     cast(dict, control),
                     driving_kps=kps_all_crop,
                 )
+            geometry_modified = True
 
         # Face editor beginning
         if (
@@ -2764,7 +3173,21 @@ class PipelineProcessor:
             and self.worker.local_control_state_from_feeder.get("edit_enabled", True)
             and parameters["FaceEditorBeforeTypeSelection"] == "Beginning"
         ):
-            editor_mask = swap_mask.clone()
+            if swap.shape[-2:] != mask_orig_face_512.shape[-2:]:
+                swap = _resize_func(
+                    swap,
+                    (mask_orig_face_512.shape[-2], mask_orig_face_512.shape[-1]),
+                    is_mask=False,
+                )
+            editor_mask = (
+                _resize_func(
+                    swap_mask,
+                    (swap.shape[-2], swap.shape[-1]),
+                    is_mask=True,
+                )
+                if swap_mask.shape[-2:] != swap.shape[-2:]
+                else swap_mask.clone()
+            )
             swap = (
                 torch.lerp(mask_orig_face_512.float(), swap.float(), editor_mask)
                 .to(swap.dtype)
@@ -2773,6 +3196,7 @@ class PipelineProcessor:
             swap = self.worker.function_worker.swap_edit_face_core(
                 swap, swap, parameters, control
             )
+            geometry_modified = True
 
         # --- Face Shaping (Beginning) ---
         if (
@@ -2785,16 +3209,40 @@ class PipelineProcessor:
             swap = self.worker.function_worker.apply_face_shaping_gpu(
                 swap, kps_ref, parameters
             )
+            geometry_modified = True
 
         # First Denoiser pass - Before Restorers
+        # Pre-compute target-only Occluder / XSeg masks once (cached via stage flags)
+        # so the Before denoiser receives accurate face masks without duplicate runs.
         if control.get("DenoiserUNetEnableBeforeRestorersToggle", False):
+            if parameters.get("OccluderEnableToggle", False):
+                _apply_occluder_stage()
+            xseg_needs_faceparser_mouth = bool(
+                parameters.get("XSegExcludeInnerMouthToggle", False)
+                or (
+                    parameters.get("XSegMouthEnableToggle", False)
+                    and (
+                        parameters.get("DFLXSegSizeSlider", 0)
+                        != parameters.get("DFLXSeg2SizeSlider", 0)
+                        or parameters.get("OccluderXSegBlurSlider", 0)
+                        != parameters.get("XSeg2BlurSlider", 0)
+                    )
+                )
+            )
+            if (
+                parameters.get("DFLXSegEnableToggle", False)
+                and not xseg_needs_faceparser_mouth
+            ):
+                _apply_xseg_stage()
+
+            before_blend_mask = swap_mask * border_mask
             swap = self._apply_denoiser_pass(
                 swap,
                 control,
                 "Before",
                 kv_map,
                 color_mask=mask_forcalc_512,
-                blend_mask=swap_mask,
+                blend_mask=before_blend_mask,
             )
 
         # --- MOUTH ENHANCEMENT & ALIGNMENT (PRE-RESTORER) ---
@@ -2826,6 +3274,7 @@ class PipelineProcessor:
         # --- RESTORATION 1 ---
         # FW-PERF-11: defer clone until we know it is needed (lazy snapshot)
         swap_original = None
+        restorer1_blended = False
         restorer1_passes: int = int(parameters.get("FaceRestorerPassSlider", 1))
         if parameters["FaceRestorerEnableToggle"] and restorer1_passes > 0:
             # FW-PERF-11: clone only when the restorer will actually run
@@ -2845,79 +3294,90 @@ class PipelineProcessor:
                     osdface_latent_strength=parameters.get(
                         "OSDFaceLatentStrengthDecimalSlider", 1.0
                     ),
+                    redetect_reference=geometry_modified,
                 )
+            # When manual blend is active (non-auto), blend immediately so downstream
+            # FaceParser sees the actual blended face rather than the unblended 100% pass.
+            if not parameters.get("FaceRestorerAutoEnableToggle", False):
+                alpha_restorer = float(parameters["FaceRestorerBlendSlider"]) / 100.0
+                swap = (
+                    torch.lerp(
+                        swap_original.float(),
+                        swap_restorecalc.float(),
+                        alpha_restorer,
+                    )
+                    .to(swap_restorecalc.dtype)
+                    .contiguous()
+                )
+                swap_restorecalc = swap
+                restorer1_blended = True
         else:
             swap_restorecalc = swap.clone()
 
-        # Occluder
-        if parameters["OccluderEnableToggle"]:
-            mask = self.worker.function_worker.apply_occlusion(
-                mask_orig_face_256,
-                parameters["OccluderSizeSlider"],
-                parameters=parameters,
-                original_face_512=swap_restorecalc,
-                yaw_deg=guard_yaw_deg,
-            )
-            if mask.shape[-1] != swap_mask.shape[-1]:
-                mask = _resize_func(
-                    mask, (swap_mask.shape[-2], swap_mask.shape[-1]), is_mask=True
-                )
-            swap_mask.mul_(mask)
-
-            k_size = int(parameters["OccluderXSegBlurSlider"] * 2 + 1)
-            s_val = float((parameters["OccluderXSegBlurSlider"] + 1) * 0.2)
-            swap_mask = faceutil.gaussian_blur_fast(
-                swap_mask, kernel_size=k_size, sigma=s_val
-            )
-
-            if swap_mask_noFP is not None:
-                if swap_mask_noFP.shape[-1] != swap_mask.shape[-1]:
-                    swap_mask_noFP = _resize_func(
-                        swap_mask_noFP,
-                        (swap_mask.shape[-2], swap_mask.shape[-1]),
-                        is_mask=True,
-                    )
-                swap_mask_noFP.mul_(swap_mask)
-        mask_orig_face_256 = None
+        # Occluder (reuses result if already run before pre-restorer Denoiser)
+        _apply_occluder_stage()
 
         # --- MASKS (Parser / CLIPs / Restore) ---
-        need_any_parser = (
-            parameters.get("FaceParserEnableToggle", False)
-            or (
-                parameters.get("DFLXSegEnableToggle", False)
-                and (
-                    (
-                        parameters.get("XSegMouthEnableToggle", False)
-                        and parameters.get("DFLXSegSizeSlider", 0)
-                        != parameters.get("DFLXSeg2SizeSlider", 0)
-                    )
-                    or parameters.get("XSegExcludeInnerMouthToggle", False)
-                )
-            )
-            or (
+        face_parser_end = bool(parameters.get("FaceParserEndToggle", False))
+        need_early_face_parser_mask = (
+            bool(parameters.get("FaceParserEnableToggle", False))
+            and not face_parser_end
+        )
+        need_early_xseg_mouth = bool(
+            parameters.get("DFLXSegEnableToggle", False)
+            and (
                 (
-                    parameters.get("TransferTextureEnableToggle", False)
-                    or parameters.get("DifferencingEnableToggle", False)
+                    parameters.get("XSegMouthEnableToggle", False)
+                    and (
+                        parameters.get("DFLXSegSizeSlider", 0)
+                        != parameters.get("DFLXSeg2SizeSlider", 0)
+                        or parameters.get("OccluderXSegBlurSlider", 0)
+                        != parameters.get("XSeg2BlurSlider", 0)
+                    )
                 )
-                and parameters.get("ExcludeMaskEnableToggle", False)
+                or parameters.get("XSegExcludeInnerMouthToggle", False)
             )
+        )
+        need_early_texture_exclude = bool(
+            parameters.get("TransferTextureEnableToggle", False)
+            and parameters.get("ExcludeMaskEnableToggle", False)
+        )
+        need_any_parser = (
+            need_early_face_parser_mask
+            or need_early_xseg_mouth
+            or need_early_texture_exclude
         )
 
         FaceParser_mask = None
-        labels_orig_512 = None
         mouth_512 = None
         mouth_debug_512 = None
         mouth_debug_teeth_512 = None
         inner_mouth_protection_512 = None
 
         if need_any_parser:
-            out = self.worker.function_worker.process_masks_and_masks(
-                swap_restorecalc, mask_orig_face_512, parameters, control
-            )
-            if not parameters.get("FaceParserEndToggle", False):
+            if face_parser_end:
+                try:
+                    out = self.worker.function_worker.process_masks_and_masks(
+                        swap_restorecalc,
+                        mask_orig_face_512,
+                        parameters,
+                        control,
+                        labels_orig=labels_orig_512,
+                        skip_face_parser_mask=True,
+                    )
+                except TypeError:
+                    out = self.worker.function_worker.process_masks_and_masks(
+                        swap_restorecalc, mask_orig_face_512, parameters, control
+                    )
+            else:
+                out = self.worker.function_worker.process_masks_and_masks(
+                    swap_restorecalc, mask_orig_face_512, parameters, control
+                )
+            if not face_parser_end:
                 FaceParser_mask = out.get("FaceParser_mask", None)
             texture_exclude_512 = out.get("texture_mask", texture_exclude_512)
-            labels_orig_512 = out.get("labels_orig", None)
+            if out.get("labels_orig", None) is not None:
+                labels_orig_512 = out.get("labels_orig")
             mouth_512 = out.get("mouth", None)
             mouth_debug_512 = out.get("mouth_debug", None)
             mouth_debug_teeth_512 = out.get("mouth_debug_teeth", None)
@@ -3019,120 +3479,36 @@ class PipelineProcessor:
             else:
                 mask_resized = img_swap_mask
             swap_mask = swap_mask * mask_resized
-
-        # --- DFL XSeg ---
-        # FW-PERF-5: use promoted instance-attribute transform
-        t256_near = self.worker.t256_near
-        assert t256_near is not None, (
-            "t256_near must be initialized via set_scaling_transforms"
-        )
-
-        if parameters.get("DFLXSegEnableToggle", False):
-            img_xseg_256 = t256_near(mask_orig_face_512)
-            mouth_256 = None
-            inner_mouth_protection_256 = None
-            if (
-                parameters.get("XSegMouthEnableToggle", False)
-                and parameters.get("DFLXSegSizeSlider", 0)
-                != parameters.get("DFLXSeg2SizeSlider", 0)
-                and mouth_512 is not None
-            ):
-                mouth_256 = t256_near(mouth_512.unsqueeze(0))
-            if (
-                parameters.get("XSegExcludeInnerMouthToggle", False)
-                and inner_mouth_protection_512 is not None
-            ):
-                inner_mouth_protection_256 = t256_near(
-                    inner_mouth_protection_512.unsqueeze(0)
-                ).squeeze(0)
-
-            img_mask_256, mask_forcalc_256, mask_forcalc_dill_256, outpred_noFP_256 = (
-                self.worker.function_worker.apply_dfl_xseg(
-                    img_xseg_256,
-                    -parameters["DFLXSegSizeSlider"],
-                    mouth_256 if mouth_256 is not None else 0,
-                    parameters,
-                    inner_mouth_mask=inner_mouth_protection_256,
-                    yaw_deg=guard_yaw_deg,
-                )
-            )
-
-            # 1. Update Blend Masks (swap_mask)
-            if img_mask_256.shape[-1] != swap_mask.shape[-1]:
-                img_mask_res = _resize_func(
-                    img_mask_256,
-                    (swap_mask.shape[-2], swap_mask.shape[-1]),
-                    is_mask=True,
-                )
-                outpred_noFP_res = (
+            if swap_mask_noFP is not None:
+                restore_for_nofp = (
                     _resize_func(
-                        outpred_noFP_256,
-                        (swap_mask.shape[-2], swap_mask.shape[-1]),
+                        mask_resized,
+                        (swap_mask_noFP.shape[-2], swap_mask_noFP.shape[-1]),
                         is_mask=True,
                     )
-                    if swap_mask_noFP is not None
-                    else None
+                    if mask_resized.shape[-2:] != swap_mask_noFP.shape[-2:]
+                    else mask_resized
                 )
-            else:
-                img_mask_res = img_mask_256
-                outpred_noFP_res = outpred_noFP_256 if swap_mask_noFP is not None else None
+                swap_mask_noFP.mul_(restore_for_nofp)
 
-            if (
-                swap_mask_noFP is not None
-                and outpred_noFP_res is not None
-                and swap_mask_noFP.shape[-1] != outpred_noFP_res.shape[-1]
-            ):
-                swap_mask_noFP = _resize_func(
-                    swap_mask_noFP,
-                    (outpred_noFP_res.shape[-2], outpred_noFP_res.shape[-1]),
-                    is_mask=True,
-                )
-
-            # The standard Occluder blurs the global swap_mask, softening the harsh
-            # border_mask edges. DFLXSeg blurs its mask internally, leaving the base
-            # swap_mask edges razor-sharp. We apply the blur here to soften the boundaries
-            # BEFORE multiplying XSeg, avoiding double-blurring the XSeg internal edges.
-            if not parameters.get("OccluderEnableToggle", False):
-                blur_amount = parameters.get("OccluderXSegBlurSlider", 0)
-                if blur_amount > 0:
-                    k_size = int(blur_amount * 2 + 1)
-                    s_val = float((blur_amount + 1) * 0.2)
-                    swap_mask = faceutil.gaussian_blur_fast(
-                        swap_mask, kernel_size=k_size, sigma=s_val
-                    )
-                    if swap_mask_noFP is not None:
-                        swap_mask_noFP = faceutil.gaussian_blur_fast(
-                            swap_mask_noFP,
-                            kernel_size=k_size,
-                            sigma=s_val,
-                        )
-
-            # apply_dfl_xseg returns inverted masks (0=Face, 1=BG).
-            # We multiply by (1 - mask) to carve out the background.
-            if swap_mask_noFP is not None and outpred_noFP_res is not None:
-                swap_mask_noFP.mul_(1.0 - outpred_noFP_res)
-            swap_mask.mul_(1.0 - img_mask_res)
-
-            # 2. Update Core Stats Masks (Strictly for statistics/color/texture)
-            mask_forcalc_512 = t512_mask(mask_forcalc_256)
-            mask_forcalc_dill_512 = t512_mask(mask_forcalc_dill_256)
-
-            # Re-invert XSeg core masks so 1 = Face, 0 = BG
-            xseg_core = 1.0 - mask_forcalc_512
-            xseg_core_dill = 1.0 - mask_forcalc_dill_512
-
-            # INTERSECT XSeg with our global core_stats_mask.
-            # This ensures we never expand beyond the valid face area.
-            calc_mask = core_stats_mask * xseg_core
-            calc_mask_dill = core_stats_mask * xseg_core_dill
-            mask_forcalc_512 = calc_mask.clone()
-
+        # --- DFL XSeg ---
+        if parameters.get("DFLXSegEnableToggle", False):
+            _apply_xseg_stage(
+                mouth_mask_512=mouth_512,
+                inner_mouth_prot_512=inner_mouth_protection_512,
+            )
         else:
             # If XSeg is off, DO NOT clone swap_mask (which has blurred edges).
-            # Use the pure core_stats_mask created at initialization.
+            # Use the sharp core_stats_mask (border + pre-blur Occluder).
             calc_mask = core_stats_mask.clone()
             calc_mask_dill = core_stats_mask.clone()
             mask_forcalc_512 = core_stats_mask.clone()
+        mask_orig_face_256 = None
+
+        # Standalone Semantic Occlusion Gate (strictly independent of XSeg if/else):
+        # blocks bare-skin occluders (shoulders, hands, arms) that can fool Occluder/XSeg,
+        # reuses labels_orig_512, and updates swap_mask, swap_mask_noFP, and core stats masks.
+        _apply_semantic_occlusion_gate_stage()
 
         # Initialize AutoColor mask based on the pure calculation mask
         mask_autocolor = calc_mask.clone()
@@ -3186,7 +3562,11 @@ class PipelineProcessor:
                 swap = swap_original
                 if debug:
                     debug_info["Restore1"] = f": {alpha_auto * 100:.2f}"
-        elif parameters["FaceRestorerEnableToggle"] and restorer1_passes > 0:
+        elif (
+            parameters["FaceRestorerEnableToggle"]
+            and restorer1_passes > 0
+            and not restorer1_blended
+        ):
             assert swap_original is not None, (
                 "swap_original must be set when FaceRestorerEnableToggle is active"
             )
@@ -3229,6 +3609,7 @@ class PipelineProcessor:
                     cast(dict, control),
                     driving_kps=kps_all_crop,
                 )
+            geometry_modified = True
 
         # Face Editor (After First)
         if (
@@ -3236,7 +3617,17 @@ class PipelineProcessor:
             and self.worker.local_control_state_from_feeder.get("edit_enabled", True)
             and parameters["FaceEditorBeforeTypeSelection"] == "After First Restorer"
         ):
-            editor_mask = swap_mask.clone()
+            if swap.shape[-2:] != mask_orig_face_512.shape[-2:]:
+                swap = _resize_func(
+                    swap,
+                    (mask_orig_face_512.shape[-2], mask_orig_face_512.shape[-1]),
+                    is_mask=False,
+                )
+            editor_mask = (
+                _resize_func(swap_mask, (swap.shape[-2], swap.shape[-1]), is_mask=True)
+                if swap_mask.shape[-2:] != swap.shape[-2:]
+                else swap_mask.clone()
+            )
             swap = (
                 torch.lerp(mask_orig_face_512.float(), swap.float(), editor_mask)
                 .to(swap.dtype)
@@ -3245,12 +3636,14 @@ class PipelineProcessor:
             swap = self.worker.function_worker.swap_edit_face_core(
                 swap, swap_restorecalc, parameters, control
             )
-            if swap_mask_noFP.shape[-1] != swap.shape[-1]:
-                swap_mask = _resize_func(
-                    swap_mask_noFP, (swap.shape[-2], swap.shape[-1]), is_mask=True
-                )
-            else:
-                swap_mask = swap_mask_noFP
+            geometry_modified = True
+            if swap_mask_noFP is not None:
+                if swap_mask_noFP.shape[-1] != swap.shape[-1]:
+                    swap_mask = _resize_func(
+                        swap_mask_noFP, (swap.shape[-2], swap.shape[-1]), is_mask=True
+                    )
+                else:
+                    swap_mask = swap_mask_noFP.clone()
 
         # Release first-restorer backups no longer referenced downstream (MEM-07)
         swap_original = None
@@ -3267,6 +3660,7 @@ class PipelineProcessor:
             swap = self.worker.function_worker.apply_face_shaping_gpu(
                 swap, kps_ref, parameters
             )
+            geometry_modified = True
 
         # Second Denoiser pass - After First Restorer
         if control.get("DenoiserAfterFirstRestorerToggle", False):
@@ -3303,6 +3697,7 @@ class PipelineProcessor:
                     osdface_latent_strength=parameters.get(
                         "OSDFaceLatentStrength2DecimalSlider", 1.0
                     ),
+                    redetect_reference=geometry_modified,
                 )
             swap = self._apply_restorer_with_auto(
                 swap,
@@ -3347,6 +3742,7 @@ class PipelineProcessor:
                     cast(dict, control),
                     driving_kps=kps_all_crop,
                 )
+            geometry_modified = True
 
         # Editor (After Second)
         if (
@@ -3354,6 +3750,12 @@ class PipelineProcessor:
             and self.worker.local_control_state_from_feeder.get("edit_enabled", True)
             and parameters["FaceEditorBeforeTypeSelection"] == "After Second Restorer"
         ):
+            if swap.shape[-2:] != mask_orig_face_512.shape[-2:]:
+                swap = _resize_func(
+                    swap,
+                    (mask_orig_face_512.shape[-2], mask_orig_face_512.shape[-1]),
+                    is_mask=False,
+                )
             editor_mask = t512_mask(swap_mask).clone()
             swap = (
                 torch.lerp(mask_orig_face_512.float(), swap.float(), editor_mask)
@@ -3363,12 +3765,14 @@ class PipelineProcessor:
             swap = self.worker.function_worker.swap_edit_face_core(
                 swap, swap, parameters, control
             )
-            if swap_mask_noFP.shape[-1] != swap.shape[-1]:
-                swap_mask = _resize_func(
-                    swap_mask_noFP, (swap.shape[-2], swap.shape[-1]), is_mask=True
-                )
-            else:
-                swap_mask = swap_mask_noFP
+            geometry_modified = True
+            if swap_mask_noFP is not None:
+                if swap_mask_noFP.shape[-1] != swap.shape[-1]:
+                    swap_mask = _resize_func(
+                        swap_mask_noFP, (swap.shape[-2], swap.shape[-1]), is_mask=True
+                    )
+                else:
+                    swap_mask = swap_mask_noFP.clone()
 
         # --- Face Shaping (After Second Restorer) ---
         if (
@@ -3381,6 +3785,7 @@ class PipelineProcessor:
             swap = self.worker.function_worker.apply_face_shaping_gpu(
                 swap, kps_ref, parameters
             )
+            geometry_modified = True
 
         # --- AUTO COLOR (Mask 512) ---
         # FW-QUAL-12: AutoColorEnableToggle runs here — BEFORE FaceParser mask is applied
@@ -3388,82 +3793,61 @@ class PipelineProcessor:
         # FaceParser end-pass and the final swap_mask re-calculation, so it operates on a
         # tighter mask that excludes eyes/mouth/hairline etc.).
 
-        # Q-QUAL-03: build a smoothed reference face for AutoColor to reduce per-frame flicker.
-        # Key by target embedding bytes so each target face has its own EMA history.
+        # Same-frame VR stereo color sync only: never apply cross-frame temporal EMA
+        # (which caused unmasked background contamination and multi-frame scene-cut lag).
         original_face_for_color = original_face_512
-        if parameters.get("AutoColorEnableToggle", False) and valid_t_e is not None:
+        if (
+            is_perspective_crop
+            and parameters.get("AutoColorEnableToggle", False)
+            and valid_t_e is not None
+        ):
             _ema_key = valid_t_e.tobytes()
             _face_f = original_face_512.float()
-            _curr_mean = _face_f.mean(dim=(1, 2), keepdim=True)
-            _curr_std = _face_f.std(dim=(1, 2), keepdim=True) + 1e-6
+            _non_black = _face_f.sum(dim=0, keepdim=True) > 1.0
+            _mask_valid = (mask_autocolor > 0.5) & _non_black
+            _mask_cnt = _mask_valid.float().sum()
+            _nb_cnt = _non_black.float().sum()
+            _w = torch.where(
+                _mask_cnt >= 10.0,
+                _mask_valid.float(),
+                torch.where(
+                    _nb_cnt >= 10.0,
+                    _non_black.float(),
+                    torch.ones_like(_non_black, dtype=torch.float32),
+                ),
+            )
+            _w_sum = _w.sum().clamp_min(1.0)
+            _curr_mean = (_face_f * _w).sum(dim=(1, 2), keepdim=True) / _w_sum
+            _curr_var = ((_face_f - _curr_mean).pow(2) * _w).sum(
+                dim=(1, 2), keepdim=True
+            ) / _w_sum
+            _curr_std = torch.sqrt(_curr_var.clamp_min(0.0)) + 1e-6
+
             _reuse_vr_ema = bool(parameters.get("_vr_reuse_color_stats_ema", False))
-            _local_vr_stats = (
-                getattr(self, "_vr_last_color_stats_ema", {}).get(_ema_key)
-                if _reuse_vr_ema
-                else None
-            )
-            if (
-                _local_vr_stats is not None
-                and _local_vr_stats[0].device == _curr_mean.device
-            ):
-                _ema_mean, _ema_std = _local_vr_stats
+            if not _reuse_vr_ema:
+                if not hasattr(self, "_vr_last_color_stats_ema"):
+                    self._vr_last_color_stats_ema = {}
+                self._vr_last_color_stats_ema[_ema_key] = (
+                    _curr_mean.detach(),
+                    _curr_std.detach(),
+                )
             else:
-                with self._color_stats_ema_lock:
-                    _prev = self._color_stats_ema.get(_ema_key)
-                    if _prev is not None:
-                        self._color_stats_ema.move_to_end(_ema_key)
-                        _prev_mean = (
-                            faceutil._cache_wait_and_record(_prev["mean_entry"])
-                            if "mean_entry" in _prev
-                            else _prev["mean"]
-                        )
-                        _prev_std = (
-                            faceutil._cache_wait_and_record(_prev["std_entry"])
-                            if "std_entry" in _prev
-                            else _prev["std"]
-                        )
-                        if _prev_mean.device != _curr_mean.device:
-                            _prev_mean = _prev_mean.to(_curr_mean.device)
-                            _prev_std = _prev_std.to(_curr_std.device)
-                        if _reuse_vr_ema:
-                            # VR-Q4: reuse partner eye's EMA snapshot without ticking EMA twice
-                            _ema_mean = _prev_mean
-                            _ema_std = _prev_std
-                        else:
-                            _ema_mean = (
-                                self._COLOR_EMA_ALPHA * _curr_mean
-                                + (1.0 - self._COLOR_EMA_ALPHA) * _prev_mean
-                            )
-                            _ema_std = (
-                                self._COLOR_EMA_ALPHA * _curr_std
-                                + (1.0 - self._COLOR_EMA_ALPHA) * _prev_std
-                            )
-                    else:
-                        _ema_mean, _ema_std = _curr_mean, _curr_std
-                        # LRU eviction before inserting a new entry
-                        if len(self._color_stats_ema) >= self._COLOR_STATS_EMA_MAX:
-                            self._color_stats_ema.popitem(last=False)
-                    _ema_mean_det = _ema_mean.detach()
-                    _ema_std_det = _ema_std.detach()
-                    self._color_stats_ema[_ema_key] = {
-                        "mean": _ema_mean_det,
-                        "std": _ema_std_det,
-                        "mean_entry": faceutil._cache_record_ready(_ema_mean_det),
-                        "std_entry": faceutil._cache_record_ready(_ema_std_det),
-                    }
-                if not _reuse_vr_ema:
-                    if not hasattr(self, "_vr_last_color_stats_ema"):
-                        self._vr_last_color_stats_ema = {}
-                    self._vr_last_color_stats_ema[_ema_key] = (
-                        _ema_mean_det,
-                        _ema_std_det,
+                _local_vr_stats = getattr(self, "_vr_last_color_stats_ema", {}).get(
+                    _ema_key
+                )
+                if _local_vr_stats is not None:
+                    _ref_mean, _ref_std = _local_vr_stats
+                    if _ref_mean.device != _curr_mean.device:
+                        _ref_mean = _ref_mean.to(_curr_mean.device)
+                        _ref_std = _ref_std.to(_curr_std.device)
+                    _remapped = (
+                        _face_f - _curr_mean
+                    ) / _curr_std * _ref_std + _ref_mean
+                    if original_face_512.dtype == torch.uint8:
+                        _remapped = _remapped.round()
+                    original_face_for_color = _remapped.clamp(0.0, 255.0).to(
+                        original_face_512.dtype
                     )
-            # Remap original_face to have smoothed colour statistics
-            original_face_for_color = (
-                ((_face_f - _curr_mean) / _curr_std * _ema_std + _ema_mean)
-                .clamp(0, 255)
-                .to(original_face_512.dtype)
-            )
 
         if parameters.get("AutoColorEnableToggle", False):
             if parameters["AutoColorTransferTypeSelection"] == "CDF Histogram":
@@ -3567,7 +3951,7 @@ class PipelineProcessor:
                 # texture_exclude_512: 1 means KEEP texture (skin), 0 means REMOVE texture (eyes/mouth)
                 feature_mask = texture_exclude_512.clone().float()
 
-                # This creates a smooth gradient transition instead of a harsh binary cut-off.
+                # Smooth symmetric feathering on excluded features before combining with VGG
                 if parameters.get("ExcludeOriginalVGGMaskEnableToggle", False):
                     blur_val = parameters.get("FaceParserBlurTextureSlider", 0)
                     if blur_val > 0:
@@ -3778,12 +4162,14 @@ class PipelineProcessor:
             swap = self.worker.function_worker.swap_edit_face_core(
                 swap, swap, parameters, control
             )
-            if swap_mask_noFP.shape[-1] != swap.shape[-1]:
-                swap_mask = _resize_func(
-                    swap_mask_noFP, (swap.shape[-2], swap.shape[-1]), is_mask=True
-                )
-            else:
-                swap_mask = swap_mask_noFP
+            geometry_modified = True
+            if swap_mask_noFP is not None:
+                if swap_mask_noFP.shape[-1] != swap.shape[-1]:
+                    swap_mask = _resize_func(
+                        swap_mask_noFP, (swap.shape[-2], swap.shape[-1]), is_mask=True
+                    )
+                else:
+                    swap_mask = swap_mask_noFP.clone()
 
         # --- Face Shaping (After Texture Transfer) ---
         if (
@@ -3796,6 +4182,7 @@ class PipelineProcessor:
             swap = self.worker.function_worker.apply_face_shaping_gpu(
                 swap, kps_ref, parameters
             )
+            geometry_modified = True
 
         # --- COLOR CORRECTIONS ---
         if parameters["ColorEnableToggle"]:
@@ -3819,10 +4206,7 @@ class PipelineProcessor:
                 or _c_sharp != 1.0
                 or _c_hue != 0.0
             ):
-                # 1. Save a backup of the original swap to preserve the background/padding
-                swap_pre_color = swap.clone()
-
-                # 2. Apply only non-identity color transformations
+                # Apply only non-identity color transformations
                 swap_adj = swap.to(torch.float32).clamp(min=0.0, max=255.0) / 255.0
                 if _c_gamma != 1.0:
                     swap_adj = v2.functional.adjust_gamma(
@@ -3847,21 +4231,9 @@ class PipelineProcessor:
                     swap_adj = v2.functional.adjust_hue(swap_adj, _c_hue)
 
                 swap_adj = swap_adj * 255.0
-
-                # 3. Blend back using a Soft Padding Mask.
-                # Apply a strong blur to the boundary mask for a seamless transition
-                color_bounds_mask = faceutil.gaussian_blur_fast(
-                    (swap_pre_color.sum(dim=0, keepdim=True) > 0.05).float(),
-                    kernel_size=15,
-                    sigma=5.0,
-                )
-                swap = (
-                    torch.lerp(
-                        swap_pre_color.float(), swap_adj.float(), color_bounds_mask
-                    )
-                    .to(swap.dtype)
-                    .contiguous()
-                )
+                if swap.dtype == torch.uint8:
+                    swap_adj = swap_adj.round()
+                swap = swap_adj.clamp(0.0, 255.0).to(swap.dtype).contiguous()
 
         # --- RESTORATION 2 (END) ---
         # FW-QUAL-01/02: duplicated ~60-line block extracted to _apply_restorer_with_auto
@@ -3886,6 +4258,7 @@ class PipelineProcessor:
                     osdface_latent_strength=parameters.get(
                         "OSDFaceLatentStrength2DecimalSlider", 1.0
                     ),
+                    redetect_reference=geometry_modified,
                 )
             swap = self._apply_restorer_with_auto(
                 swap,
@@ -3929,9 +4302,18 @@ class PipelineProcessor:
         if parameters.get("FaceParserEnableToggle") and parameters.get(
             "FaceParserEndToggle"
         ):
-            out = self.worker.function_worker.process_masks_and_masks(
-                swap, mask_orig_face_512, parameters, control
-            )
+            try:
+                out = self.worker.function_worker.process_masks_and_masks(
+                    swap,
+                    mask_orig_face_512,
+                    parameters,
+                    control,
+                    labels_orig=labels_orig_512,
+                )
+            except TypeError:
+                out = self.worker.function_worker.process_masks_and_masks(
+                    swap, mask_orig_face_512, parameters, control
+                )
             FaceParser_mask = out.get("FaceParser_mask", None)
             if out.get("labels_orig", None) is not None:
                 labels_orig_512 = out.get("labels_orig")
@@ -3939,9 +4321,11 @@ class PipelineProcessor:
             mouth_debug_teeth_512 = out.get("mouth_debug_teeth", mouth_debug_teeth_512)
             out = None
             if FaceParser_mask is not None:
-                if FaceParser_mask.shape[-1] != swap_mask.shape[-1]:
+                if FaceParser_mask.shape[-2:] != swap_mask.shape[-2:]:
                     FaceParser_mask = _resize_func(
-                        FaceParser_mask, (swap.shape[-2], swap.shape[-1]), is_mask=True
+                        FaceParser_mask,
+                        (swap_mask.shape[-2], swap_mask.shape[-1]),
+                        is_mask=True,
                     )
                 swap_mask.mul_(FaceParser_mask)
 
@@ -4046,11 +4430,58 @@ class PipelineProcessor:
             final_blur_strength = parameters["FinalBlendAmountSlider"]
             k_size = int(2 * final_blur_strength + 1)
             s_val = float(max(final_blur_strength * 0.1, 1e-6))
-            swap = faceutil.gaussian_blur_fast(
-                swap, kernel_size=k_size, sigma=s_val
+            swap = faceutil.gaussian_blur_fast(swap, kernel_size=k_size, sigma=s_val)
+
+        # --- FINALIZE SWAP MASK (Overall Blur -> Border Mask -> Hair Matting -> Neighbor Shield) ---
+        # Finalized before Border Seam Blend so morphological seam detection includes
+        # Border Mask, Hair Matting, and Close-Face Neighbor Shield boundaries.
+        b_val = parameters["OverallMaskBlendAmountSlider"]
+        k_size = int(b_val * 2 + 1)
+        s_val = float((b_val + 1) * 0.2)
+        swap_mask = faceutil.gaussian_blur_fast(
+            swap_mask, kernel_size=k_size, sigma=s_val
+        )
+
+        if border_mask.shape[-1] != swap_mask.shape[-1]:
+            border_mask = _resize_func(
+                border_mask, (swap_mask.shape[-2], swap_mask.shape[-1]), is_mask=True
             )
 
-        # Final blending (Border Seam Only via Morphological Gradient)
+        swap_mask = torch.mul(swap_mask, border_mask)
+
+        if swap.shape[-1] != 512:
+            swap = t512_mask(swap)
+        if swap_mask.shape[-1] != 512:
+            swap_mask = t512_mask(swap_mask)
+
+        # Hair Matting (MODNet): keep the target's own hair out from under the
+        # swapped face (or just soften the hairline band), right before seam blend
+        # and composite multiply so every downstream blend sees the adjusted mask.
+        if parameters.get("HairMattingEnableToggle", False):
+            try:
+                swap_mask = self.worker.function_worker.apply_hair_matting(
+                    swap_mask,
+                    mask_orig_face_512,
+                    parameters,
+                    labels_orig=labels_orig_512,
+                )
+            except Exception as e:
+                print(f"[WARN] Hair matting skipped: {e}")
+        labels_orig_512 = None
+
+        # Close-face overlap protection: prevent FaceParser / XSeg masks from bleeding
+        # onto an embracing or adjacent partner's face in the same aligned 512px crop.
+        if neighbor_faces_kps5:
+            neighbor_shield = build_neighbor_face_exclusion_mask(
+                kps_5,
+                neighbor_faces_kps5,
+                tform_original,
+                mask_size=int(swap_mask.shape[-1]),
+                device=swap_mask.device,
+            )
+            swap_mask = torch.mul(swap_mask, neighbor_shield)
+
+        # Final blending (Border Seam Only via Morphological Gradient on finalized swap_mask)
         if (
             parameters.get("FinalBorderBlendEnableToggle", False)
             and parameters.get("FinalBorderBlendAmountSlider", 0) > 0
@@ -4067,17 +4498,13 @@ class PipelineProcessor:
                 swap, kernel_size=kernel_size, sigma=sigma
             )
 
-            # 2. Calculate Morphological Gradient to perfectly isolate the mask's transition seam.
-            # Dilation expands the mask outward; Erosion shrinks it inward.
-            # We use F.max_pool2d for highly optimized CUDA morphological operations.
+            # 2. Calculate Morphological Gradient to isolate the finalized mask's transition seam.
             dilation = F.max_pool2d(
                 swap_mask, kernel_size=kernel_size, stride=1, padding=padding
             )
             erosion = -F.max_pool2d(
                 -swap_mask, kernel_size=kernel_size, stride=1, padding=padding
             )
-
-            # The difference is exactly the boundary edge, spanning inward and outward evenly.
             raw_border_band = dilation - erosion
 
             # 3. Soften the extracted border band so the blur effect fades smoothly
@@ -4153,41 +4580,6 @@ class PipelineProcessor:
             )
             swap = torch.clamp(swap + noise, 0.0, 255.0)
 
-        # Mask Post-Processing (Final Blend) — shared by flat and VR perspective crops
-        b_val = parameters["OverallMaskBlendAmountSlider"]
-        k_size = int(b_val * 2 + 1)
-        s_val = float((b_val + 1) * 0.2)
-        swap_mask = faceutil.gaussian_blur_fast(
-            swap_mask, kernel_size=k_size, sigma=s_val
-        )
-
-        if border_mask.shape[-1] != swap_mask.shape[-1]:
-            border_mask = _resize_func(
-                border_mask, (swap_mask.shape[-2], swap_mask.shape[-1]), is_mask=True
-            )
-
-        swap_mask = torch.mul(swap_mask, border_mask)
-
-        if swap.shape[-1] != 512:
-            swap = t512_mask(swap)
-        if swap_mask.shape[-1] != 512:
-            swap_mask = t512_mask(swap_mask)
-
-        # Hair Matting (MODNet): keep the target's own hair out from under the
-        # swapped face (or just soften the hairline band), right before the
-        # composite multiply so every downstream blend sees the adjusted mask.
-        if parameters.get("HairMattingEnableToggle", False):
-            try:
-                swap_mask = self.worker.function_worker.apply_hair_matting(
-                    swap_mask,
-                    mask_orig_face_512,
-                    parameters,
-                    labels_orig=labels_orig_512,
-                )
-            except Exception as e:
-                print(f"[WARN] Hair matting skipped: {e}")
-        labels_orig_512 = None
-
         if is_perspective_crop:
             # VR-F3e: draw AutoMouth debug contours directly on the 512x512 swap
             # before returning so VR perspective crops show mouth/teeth outlines.
@@ -4224,16 +4616,7 @@ class PipelineProcessor:
             if self.worker.is_view_face_mask:
                 mask_show_type = parameters.get("MaskShowSelection", "swap_mask")
                 if mask_show_type == "swap_mask":
-                    _persp_diag_mask = (
-                        torch.ones_like(swap_mask)
-                        if (
-                            parameters.get("FaceEditorEnableToggle", False)
-                            and self.worker.local_control_state_from_feeder.get(
-                                "edit_enabled", True
-                            )
-                        )
-                        else swap_mask
-                    )
+                    _persp_diag_mask = swap_mask
                 elif mask_show_type == "diff":
                     _persp_diag_mask = diff_mask
                 elif mask_show_type == "texture":
@@ -4242,8 +4625,19 @@ class PipelineProcessor:
                     _persp_diag_mask = t512_mask(_persp_diag_mask)
             return swap, swap_mask, _persp_diag_mask
 
+        _untransform_interp = getattr(
+            self.worker, "interpolation_Untransform", v2.InterpolationMode.BILINEAR
+        )
+        if _untransform_interp == v2.InterpolationMode.NEAREST:
+            untransform_mode = "nearest"
+        elif _untransform_interp == v2.InterpolationMode.BICUBIC:
+            untransform_mode = "bicubic"
+        else:
+            untransform_mode = "bilinear"
+
         _alphaface_shrink = alphaface_scale_val < 1.0
-        if not _alphaface_shrink:
+        _separate_mask_warp = _alphaface_shrink or (untransform_mode == "bicubic")
+        if not _separate_mask_warp:
             swap = torch.mul(swap, swap_mask)
 
         # --- VIEW MODES ---
@@ -4257,16 +4651,7 @@ class PipelineProcessor:
         if self.worker.is_view_face_mask:
             mask_show_type = parameters.get("MaskShowSelection", "swap_mask")
             if mask_show_type == "swap_mask":
-                swap_mask_clone = (
-                    torch.ones_like(swap_mask)
-                    if (
-                        parameters["FaceEditorEnableToggle"]
-                        and self.worker.local_control_state_from_feeder.get(
-                            "edit_enabled", True
-                        )
-                    )
-                    else swap_mask.clone()
-                )
+                swap_mask_clone = swap_mask.clone()
             elif mask_show_type == "diff":
                 swap_mask_clone = diff_mask.clone()
             elif mask_show_type == "texture":
@@ -4325,18 +4710,23 @@ class PipelineProcessor:
         roi_dsize = (ry2 - ry1, rx2 - rx1)
 
         img_roi = img[:, ry1:ry2, rx1:rx2]
-        if _alphaface_shrink:
-            M_inv_swap_local = np.asarray(M_inv_swap_np[:2, :], dtype=np.float32).copy()
-            M_inv_swap_local[0, 2] -= float(rx1)
-            M_inv_swap_local[1, 2] -= float(ry1)
+        if _separate_mask_warp:
+            if _alphaface_shrink:
+                M_inv_swap_local = np.asarray(
+                    M_inv_swap_np[:2, :], dtype=np.float32
+                ).copy()
+                M_inv_swap_local[0, 2] -= float(rx1)
+                M_inv_swap_local[1, 2] -= float(ry1)
+            else:
+                M_inv_swap_local = M_inv_local
             swap_roi = faceutil.warp_affine_fast(
                 swap.float(),
                 M_inv_swap_local,
                 dsize=roi_dsize,
-                mode="bilinear",
+                mode=untransform_mode,
                 padding_mode="border",
                 align_corners=True,
-            )
+            ).clamp_(0.0, 255.0)
             swap_mask_roi = faceutil.warp_affine_fast(
                 swap_mask.float(),
                 M_inv_local,
@@ -4344,9 +4734,10 @@ class PipelineProcessor:
                 mode="bilinear",
                 padding_mode="zeros",
                 align_corners=True,
-            )
+            ).clamp_(0.0, 1.0)
             blended_roi = (
                 (swap_roi * swap_mask_roi + (img_roi.float() * (1.0 - swap_mask_roi)))
+                .round_()
                 .clamp_(0, 255)
                 .type(torch.uint8)
             )
@@ -4356,7 +4747,7 @@ class PipelineProcessor:
                 torch.cat((swap.float(), swap_mask.float()), dim=0),
                 M_inv_local,
                 dsize=roi_dsize,
-                mode="bilinear",
+                mode=untransform_mode,
                 padding_mode="zeros",
                 align_corners=True,
             )
@@ -4364,6 +4755,7 @@ class PipelineProcessor:
             swap_mask_roi = packed_roi[3:4]
             blended_roi = (
                 (swap_roi + (img_roi.float() * (1.0 - swap_mask_roi)))
+                .round_()
                 .clamp_(0, 255)
                 .type(torch.uint8)
             )
@@ -4465,6 +4857,7 @@ class PipelineProcessor:
 
         # 3) Gabor Filter setup
         kernel_size = max(1, 2 * kernel_size - 1)
+        theta_key: tuple[str] | tuple[str, int]
         if theta_count == 10:
             theta_values = torch.tensor([math.pi / 4], device=image.device)
             theta_key = ("pi_over_4",)

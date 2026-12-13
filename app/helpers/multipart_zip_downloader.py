@@ -1,5 +1,7 @@
 import os
+import threading
 from pathlib import Path
+from typing import Callable, Optional
 from zipfile import BadZipFile, ZipFile
 
 from app.helpers.downloader import download_file
@@ -12,7 +14,10 @@ def _copy_stream(src, dst) -> None:
 
 
 def download_multipart_zip_model(
-    model_data: dict, skip_hash_check: bool = False
+    model_data: dict,
+    skip_hash_check: bool = False,
+    progress_callback: Optional[Callable[[int, int], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> bool:
     multipart_zip = model_data.get("multipart_zip")
     if not multipart_zip:
@@ -53,16 +58,27 @@ def download_multipart_zip_model(
 
     part_paths: list[Path] = []
     for part in multipart_zip["parts"]:
+        if cancel_event is not None and cancel_event.is_set():
+            return False
+        extra_kwargs: dict = {}
+        if progress_callback is not None:
+            extra_kwargs["progress_callback"] = progress_callback
+        if cancel_event is not None:
+            extra_kwargs["cancel_event"] = cancel_event
         ok = download_file(
             part["model_name"],
             part["local_path"],
             part["hash"],
             part["url"],
             skip_hash_check=False,
+            **extra_kwargs,
         )
         if not ok:
             return False
         part_paths.append(Path(part["local_path"]))
+
+    if cancel_event is not None and cancel_event.is_set():
+        return False
 
     zip_path = target_path.with_name(f"{target_path.name}.zip.tmp")
     extracted_tmp_path = target_path.with_name(f"{target_path.name}.tmp")

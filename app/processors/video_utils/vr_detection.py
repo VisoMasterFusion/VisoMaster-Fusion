@@ -15,6 +15,7 @@ import numpy as np
 import torch
 import torchvision
 
+from app.helpers.miscellaneous import resolve_detector_input_size
 from app.helpers.vr_geometry import (
     VRGeometry,
     rays_to_frame_pixels,
@@ -216,6 +217,86 @@ def _project_crop_bbox_to_frame(
     return np.array([x1_eq, y1_eq, x2_eq, y2_eq], dtype=np.float32)
 
 
+def project_frame_bbox_to_perspective_crop(
+    bbox_frame: np.ndarray,
+    theta: float,
+    phi: float,
+    fov: float,
+    crop_size: int,
+    geometry: VRGeometry,
+    is_left_eye: bool | None,
+) -> np.ndarray | None:
+    """Project an equirectangular/fisheye frame bbox into perspective crop pixels.
+
+    Replaces the full-crop dummy box so landmark detectors target only the
+    centered face instead of snapping onto an embracing neighbor inside the 1.5x
+    FOV perspective crop.
+    """
+    if bbox_frame is None or len(bbox_frame) < 4 or crop_size <= 0 or fov <= 0.0:
+        return None
+
+    x1_f, y1_f, x2_f, y2_f = (float(v) for v in bbox_frame[:4])
+    if x2_f <= x1_f or y2_f <= y1_f:
+        return None
+
+    mx_f = 0.5 * (x1_f + x2_f)
+    my_f = 0.5 * (y1_f + y2_f)
+    sample_pts = (
+        (x1_f, y1_f),
+        (mx_f, y1_f),
+        (x2_f, y1_f),
+        (x1_f, my_f),
+        (mx_f, my_f),
+        (x2_f, my_f),
+        (x1_f, y2_f),
+        (mx_f, y2_f),
+        (x2_f, y2_f),
+    )
+
+    rot_theta = geometry.rotation_theta(theta, is_left_eye)
+    R_inv = vr_rotation_matrix_np(rot_theta, phi).T
+    w_len = math.tan(math.radians(fov / 2.0))
+    if w_len <= 1e-9:
+        return None
+
+    scale_px = 0.5 * float(max(crop_size - 1, 1))
+    us: list[float] = []
+    vs: list[float] = []
+    for px, py in sample_pts:
+        pt_theta, pt_phi = geometry.pixel_to_theta_phi(px, py)
+        pt_rot_theta = math.radians(geometry.rotation_theta(pt_theta, is_left_eye))
+        pt_phi_rad = math.radians(pt_phi)
+        cos_phi = math.cos(pt_phi_rad)
+        ray_world = np.array(
+            [
+                cos_phi * math.cos(pt_rot_theta),
+                cos_phi * math.sin(pt_rot_theta),
+                math.sin(pt_phi_rad),
+            ],
+            dtype=np.float64,
+        )
+        ray_cam = R_inv @ ray_world
+        if ray_cam[0] <= 1e-4:
+            continue
+        u_norm = ray_cam[1] / (ray_cam[0] * w_len)
+        v_norm = -ray_cam[2] / (ray_cam[0] * w_len)
+        us.append((u_norm + 1.0) * scale_px)
+        vs.append((v_norm + 1.0) * scale_px)
+
+    if len(us) < 2:
+        return None
+
+    pad = max(1.0, float(crop_size) * 0.01)
+    cx1 = float(np.clip(min(us), pad, float(crop_size) - pad))
+    cy1 = float(np.clip(min(vs), pad, float(crop_size) - pad))
+    cx2 = float(np.clip(max(us), pad, float(crop_size) - pad))
+    cy2 = float(np.clip(max(vs), pad, float(crop_size) - pad))
+
+    if (cx2 - cx1) < 8.0 or (cy2 - cy1) < 8.0:
+        return None
+    return np.array([cx1, cy1, cx2, cy2], dtype=np.float32)
+
+
 def _cosine_similarity(vec_a: np.ndarray, vec_b: np.ndarray) -> float:
     """Standard cosine similarity in [-1, 1] between two embedding vectors."""
     a = np.asarray(vec_a, dtype=np.float32).ravel()
@@ -243,9 +324,9 @@ def _run_nms(
         return bboxes
     boxes_t = torch.from_numpy(bboxes[:, :4].astype(np.float32, copy=False))
     if bboxes.shape[1] >= 5:
-        scores_t = torch.from_numpy(
-            bboxes[:, 4].astype(np.float32, copy=False)
-        ).clamp(min=1e-6)
+        scores_t = torch.from_numpy(bboxes[:, 4].astype(np.float32, copy=False)).clamp(
+            min=1e-6
+        )
     else:
         scores_t = (
             (boxes_t[:, 2] - boxes_t[:, 0]) * (boxes_t[:, 3] - boxes_t[:, 1])
@@ -367,6 +448,7 @@ def detect_and_embed_vr_faces(
     is_tb = _is_top_bottom_mode(control_dict, geometry)
 
     det_mode = str(control_dict.get("DetectorModelSelection", "RetinaFace"))
+    det_input_size = resolve_detector_input_size(control_dict, det_mode)
     det_max = int(control_dict.get("MaxFacesToDetectSlider", 20))
     det_score = float(control_dict.get("DetectorScoreSlider", 50)) / 100.0
     lm_mode = str(control_dict.get("LandmarkDetectModelSelection", "203"))
@@ -380,6 +462,7 @@ def detect_and_embed_vr_faces(
             det_mode,
             max_num=det_max,
             score=det_score,
+            input_size=det_input_size,
             use_landmark_detection=False,
             landmark_detect_mode=lm_mode,
             landmark_score=lm_score,
@@ -481,7 +564,7 @@ def detect_and_embed_vr_faces(
 
     def _embed_extracted_crops(crops: list[dict[str, Any]]) -> list[VRFaceDetection]:
         out: list[VRFaceDetection] = []
-        for item in crops:
+        for idx_item, item in enumerate(crops):
             if is_cancelled is not None and is_cancelled():
                 return []
             bbox_4 = item["bbox_4"]
@@ -494,28 +577,60 @@ def detect_and_embed_vr_faces(
             face_crop = item["face_crop"]
 
             pad = int(crop_size * 0.025)
-            dummy_bbox = np.array(
+            fallback_crop_bbox = np.array(
                 [pad, pad, crop_size - pad, crop_size - pad], dtype=np.float32
             )
+            projected_bbox = project_frame_bbox_to_perspective_crop(
+                bbox_4,
+                theta,
+                phi,
+                dynamic_fov,
+                crop_size,
+                geometry,
+                is_left_eye,
+            )
+            crop_face_bbox = (
+                projected_bbox if projected_bbox is not None else fallback_crop_bbox
+            )
+
+            neighbor_crop_bboxes: list[np.ndarray] = []
+            for other_idx, other_item in enumerate(crops):
+                if other_idx == idx_item or other_item["is_left_eye"] != is_left_eye:
+                    continue
+                nb_proj = project_frame_bbox_to_perspective_crop(
+                    other_item["bbox_4"],
+                    theta,
+                    phi,
+                    dynamic_fov,
+                    crop_size,
+                    geometry,
+                    is_left_eye,
+                )
+                if nb_proj is not None:
+                    neighbor_crop_bboxes.append(nb_proj)
+
+            lm_kwargs: dict[str, Any] = {"use_mean_eyes": use_mean_eyes}
+            if neighbor_crop_bboxes:
+                lm_kwargs["neighbor_bboxes"] = neighbor_crop_bboxes
 
             kps_5_raw, kps_all_raw, _ = runner.run_detect_landmark(
                 img=face_crop,
-                bbox=dummy_bbox,
+                bbox=crop_face_bbox,
                 det_kpss=[],
                 detect_mode=lm_mode,
                 score=lm_score,
                 from_points=False,
-                use_mean_eyes=use_mean_eyes,
+                **lm_kwargs,
             )
             if len(kps_5_raw) == 0:
                 kps_5_raw, kps_all_raw, _ = runner.run_detect_landmark(
                     img=face_crop,
-                    bbox=dummy_bbox,
+                    bbox=crop_face_bbox,
                     det_kpss=[],
                     detect_mode=lm_mode,
                     score=lm_score_retry,
                     from_points=False,
-                    use_mean_eyes=use_mean_eyes,
+                    **lm_kwargs,
                 )
             if len(kps_5_raw) == 0:
                 continue
@@ -606,7 +721,7 @@ def detect_and_embed_vr_faces(
         if not tile_found:
             return np.empty((0, 4), dtype=np.float32)
         tile_arr = _norm_bboxes(np.array(tile_found, dtype=np.float32))
-        tile_arr = _run_nms(tile_arr, device=device, iou_threshold=0.3)
+        tile_arr = _run_nms(tile_arr, device=device, iou_threshold=0.45)
         if existing_eq_bboxes.shape[0] > 0 and tile_arr.shape[0] > 0:
             tile_boxes_t = torch.from_numpy(
                 tile_arr[:, :4].astype(np.float32, copy=False)
@@ -615,7 +730,7 @@ def detect_and_embed_vr_faces(
                 existing_eq_bboxes[:, :4].astype(np.float32, copy=False)
             )
             iou_mat = torchvision.ops.box_iou(tile_boxes_t, eq_boxes_t)
-            novel_mask = (iou_mat.max(dim=1).values < 0.3).numpy()
+            novel_mask = (iou_mat.max(dim=1).values < 0.45).numpy()
             return tile_arr[novel_mask]
         return tile_arr
 

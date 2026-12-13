@@ -1,8 +1,14 @@
 from types import SimpleNamespace
+from unittest.mock import patch
 
-from app.ui.widgets.actions import common_actions
-from app.ui.widgets.actions import card_actions, job_manager_actions, list_view_actions
-from app.ui.widgets.actions import save_load_actions
+from app.ui.widgets.actions import (
+    card_actions,
+    common_actions,
+    job_manager_actions,
+    list_view_actions,
+    save_load_actions,
+    video_control_actions,
+)
 from app.ui.widgets import event_filters
 from app.processors.video_utils.issue_scanner import IssueScanner
 from app.ui.widgets.actions.video_control_actions import (
@@ -2039,9 +2045,6 @@ def test_target_face_refresh_display_label_updates_live_context_menu_header():
 
 
 # --- Throttled progress & batched issue handler tests ---
-from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
-from app.ui.widgets.actions import video_control_actions
 
 
 def test_issue_scan_worker_throttling_and_batched_issue_handler():
@@ -2096,14 +2099,18 @@ def test_issue_scan_worker_throttling_and_batched_issue_handler():
     )
 
     worker = IssueScanWorker(fake_mw)
-    worker.progress.connect(lambda p, t, f, fps: progress_emitted.append((p, t, f, fps)))
+    worker.progress.connect(
+        lambda p, t, f, fps: progress_emitted.append((p, t, f, fps))
+    )
     worker.issues_batch_found.connect(lambda batch: batches_emitted.append(batch))
     worker.completed.connect(lambda *a: completed_emitted.append(a))
 
     # start_time=10.0, frames 1..5 at +0.01, +0.02, +0.03, +0.07, +0.08, final=10.10
     # Only frame 1 (first), frame 4 (>=0.05s since frame 1), and frame 5 (final) should emit!
     mono_vals = iter([10.00, 10.01, 10.02, 10.03, 10.07, 10.08, 10.10])
-    with patch("app.ui.widgets.ui_workers.time.monotonic", side_effect=lambda: next(mono_vals)):
+    with patch(
+        "app.ui.widgets.ui_workers.time.monotonic", side_effect=lambda: next(mono_vals)
+    ):
         worker.run()
 
     assert [p for p, _t, _f, _fps in progress_emitted] == [1, 4, 5]

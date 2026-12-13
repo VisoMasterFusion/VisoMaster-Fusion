@@ -4,8 +4,9 @@ from typing import TYPE_CHECKING, Dict, Any
 
 import torch
 from torchvision.transforms import v2
-from torchvision.ops import nms
+from torchvision.ops import box_iou, nms
 import numpy as np
+from scipy.optimize import linear_sum_assignment
 
 if TYPE_CHECKING:
     from app.processors.models_processor import ModelsProcessor
@@ -112,6 +113,7 @@ class FaceDetectors:
         self._tracker_frame_seq: int = 0
         self._low_match_streak: int = 0
         self._scene_cut_baseline_ids: set[int] = set()
+        self.last_track_ids: list[int | None] = []
         self.lambda_s = 0.3  # Smoothing factor for cumulative scores
 
         # This map links a detector name (from the UI) to its model file and processing function.
@@ -151,18 +153,23 @@ class FaceDetectors:
 
         if im_ratio > model_ratio:
             new_height = input_size[1]
-            new_width = int(new_height / im_ratio)
+            new_width = max(1, min(input_size[0], int(round(new_height / im_ratio))))
         else:
             new_width = input_size[0]
-            new_height = int(new_width * im_ratio)
+            new_height = max(1, min(input_size[1], int(round(new_width * im_ratio))))
 
-        # Use float for det_scale calculation initially for precision
+        # Store independent [scale_x, scale_y] so rounding cannot introduce horizontal drift
         det_scale = torch.tensor(
-            new_height / float(img_height), device=self.models_processor.device
+            [new_width / float(img_width), new_height / float(img_height)],
+            device=self.models_processor.device,
+            dtype=torch.float32,
         )
 
-        resize = v2.Resize((new_height, new_width), antialias=True)
-        resized_img = resize(img)
+        if new_height == img_height and new_width == img_width:
+            resized_img = img
+        else:
+            resize = v2.Resize((new_height, new_width), antialias=True)
+            resized_img = resize(img)
 
         # --- OPTIMIZATION: Native Zero-Copy Padding ---
         # Calculate needed padding on the right and bottom
@@ -277,6 +284,104 @@ class FaceDetectors:
 
         return (model_input_size, model_input_size)
 
+    @staticmethod
+    def apply_keypoint_aware_nms(
+        boxes: torch.Tensor,
+        scores: torch.Tensor,
+        kpss: torch.Tensor | None,
+        base_iou_threshold: float = 0.40,
+        hard_duplicate_iou: float = 0.70,
+        min_kps_separation_ratio: float = 0.30,
+    ) -> torch.Tensor:
+        """Suppress duplicate face detections while preserving closely embracing faces.
+
+        Standard box-only NMS at IoU 0.40 deletes one person whenever two faces
+        overlap during an embrace, kiss, or dance. Here:
+        - Pairs with IoU >= ``hard_duplicate_iou`` (0.70) are always suppressed.
+        - Pairs with ``base_iou_threshold <= IoU < hard_duplicate_iou`` are kept
+          when both detections have valid 5-point keypoints whose centroids are
+          clearly separated (distance >= ``min_kps_separation_ratio * min_side``).
+        """
+        num_boxes = int(boxes.shape[0])
+        if num_boxes <= 1:
+            return torch.arange(num_boxes, device=boxes.device, dtype=torch.long)
+
+        # Collapse redundant raw anchors of the same face first using native NMS
+        # across ALL candidates (no pre-NMS truncation) so a high-anchor-count
+        # face can never crowd out other faces in the frame.
+        pre_keep = nms(boxes, scores, iou_threshold=hard_duplicate_iou)
+        if pre_keep.numel() > 512:
+            pre_keep = pre_keep[:512]
+        if pre_keep.numel() <= 1:
+            return pre_keep
+
+        order = pre_keep
+
+        sorted_boxes = boxes[order]
+        iou_matrix = box_iou(sorted_boxes, sorted_boxes)
+
+        has_kps = (
+            kpss is not None
+            and kpss.ndim == 3
+            and kpss.shape[0] == num_boxes
+            and kpss.shape[1] >= 5
+        )
+        if has_kps and kpss is not None:
+            sorted_kps = kpss[order]
+            kps_centroids = sorted_kps.mean(dim=1)  # (N, 2)
+            kps_span = (sorted_kps.amax(dim=1) - sorted_kps.amin(dim=1)).amax(dim=1)
+            kps_valid = torch.isfinite(kps_centroids).all(dim=1) & (kps_span > 1.0)
+            box_sides = torch.minimum(
+                (sorted_boxes[:, 2] - sorted_boxes[:, 0]).clamp(min=1.0),
+                (sorted_boxes[:, 3] - sorted_boxes[:, 1]).clamp(min=1.0),
+            )
+        else:
+            kps_centroids = None
+            kps_valid = None
+            box_sides = None
+
+        suppressed = torch.zeros(
+            sorted_boxes.shape[0], dtype=torch.bool, device=boxes.device
+        )
+        keep_positions: list[int] = []
+
+        for idx in range(sorted_boxes.shape[0]):
+            if suppressed[idx]:
+                continue
+            keep_positions.append(idx)
+            if idx + 1 >= sorted_boxes.shape[0]:
+                break
+
+            rest_ious = iou_matrix[idx, idx + 1 :]
+            hard_dup = rest_ious >= hard_duplicate_iou
+            soft_overlap = (rest_ious >= base_iou_threshold) & (~hard_dup)
+
+            if soft_overlap.any():
+                if (
+                    kps_centroids is not None
+                    and kps_valid is not None
+                    and box_sides is not None
+                    and bool(kps_valid[idx].item())
+                ):
+                    rest_valid = kps_valid[idx + 1 :]
+                    centroid_dist = torch.linalg.norm(
+                        kps_centroids[idx + 1 :] - kps_centroids[idx], dim=1
+                    )
+                    min_pair_side = torch.minimum(box_sides[idx], box_sides[idx + 1 :])
+                    # Suppress if keypoints are missing OR centroids are too close (same face)
+                    same_face_kps = (~rest_valid) | (
+                        centroid_dist < (min_kps_separation_ratio * min_pair_side)
+                    )
+                    soft_dup = soft_overlap & same_face_kps
+                else:
+                    soft_dup = soft_overlap
+                suppressed[idx + 1 :] |= hard_dup | soft_dup
+            else:
+                suppressed[idx + 1 :] |= hard_dup
+
+        keep_local = torch.tensor(keep_positions, dtype=torch.long, device=boxes.device)
+        return order[keep_local]
+
     def _filter_detections_gpu(
         self,
         scores_list,
@@ -287,6 +392,7 @@ class FaceDetectors:
         det_scale,
         max_num,
         skip_nms=False,
+        has_rotations: bool = False,
     ):
         """
         Performs GPU-accelerated NMS, automatic heuristic sorting, and filtering on raw detections.
@@ -321,7 +427,9 @@ class FaceDetectors:
 
         scores_np = np.vstack(scores_list)
         kpss_np = np.vstack(kpss_list)
-        target_device = "cpu" if bboxes_np.shape[0] <= 512 else self.models_processor.device
+        target_device = (
+            "cpu" if bboxes_np.shape[0] <= 512 else self.models_processor.device
+        )
 
         scores_tensor = torch.tensor(
             scores_np, dtype=torch.float32, device=target_device
@@ -329,9 +437,7 @@ class FaceDetectors:
         bboxes_tensor = torch.tensor(
             bboxes_np, dtype=torch.float32, device=target_device
         )
-        kpss_tensor = torch.tensor(
-            kpss_np, dtype=torch.float32, device=target_device
-        )
+        kpss_tensor = torch.tensor(kpss_np, dtype=torch.float32, device=target_device)
 
         if bboxes_tensor.numel() == 0:
             return None, None, None
@@ -346,13 +452,19 @@ class FaceDetectors:
         scores_tensor = scores_tensor.contiguous()
 
         # ----------------------------------------------------------------------
-        # 2. NON-MAXIMUM SUPPRESSION (NMS)
+        # 2. KEYPOINT-AWARE NON-MAXIMUM SUPPRESSION (NMS)
         # ----------------------------------------------------------------------
         if not skip_nms:
-            nms_thresh = 0.4
-            # NMS must rely strictly on raw network confidence.
-            # Multiplying by area here would allow bloated bad rotations to absorb good ones.
-            keep_indices = nms(bboxes_tensor, scores_tensor, iou_threshold=nms_thresh)
+            # Keeps distinct overlapping/embracing faces whose 5-point landmarks
+            # are well separated, while suppressing true duplicate boxes.
+            keep_indices = self.apply_keypoint_aware_nms(
+                bboxes_tensor,
+                scores_tensor,
+                kpss_tensor,
+                base_iou_threshold=0.40,
+                hard_duplicate_iou=0.70,
+                min_kps_separation_ratio=0.30,
+            )
             det_boxes = bboxes_tensor[keep_indices]
             det_kpss = kpss_tensor[keep_indices]
             det_scores = scores_tensor[keep_indices]
@@ -362,35 +474,37 @@ class FaceDetectors:
             det_scores = scores_tensor
 
         # ----------------------------------------------------------------------
-        # 3. GEOMETRIC SANITY CHECK (KPS Boundary Validation)
+        # 3. GEOMETRIC SANITY CHECK (Pose-Tolerant KPS Boundary Validation)
         # ----------------------------------------------------------------------
-        # Anomalies from incorrect rotations often produce KPS coordinates that
-        # fall far outside their own bounding box. We filter these geometric impossibilities.
+        # Use one uniform, pose-tolerant sanity rule for both rotated and upright
+        # passes so side-profile faces are never dropped asymmetrically just
+        # because another frontal face is present in the frame.
         if det_boxes.shape[0] > 0:
-            box_widths = det_boxes[:, 2] - det_boxes[:, 0]
-            box_heights = det_boxes[:, 3] - det_boxes[:, 1]
+            box_widths = (det_boxes[:, 2] - det_boxes[:, 0]).clamp(min=1.0)
+            box_heights = (det_boxes[:, 3] - det_boxes[:, 1]).clamp(min=1.0)
 
-            # 15% tolerance margin
-            margin_x = box_widths * 0.15
-            margin_y = box_heights * 0.15
+            margin_x = torch.clamp(box_widths * 0.40, min=10.0)
+            margin_y = torch.clamp(box_heights * 0.40, min=10.0)
 
             min_x = det_boxes[:, 0] - margin_x
             min_y = det_boxes[:, 1] - margin_y
             max_x = det_boxes[:, 2] + margin_x
             max_y = det_boxes[:, 3] + margin_y
 
-            # Check if all 5 keypoints are within the expanded bounding box
-            valid_kps_mask = (
+            in_bounds = (
                 (det_kpss[:, :, 0] >= min_x.unsqueeze(1))
                 & (det_kpss[:, :, 0] <= max_x.unsqueeze(1))
                 & (det_kpss[:, :, 1] >= min_y.unsqueeze(1))
                 & (det_kpss[:, :, 1] <= max_y.unsqueeze(1))
-            ).all(dim=1)
-
-            if valid_kps_mask.any():
-                det_boxes = det_boxes[valid_kps_mask]
-                det_kpss = det_kpss[valid_kps_mask]
-                det_scores = det_scores[valid_kps_mask]
+            )
+            # Require at least 2 of 5 keypoints inside the generously padded bbox
+            # to reject completely corrupted predictions without dropping profiles.
+            valid_kps_mask = in_bounds.sum(dim=1) >= 2
+            det_boxes = det_boxes[valid_kps_mask]
+            det_kpss = det_kpss[valid_kps_mask]
+            det_scores = det_scores[valid_kps_mask]
+            if det_boxes.shape[0] == 0:
+                return None, None, None
 
         # ----------------------------------------------------------------------
         # 4. AUTOMATIC NON-LINEAR SORTING HEURISTIC
@@ -430,17 +544,68 @@ class FaceDetectors:
         # ----------------------------------------------------------------------
         # 5. CPU TRANSFER & FINAL SCALING
         # ----------------------------------------------------------------------
-        det_scale_val = (
-            float(det_scale.cpu().item())
-            if isinstance(det_scale, torch.Tensor)
-            else float(det_scale)
-        )
+        if isinstance(det_scale, torch.Tensor):
+            if det_scale.numel() == 2:
+                vals = det_scale.detach().cpu().tolist()
+                scale_x, scale_y = float(vals[0]), float(vals[1])
+            else:
+                scale_x = scale_y = float(det_scale.cpu().item())
+        elif isinstance(det_scale, (tuple, list)) and len(det_scale) == 2:
+            scale_x, scale_y = float(det_scale[0]), float(det_scale[1])
+        else:
+            scale_x = scale_y = float(det_scale)
 
-        det = det_boxes.cpu().numpy() / det_scale_val
-        kpss_final = det_kpss.cpu().numpy() / det_scale_val
+        det = det_boxes.cpu().numpy()
+        det[:, [0, 2]] /= scale_x
+        det[:, [1, 3]] /= scale_y
+        kpss_final = det_kpss.cpu().numpy()
+        kpss_final[:, :, 0] /= scale_x
+        kpss_final[:, :, 1] /= scale_y
         score_values = det_scores.cpu().numpy()
 
         return det, kpss_final, score_values
+
+    @staticmethod
+    def should_replace_kps5(
+        landmark_detect_mode: str,
+        landmark_scores: Any,
+        det_score: Any = None,
+        *,
+        refined_kps5: np.ndarray | None = None,
+        face_bbox: np.ndarray | None = None,
+        original_kps5: np.ndarray | None = None,
+        all_face_bboxes: Any = None,
+        face_index: int = -1,
+        min_landmark_score: float = 0.25,
+    ) -> bool:
+        """Spatial & confidence gate deciding whether refined 5-pt landmarks replace detector kps_5.
+
+        Never compares incompatible heatmap peak scores directly against detector
+        confidence scores. Instead validates geometry (within own bbox, bounded
+        drift, not hijacked onto a neighbor bbox) plus a low confidence floor.
+        """
+        effective_scores = (
+            None
+            if landmark_detect_mode in ("478", "orformer98", "hrffa")
+            else landmark_scores
+        )
+        if refined_kps5 is not None:
+            return faceutil.validate_refined_kps5(
+                refined_kps5,
+                face_bbox=face_bbox,
+                original_kps5=original_kps5,
+                all_face_bboxes=all_face_bboxes,
+                face_index=face_index,
+                landmark_scores=effective_scores,
+                min_landmark_score=min_landmark_score,
+            )
+        if effective_scores is None or len(effective_scores) == 0:
+            return True
+        scores_arr = np.asarray(effective_scores, dtype=np.float32).reshape(-1)
+        valid_scores = scores_arr[np.isfinite(scores_arr)]
+        if valid_scores.size == 0:
+            return True
+        return float(np.mean(valid_scores)) >= float(min_landmark_score)
 
     def _refine_landmarks(
         self,
@@ -460,15 +625,42 @@ class FaceDetectors:
         """
         kpss_5 = kpss.copy()
         if use_landmark_detection and img_landmark is not None and len(kpss_5) > 0:
-            # We need to filter kwargs to remove arguments that are already passed positionally
-            # to run_detect_landmark to avoid "got multiple values for argument" error.
-            # run_detect_landmark signature: (img, bbox, det_kpss, detect_mode, score, from_points, **kwargs)
+            from app.processors.face_landmark_detectors import (
+                assign_head_bboxes_to_faces,
+            )
+
+            # Filter kwargs already passed positionally to run_detect_landmark
             landmark_kwargs = kwargs.copy()
-            for key in ["img", "score", "from_points"]:
+            for key in ["img", "score", "from_points", "neighbor_bboxes"]:
                 landmark_kwargs.pop(key, None)
 
+            assigned_heads: list[np.ndarray | None] | None = None
+            if landmark_detect_mode == "hrffa":
+                frame_heads = landmark_kwargs.get("head_bboxes")
+                if frame_heads is None and hasattr(
+                    self.function_worker, "run_detect_head_bboxes"
+                ):
+                    frame_heads = self.function_worker.run_detect_head_bboxes(
+                        img_landmark
+                    )
+                if frame_heads is not None and len(frame_heads) > 0:
+                    assigned_heads = assign_head_bboxes_to_faces(frame_heads, det)
+
+            min_lm_score = max(0.20, float(landmark_score) * 0.5)
             refined_kpss: list[np.ndarray] = []
             for i in range(kpss_5.shape[0]):
+                face_kwargs = landmark_kwargs.copy()
+                if len(det) > 1:
+                    face_kwargs["neighbor_bboxes"] = [
+                        det[j] for j in range(len(det)) if j != i
+                    ]
+                if assigned_heads is not None:
+                    head_box_i = assigned_heads[i]
+                    face_kwargs["head_bboxes"] = (
+                        np.asarray([head_box_i], dtype=np.float32)
+                        if head_box_i is not None
+                        else np.empty((0, 4), dtype=np.float32)
+                    )
                 landmark_kpss_5, landmark_kpss, landmark_scores = (
                     self.function_worker.run_detect_landmark(
                         img_landmark,
@@ -477,23 +669,23 @@ class FaceDetectors:
                         landmark_detect_mode,
                         landmark_score,
                         from_points,
-                        **landmark_kwargs,
+                        **face_kwargs,
                     )
                 )
                 refined_kpss.append(
                     landmark_kpss if len(landmark_kpss) > 0 else kpss_5[i]
                 )
-                # If the new landmarks have a higher confidence, replace the old 5-point landmarks.
-                # '478' and 'orformer98' bypass the comparison because their "scores"
-                # are not detection confidences ('478' returns blendshapes;
-                # 'orformer98' returns visibility derived from an uncalibrated blend
-                # weight that sits near 0.5 on clean faces). Comparing either against
-                # the detector's confidence would throw away good refined keypoints.
                 if len(landmark_kpss_5) > 0:
-                    if (
-                        landmark_detect_mode in ("478", "orformer98")
-                        or len(landmark_scores) == 0
-                        or np.mean(landmark_scores) > np.mean(score_values[i])
+                    if self.should_replace_kps5(
+                        landmark_detect_mode,
+                        landmark_scores,
+                        score_values[i] if i < len(score_values) else None,
+                        refined_kps5=landmark_kpss_5,
+                        face_bbox=det[i],
+                        original_kps5=kpss_5[i],
+                        all_face_bboxes=det,
+                        face_index=i,
+                        min_landmark_score=min_lm_score,
                     ):
                         kpss_5[i] = landmark_kpss_5
             kpss = np.array(refined_kpss, dtype=object)
@@ -552,8 +744,9 @@ class FaceDetectors:
         rotation_angles: list[int] | None = None,
         bypass_bytetrack: bool = False,
         control_override: dict | None = None,
+        return_scores: bool = False,
         **kwargs: Any,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    ) -> tuple:
         """
         Main dispatcher for running face detection. Selects and runs the appropriate model.
         Supports tracking via 'previous_detections'. Strictly typed to ensure inputs are pre-loaded
@@ -575,6 +768,13 @@ class FaceDetectors:
         # FULL DETECTION FALLBACK
         detector = self.detector_map.get(detect_mode)
         if not detector:
+            if return_scores:
+                return (
+                    np.empty((0, 4)),
+                    np.empty((0, 5, 2)),
+                    np.empty((0,), dtype=object),
+                    np.empty((0,), dtype=np.float32),
+                )
             return np.empty((0, 4)), np.empty((0, 5, 2)), np.empty((0,), dtype=object)
 
         model_name = detector["model_name"]
@@ -590,6 +790,13 @@ class FaceDetectors:
             print(
                 f"[ERROR] {model_name} model failed to load or is not available. Skipping detection."
             )
+            if return_scores:
+                return (
+                    np.empty((0, 4)),
+                    np.empty((0, 5, 2)),
+                    np.empty((0,), dtype=object),
+                    np.empty((0,), dtype=np.float32),
+                )
             return np.empty((0, 4)), np.empty((0, 5, 2)), np.empty((0,), dtype=object)
 
         detection_function = detector["function"]
@@ -719,21 +926,37 @@ class FaceDetectors:
             tracked_kpss_5 = []
             tracked_kpss_all = []
             tracked_scores = []
+            tracked_ids: list[int | None] = []
 
-            for tlwh, tid, t_score in target_snapshots:
-                # Convert back to [x1, y1, x2, y2]
-                t_bbox = np.array(
-                    [tlwh[0], tlwh[1], tlwh[0] + tlwh[2], tlwh[1] + tlwh[3]]
+            # Exclusive 1-to-1 Hungarian association between ByteTrack boxes and raw
+            # detections so two overlapping tracks never steal the same face's keypoints.
+            track_bboxes = [
+                np.array(
+                    [tlwh[0], tlwh[1], tlwh[0] + tlwh[2], tlwh[1] + tlwh[3]],
+                    dtype=np.float32,
                 )
+                for tlwh, _tid, _t_score in target_snapshots
+            ]
+            track_to_det_idx: dict[int, int] = {}
+            min_reassoc_iou = 0.30
+            if track_bboxes and len(det) > 0:
+                iou_cost = np.ones((len(track_bboxes), len(det)), dtype=np.float64)
+                for trk_i, trk_box in enumerate(track_bboxes):
+                    for det_j, det_box in enumerate(det):
+                        iou_cost[trk_i, det_j] = 1.0 - float(
+                            self._calculate_iou(trk_box, det_box)
+                        )
+                row_ind, col_ind = linear_sum_assignment(iou_cost)
+                for trk_i, det_j in zip(row_ind, col_ind):
+                    matched_iou = 1.0 - float(iou_cost[trk_i, det_j])
+                    if matched_iou >= min_reassoc_iou:
+                        track_to_det_idx[int(trk_i)] = int(det_j)
 
-                # Match landmarks from current detections back to the tracked object via IoU
-                best_iou = 0
-                match_idx = -1
-                for i, d in enumerate(det):
-                    iou = self._calculate_iou(t_bbox, d)
-                    if iou > best_iou:
-                        best_iou = iou
-                        match_idx = i
+            max_coast_frames = 5
+            for trk_i, ((_tlwh, tid, t_score), t_bbox) in enumerate(
+                zip(target_snapshots, track_bboxes)
+            ):
+                match_idx = track_to_det_idx.get(trk_i, -1)
 
                 if match_idx != -1:
                     # Update Cumulative Similarity Score for UI stability
@@ -746,29 +969,53 @@ class FaceDetectors:
                             )
                         else:
                             cum_score = t_score
-                        # BT-08: record last_seen so stale entries can be evicted
+                        # BT-08: record last_seen, bbox, and reset coast counter
                         self.track_history[tid] = {
                             "cum_score": cum_score,
                             "last_seen": current_frame_seq,
-                            "kps": kpss_5[match_idx],
+                            "kps": np.asarray(
+                                kpss_5[match_idx], dtype=np.float32
+                            ).copy(),
+                            "bbox": t_bbox.copy(),
+                            "coast_frames": 0,
                         }
 
                     tracked_det.append(t_bbox)
                     tracked_kpss_5.append(kpss_5[match_idx])
                     tracked_kpss_all.append(kpss[match_idx])
                     tracked_scores.append(cum_score)
+                    tracked_ids.append(int(tid))
                 else:
-                    # BT-04: coasted track — no matching raw detection; use Kalman-predicted
-                    # position with last known landmarks so brief occlusions are handled
+                    # Coasted track: translate last known landmarks along Kalman motion
+                    # and cap coasting so stale ghost faces do not drift indefinitely.
                     with self._track_history_lock:
                         hist = self.track_history.get(tid)
-                    if hist is not None and hist.get("kps") is not None:
-                        last_kps = hist["kps"]
-                        tracked_det.append(t_bbox)
-                        tracked_kpss_5.append(last_kps)
-                        # No dense landmarks available for coasted tracks; reuse 5-pt kps
-                        tracked_kpss_all.append(last_kps)
-                        tracked_scores.append(hist["cum_score"])
+                        if hist is not None and hist.get("kps") is not None:
+                            coast_frames = int(hist.get("coast_frames", 0)) + 1
+                            hist["coast_frames"] = coast_frames
+                            if coast_frames <= max_coast_frames:
+                                translated_kps = np.asarray(
+                                    hist["kps"], dtype=np.float32
+                                ).copy()
+                                prev_bbox = hist.get("bbox")
+                                if prev_bbox is not None and len(prev_bbox) >= 4:
+                                    old_cx = 0.5 * (
+                                        float(prev_bbox[0]) + float(prev_bbox[2])
+                                    )
+                                    old_cy = 0.5 * (
+                                        float(prev_bbox[1]) + float(prev_bbox[3])
+                                    )
+                                    new_cx = 0.5 * (float(t_bbox[0]) + float(t_bbox[2]))
+                                    new_cy = 0.5 * (float(t_bbox[1]) + float(t_bbox[3]))
+                                    translated_kps[:, 0] += new_cx - old_cx
+                                    translated_kps[:, 1] += new_cy - old_cy
+                                hist["kps"] = translated_kps.copy()
+                                hist["bbox"] = t_bbox.copy()
+                                tracked_det.append(t_bbox)
+                                tracked_kpss_5.append(translated_kps)
+                                tracked_kpss_all.append(translated_kps)
+                                tracked_scores.append(hist["cum_score"])
+                                tracked_ids.append(int(tid))
 
             # BT-08: evict stale track_history entries (last seen > track_buffer frames ago)
             track_buffer = int(control.get("ByteTrackTrackBufferSlider", 30))
@@ -789,6 +1036,7 @@ class FaceDetectors:
                 # but refine_landmarks logic handles it
                 kpss = np.array(tracked_kpss_all, dtype=object)
                 score_values = np.array(tracked_scores, dtype=np.float32).flatten()
+                self.last_track_ids = tracked_ids
             else:
                 # BT-12 / BT-14: no confirmed tracks yet (first frame, scene cut, or
                 # tracker reset after seek).  Fall back to raw detector output so that
@@ -800,20 +1048,22 @@ class FaceDetectors:
                         if len(det_scores) == len(det)
                         else np.full(len(det), 0.9, dtype=np.float32)
                     )
+                    self.last_track_ids = [None] * len(det)
                     # det, kpss_5, kpss already hold the raw detector output — keep them
                 else:
                     det = np.empty((0, 4), dtype=np.float32)
                     kpss_5 = np.empty((0, 5, 2), dtype=np.float32)
                     kpss = np.empty((0,), dtype=object)
                     score_values = np.empty((0,), dtype=np.float32)
+                    self.last_track_ids = []
+        else:
+            self.last_track_ids = [None] * len(det)
 
         # Optionally refine landmarks (if the user wants detailed landmarks)
         bytetrack_active = use_bytetrack and BYTETracker is not None
+        current_scores = score_values if bytetrack_active else det_scores
         if use_landmark_detection and len(det) > 0:
-            # Use tracked scores when ByteTrack is active, otherwise actual detector scores
-            current_scores = score_values if bytetrack_active else det_scores
-
-            det_r, kpss_5_r, kpss_r, _ = self._refine_landmarks(
+            det_r, kpss_5_r, kpss_r, scores_r = self._refine_landmarks(
                 img,
                 det,
                 kpss_5,
@@ -824,8 +1074,12 @@ class FaceDetectors:
                 from_points,
                 **kwargs,
             )
+            if return_scores:
+                return det_r, kpss_5_r, kpss_r, scores_r
             return det_r, kpss_5_r, kpss_r
 
+        if return_scores:
+            return det, kpss_5, kpss, current_scores
         return det, kpss_5, kpss
 
     def reset_tracker(self):
@@ -844,6 +1098,7 @@ class FaceDetectors:
                 pass
         with self._track_history_lock:
             self.track_history.clear()
+            self.last_track_ids = []
 
     def _calculate_iou(self, boxA, boxB):
         """
@@ -995,18 +1250,14 @@ class FaceDetectors:
                 ]
                 pos_kpss = np.stack(preds, axis=-1).reshape((-1, 5, 2))
 
-                # Handle multi-rotation logic (filtering by face orientation)
+                # Handle multi-rotation logic (filter by pose-tolerant roll angle)
                 if do_rotation:
                     for i in range(len(pos_kpss)):
-                        face_size = max(
-                            pos_bboxes[i][2] - pos_bboxes[i][0],
-                            pos_bboxes[i][3] - pos_bboxes[i][1],
+                        roll_angle_deg = faceutil.estimate_face_roll_angle_deg(
+                            pos_kpss[i]
                         )
-                        angle_deg_to_front = faceutil.get_face_orientation(
-                            face_size, pos_kpss[i]
-                        )
-                        # Discard faces that are not facing front
-                        if abs(angle_deg_to_front) > 50.00:
+                        # Discard faces that are sideways/upside-down in this rotated pass
+                        if abs(roll_angle_deg) > 60.0:
                             pos_scores[i] = 0.0
                         if angle != 0:
                             pos_kpss[i] = faceutil.trans_points2d(pos_kpss[i], IM)
@@ -1033,6 +1284,7 @@ class FaceDetectors:
             img.shape[2],
             det_scale,
             kwargs.get("max_num"),
+            has_rotations=len(rotation_angles) > 1,
         )
         if det is None:
             return (
@@ -1162,18 +1414,14 @@ class FaceDetectors:
                 ]
                 pos_kpss = np.stack(preds, axis=-1).reshape((-1, 5, 2))
 
-                # Handle multi-rotation logic (filtering by face orientation)
+                # Handle multi-rotation logic (filter by pose-tolerant roll angle)
                 if do_rotation:
                     for i in range(len(pos_kpss)):
-                        face_size = max(
-                            pos_bboxes[i][2] - pos_bboxes[i][0],
-                            pos_bboxes[i][3] - pos_bboxes[i][1],
+                        roll_angle_deg = faceutil.estimate_face_roll_angle_deg(
+                            pos_kpss[i]
                         )
-                        angle_deg_to_front = faceutil.get_face_orientation(
-                            face_size, pos_kpss[i]
-                        )
-                        # Discard faces that are not facing front
-                        if abs(angle_deg_to_front) > 50.00:
+                        # Discard faces that are sideways/upside-down in this rotated pass
+                        if abs(roll_angle_deg) > 60.0:
                             pos_scores[i] = 0.0
                         if angle != 0:
                             pos_kpss[i] = faceutil.trans_points2d(pos_kpss[i], IM)
@@ -1200,6 +1448,7 @@ class FaceDetectors:
             img.shape[2],
             det_scale,
             kwargs.get("max_num"),
+            has_rotations=len(rotation_angles) > 1,
         )
         if det is None:
             return (
@@ -1307,14 +1556,10 @@ class FaceDetectors:
                         score_raw.flatten()
                     )  # Flatten again after filtering
                     for i in range(len(kpss_raw)):
-                        face_size = max(
-                            bboxes_raw[i][2] - bboxes_raw[i][0],
-                            bboxes_raw[i][3] - bboxes_raw[i][1],
+                        roll_angle_deg = faceutil.estimate_face_roll_angle_deg(
+                            kpss_raw[i]
                         )
-                        angle_deg_to_front = faceutil.get_face_orientation(
-                            face_size, kpss_raw[i]
-                        )
-                        if abs(angle_deg_to_front) > 50.00:
+                        if abs(roll_angle_deg) > 60.0:
                             score_raw_flat_filtered[i] = (
                                 0.0  # Modify the flattened copy
                             )
@@ -1348,6 +1593,7 @@ class FaceDetectors:
             img.shape[2],
             det_scale,
             kwargs.get("max_num"),
+            has_rotations=len(rotation_angles) > 1,
         )
         if det is None:
             return (
@@ -1423,7 +1669,16 @@ class FaceDetectors:
         scores_list, bboxes_list, kpss_list = [], [], []
         cx, cy = final_input_size[0] / 2, final_input_size[1] / 2
 
-        for angle in rotation_angles:
+        # VR180 detectors output boxes with synthetic upright keypoints (no orientation
+        # cue), so running 4 auto-rotation angles only causes 4 synthetic copies to
+        # compete randomly in NMS. Keep angle 0 when multi-angle auto-rotation is passed.
+        effective_angles = (
+            [0]
+            if (len(rotation_angles) > 1 and 0 in rotation_angles)
+            else rotation_angles
+        )
+
+        for angle in effective_angles:
             if angle != 0:
                 aimg, M = faceutil.transform(
                     det_img, (cx, cy), input_size[0], 1.0, angle
@@ -1501,6 +1756,7 @@ class FaceDetectors:
             img.shape[2],
             det_scale,
             kwargs.get("max_num"),
+            has_rotations=len(rotation_angles) > 1,
         )
         if det is None:
             return (
@@ -1540,7 +1796,16 @@ class FaceDetectors:
         scores_list, bboxes_list, kpss_list = [], [], []
         cx, cy = final_input_size[0] / 2, final_input_size[1] / 2
 
-        for angle in rotation_angles:
+        # VR180 detectors output boxes with synthetic upright keypoints (no orientation
+        # cue), so running 4 auto-rotation angles only causes 4 synthetic copies to
+        # compete randomly in NMS. Keep angle 0 when multi-angle auto-rotation is passed.
+        effective_angles = (
+            [0]
+            if (len(rotation_angles) > 1 and 0 in rotation_angles)
+            else rotation_angles
+        )
+
+        for angle in effective_angles:
             if angle != 0:
                 aimg, M = faceutil.transform(
                     det_img, (cx, cy), input_size[0], 1.0, angle
@@ -1618,6 +1883,7 @@ class FaceDetectors:
             img.shape[2],
             det_scale,
             kwargs.get("max_num"),
+            has_rotations=len(rotation_angles) > 1,
         )
         if det is None:
             return (
@@ -1718,7 +1984,8 @@ class FaceDetectors:
                         if len(self.center_cache) < 100:  # Added limit to cache size
                             self.center_cache[key] = anchor_centers
 
-                scores_val = cls_pred * obj_pred
+                # OpenCV Zoo YuNet calibrated score = sqrt(cls * obj)
+                scores_val = np.sqrt(np.clip(cls_pred * obj_pred, 0.0, None))
                 # Flatten scores_val before comparison
                 scores_val_flat = scores_val.flatten()
                 pos_inds = np.where(scores_val_flat >= score)[0]
@@ -1774,14 +2041,10 @@ class FaceDetectors:
                         pos_scores.flatten()
                     )  # Flatten again after filtering
                     for i in range(len(pos_kpss)):
-                        face_size = max(
-                            pos_bboxes[i][2] - pos_bboxes[i][0],
-                            pos_bboxes[i][3] - pos_bboxes[i][1],
+                        roll_angle_deg = faceutil.estimate_face_roll_angle_deg(
+                            pos_kpss[i]
                         )
-                        angle_deg_to_front = faceutil.get_face_orientation(
-                            face_size, pos_kpss[i]
-                        )
-                        if abs(angle_deg_to_front) > 50.00:
+                        if abs(roll_angle_deg) > 60.0:
                             pos_scores_flat_filtered[i] = (
                                 0.0  # Modify the flattened copy
                             )
@@ -1815,6 +2078,7 @@ class FaceDetectors:
             img.shape[2],
             det_scale,
             kwargs.get("max_num"),
+            has_rotations=len(rotation_angles) > 1,
         )
         if det is None:
             return (

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import copy
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -618,8 +619,6 @@ def test_prompt_job_name_guards_missing_media_path_and_snapshot_spill_cleanup(
 
 
 # --- Job manager lifecycle & cancellation regression tests ---
-from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 
 def test_unload_unused_models_between_jobs_and_keep_alive():
@@ -698,9 +697,7 @@ def test_handle_batch_completion_defers_while_loading_master_assets(monkeypatch)
     from app.ui.widgets.actions import job_manager_actions as jma
 
     scheduled: list[object] = []
-    monkeypatch.setattr(
-        jma.QTimer, "singleShot", lambda _ms, cb: scheduled.append(cb)
-    )
+    monkeypatch.setattr(jma.QTimer, "singleShot", lambda _ms, cb: scheduled.append(cb))
 
     mw = SimpleNamespace(
         _loading_master_assets=True,

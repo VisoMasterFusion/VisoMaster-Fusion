@@ -5,9 +5,13 @@ Tests for widget visibility, widget components, layout/control actions, and DFMM
 from __future__ import annotations
 
 import os
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import numpy as np
+
 from app.helpers.miscellaneous import DFMModelManager
+from app.ui.widgets.actions import common_actions
 from app.ui.widgets.actions.common_actions import show_hide_related_widgets
 
 
@@ -1139,6 +1143,8 @@ def test_control_actions_unload_and_denoiser_kv_handlers(monkeypatch):
     # Denoiser toggle OFF clears target KV maps
     tf_off = SimpleNamespace(
         assigned_kv_map={"l0": {"k": torch.ones(2)}},
+        _assigned_kv_average_mode=False,
+        _kv_state=({"l0": {"k": torch.ones(2)}}, False),
         aged_kv_map={"l0": {"k": torch.ones(2)}},
     )
     mw_off = SimpleNamespace(
@@ -1172,6 +1178,8 @@ def test_control_actions_unload_and_denoiser_kv_handlers(monkeypatch):
             cast(Any, mw_off), False, "DenoiserUNetEnableBeforeRestorersToggle"
         )
     assert tf_off.assigned_kv_map is None
+    assert tf_off._assigned_kv_average_mode is None
+    assert tf_off._kv_state is None
     assert tf_off.aged_kv_map is None
     assert mw_off.current_kv_tensors_map is None
 
@@ -1329,10 +1337,6 @@ def test_control_actions_restorer_enhancer_and_face_editor_state_changes(monkeyp
 
 
 # --- BGR888 pixmap, detached thumbnail QImage, and VRAM bar dedup tests ---
-from types import SimpleNamespace
-from unittest.mock import MagicMock
-import numpy as np
-from app.ui.widgets.actions import common_actions
 
 
 def test_common_actions_bgr888_pixmap_and_vram_bar_dedup():
@@ -1342,7 +1346,7 @@ def test_common_actions_bgr888_pixmap_and_vram_bar_dedup():
     _ = app
 
     frame_bgr = np.zeros((16, 16, 3), dtype=np.uint8)
-    frame_bgr[:, :, 0] = 10   # B
+    frame_bgr[:, :, 0] = 10  # B
     frame_bgr[:, :, 1] = 120  # G
     frame_bgr[:, :, 2] = 240  # R
 
@@ -1388,3 +1392,70 @@ def test_extract_frame_as_image_detaches_same_size_thumbnail(tmp_path):
     assert qimg is not None and not qimg.isNull()
     c = qimg.pixelColor(10, 10)
     assert (c.red(), c.green(), c.blue()) == (230, 150, 20)
+
+
+def test_target_and_input_face_lazy_embedding_avoids_double_warp(tmp_path):
+    import cv2
+    import torch
+    from app.ui.widgets import widget_components as wc
+
+    # 1. InputFaceCardButton.ensure_embedding extracts missing model from full-res media_path + kps_5
+    img_path = tmp_path / "src_face.png"
+    cv2.imwrite(str(img_path), np.full((128, 128, 3), 120, dtype=np.uint8))
+
+    rec_calls = []
+
+    def _fake_rec(img_chw, kps, sim_type, model_name, skip_align=False):
+        rec_calls.append((tuple(img_chw.shape), kps, model_name, skip_align))
+        return np.full(512, 0.25, dtype=np.float32), None
+
+    mw = SimpleNamespace(
+        models_processor=SimpleNamespace(device=torch.device("cpu")),
+        function_worker=SimpleNamespace(run_recognize_direct=_fake_rec),
+        control={},
+    )
+
+    kps_5 = np.array(
+        [[40, 50], [80, 50], [60, 70], [45, 90], [75, 90]], dtype=np.float32
+    )
+    in_btn = wc.InputFaceCardButton.__new__(wc.InputFaceCardButton)
+    in_btn.main_window = mw
+    in_btn.face_id = "in_1"
+    in_btn.media_path = str(img_path)
+    in_btn.cropped_face = np.full((112, 112, 3), 120, dtype=np.uint8)
+    in_btn.embedding_store = {"kps_5": kps_5}
+
+    emb_sim = in_btn.get_embedding("SimSwapArcFace")
+    assert emb_sim.shape == (512,)
+    assert rec_calls[-1][0] == (3, 128, 128)
+    assert rec_calls[-1][2] == "SimSwapArcFace"
+    assert rec_calls[-1][3] is False
+
+    # 2. TargetFaceCardButton.get_embedding uses loose _source_roi when present (no double warp)
+    tgt_btn = wc.TargetFaceCardButton.__new__(wc.TargetFaceCardButton)
+    tgt_btn.main_window = mw
+    tgt_btn.face_id = "tgt_1"
+    tgt_btn.cropped_face = np.full((112, 112, 3), 90, dtype=np.uint8)
+    tgt_btn._source_roi = np.full((200, 200, 3), 90, dtype=np.uint8)
+    tgt_btn._source_kps_5 = kps_5
+    tgt_btn.embedding_store = {}
+
+    emb_t = tgt_btn.get_embedding("GhostArcFace")
+    assert emb_t.shape == (512,)
+    assert rec_calls[-1][0] == (3, 200, 200)
+    assert rec_calls[-1][3] is False
+
+    # 3. Legacy TargetFaceCardButton without loose ROI uses skip_align=True on 112x112 crop
+    tgt_legacy = wc.TargetFaceCardButton.__new__(wc.TargetFaceCardButton)
+    tgt_legacy.main_window = mw
+    tgt_legacy.face_id = "tgt_legacy"
+    tgt_legacy.cropped_face = np.full((112, 112, 3), 90, dtype=np.uint8)
+    tgt_legacy._source_roi = None
+    tgt_legacy._source_kps_5 = None
+    tgt_legacy.embedding_store = {}
+
+    emb_leg = tgt_legacy.get_embedding("SimSwapArcFace")
+    assert emb_leg.shape == (512,)
+    assert rec_calls[-1][0] == (3, 112, 112)
+    assert rec_calls[-1][1] is None
+    assert rec_calls[-1][3] is True

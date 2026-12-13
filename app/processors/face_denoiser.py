@@ -15,7 +15,6 @@ if TYPE_CHECKING:
     from PIL import Image
 
 from app.processors.utils import faceutil
-from app.processors.utils import platform_support
 from app.helpers.miscellaneous import is_file_exists
 from app.helpers.downloader import download_file
 from app.processors.utils.ref_ldm_kv_embedding import KVExtractor
@@ -971,9 +970,10 @@ class FaceDenoiser:
             decoded_image_normalized_bchw, nan=0.0, posinf=1.0, neginf=-1.0
         )
 
-        # Softly map decoded VQGAN output into [-1, 1] using tanh_() (preserving
-        # original soft highlight/shadow rolloff and hot-spot threshold calibration).
-        decoded_image_normalized_bchw.tanh_()
+        # Linearly clamp decoded VQGAN output into [-1, 1] (ReF-LDM VQGAN has
+        # tanh_out=False and outputs directly in [-1, 1]; applying tanh() crushed
+        # skin red highlights nonlinearly and caused color drift).
+        decoded_image_normalized_bchw.clamp_(-1.0, 1.0)
         image_after_postproc_float_0_1: torch.Tensor = (
             decoded_image_normalized_bchw.squeeze(0)
             .add_(1.0)
@@ -1005,31 +1005,17 @@ class FaceDenoiser:
 
         # --- COLOR MATCHING BLOCK ---
         if ENABLE_COLOR_MATCH:
-            # We scale res_tensor to [0, 255] float32 as expected by faceutil modules
+            # Spatial low-frequency LAB color anchor for pixel-aligned denoising:
+            # preserves the denoiser's high-frequency detail while locking local
+            # chroma (eyes, lips, skin) and broad luminance to the input face.
             ref_tensor: torch.Tensor = image_to_process_cxhxw_uint8
             res_tensor: torch.Tensor = image_after_postproc_float_0_1 * 255.0
 
-            # Secure mask formatting and scaling alignment
-            if color_mask is not None:
-                mask: torch.Tensor = color_mask.clone()
-                if mask.dim() == 2:
-                    mask = mask.unsqueeze(0)
-                if mask.shape[-1] != ref_tensor.shape[-1]:
-                    mask = v2.functional.resize(
-                        mask,
-                        [ref_tensor.shape[-2], ref_tensor.shape[-1]],
-                        antialias=True,
-                    ).squeeze(0)
-                else:
-                    mask = mask.squeeze(0)
-            else:
-                mask = (ref_tensor.sum(dim=0) > 0).float()
-
             try:
-                # Fast, lightweight Reinhard statistical transfer in LAB space.
-                # Locked to 100% blend strength using the facial region mask.
-                matched_result: torch.Tensor = faceutil.apply_reinhard_color_transfer(
-                    ref_tensor, res_tensor, 100.0, mask
+                matched_result: torch.Tensor = (
+                    faceutil.apply_local_lab_color_correction(
+                        ref_tensor, res_tensor, 100.0
+                    )
                 )
                 image_after_postproc_float_0_1 = matched_result / 255.0
             except Exception as e:
@@ -1102,8 +1088,8 @@ class FaceDenoiser:
             ).clamp_(0.0, 1.0)
 
         final_image_uint8: torch.Tensor = (
-            image_after_postproc_float_0_1 * 255.0
-        ).byte()
+            (image_after_postproc_float_0_1 * 255.0).round_().clamp_(0.0, 255.0).byte()
+        )
 
         if h_proc != h_input or w_proc != w_input:
             output_image_cxhxw_uint8: torch.Tensor = v2.functional.resize(

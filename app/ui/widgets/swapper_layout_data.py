@@ -480,6 +480,23 @@ SWAPPER_LAYOUT_DATA: Any = {  # noqa: F811
             "requiredToggleValue": True,
             "help": "Grows or shrinks the occluded region.",
         },
+        "DFLXSegThresholdSlider": {
+            "level": 2,
+            "label": "Confidence Threshold",
+            "min_value": "10",
+            "max_value": "90",
+            "default": "10",
+            "step": 1,
+            "parentToggle": "DFLXSegEnableToggle",
+            "requiredToggleValue": True,
+            "help": (
+                "Minimum XSeg face probability (%) required before a pixel is swapped. "
+                "Values at or below this threshold are treated as occluded/background and "
+                "ramped smoothly up to XSeg's predicted probability, suppressing semi-transparent "
+                "ghost swaps on skin-colored occluders (shoulders, hands, arms) without amplifying "
+                "low-confidence pixels. Default 10 preserves legacy soft behavior and protects eyebrows."
+            ),
+        },
         "OccluderXSegBlurSlider": {
             "level": 1,
             "label": "Occluder/DFL XSeg Blur",
@@ -551,8 +568,41 @@ SWAPPER_LAYOUT_DATA: Any = {  # noqa: F811
                 "This default is a plausible guess, not a measured value."
             ),
         },
-        "XSegMouthEnableToggle": {
+        "SemanticOcclusionGateToggle": {
+            "level": 1,
+            "label": "Semantic Occlusion Gate",
+            "default": False,
+            "parentToggle": "OccluderEnableToggle | DFLXSegEnableToggle",
+            "requiredToggleValue": True,
+            "exec_function": control_actions.handle_face_mask_state_change,
+            "exec_function_args": ["SemanticOcclusionGateToggle"],
+            "help": (
+                "Gates Occluder / DFL XSeg using FaceParser's original-frame semantic "
+                "face classes (skin, brows, eyes, nose, lips) to block bare-skin "
+                "occluders such as another person's shoulder, hand, or arm that can "
+                "fool Occluder/XSeg. Reuses FaceParser labels with zero extra cost "
+                "when FaceParser is already active, and automatically skips gating if "
+                "FaceParser collapses on extreme profiles."
+            ),
+        },
+        "SemanticOcclusionGateSizeSlider": {
             "level": 2,
+            "label": "Size",
+            "min_value": "-20",
+            "max_value": "20",
+            "default": "0",
+            "step": 1,
+            "parentToggle": "SemanticOcclusionGateToggle",
+            "requiredToggleValue": True,
+            "help": (
+                "Grows (positive) or shrinks (negative) the allowed visible-face gate "
+                "region. Use negative values to pull the swap tighter away from "
+                "occluding shoulders/hands, or positive values to expand coverage "
+                "around the jaw and forehead."
+            ),
+        },
+        "XSegMouthEnableToggle": {
+            "level": 1,
             "label": "Xseg Mouth",
             "default": False,
             "parentToggle": "DFLXSegEnableToggle",
@@ -560,7 +610,7 @@ SWAPPER_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "Use second Xseg Mask on mouth region.",
         },
         "DFLXSeg2SizeSlider": {
-            "level": 3,
+            "level": 2,
             "label": "Size",
             "min_value": "-50",
             "max_value": "50",
@@ -571,7 +621,7 @@ SWAPPER_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "Grows or shrinks the occluded mouth region Xseg Mask.",
         },
         "XSeg2BlurSlider": {
-            "level": 3,
+            "level": 2,
             "label": "Blur",
             "min_value": "0",
             "max_value": "100",
@@ -582,7 +632,7 @@ SWAPPER_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "Blur for mouth XSeg Mask",
         },
         "XsegMouthParserSlider": {
-            "level": 3,
+            "level": 2,
             "label": "Mouth",
             "min_value": "0",
             "max_value": "30",
@@ -593,7 +643,7 @@ SWAPPER_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "Grow Mouth Region (uses Faceparser on swap)",
         },
         "XsegUpperLipParserSlider": {
-            "level": 3,
+            "level": 2,
             "label": "Upper Lip",
             "min_value": "0",
             "max_value": "30",
@@ -604,7 +654,7 @@ SWAPPER_LAYOUT_DATA: Any = {  # noqa: F811
             "help": "Grow Upper Lip Region (uses Faceparser on swap)",
         },
         "XsegLowerLipParserSlider": {
-            "level": 3,
+            "level": 2,
             "label": "Lower Lip",
             "min_value": "0",
             "max_value": "30",
@@ -828,6 +878,19 @@ SWAPPER_LAYOUT_DATA: Any = {  # noqa: F811
             "parentToggle": "FaceParserEnableToggle",
             "requiredToggleValue": True,
             "help": "Run the Parser Mask at Pipeline End.",
+        },
+        "FaceParserRespectOcclusionsToggle": {
+            "level": 2,
+            "label": "Respect Original Occlusions",
+            "default": False,
+            "parentToggle": "FaceParserEnableToggle",
+            "requiredToggleValue": True,
+            "help": (
+                "Intersects the FaceParser mask with original-frame semantic face "
+                "classes so hallucinated swapped features or positive Background "
+                "expansion never paint over original background, shoulders, hands, "
+                "hair, or clothing."
+            ),
         },
         "MouthParserInsideToggle": {
             "level": 2,

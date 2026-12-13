@@ -5,8 +5,11 @@ import json
 from app.helpers.build_progress import (
     BuildTimeStore,
     StageTracker,
+    describe_probe_exit_code,
     format_duration,
+    is_diagnostic_error_line,
     parse_build_stage,
+    summarize_probe_failure,
 )
 
 
@@ -213,3 +216,46 @@ class TestTrtBuildDialog:
         # finish() cleanly closes the dialog.
         dlg.finish()
         assert not dlg.isVisible()
+
+
+class TestProbeFailureDiagnostics:
+    def test_describe_access_violation_and_unknown_codes(self):
+        desc = describe_probe_exit_code(3221225477)
+        assert "0xC0000005" in desc
+        assert "Access Violation" in desc
+        assert "opt level" in desc.lower()
+
+        # Signed 32-bit representation should also decode identically.
+        signed_desc = describe_probe_exit_code(-1073741819)
+        assert "0xC0000005" in signed_desc
+
+        unknown_desc = describe_probe_exit_code(42)
+        assert "42" in unknown_desc
+
+    def test_is_diagnostic_error_line(self):
+        assert (
+            is_diagnostic_error_line("2026-12-11 [E:onnxruntime:, trt.cc] failed")
+            is True
+        )
+        assert (
+            is_diagnostic_error_line("[ONNX Prober]: FATAL ERROR out of memory") is True
+        )
+        assert is_diagnostic_error_line("[TRT] Building engine...") is False
+
+    def test_summarize_probe_failure_includes_all_context(self):
+        summary = summarize_probe_failure(
+            model_name="GFPGANv1.4",
+            exit_code=3221225477,
+            attempts=3,
+            precision="fp32",
+            opt_level=5,
+            error_lines=["[E:onnxruntime:, trt_ep.cc] tactic crashed"],
+            timing_cache_cleared=True,
+        )
+        assert "GFPGANv1.4" in summary
+        assert "FP32" in summary
+        assert "opt_level=5" in summary
+        assert "3 attempt(s)" in summary
+        assert "0xC0000005" in summary
+        assert "tactic crashed" in summary
+        assert "cleared the shared tensorrt timing cache" in summary.lower()

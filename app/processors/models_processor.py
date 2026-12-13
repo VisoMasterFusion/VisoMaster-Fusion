@@ -9,10 +9,10 @@ import tempfile
 import time
 import traceback
 import weakref
-from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
-from typing import Dict, TYPE_CHECKING, Any, Optional
+from dataclasses import dataclass
+from typing import Callable, Dict, TYPE_CHECKING, Any, Optional
 from packaging import version
 import numpy as np
 
@@ -56,7 +56,50 @@ except (ImportError, OSError):
     trt = None
 
 from app.processors.utils.dfm_model import DFMModel
-from app.helpers.build_progress import BuildTimeStore, StageTracker
+from app.helpers.build_progress import (
+    BuildTimeStore,
+    StageTracker,
+    describe_probe_exit_code,
+    is_diagnostic_error_line,
+    summarize_probe_failure,
+)
+from app.helpers.trt_engine_versioning import (
+    ACTION_INCOMPATIBLE,
+    ACTION_MIGRATE_AND_TAG,
+    ACTION_SKIP_ALREADY_PRESENT,
+    ACTION_TAG_IN_PLACE,
+    COMPAT_COMPATIBLE,
+    COMPAT_DISALLOWED_PRECISION,
+    COMPAT_OUTDATED,
+    COMPAT_UNTAGGED,
+    SOURCE_LEGACY_ROOT,
+    SOURCE_PRECISION_UNTAGGED,
+    CacheAuditSummary,
+    EngineCompatibilityResult,
+    MigrationCandidate,
+    MigrationReport,
+    OutdatedEngineEntry,
+    TrtRuntimeEnv,
+    build_versioned_engine_prefix,
+    collect_sibling_cache_files,
+    evaluate_engine_compatibility,
+    execute_engine_migration,
+    get_current_trt_runtime_env,
+    parse_engine_filename_info,
+    read_ctx_metadata,
+    stamp_ctx_metadata,
+    strip_version_tag_from_prefix,
+)
+from app.helpers.trt_precision_preferences import (
+    DEFAULT_PROBE_MAX_RETRIES,
+    DEFAULT_TRT_OPT_LEVEL,
+    PRECISION_BF16,
+    PRECISION_FP16,
+    PRECISION_FP32,
+    TrtPrecisionPreferences,
+    is_model_bf16_whitelisted,
+    is_model_strict_fp32,
+)
 from app.processors.models_data import (
     models_dir,
     models_list,
@@ -64,9 +107,11 @@ from app.processors.models_data import (
     compound_models_mapping,
     landmark_model_mapping,
     restorer_model_mapping,
+    bf16_safe_models_list,
     fp16_safe_models_list,
     trt_context_memory_sharing_models,
     tensorrt_shape_infer_models,
+    trt_dynamic_shape_models,
     ARCFACE_DST,
     FFHQ_KPS,
     LANDMARKS_SUBSET_IDXS,
@@ -86,6 +131,22 @@ onnxruntime.set_default_logger_verbosity(0)
 # app/processors/onnx_probe_runner.py and is launched as a subprocess with
 # piped output (see _run_build_probe), so the build log can be streamed to
 # the progress dialog while the build runs.
+
+
+@dataclass(frozen=True)
+class PrecisionCacheInspection:
+    """Detailed cache lookup result for one model and precision."""
+
+    cache_state: str | None = None
+    matched_ctx_path: str | None = None
+    matched_engine_dir: str | None = None
+    matched_cache_prefix: str | None = None
+    location: str | None = None
+    compatibility: EngineCompatibilityResult | None = None
+    stale_ctx_path: str | None = None
+    stale_engine_dir: str | None = None
+    stale_location: str | None = None
+    built_opt_level: int | None = None
 
 
 class ModelsProcessor(QtCore.QObject):
@@ -116,6 +177,112 @@ class ModelsProcessor(QtCore.QObject):
     build_dialog_log = QtCore.Signal(str)  # one streamed probe log line
     build_dialog_stage = QtCore.Signal(str)  # human-readable build phase
     build_dialog_hide = QtCore.Signal()
+
+    # Separate subfolders inside ``trt_engine_cache_path`` so FP16, BF16, and FP32
+    # engines (and their *_ctx.onnx context files) can coexist cleanly on disk.
+    PRECISION_DIR_FP16: str = "engine-fp16"
+    PRECISION_DIR_BF16: str = "engine-bf16"
+    PRECISION_DIR_FP32: str = "engine-fp32"
+    # Relative trt_engine_cache_path written alongside *_ctx.onnx during builds.
+    # "." places .engine/.profile directly inside engine-fp16/ or engine-fp32/.
+    PRECISION_ENGINE_SUBDIR: str = "."
+
+    # Maximum concatenated source count baked into the initial TensorRT dynamic
+    # optimization profile for RefLDM_UNET_EXTERNAL_KV. Covers unconditional/CFG
+    # (seq_len=1), single/averaged K/V (1x), and 2..16 concatenated sources in
+    # one eager build; >16 sources auto-expand at runtime via ONNX loading.
+    REFLDM_KV_MAX_PROFILE_SOURCES: int = 16
+    _TRT_PROFILE_OPTION_KEYS: tuple[str, ...] = (
+        "trt_profile_min_shapes",
+        "trt_profile_opt_shapes",
+        "trt_profile_max_shapes",
+    )
+    # ReF-LDM external K/V attention layers grouped by (layer_prefixes, num_heads, tokens_per_source)
+    # for the fixed 64x64 latent resolution (512x512 RGB input).
+    _REFLDM_KV_LAYER_SPECS: tuple[tuple[tuple[str, ...], int, int], ...] = (
+        (
+            (
+                "input_blocks_4_1",
+                "input_blocks_5_1",
+                "output_blocks_6_1",
+                "output_blocks_7_1",
+                "output_blocks_8_1",
+            ),
+            10,
+            1024,
+        ),
+        (
+            (
+                "input_blocks_7_1",
+                "input_blocks_8_1",
+                "output_blocks_3_1",
+                "output_blocks_4_1",
+                "output_blocks_5_1",
+            ),
+            10,
+            256,
+        ),
+        (
+            (
+                "input_blocks_10_1",
+                "input_blocks_11_1",
+                "middle_block_1",
+                "output_blocks_0_1",
+                "output_blocks_1_1",
+                "output_blocks_2_1",
+            ),
+            20,
+            64,
+        ),
+    )
+
+    @classmethod
+    def get_trt_dynamic_profile_options(cls, model_name: str) -> Dict[str, str]:
+        """Return TensorRT dynamic optimization profile options for new engine builds.
+
+        Defines explicit min/opt/max shape ranges so the isolated build probe
+        compiles a single engine eagerly that covers all runtime shapes without
+        triggering lazy first-frame builds or mid-session rebuilds:
+        - ``RetinaFace`` / ``SCRFD2.5g``: covers both ``512x512`` (min) and
+          ``640x640`` (opt/max) in one cached engine.
+        - ``RefLDM_UNET_EXTERNAL_KV``:
+          - ``min``: unconditional / CFG runs with ``kv_tensor_map=None`` (``seq_len=1``)
+          - ``opt``: single-source or averaged K/V runs (``1x`` tokens per layer)
+          - ``max``: up to ``REFLDM_KV_MAX_PROFILE_SOURCES`` concatenated sources
+
+        Returns an empty dict for all models that do not need explicit profiles.
+        """
+        if model_name in ("RetinaFace", "SCRFD2.5g"):
+            return {
+                "trt_profile_min_shapes": "input.1:1x3x512x512",
+                "trt_profile_opt_shapes": "input.1:1x3x640x640",
+                "trt_profile_max_shapes": "input.1:1x3x640x640",
+            }
+
+        if model_name != "RefLDM_UNET_EXTERNAL_KV":
+            return {}
+
+        min_shapes: list[str] = ["x_noisy_plus_lq_latent:1x16x64x64"]
+        opt_shapes: list[str] = ["x_noisy_plus_lq_latent:1x16x64x64"]
+        max_shapes: list[str] = ["x_noisy_plus_lq_latent:1x16x64x64"]
+
+        max_sources = cls.REFLDM_KV_MAX_PROFILE_SOURCES
+        for layer_prefixes, num_heads, tokens_per_source in cls._REFLDM_KV_LAYER_SPECS:
+            max_tokens = tokens_per_source * max_sources
+            for layer_prefix in layer_prefixes:
+                for kv_suffix in ("k_ext", "v_ext"):
+                    input_name = f"{layer_prefix}_attention_{kv_suffix}"
+                    min_shapes.append(f"{input_name}:1x{num_heads}x32x1")
+                    opt_shapes.append(
+                        f"{input_name}:1x{num_heads}x32x{tokens_per_source}"
+                    )
+                    max_shapes.append(f"{input_name}:1x{num_heads}x32x{max_tokens}")
+
+        return {
+            "trt_profile_min_shapes": ",".join(min_shapes),
+            "trt_profile_opt_shapes": ",".join(opt_shapes),
+            "trt_profile_max_shapes": ",".join(max_shapes),
+        }
 
     def __init__(self, main_window: "MainWindow", device: str = "") -> None:
         """
@@ -213,9 +380,6 @@ class ModelsProcessor(QtCore.QObject):
         self._nvidia_smi_backoff_until: float = 0.0
         # Serializes async deferred-unload worker threads dispatched off the GUI thread
         self._deferred_unload_lock = threading.Lock()
-        # Shared cross-worker AutoColor EMA history (initialized once to avoid worker init races)
-        self._shared_color_stats_ema: OrderedDict[Any, dict[str, Any]] = OrderedDict()
-        self._shared_color_stats_ema_lock = threading.Lock()
 
         # Default CoreML options (macOS). MLProgram is the modern model format and
         # is required for fp16 compute; ALL lets CoreML place ops on the Neural
@@ -259,6 +423,18 @@ class ModelsProcessor(QtCore.QObject):
         self._build_time_store = BuildTimeStore(
             os.path.join(str(models_dir), "trt_build_times.json")
         )
+        # Persistent per-model FP16/FP32 precision choices (whitelisted models default to FP16).
+        self.precision_preferences = TrtPrecisionPreferences(
+            os.path.join(str(models_dir), "trt_precision_preferences.json")
+        )
+        # Tracks the precision ("fp16" / "bf16" / "fp32") each currently loaded TRT session was built with.
+        self._loaded_model_precisions: Dict[str, str] = {}
+        # Captured diagnostic error lines and structured failure diagnoses from recent build probes.
+        self._last_probe_error_lines: Dict[str, list[str]] = {}
+        self._last_probe_failure_diagnostics: Dict[str, str] = {}
+        # Optional callback hooks set by batch_build_session() to route logs/stages
+        # into the TensorRT Engine Manager dialog instead of opening TrtBuildDialog.
+        self._batch_build_callbacks: Optional[Dict[str, Any]] = None
         self.build_dialog_show.connect(
             self._on_build_dialog_show, QtCore.Qt.ConnectionType.QueuedConnection
         )
@@ -447,6 +623,25 @@ class ModelsProcessor(QtCore.QObject):
             # behavior), feed the dialog's log tail, and advance the build
             # stage label when a known phase marker scrolls by.
             stage_tracker = StageTracker()
+            batch_hooks = getattr(self, "_batch_build_callbacks", None)
+            batch_on_log = (
+                batch_hooks.get("on_log") if isinstance(batch_hooks, dict) else None
+            )
+            batch_on_stage = (
+                batch_hooks.get("on_stage") if isinstance(batch_hooks, dict) else None
+            )
+            batch_cancel_event = (
+                batch_hooks.get("cancel_event")
+                if isinstance(batch_hooks, dict)
+                else None
+            )
+
+            def _is_build_cancelled() -> bool:
+                return self._build_cancel_event.is_set() or (
+                    batch_cancel_event is not None and batch_cancel_event.is_set()
+                )
+
+            captured_error_lines: list[str] = []
 
             def _pump_output() -> None:
                 assert probe_process.stdout is not None
@@ -456,10 +651,21 @@ class ModelsProcessor(QtCore.QObject):
                     # to StageTracker and the GUI build dialog so progress works.
                     if "[E:" in stripped or "[F:" in stripped or "ERROR" in stripped:
                         print(stripped, flush=True)
-                    self.build_dialog_log.emit(stripped)
+                    if (
+                        is_diagnostic_error_line(stripped)
+                        and len(captured_error_lines) < 20
+                    ):
+                        captured_error_lines.append(stripped)
+                    if callable(batch_on_log):
+                        batch_on_log(stripped)
+                    else:
+                        self.build_dialog_log.emit(stripped)
                     new_stage = stage_tracker.update(stripped)
                     if new_stage is not None:
-                        self.build_dialog_stage.emit(new_stage)
+                        if callable(batch_on_stage):
+                            batch_on_stage(new_stage)
+                        else:
+                            self.build_dialog_stage.emit(new_stage)
 
             reader = threading.Thread(target=_pump_output, daemon=True)
             reader.start()
@@ -470,7 +676,7 @@ class ModelsProcessor(QtCore.QObject):
                 app is not None and QtCore.QThread.currentThread() == app.thread()
             )
             while probe_process.poll() is None:
-                if self._build_cancel_event.is_set():
+                if _is_build_cancelled():
                     print(f"[INFO] Engine build for {model_name} cancelled by user.")
                     self._terminate_probe(probe_process)
                     self._clean_tensorrt_cache(onnx_path, trt_options)
@@ -486,6 +692,9 @@ class ModelsProcessor(QtCore.QObject):
                         f"[INFO] Cleaning up corrupted TensorRT cache for {model_name} due to timeout..."
                     )
                     self._clean_tensorrt_cache(onnx_path, trt_options)
+                    self.clear_shared_tensorrt_timing_cache(
+                        trt_options.get("trt_timing_cache_path")
+                    )
                     raise RuntimeError("TensorRT Engine build timed out.")
                 if on_gui_thread:
                     # load_model is sometimes called synchronously from the GUI
@@ -495,7 +704,12 @@ class ModelsProcessor(QtCore.QObject):
                 time.sleep(0.1)
 
             reader.join(timeout=5)
-            if self._build_cancel_event.is_set():
+            error_store = getattr(self, "_last_probe_error_lines", None)
+            if error_store is None:
+                error_store = {}
+                self._last_probe_error_lines = error_store
+            error_store[model_name] = list(captured_error_lines)
+            if _is_build_cancelled():
                 print(f"[INFO] Engine build for {model_name} cancelled by user.")
                 self._clean_tensorrt_cache(onnx_path, trt_options)
                 raise RuntimeError("TensorRT engine build cancelled by user.")
@@ -544,12 +758,21 @@ class ModelsProcessor(QtCore.QObject):
             # *before* the engine-build probe, so without a dialog the UI looks
             # frozen with no indication of what is happening. Surface a dialog for
             # this preprocessing step too. It is only paid once (result cached).
-            self.show_build_dialog.emit(
-                "Preparing TensorRT Model",
-                f"Running shape inference for:\n{model_name}\n\n"
-                f"This one-time step prepares the model for the TensorRT engine "
-                f"build and may take a moment.",
+            batch_hooks = getattr(self, "_batch_build_callbacks", None)
+            batch_on_stage = (
+                batch_hooks.get("on_stage") if isinstance(batch_hooks, dict) else None
             )
+            if callable(batch_on_stage):
+                batch_on_stage(
+                    f"Running one-time symbolic shape inference for {model_name}..."
+                )
+            else:
+                self.show_build_dialog.emit(
+                    "Preparing TensorRT Model",
+                    f"Running shape inference for:\n{model_name}\n\n"
+                    f"This one-time step prepares the model for the TensorRT engine "
+                    f"build and may take a moment.",
+                )
             try:
                 from onnxruntime.tools.onnx_model_utils import make_dim_param_fixed
                 from onnxruntime.tools.symbolic_shape_infer import (
@@ -582,7 +805,8 @@ class ModelsProcessor(QtCore.QObject):
                 del model
                 gc.collect()
             finally:
-                self.hide_build_dialog.emit()
+                if not callable(batch_on_stage):
+                    self.hide_build_dialog.emit()
             print(f"[INFO] Wrote shape-inferred ONNX: {os.path.basename(sidecar_path)}")
             return sidecar_path
         except Exception as e:
@@ -633,7 +857,11 @@ class ModelsProcessor(QtCore.QObject):
                     continue
                 for attr in node.attribute:
                     if attr.name == "ep_cache_context" and attr.s:
-                        val = attr.s.decode("utf-8", errors="ignore").strip()
+                        val = (
+                            attr.s.decode("utf-8", errors="ignore")
+                            .strip()
+                            .replace("\\", "/")
+                        )
                         if val.lower().endswith(".engine"):
                             base = os.path.basename(val)
                             if base:
@@ -654,29 +882,52 @@ class ModelsProcessor(QtCore.QObject):
         allow_legacy: bool,
     ) -> bool:
         """Check whether an extracted .engine filename belongs to ``model_prefix``."""
-        if model_prefix and (
-            engine_name.startswith(f"{model_prefix}_")
-            or engine_name == f"{model_prefix}.engine"
-            or engine_name.startswith(f"{model_prefix}.")
-        ):
-            return True
+        if model_prefix:
+            base_prefix = strip_version_tag_from_prefix(model_prefix)
+            for candidate in dict.fromkeys([model_prefix, base_prefix]):
+                if not candidate:
+                    continue
+                if (
+                    engine_name.startswith(f"{candidate}_")
+                    or engine_name == f"{candidate}.engine"
+                    or engine_name.startswith(f"{candidate}.")
+                ):
+                    return True
         if allow_legacy and engine_name.startswith("TensorrtExecutionProvider_"):
             return True
         return False
 
     @staticmethod
-    def _engine_matches_precision(engine_name: str, expected_fp16: bool) -> bool:
-        """Check whether an ONNX Runtime TensorRT .engine filename matches FP16/FP32."""
+    def _normalize_precision_arg(precision_or_fp16: bool | str) -> str:
+        """Convert a ``bool`` (``True``=FP16, ``False``=FP32) or precision string into ``'fp16'|'bf16'|'fp32'``."""
+        if isinstance(precision_or_fp16, bool):
+            return PRECISION_FP16 if precision_or_fp16 else PRECISION_FP32
+        cleaned = str(precision_or_fp16).strip().lower()
+        if cleaned in (PRECISION_FP16, PRECISION_BF16, PRECISION_FP32):
+            return cleaned
+        return PRECISION_FP32
+
+    @classmethod
+    def _engine_matches_precision(
+        cls, engine_name: str, expected_fp16: bool | str
+    ) -> bool:
+        """Check whether an ONNX Runtime TensorRT .engine filename matches FP16/BF16/FP32."""
+        target = cls._normalize_precision_arg(expected_fp16)
         lower = engine_name.lower()
         # Match ORT TRT precision suffix right before _sm<CC>[_<flags>].engine so base
         # model names containing '_fp16_' (e.g. codeformer_fp16) never false-match.
+        if re.search(r"_bf16_sm\d+(?:_[a-z0-9]+)*\.engine$", lower):
+            return target == PRECISION_BF16
         if re.search(r"_fp16_sm\d+(?:_[a-z0-9]+)*\.engine$", lower):
-            return expected_fp16
+            return target == PRECISION_FP16
         if re.search(r"_sm\d+(?:_[a-z0-9]+)*\.engine$", lower):
-            return not expected_fp16
+            return target == PRECISION_FP32
+        if "_bf16_" in lower:
+            return target == PRECISION_BF16
         if "_fp16_" in lower:
-            return expected_fp16
-        return True
+            return target == PRECISION_FP16
+        # Legacy plain .engine without arch or precision suffix matches FP16/FP32 only.
+        return target != PRECISION_BF16
 
     @staticmethod
     def _read_onnx_io_names_fast(
@@ -685,6 +936,7 @@ class ModelsProcessor(QtCore.QObject):
         """Read ordered runtime (input_names, output_names) from an ONNX protobuf
         without deserializing weights (seeks directly past tensor/node blobs)."""
         try:
+
             def _read_varint(f) -> int:
                 val = 0
                 shift = 0
@@ -741,17 +993,23 @@ class ModelsProcessor(QtCore.QObject):
                         while f.tell() < g_end:
                             gtag = _read_varint(f)
                             gfn, gwt = gtag >> 3, gtag & 7
-                            if gfn == 11 and gwt == 2:  # GraphProto.input (ValueInfoProto.name = 1)
+                            if (
+                                gfn == 11 and gwt == 2
+                            ):  # GraphProto.input (ValueInfoProto.name = 1)
                                 ln = _read_varint(f)
                                 name = _read_string_field(f, f.tell() + ln, 1)
                                 if name:
                                     inputs.append(name)
-                            elif gfn == 12 and gwt == 2:  # GraphProto.output (ValueInfoProto.name = 1)
+                            elif (
+                                gfn == 12 and gwt == 2
+                            ):  # GraphProto.output (ValueInfoProto.name = 1)
                                 ln = _read_varint(f)
                                 name = _read_string_field(f, f.tell() + ln, 1)
                                 if name:
                                     outputs.append(name)
-                            elif gfn == 5 and gwt == 2:  # GraphProto.initializer (TensorProto.name = 8)
+                            elif (
+                                gfn == 5 and gwt == 2
+                            ):  # GraphProto.initializer (TensorProto.name = 8)
                                 ln = _read_varint(f)
                                 name = _read_string_field(f, f.tell() + ln, 8)
                                 if name:
@@ -817,98 +1075,1093 @@ class ModelsProcessor(QtCore.QObject):
             return False
         return ctx_inputs == onnx_inputs and ctx_outputs == onnx_outputs
 
-    def _resolve_valid_tensorrt_cache(
+    # ------------------------------------------------------------------
+    # Precision preferences, opt_level, retries & separated cache folders
+    # ------------------------------------------------------------------
+
+    def get_model_precision(self, model_name: str) -> str:
+        """Return ``'fp16'``, ``'bf16'``, or ``'fp32'`` for ``model_name``.
+
+        Checks the persistent ``TrtPrecisionPreferences`` store when available
+        and falls back to ``fp16_safe_models_list`` for bare/headless instances.
+        If ``'bf16'`` is requested on a CUDA GPU that lacks native BF16 Tensor
+        Core support (compute capability < 8.0), falls back safely to ``'fp32'``.
+        """
+        prefs = getattr(self, "precision_preferences", None)
+        if prefs is not None and hasattr(prefs, "get_model_precision"):
+            resolved = str(prefs.get_model_precision(model_name))
+        else:
+            resolved = TrtPrecisionPreferences.get_default_precision(model_name)
+
+        if resolved == PRECISION_BF16 and not is_model_bf16_whitelisted(model_name):
+            return PRECISION_FP32
+
+        if (
+            resolved == PRECISION_BF16
+            and getattr(self, "device_type", "") == "cuda"
+            and torch.cuda.is_available()
+            and not platform_support.supports_trt_bf16(getattr(self, "gpu_id", 0))
+        ):
+            print(
+                f"[WARN] BF16 requested for {model_name}, but GPU does not support "
+                "TensorRT BF16 (requires sm_80+ / RTX 30-series or newer). Falling back to FP32."
+            )
+            return PRECISION_FP32
+
+        return resolved
+
+    def is_fp16_enabled_for_model(self, model_name: str) -> bool:
+        """Return True if ``model_name`` should use TensorRT FP16 acceleration."""
+        return self.get_model_precision(model_name) == PRECISION_FP16
+
+    def is_bf16_enabled_for_model(self, model_name: str) -> bool:
+        """Return True if ``model_name`` should use TensorRT BF16 acceleration."""
+        return self.get_model_precision(model_name) == PRECISION_BF16
+
+    def get_model_opt_level(self, model_name: str) -> int:
+        """Return the configured TensorRT builder optimization level (0..5) for ``model_name``."""
+        prefs = getattr(self, "precision_preferences", None)
+        if prefs is not None and hasattr(prefs, "get_model_opt_level"):
+            return int(prefs.get_model_opt_level(model_name))
+        default_opt = getattr(self, "trt_ep_options", {}).get(
+            "trt_builder_optimization_level", DEFAULT_TRT_OPT_LEVEL
+        )
+        return int(default_opt)
+
+    def get_probe_max_retries(self) -> int:
+        """Return the configured number of TensorRT build probe attempts per model."""
+        prefs = getattr(self, "precision_preferences", None)
+        if prefs is not None and hasattr(prefs, "get_probe_max_retries"):
+            return int(prefs.get_probe_max_retries())
+        return DEFAULT_PROBE_MAX_RETRIES
+
+    def get_last_probe_failure_diagnosis(self, model_name: str) -> str | None:
+        """Return the structured diagnosis from the most recent failed probe for ``model_name``."""
+        diag_map = getattr(self, "_last_probe_failure_diagnostics", None)
+        if isinstance(diag_map, dict):
+            return diag_map.get(model_name)
+        return None
+
+    def get_base_tensorrt_cache_dir(self, base_cache_dir: str | None = None) -> str:
+        """Return the normalized root TensorRT engine cache directory."""
+        raw_dir = base_cache_dir or getattr(self, "trt_ep_options", {}).get(
+            "trt_engine_cache_path", "tensorrt-engines"
+        )
+        return os.path.normpath(str(raw_dir or "tensorrt-engines"))
+
+    def get_precision_cache_dir(
+        self,
+        precision_or_fp16: str | bool,
+        base_cache_dir: str | None = None,
+    ) -> str:
+        """Return the precision-specific TensorRT cache folder (engine-fp16 / engine-bf16 / engine-fp32).
+
+        Storing FP16, BF16, and FP32 engines (and their ``*_ctx.onnx`` files) in
+        dedicated subfolders lets all three precisions coexist on disk so switching
+        between them is instant once built.
+        """
+        root_dir = self.get_base_tensorrt_cache_dir(base_cache_dir)
+        precision = self._normalize_precision_arg(precision_or_fp16)
+        precision_subdir = {
+            PRECISION_FP16: self.PRECISION_DIR_FP16,
+            PRECISION_BF16: self.PRECISION_DIR_BF16,
+            PRECISION_FP32: self.PRECISION_DIR_FP32,
+        }[precision]
+        return os.path.join(root_dir, precision_subdir)
+
+    def clear_shared_tensorrt_timing_cache(
+        self, base_cache_dir: str | None = None
+    ) -> list[str]:
+        """Remove shared TensorRT timing cache files from the root cache folder.
+
+        Called after each failed probe attempt so the next retry (and any
+        subsequent build) measures fresh tactic timings instead of replaying
+        potentially broken or stale cached timings. Never touches compiled
+        ``.engine``, ``.profile``, or ``*_ctx.onnx`` files.
+        """
+        root_dir = self.get_base_tensorrt_cache_dir(base_cache_dir)
+        deleted_paths: list[str] = []
+        if not root_dir or not os.path.isdir(root_dir):
+            return deleted_paths
+
+        try:
+            for file_name in os.listdir(root_dir):
+                is_timing_cache = file_name == "timing.cache" or file_name.endswith(
+                    ".timing"
+                )
+                if not is_timing_cache:
+                    continue
+                target_path = os.path.join(root_dir, file_name)
+                if not os.path.isfile(target_path):
+                    continue
+                try:
+                    os.remove(target_path)
+                    deleted_paths.append(target_path)
+                    print(f"[INFO] Deleted shared TensorRT timing cache: {target_path}")
+                except OSError as err:
+                    print(
+                        f"[WARN] Could not delete TensorRT timing cache {target_path}: {err}"
+                    )
+        except OSError as err:
+            print(
+                f"[WARN] Could not scan TensorRT cache directory {root_dir} for timing caches: {err}"
+            )
+        return deleted_paths
+
+    @contextmanager
+    def batch_build_session(
+        self,
+        *,
+        on_log: Optional[Callable[[str], None]] = None,
+        on_stage: Optional[Callable[[str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ):
+        """Route TensorRT probe logs/stages to callbacks instead of ``TrtBuildDialog``.
+
+        Used by the Models TensorRT Engine Manager so multi-model builds stream
+        progress directly into the manager window without popping up a second
+        competing modal progress dialog on every model.
+        """
+        previous = getattr(self, "_batch_build_callbacks", None)
+        self._batch_build_callbacks = {
+            "on_log": on_log,
+            "on_stage": on_stage,
+            "cancel_event": cancel_event,
+        }
+        try:
+            yield
+        finally:
+            self._batch_build_callbacks = previous
+
+    def get_trt_runtime_env(self) -> TrtRuntimeEnv:
+        """Return the active ORT + TensorRT + CUDA GPU SM runtime environment."""
+        return get_current_trt_runtime_env(getattr(self, "gpu_id", 0))
+
+    def get_trt_engine_cache_prefix(
+        self, model_name: str, env: TrtRuntimeEnv | None = None
+    ) -> str:
+        """Return the version-tagged ``trt_engine_cache_prefix`` for ``model_name``."""
+        active_env = env or self.get_trt_runtime_env()
+        return build_versioned_engine_prefix(model_name, active_env)
+
+    def _get_effective_onnx_path_for_cache(
         self, model_name: str, onnx_path: str
+    ) -> str:
+        """Return ``*.trtshape.onnx`` sidecar when present for shape-inferred models."""
+        if model_name in tensorrt_shape_infer_models and onnx_path.lower().endswith(
+            ".onnx"
+        ):
+            sidecar = onnx_path[: -len(".onnx")] + ".trtshape.onnx"
+            if os.path.isfile(sidecar):
+                return sidecar
+        return onnx_path
+
+    def scan_tensorrt_engine_cache(self) -> CacheAuditSummary:
+        """Audit all precision folders and legacy folders against the current runtime."""
+        current_env = self.get_trt_runtime_env()
+        summary = CacheAuditSummary(current_env=current_env)
+        norm_cache_dir = self.get_base_tensorrt_cache_dir()
+        engine_subdirectory_name = os.path.basename(norm_cache_dir)
+        nested_cache_dir = (
+            os.path.join(norm_cache_dir, engine_subdirectory_name)
+            if engine_subdirectory_name
+            else norm_cache_dir
+        )
+        bf16_supported = platform_support.supports_trt_bf16(getattr(self, "gpu_id", 0))
+
+        models_map = dict(getattr(self, "models_path", None) or {})
+        if not models_map:
+            for item in models_list:
+                models_map[item["model_name"]] = item["local_path"]
+
+        compatible_in_precision_dir: set[tuple[str, str]] = set()
+        seen_legacy_paths: set[str] = set()
+
+        def _is_precision_allowed(model_name: str, precision: str) -> bool:
+            if precision == PRECISION_FP16:
+                return model_name in fp16_safe_models_list
+            if precision == PRECISION_BF16:
+                return bf16_supported and model_name in bf16_safe_models_list
+            return True
+
+        for model_name, raw_onnx_path in models_map.items():
+            if not raw_onnx_path or not str(raw_onnx_path).lower().endswith(".onnx"):
+                continue
+            check_onnx_path = self._get_effective_onnx_path_for_cache(
+                model_name, raw_onnx_path
+            )
+
+            for precision in (PRECISION_FP16, PRECISION_BF16, PRECISION_FP32):
+                precision_dir = self.get_precision_cache_dir(precision, norm_cache_dir)
+                precision_subdir_name = os.path.basename(precision_dir)
+                allowed = _is_precision_allowed(model_name, precision)
+
+                # 1. Inspect precision-specific subfolder
+                (
+                    p_state,
+                    p_ctx,
+                    p_eng_dir,
+                    p_eng_names,
+                    p_compat,
+                ) = self._search_cache_directory_detailed(
+                    model_name=model_name,
+                    onnx_path=check_onnx_path,
+                    ctx_search_dir=precision_dir,
+                    engine_search_dirs=[
+                        precision_dir,
+                        os.path.join(precision_dir, "cache"),
+                        os.path.join(precision_dir, precision_subdir_name),
+                    ],
+                    expected_fp16=precision,
+                    current_env=current_env,
+                )
+                if p_state is not None and p_ctx and p_eng_dir and p_compat is not None:
+                    sib_engines, sib_profiles = collect_sibling_cache_files(
+                        p_eng_dir, p_eng_names, precision
+                    )
+                    if not allowed:
+                        disallowed_compat = EngineCompatibilityResult(
+                            status=COMPAT_DISALLOWED_PRECISION,
+                            reason=f"Precision {precision.upper()} is disallowed for this model",
+                            found_ort=p_compat.found_ort,
+                            found_trt=p_compat.found_trt,
+                            found_sm=p_compat.found_sm,
+                            trt_verified_from_header=p_compat.trt_verified_from_header,
+                            needs_timing_cache_clear=p_compat.needs_timing_cache_clear,
+                        )
+                        summary.untagged_in_precision_entries.append(
+                            MigrationCandidate(
+                                model_name=model_name,
+                                source_kind=SOURCE_PRECISION_UNTAGGED,
+                                precision=precision,
+                                source_ctx_path=p_ctx,
+                                source_engine_dir=p_eng_dir,
+                                engine_files=tuple(sib_engines or p_eng_names),
+                                profile_files=tuple(sib_profiles),
+                                target_precision_dir=precision_dir,
+                                compatibility=disallowed_compat,
+                                action=ACTION_INCOMPATIBLE,
+                                reason=disallowed_compat.reason,
+                            )
+                        )
+                    elif p_compat.status == COMPAT_COMPATIBLE:
+                        summary.compatible_count += 1
+                        compatible_in_precision_dir.add((model_name, precision))
+                    elif p_compat.status == COMPAT_OUTDATED:
+                        summary.outdated_entries.append(
+                            OutdatedEngineEntry(
+                                model_name=model_name,
+                                precision=precision,
+                                location=precision_subdir_name,
+                                ctx_path=p_ctx,
+                                engine_dir=p_eng_dir,
+                                engine_files=tuple(sib_engines or p_eng_names),
+                                profile_files=tuple(sib_profiles),
+                                compatibility=p_compat,
+                            )
+                        )
+                    elif p_compat.status == COMPAT_UNTAGGED:
+                        summary.untagged_in_precision_entries.append(
+                            MigrationCandidate(
+                                model_name=model_name,
+                                source_kind=SOURCE_PRECISION_UNTAGGED,
+                                precision=precision,
+                                source_ctx_path=p_ctx,
+                                source_engine_dir=p_eng_dir,
+                                engine_files=tuple(sib_engines or p_eng_names),
+                                profile_files=tuple(sib_profiles),
+                                target_precision_dir=precision_dir,
+                                compatibility=p_compat,
+                                action=ACTION_TAG_IN_PLACE,
+                                reason=p_compat.reason,
+                            )
+                        )
+
+                # 2. Inspect legacy root / nested folder (tensorrt-engines/ + tensorrt-engines/tensorrt-engines/)
+                (
+                    l_state,
+                    l_ctx,
+                    l_eng_dir,
+                    l_eng_names,
+                    l_compat,
+                ) = self._search_cache_directory_detailed(
+                    model_name=model_name,
+                    onnx_path=check_onnx_path,
+                    ctx_search_dir=norm_cache_dir,
+                    engine_search_dirs=[nested_cache_dir, norm_cache_dir],
+                    expected_fp16=precision,
+                    current_env=current_env,
+                )
+                if l_state is not None and l_ctx and l_eng_dir and l_compat is not None:
+                    sib_engines, sib_profiles = collect_sibling_cache_files(
+                        l_eng_dir, l_eng_names, precision
+                    )
+                    effective_engines = tuple(sib_engines or l_eng_names)
+                    effective_profiles = tuple(sib_profiles)
+                    seen_legacy_paths.add(os.path.normcase(os.path.abspath(l_ctx)))
+                    for fname in (*effective_engines, *effective_profiles):
+                        seen_legacy_paths.add(
+                            os.path.normcase(
+                                os.path.abspath(os.path.join(l_eng_dir, fname))
+                            )
+                        )
+
+                    if not allowed:
+                        compat_obj = EngineCompatibilityResult(
+                            status=COMPAT_DISALLOWED_PRECISION,
+                            reason=f"Precision {precision.upper()} is disallowed for this model",
+                            found_ort=l_compat.found_ort,
+                            found_trt=l_compat.found_trt,
+                            found_sm=l_compat.found_sm,
+                            trt_verified_from_header=l_compat.trt_verified_from_header,
+                            needs_timing_cache_clear=l_compat.needs_timing_cache_clear,
+                        )
+                        action = ACTION_INCOMPATIBLE
+                        reason = compat_obj.reason
+                    elif l_compat.status == COMPAT_OUTDATED:
+                        compat_obj = l_compat
+                        action = ACTION_INCOMPATIBLE
+                        reason = f"Incompatible: {l_compat.reason}"
+                    elif (model_name, precision) in compatible_in_precision_dir:
+                        compat_obj = l_compat
+                        action = ACTION_SKIP_ALREADY_PRESENT
+                        reason = f"Already built in {precision_subdir_name}/"
+                    else:
+                        compat_obj = l_compat
+                        action = ACTION_MIGRATE_AND_TAG
+                        reason = l_compat.reason
+
+                    summary.legacy_entries.append(
+                        MigrationCandidate(
+                            model_name=model_name,
+                            source_kind=SOURCE_LEGACY_ROOT,
+                            precision=precision,
+                            source_ctx_path=l_ctx,
+                            source_engine_dir=l_eng_dir,
+                            engine_files=effective_engines,
+                            profile_files=effective_profiles,
+                            target_precision_dir=precision_dir,
+                            compatibility=compat_obj,
+                            action=action,
+                            reason=reason,
+                        )
+                    )
+
+        # 3. Collect unreferenced orphan .engine / .profile files in legacy directories
+        #    (explicitly never touching engine-*, dfm_caches, or shared *.timing caches).
+        legacy_dirs_to_check = [nested_cache_dir, norm_cache_dir]
+        checked_legacy_dirs: set[str] = set()
+        for ldir in legacy_dirs_to_check:
+            if not ldir or not os.path.isdir(ldir):
+                continue
+            norm_ldir = os.path.normcase(os.path.abspath(ldir))
+            if norm_ldir in checked_legacy_dirs:
+                continue
+            checked_legacy_dirs.add(norm_ldir)
+            try:
+                for entry in sorted(os.listdir(ldir)):
+                    if not (entry.endswith(".engine") or entry.endswith(".profile")):
+                        continue
+                    full_path = os.path.join(ldir, entry)
+                    if not os.path.isfile(full_path):
+                        continue
+                    if (
+                        os.path.normcase(os.path.abspath(full_path))
+                        not in seen_legacy_paths
+                    ):
+                        summary.orphan_legacy_files.append(full_path)
+            except OSError:
+                pass
+
+        return summary
+
+    def migrate_legacy_and_untagged_engines(
+        self,
+        candidates: Sequence[MigrationCandidate],
+        *,
+        mode: str = "migrate_and_tag",
+        delete_incompatible: bool = False,
+        delete_redundant_legacy: bool = False,
+        orphan_legacy_files: Sequence[str] = (),
+    ) -> MigrationReport:
+        """Unload affected resident models and migrate/tag or delete engine caches."""
+        affected_models = list(dict.fromkeys(c.model_name for c in candidates))
+        if affected_models and hasattr(self, "models"):
+            with self._force_unload_scope():
+                for name in affected_models:
+                    if self.models.get(name) is not None:
+                        self.unload_model(name, force_immediate=True)
+
+        norm_cache_dir = self.get_base_tensorrt_cache_dir()
+        engine_subdirectory_name = os.path.basename(norm_cache_dir)
+        nested_cache_dir = (
+            os.path.join(norm_cache_dir, engine_subdirectory_name)
+            if engine_subdirectory_name
+            else None
+        )
+        current_env = self.get_trt_runtime_env()
+        report = execute_engine_migration(
+            candidates,
+            current_env,
+            mode=mode,
+            delete_incompatible=delete_incompatible,
+            delete_redundant_legacy=delete_redundant_legacy,
+            legacy_nested_dir=nested_cache_dir,
+            orphan_legacy_files=orphan_legacy_files,
+        )
+
+        # Clear shared timing cache if any TRT/GPU-incompatible engines were deleted.
+        should_clear_timing = (mode == "delete_all" or delete_incompatible) and any(
+            c.compatibility.needs_timing_cache_clear for c in candidates
+        )
+        if should_clear_timing:
+            self.clear_shared_tensorrt_timing_cache(norm_cache_dir)
+
+        return report
+
+    def delete_outdated_engine_caches(self) -> tuple[int, bool]:
+        """Delete all outdated/incompatible TensorRT engine caches across all folders."""
+        audit = self.scan_tensorrt_engine_cache()
+        if not audit.outdated_entries:
+            return 0, False
+
+        affected_models = audit.outdated_model_names
+        if affected_models and hasattr(self, "models"):
+            with self._force_unload_scope():
+                for name in affected_models:
+                    if self.models.get(name) is not None:
+                        self.unload_model(name, force_immediate=True)
+
+        deleted_count = 0
+        needs_timing_clear = False
+        for entry in audit.outdated_entries:
+            removed_any = False
+            for fname in (*entry.engine_files, *entry.profile_files):
+                fpath = os.path.join(entry.engine_dir, fname)
+                if os.path.isfile(fpath):
+                    try:
+                        os.remove(fpath)
+                        removed_any = True
+                    except OSError as exc:
+                        print(
+                            f"[WARN] Could not delete outdated engine file {fpath}: {exc}"
+                        )
+            if entry.ctx_path and os.path.isfile(entry.ctx_path):
+                try:
+                    os.remove(entry.ctx_path)
+                    removed_any = True
+                except OSError as exc:
+                    print(
+                        f"[WARN] Could not delete outdated context file {entry.ctx_path}: {exc}"
+                    )
+            if removed_any:
+                deleted_count += 1
+            if entry.compatibility.needs_timing_cache_clear:
+                needs_timing_clear = True
+
+        timing_cleared = False
+        if needs_timing_clear:
+            timing_cleared = bool(
+                self.clear_shared_tensorrt_timing_cache(
+                    self.get_base_tensorrt_cache_dir()
+                )
+            )
+        return deleted_count, timing_cleared
+
+    def get_model_engine_cache_status(self, model_name: str) -> Dict[str, Any]:
+        """Inspect ONNX availability and TensorRT cache readiness in FP16, BF16, and FP32.
+
+        Returns a dictionary suitable for both UI display and builder decisions:
+        - ``onnx_available``: ONNX file (and required companion assets) exist on disk
+        - ``preferred_precision``: ``'fp16'``, ``'bf16'``, or ``'fp32'``
+        - ``fp16_whitelisted``: whether model is eligible for FP16
+        - ``bf16_supported``: whether this GPU supports TensorRT BF16 (sm_80+)
+        - ``opt_level``: configured manual TensorRT optimization level (0..5)
+        - ``runtime_env``: active ``ORT · TRT · sm_XX`` summary string
+        - ``fp16_engine_ready`` / ``bf16_engine_ready`` / ``fp32_engine_ready``: strictly compatible cache exists
+        - ``preferred_engine_ready``: valid cache exists for ``preferred_precision``
+        - ``fp16_cache_location`` / ``bf16_cache_location`` / ``fp32_cache_location``:
+          ``'engine-fp16'``, ``'engine-bf16'``, ``'engine-fp32'``, ``'legacy'``, or ``None``
+        - ``*_compat_status`` / ``*_compat_reason`` / ``*_engine_versions`` / ``*_has_any_cache``
+        """
+        from app.processors.trt_model_catalog import is_model_asset_present
+
+        onnx_path = (getattr(self, "models_path", None) or {}).get(model_name)
+        onnx_available = bool(onnx_path and os.path.isfile(onnx_path)) and (
+            is_model_asset_present(model_name)
+        )
+        fp16_whitelisted = model_name in fp16_safe_models_list
+        bf16_whitelisted = model_name in bf16_safe_models_list
+        bf16_supported = platform_support.supports_trt_bf16(getattr(self, "gpu_id", 0))
+        strict_fp32 = is_model_strict_fp32(model_name, bf16_supported=bf16_supported)
+        preferred_precision = self.get_model_precision(model_name)
+        opt_level = self.get_model_opt_level(model_name)
+        current_env = self.get_trt_runtime_env()
+
+        inspections: dict[str, PrecisionCacheInspection] = {
+            PRECISION_FP16: PrecisionCacheInspection(),
+            PRECISION_BF16: PrecisionCacheInspection(),
+            PRECISION_FP32: PrecisionCacheInspection(),
+        }
+
+        if onnx_path:
+            check_onnx_path = self._get_effective_onnx_path_for_cache(
+                model_name, onnx_path
+            )
+            if fp16_whitelisted:
+                inspections[PRECISION_FP16] = (
+                    self._inspect_tensorrt_cache_for_precision(
+                        model_name,
+                        check_onnx_path,
+                        PRECISION_FP16,
+                        current_env=current_env,
+                    )
+                )
+            if bf16_whitelisted:
+                inspections[PRECISION_BF16] = (
+                    self._inspect_tensorrt_cache_for_precision(
+                        model_name,
+                        check_onnx_path,
+                        PRECISION_BF16,
+                        current_env=current_env,
+                    )
+                )
+            inspections[PRECISION_FP32] = self._inspect_tensorrt_cache_for_precision(
+                model_name,
+                check_onnx_path,
+                PRECISION_FP32,
+                current_env=current_env,
+            )
+
+        def _extract_fields(
+            insp: PrecisionCacheInspection,
+        ) -> tuple[bool, str | None, str | None, str, dict[str, Any] | None, bool]:
+            ready = insp.cache_state is not None and bool(insp.matched_ctx_path)
+            location = insp.location if ready else insp.stale_location
+            compat = insp.compatibility
+            compat_status = compat.status if compat is not None else None
+            compat_reason = compat.reason if compat is not None else ""
+            versions_info: dict[str, Any] | None = None
+            if compat is not None:
+                versions_info = {
+                    "ort": compat.found_ort,
+                    "trt": compat.found_trt,
+                    "sm": compat.found_sm,
+                    "opt_level": insp.built_opt_level,
+                    "trt_verified_from_header": compat.trt_verified_from_header,
+                }
+            has_any = ready or bool(insp.stale_ctx_path)
+            return ready, location, compat_status, compat_reason, versions_info, has_any
+
+        (
+            fp16_ready,
+            fp16_location,
+            fp16_compat_status,
+            fp16_compat_reason,
+            fp16_versions,
+            fp16_has_any,
+        ) = _extract_fields(inspections[PRECISION_FP16])
+        (
+            bf16_ready,
+            bf16_location,
+            bf16_compat_status,
+            bf16_compat_reason,
+            bf16_versions,
+            bf16_has_any,
+        ) = _extract_fields(inspections[PRECISION_BF16])
+        (
+            fp32_ready,
+            fp32_location,
+            fp32_compat_status,
+            fp32_compat_reason,
+            fp32_versions,
+            fp32_has_any,
+        ) = _extract_fields(inspections[PRECISION_FP32])
+
+        preferred_ready = {
+            PRECISION_FP16: fp16_ready,
+            PRECISION_BF16: bf16_ready,
+            PRECISION_FP32: fp32_ready,
+        }.get(preferred_precision, fp32_ready)
+        preferred_compat_status = {
+            PRECISION_FP16: fp16_compat_status,
+            PRECISION_BF16: bf16_compat_status,
+            PRECISION_FP32: fp32_compat_status,
+        }.get(preferred_precision, fp32_compat_status)
+        preferred_compat_reason = {
+            PRECISION_FP16: fp16_compat_reason,
+            PRECISION_BF16: bf16_compat_reason,
+            PRECISION_FP32: fp32_compat_reason,
+        }.get(preferred_precision, fp32_compat_reason)
+        all_compat_statuses = (
+            fp16_compat_status,
+            bf16_compat_status,
+            fp32_compat_status,
+        )
+        return {
+            "onnx_available": onnx_available,
+            "preferred_precision": preferred_precision,
+            "fp16_whitelisted": fp16_whitelisted,
+            "bf16_whitelisted": bf16_whitelisted,
+            "bf16_supported": bf16_supported,
+            "strict_fp32": strict_fp32,
+            "opt_level": opt_level,
+            "runtime_env": current_env.format_summary(),
+            "fp16_engine_ready": fp16_ready,
+            "bf16_engine_ready": bf16_ready,
+            "fp32_engine_ready": fp32_ready,
+            "preferred_engine_ready": preferred_ready,
+            "fp16_cache_location": fp16_location,
+            "bf16_cache_location": bf16_location,
+            "fp32_cache_location": fp32_location,
+            "fp16_compat_status": fp16_compat_status,
+            "bf16_compat_status": bf16_compat_status,
+            "fp32_compat_status": fp32_compat_status,
+            "fp16_compat_reason": fp16_compat_reason,
+            "bf16_compat_reason": bf16_compat_reason,
+            "fp32_compat_reason": fp32_compat_reason,
+            "fp16_engine_versions": fp16_versions,
+            "bf16_engine_versions": bf16_versions,
+            "fp32_engine_versions": fp32_versions,
+            "fp16_has_any_cache": fp16_has_any,
+            "bf16_has_any_cache": bf16_has_any,
+            "fp32_has_any_cache": fp32_has_any,
+            "preferred_compat_status": preferred_compat_status,
+            "preferred_compat_reason": preferred_compat_reason,
+            "has_outdated_cache": COMPAT_OUTDATED in all_compat_statuses,
+            "has_untagged_cache": COMPAT_UNTAGGED in all_compat_statuses,
+        }
+
+    def unload_models_with_changed_precision(
+        self, model_names: Iterable[str] | None = None
+    ) -> list[str]:
+        """Force-unload loaded TRT sessions whose precision differs from preferences.
+
+        Returns the list of model names that were unloaded.
+        """
+        if getattr(self, "provider_name", None) not in (
+            "TensorRT",
+            "TensorRT-Engine",
+        ):
+            return []
+
+        filter_set = set(model_names) if model_names is not None else None
+        loaded_precisions = getattr(self, "_loaded_model_precisions", None) or {}
+        mismatched: list[str] = []
+        with self.model_lock:
+            for name, session in self.models.items():
+                if session is None:
+                    continue
+                if filter_set is not None and name not in filter_set:
+                    continue
+                desired = self.get_model_precision(name)
+                recorded = loaded_precisions.get(name)
+                if recorded is not None and recorded != desired:
+                    mismatched.append(name)
+
+        if not mismatched:
+            return []
+
+        print(
+            f"[INFO] Unloading {len(mismatched)} TensorRT model(s) after precision change: "
+            f"{', '.join(mismatched)}"
+        )
+        with self._force_unload_scope():
+            for name in mismatched:
+                self.unload_model(name, force_immediate=True)
+        return mismatched
+
+    def delete_model_engine_cache(
+        self, model_name: str, precision: str | None = None
+    ) -> bool:
+        """Delete cached TensorRT engine files for ``model_name`` in one or both precisions.
+
+        Strictly scopes deletion to the requested precision so deleting an FP16
+        cache never touches an FP32 cache (and vice versa).
+        """
+        onnx_path = (getattr(self, "models_path", None) or {}).get(model_name)
+        if not onnx_path:
+            return False
+
+        # Include *.trtshape.onnx path when applicable so both base names are handled.
+        candidate_onnx_paths = [onnx_path]
+        if model_name in tensorrt_shape_infer_models and onnx_path.lower().endswith(
+            ".onnx"
+        ):
+            candidate_onnx_paths.append(onnx_path[: -len(".onnx")] + ".trtshape.onnx")
+
+        precisions_to_delete: list[str]
+        if precision is None:
+            precisions_to_delete = [PRECISION_FP16, PRECISION_BF16, PRECISION_FP32]
+        else:
+            precisions_to_delete = [self._normalize_precision_arg(precision)]
+
+        safe_prefix = re.sub(r'[<>:"/\\|?*]', "_", model_name)
+        deleted_any = False
+
+        for target_precision in precisions_to_delete:
+            precision_dir = self.get_precision_cache_dir(target_precision)
+            for candidate_onnx in candidate_onnx_paths:
+                # 1. Clean precision-specific subfolder (engine-fp16 / engine-bf16 / engine-fp32)
+                if os.path.isdir(precision_dir):
+                    before = set(os.listdir(precision_dir))
+                    self._clean_tensorrt_cache(
+                        candidate_onnx,
+                        {
+                            "trt_engine_cache_path": self.PRECISION_ENGINE_SUBDIR,
+                            "trt_ep_context_file_path": os.path.join(
+                                precision_dir, f"{safe_prefix}_ctx.onnx"
+                            ),
+                            "trt_engine_cache_prefix": model_name,
+                        },
+                    )
+                    after = (
+                        set(os.listdir(precision_dir))
+                        if os.path.isdir(precision_dir)
+                        else set()
+                    )
+                    if before != after:
+                        deleted_any = True
+
+                # 2. Clean legacy root cache ONLY if it holds a matching-precision engine
+                #    (include outdated and untagged legacy caches too).
+                legacy_state, legacy_ctx, legacy_eng_dir = self._search_cache_directory(
+                    model_name=model_name,
+                    onnx_path=candidate_onnx,
+                    ctx_search_dir=self.get_base_tensorrt_cache_dir(),
+                    engine_search_dirs=[
+                        os.path.join(
+                            self.get_base_tensorrt_cache_dir(),
+                            os.path.basename(self.get_base_tensorrt_cache_dir()),
+                        ),
+                        self.get_base_tensorrt_cache_dir(),
+                    ],
+                    expected_fp16=target_precision,
+                    strict_version_check=False,
+                )
+                if legacy_state is not None and legacy_ctx:
+                    self._clean_tensorrt_cache(
+                        candidate_onnx,
+                        {
+                            "trt_engine_cache_path": legacy_eng_dir
+                            or self.get_base_tensorrt_cache_dir(),
+                            "trt_ep_context_file_path": legacy_ctx,
+                            "trt_engine_cache_prefix": (
+                                None if legacy_state == "LEGACY" else model_name
+                            ),
+                        },
+                    )
+                    deleted_any = True
+
+        return deleted_any
+
+    def _search_cache_directory_detailed(
+        self,
+        *,
+        model_name: str,
+        onnx_path: str,
+        ctx_search_dir: str,
+        engine_search_dirs: list[str],
+        expected_fp16: bool | str,
+        current_env: TrtRuntimeEnv | None = None,
+    ) -> tuple[
+        str | None,
+        str | None,
+        str | None,
+        list[str],
+        EngineCompatibilityResult | None,
+    ]:
+        """Search one cache directory and also evaluate strict ORT/TRT/SM compatibility."""
+        if not ctx_search_dir or not os.path.isdir(ctx_search_dir):
+            return None, None, None, [], None
+
+        base_onnx_name = os.path.splitext(os.path.basename(onnx_path))[0]
+        base_is_unique = self._is_base_onnx_name_unique(base_onnx_name)
+        safe_prefix = re.sub(r'[<>:"/\\|?*]', "_", model_name)
+        possible_prefixes = list(
+            dict.fromkeys([safe_prefix, model_name, base_onnx_name])
+        )
+
+        # Deduplicate engine search directories while keeping priority order.
+        deduped_eng_dirs: list[str] = []
+        seen_dirs: set[str] = set()
+        for eng_dir in engine_search_dirs:
+            if not eng_dir:
+                continue
+            norm = os.path.normcase(os.path.normpath(eng_dir))
+            if norm not in seen_dirs:
+                seen_dirs.add(norm)
+                deduped_eng_dirs.append(os.path.normpath(eng_dir))
+
+        env = current_env or self.get_trt_runtime_env()
+
+        for prefix in possible_prefixes:
+            ctx_file_name = f"{prefix}_ctx.onnx"
+            ctx_file_path = os.path.join(ctx_search_dir, ctx_file_name)
+
+            if not (os.path.exists(ctx_file_path) and os.path.isfile(ctx_file_path)):
+                continue
+
+            engine_names = self._extract_engine_names_from_ctx(ctx_file_path)
+            if not engine_names:
+                continue
+
+            is_base_fallback = prefix not in (safe_prefix, model_name)
+            if is_base_fallback:
+                if not all(
+                    self._engine_belongs_to_model(
+                        eng, model_name, allow_legacy=base_is_unique
+                    )
+                    for eng in engine_names
+                ):
+                    continue
+
+            # Reject engines built with the opposite FP16/BF16/FP32 precision.
+            if not all(
+                self._engine_matches_precision(eng, expected_fp16)
+                for eng in engine_names
+            ):
+                continue
+
+            matched_engine_dir: str | None = None
+            for candidate_dir in deduped_eng_dirs:
+                if all(
+                    os.path.exists(os.path.join(candidate_dir, eng))
+                    for eng in engine_names
+                ):
+                    matched_engine_dir = candidate_dir
+                    break
+
+            if matched_engine_dir is not None:
+                engine_paths = [
+                    os.path.join(matched_engine_dir, eng) for eng in engine_names
+                ]
+                compat = evaluate_engine_compatibility(engine_paths, env)
+                raw_state = (
+                    "LEGACY"
+                    if all(
+                        eng.startswith("TensorrtExecutionProvider_")
+                        for eng in engine_names
+                    )
+                    else "EXPLICIT"
+                )
+                return (
+                    raw_state,
+                    ctx_file_path,
+                    matched_engine_dir,
+                    engine_names,
+                    compat,
+                )
+
+        return None, None, None, [], None
+
+    def _search_cache_directory(
+        self,
+        *,
+        model_name: str,
+        onnx_path: str,
+        ctx_search_dir: str,
+        engine_search_dirs: list[str],
+        expected_fp16: bool | str,
+        strict_version_check: bool = True,
+        current_env: TrtRuntimeEnv | None = None,
+    ) -> tuple[str | None, str | None, str | None]:
+        """Search one cache directory for a valid, precision-matching ctx + engine set."""
+        (
+            raw_state,
+            ctx_file_path,
+            matched_engine_dir,
+            _engine_names,
+            compat,
+        ) = self._search_cache_directory_detailed(
+            model_name=model_name,
+            onnx_path=onnx_path,
+            ctx_search_dir=ctx_search_dir,
+            engine_search_dirs=engine_search_dirs,
+            expected_fp16=expected_fp16,
+            current_env=current_env,
+        )
+        if raw_state is None:
+            return None, None, None
+        if strict_version_check and (
+            compat is None or compat.status != COMPAT_COMPATIBLE
+        ):
+            return None, None, None
+        return raw_state, ctx_file_path, matched_engine_dir
+
+    def _inspect_tensorrt_cache_for_precision(
+        self,
+        model_name: str,
+        onnx_path: str,
+        target_precision: str,
+        *,
+        current_env: TrtRuntimeEnv | None = None,
+    ) -> PrecisionCacheInspection:
+        """Inspect precision subfolder and legacy fallback with strict compatibility info."""
+        norm_cache_dir = self.get_base_tensorrt_cache_dir()
+        engine_subdirectory_name = os.path.basename(norm_cache_dir)
+        nested_cache_dir = (
+            os.path.join(norm_cache_dir, engine_subdirectory_name)
+            if engine_subdirectory_name
+            else norm_cache_dir
+        )
+        env = current_env or self.get_trt_runtime_env()
+
+        precision_dir = self.get_precision_cache_dir(target_precision, norm_cache_dir)
+        precision_subdir_name = os.path.basename(precision_dir)
+
+        def _extract_opt_level(ctx_path: str | None) -> int | None:
+            if not ctx_path:
+                return None
+            meta = read_ctx_metadata(ctx_path)
+            raw_opt = meta.get("vmf_opt_level")
+            if raw_opt is not None:
+                try:
+                    return int(raw_opt)
+                except ValueError:
+                    return None
+            return None
+
+        def _extract_matched_prefix(
+            raw_state: str, engine_names: list[str]
+        ) -> str | None:
+            if raw_state == "LEGACY" or not engine_names:
+                return None
+            info = parse_engine_filename_info(engine_names[0])
+            return info.cache_prefix or model_name
+
+        stale_ctx: str | None = None
+        stale_eng_dir: str | None = None
+        stale_loc: str | None = None
+        stale_compat: EngineCompatibilityResult | None = None
+        stale_opt: int | None = None
+
+        # 1. Preferred location: engine-fp16 / engine-bf16 / engine-fp32
+        (
+            p_state,
+            p_ctx,
+            p_eng_dir,
+            p_eng_names,
+            p_compat,
+        ) = self._search_cache_directory_detailed(
+            model_name=model_name,
+            onnx_path=onnx_path,
+            ctx_search_dir=precision_dir,
+            engine_search_dirs=[
+                precision_dir,
+                os.path.join(precision_dir, "cache"),
+                os.path.join(precision_dir, precision_subdir_name),
+            ],
+            expected_fp16=target_precision,
+            current_env=env,
+        )
+        if p_state is not None and p_ctx and p_eng_dir and p_compat is not None:
+            if p_compat.status == COMPAT_COMPATIBLE:
+                return PrecisionCacheInspection(
+                    cache_state=p_state,
+                    matched_ctx_path=p_ctx,
+                    matched_engine_dir=p_eng_dir,
+                    matched_cache_prefix=_extract_matched_prefix(p_state, p_eng_names),
+                    location=precision_subdir_name,
+                    compatibility=p_compat,
+                    built_opt_level=_extract_opt_level(p_ctx),
+                )
+            stale_ctx = p_ctx
+            stale_eng_dir = p_eng_dir
+            stale_loc = precision_subdir_name
+            stale_compat = p_compat
+            stale_opt = _extract_opt_level(p_ctx)
+
+        # 2. Legacy fallback: flat / nested tensorrt-engines directory
+        (
+            l_state,
+            l_ctx,
+            l_eng_dir,
+            l_eng_names,
+            l_compat,
+        ) = self._search_cache_directory_detailed(
+            model_name=model_name,
+            onnx_path=onnx_path,
+            ctx_search_dir=norm_cache_dir,
+            engine_search_dirs=[nested_cache_dir, norm_cache_dir],
+            expected_fp16=target_precision,
+            current_env=env,
+        )
+        if l_state is not None and l_ctx and l_eng_dir and l_compat is not None:
+            if l_compat.status == COMPAT_COMPATIBLE:
+                return PrecisionCacheInspection(
+                    cache_state=l_state,
+                    matched_ctx_path=l_ctx,
+                    matched_engine_dir=l_eng_dir,
+                    matched_cache_prefix=_extract_matched_prefix(l_state, l_eng_names),
+                    location="legacy",
+                    compatibility=l_compat,
+                    built_opt_level=_extract_opt_level(l_ctx),
+                )
+            if stale_compat is None:
+                stale_ctx = l_ctx
+                stale_eng_dir = l_eng_dir
+                stale_loc = "legacy"
+                stale_compat = l_compat
+                stale_opt = _extract_opt_level(l_ctx)
+
+        return PrecisionCacheInspection(
+            cache_state=None,
+            matched_ctx_path=None,
+            matched_engine_dir=None,
+            matched_cache_prefix=None,
+            location=None,
+            compatibility=stale_compat,
+            stale_ctx_path=stale_ctx,
+            stale_engine_dir=stale_eng_dir,
+            stale_location=stale_loc,
+            built_opt_level=stale_opt,
+        )
+
+    def _resolve_valid_tensorrt_cache(
+        self,
+        model_name: str,
+        onnx_path: str,
+        expected_fp16: bool | str | None = None,
+        *,
+        expected_precision: str | None = None,
     ) -> tuple[str | None, str | None, str | None]:
         """
-        Checks if a valid TensorRT cache (ctx and precision-matching engine files)
-        exists for the given model and resolves the directory holding the engines.
+        Checks if a strictly compatible TensorRT cache (ctx and precision- +
+        version-matching engine files) exists for the given model and resolves
+        the directory holding the engines.
 
         Returns:
             (cache_state, matched_ctx_path, matched_engine_dir) where cache_state is
             "LEGACY", "EXPLICIT", or None.
         """
         try:
-            cache_dir = getattr(self, "trt_ep_options", {}).get(
-                "trt_engine_cache_path", "tensorrt-engines"
+            if expected_precision is not None:
+                target_precision = self._normalize_precision_arg(expected_precision)
+            elif expected_fp16 is not None:
+                target_precision = self._normalize_precision_arg(expected_fp16)
+            else:
+                target_precision = self.get_model_precision(model_name)
+
+            inspection = self._inspect_tensorrt_cache_for_precision(
+                model_name, onnx_path, target_precision
             )
-            norm_cache_dir = os.path.normpath(cache_dir)
-            base_onnx_name = os.path.splitext(os.path.basename(onnx_path))[0]
-            base_is_unique = self._is_base_onnx_name_unique(base_onnx_name)
-            engine_subdirectory_name = os.path.basename(norm_cache_dir)
-            nested_cache_dir = (
-                os.path.join(norm_cache_dir, engine_subdirectory_name)
-                if engine_subdirectory_name
-                else norm_cache_dir
+            return (
+                inspection.cache_state,
+                inspection.matched_ctx_path,
+                inspection.matched_engine_dir,
             )
-            expected_fp16 = model_name in fp16_safe_models_list
-
-            # Check per-model ctx first, then base_onnx_name ctx (verifying ownership).
-            safe_prefix = re.sub(r'[<>:"/\\|?*]', "_", model_name)
-            possible_prefixes = list(
-                dict.fromkeys([safe_prefix, model_name, base_onnx_name])
-            )
-
-            for prefix in possible_prefixes:
-                ctx_file_name = f"{prefix}_ctx.onnx"
-                ctx_file_path = os.path.join(norm_cache_dir, ctx_file_name)
-
-                if not (
-                    os.path.exists(ctx_file_path) and os.path.isfile(ctx_file_path)
-                ):
-                    continue
-
-                engine_names = self._extract_engine_names_from_ctx(ctx_file_path)
-                if not engine_names:
-                    continue
-
-                is_base_fallback = prefix not in (safe_prefix, model_name)
-                if is_base_fallback:
-                    if not all(
-                        self._engine_belongs_to_model(
-                            eng, model_name, allow_legacy=base_is_unique
-                        )
-                        for eng in engine_names
-                    ):
-                        continue
-
-                # Reject stale engines built with the opposite FP16/FP32 precision
-                # so load_model triggers the isolated build probe + progress dialog
-                # instead of silently recompiling synchronously on the GUI thread.
-                if not all(
-                    self._engine_matches_precision(eng, expected_fp16)
-                    for eng in engine_names
-                ):
-                    continue
-
-                matched_engine_dir: str | None = None
-                if all(
-                    os.path.exists(os.path.join(nested_cache_dir, eng))
-                    for eng in engine_names
-                ):
-                    matched_engine_dir = nested_cache_dir
-                elif all(
-                    os.path.exists(os.path.join(norm_cache_dir, eng))
-                    for eng in engine_names
-                ):
-                    matched_engine_dir = norm_cache_dir
-
-                if matched_engine_dir is not None:
-                    if all(
-                        eng.startswith("TensorrtExecutionProvider_")
-                        for eng in engine_names
-                    ):
-                        return "LEGACY", ctx_file_path, matched_engine_dir
-                    return "EXPLICIT", ctx_file_path, matched_engine_dir
-
-            return None, None, None  # No valid engine found after checking all prefixes
-
         except Exception as e:
             print(f"[ERROR] Failed TensorRT cache state check for {model_name}: {e}")
             return None, None, None
 
     def _find_valid_tensorrt_cache(
-        self, model_name: str, onnx_path: str
+        self,
+        model_name: str,
+        onnx_path: str,
+        expected_fp16: bool | str | None = None,
+        *,
+        expected_precision: str | None = None,
     ) -> tuple[str | None, str | None]:
         """
         Checks if a valid TensorRT cache (ctx and precision-matching engine files)
@@ -918,12 +2171,20 @@ class ModelsProcessor(QtCore.QObject):
             (cache_state, matched_ctx_path) where cache_state is "LEGACY", "EXPLICIT", or None.
         """
         cache_state, matched_ctx_path, _ = self._resolve_valid_tensorrt_cache(
-            model_name, onnx_path
+            model_name,
+            onnx_path,
+            expected_fp16=expected_fp16,
+            expected_precision=expected_precision,
         )
         return cache_state, matched_ctx_path
 
     def _check_tensorrt_cache_state(
-        self, model_name: str, onnx_path: str
+        self,
+        model_name: str,
+        onnx_path: str,
+        expected_fp16: bool | str | None = None,
+        *,
+        expected_precision: str | None = None,
     ) -> str | None:
         """
         Checks if a valid TensorRT cache (ctx and engine file) exists for the given model.
@@ -933,7 +2194,12 @@ class ModelsProcessor(QtCore.QObject):
             "EXPLICIT": if a valid explicit cache (custom model_name prefix) is found.
             None: if no valid cache is found.
         """
-        cache_state, _ = self._find_valid_tensorrt_cache(model_name, onnx_path)
+        cache_state, _ = self._find_valid_tensorrt_cache(
+            model_name,
+            onnx_path,
+            expected_fp16=expected_fp16,
+            expected_precision=expected_precision,
+        )
         return cache_state
 
     def _clean_tensorrt_cache(
@@ -950,31 +2216,63 @@ class ModelsProcessor(QtCore.QObject):
         """
         raw_cache_dir = trt_options.get("trt_engine_cache_path", "tensorrt-engines")
         explicit_ctx = trt_options.get("trt_ep_context_file_path")
+        # Whenever an explicit *_ctx.onnx path with a parent directory is given
+        # (relative OR absolute), scope cleanup to that directory so a relative
+        # trt_engine_cache_path="." can never scan the workspace root.
         if (
             isinstance(explicit_ctx, str)
             and explicit_ctx.lower().endswith(".onnx")
-            and os.path.isabs(explicit_ctx)
-            and not os.path.isabs(raw_cache_dir)
+            and os.path.dirname(explicit_ctx)
         ):
             cache_dir = os.path.normpath(os.path.dirname(explicit_ctx))
         else:
             cache_dir = os.path.normpath(raw_cache_dir)
         base_onnx_name = os.path.splitext(os.path.basename(onnx_path))[0]
         target_prefix = trt_options.get("trt_engine_cache_prefix")
+        base_target_prefix = (
+            strip_version_tag_from_prefix(target_prefix)
+            if isinstance(target_prefix, str) and target_prefix
+            else target_prefix
+        )
         base_is_unique = self._is_base_onnx_name_unique(base_onnx_name)
         engine_subdirectory_name = os.path.basename(cache_dir)
+
+        # Build deduplicated list of directories to scan (never parent/root dirs).
+        raw_sub_candidates: list[str] = [cache_dir]
+        if (
+            isinstance(raw_cache_dir, str)
+            and raw_cache_dir
+            and raw_cache_dir not in (".", "./", ".\\")
+            and not os.path.isabs(raw_cache_dir)
+            and not raw_cache_dir.startswith("..")
+        ):
+            raw_sub_candidates.append(os.path.join(cache_dir, raw_cache_dir))
+        if engine_subdirectory_name and engine_subdirectory_name != ".":
+            raw_sub_candidates.append(os.path.join(cache_dir, engine_subdirectory_name))
+        raw_sub_candidates.append(os.path.join(cache_dir, "cache"))
+
+        dirs_to_scan: list[str] = []
+        seen_scan_dirs: set[str] = set()
+        for scan_candidate in raw_sub_candidates:
+            norm_cand = os.path.normpath(scan_candidate)
+            key = os.path.normcase(norm_cand)
+            if key not in seen_scan_dirs:
+                seen_scan_dirs.add(key)
+                dirs_to_scan.append(norm_cand)
 
         candidate_ctx_paths: list[tuple[str, bool]] = []
         if isinstance(explicit_ctx, str) and explicit_ctx.lower().endswith(".onnx"):
             candidate_ctx_paths.append((explicit_ctx, False))
-        if target_prefix:
+        for pfx in dict.fromkeys(
+            p for p in (target_prefix, base_target_prefix) if isinstance(p, str) and p
+        ):
             candidate_ctx_paths.append(
-                (os.path.join(cache_dir, f"{target_prefix}_ctx.onnx"), False)
+                (os.path.join(cache_dir, f"{pfx}_ctx.onnx"), False)
             )
         candidate_ctx_paths.append(
             (
                 os.path.join(cache_dir, f"{base_onnx_name}_ctx.onnx"),
-                base_onnx_name != target_prefix,
+                base_onnx_name not in (target_prefix, base_target_prefix),
             )
         )
 
@@ -1020,10 +2318,7 @@ class ModelsProcessor(QtCore.QObject):
                 ):
                     continue
                 engine_file_paths_to_check.extend(
-                    [
-                        os.path.join(cache_dir, engine_name),
-                        os.path.join(cache_dir, engine_subdirectory_name, engine_name),
-                    ]
+                    os.path.join(scan_dir, engine_name) for scan_dir in dirs_to_scan
                 )
 
             # 2. Delete context file safely
@@ -1052,6 +2347,8 @@ class ModelsProcessor(QtCore.QObject):
         aux_prefixes: list[str] = []
         if target_prefix:
             aux_prefixes.append(target_prefix)
+        if base_target_prefix and base_target_prefix != target_prefix:
+            aux_prefixes.append(base_target_prefix)
         if base_is_unique:
             aux_prefixes.append(base_onnx_name)
         aux_prefixes = list(dict.fromkeys(aux_prefixes))
@@ -1074,10 +2371,6 @@ class ModelsProcessor(QtCore.QObject):
                     other_base_prefixes.append(other_base)
             other_base_prefixes = list(dict.fromkeys(other_base_prefixes))
 
-        dirs_to_scan = [
-            cache_dir,
-            os.path.join(cache_dir, engine_subdirectory_name),
-        ]
         for scan_dir in dirs_to_scan:
             if not (os.path.exists(scan_dir) and os.path.isdir(scan_dir)):
                 continue
@@ -1362,54 +2655,105 @@ class ModelsProcessor(QtCore.QObject):
             if is_tensorrt_load:
                 onnx_path = self._ensure_trt_ready_onnx(canonical_name, onnx_path)
 
-            # --- DYNAMIC PRECISION CONFIGURATION (WHITELIST FP16) ---
+            # --- DYNAMIC PRECISION (FP16/BF16/FP32), OPT LEVEL & SEPARATED CACHE FOLDERS ---
             model_trt_options = dict(trt_ep_options_snapshot)
             cache_dir = model_trt_options.get(
                 "trt_engine_cache_path", "tensorrt-engines"
             )
             norm_cache_dir = os.path.normpath(cache_dir)
-            engine_subdirectory_name = (
-                os.path.basename(norm_cache_dir) or "tensorrt-engines"
+            target_precision = self.get_model_precision(canonical_name)
+            model_opt_level = self.get_model_opt_level(canonical_name)
+            precision_cache_dir = self.get_precision_cache_dir(
+                target_precision, norm_cache_dir
             )
-            nested_cache_dir = os.path.join(norm_cache_dir, engine_subdirectory_name)
+            model_trt_options["trt_builder_optimization_level"] = model_opt_level
 
-            def _detect_trt_cache() -> tuple[str | None, str | None, str | None]:
+            current_env = self.get_trt_runtime_env()
+            versioned_prefix = self.get_trt_engine_cache_prefix(
+                canonical_name, current_env
+            )
+
+            def _detect_trt_cache() -> tuple[
+                str | None, str | None, str | None, PrecisionCacheInspection | None
+            ]:
                 if "_check_tensorrt_cache_state" in self.__dict__:
                     state = self._check_tensorrt_cache_state(canonical_name, onnx_path)
-                    return state, None, None
-                return self._resolve_valid_tensorrt_cache(canonical_name, onnx_path)
+                    return state, None, None, None
+                if "_resolve_valid_tensorrt_cache" in self.__dict__:
+                    state, ctx_p, eng_d = self._resolve_valid_tensorrt_cache(
+                        canonical_name, onnx_path
+                    )
+                    return state, ctx_p, eng_d, None
+                insp = self._inspect_tensorrt_cache_for_precision(
+                    canonical_name,
+                    onnx_path,
+                    target_precision,
+                    current_env=current_env,
+                )
+                return (
+                    insp.cache_state,
+                    insp.matched_ctx_path,
+                    insp.matched_engine_dir,
+                    insp,
+                )
 
             # --- DETECT TRT CACHE STATE (single disk pass — N-M14) ---
             if is_tensorrt_load:
-                cache_state, matched_ctx_path, matched_engine_dir = _detect_trt_cache()
+                (
+                    cache_state,
+                    matched_ctx_path,
+                    matched_engine_dir,
+                    cache_inspection,
+                ) = _detect_trt_cache()
             else:
-                cache_state, matched_ctx_path, matched_engine_dir = None, None, None
+                (
+                    cache_state,
+                    matched_ctx_path,
+                    matched_engine_dir,
+                    cache_inspection,
+                ) = (None, None, None, None)
             safe_prefix = re.sub(r'[<>:"/\\|?*]', "_", canonical_name)
+            # Keep the timing cache shared in the root tensorrt-engines folder so
+            # both FP16 and FP32 builds reuse autotuning timings.
             model_trt_options["trt_timing_cache_path"] = norm_cache_dir
 
-            def _configure_trt_cache_options(state, eng_dir):
+            def _configure_trt_cache_options(
+                state, eng_dir, matched_prefix: str | None = None
+            ):
+                # Clear any prior dynamic profile overrides before applying cache mode.
+                for profile_key in self._TRT_PROFILE_OPTION_KEYS:
+                    model_trt_options.pop(profile_key, None)
+
                 if state is None:
-                    # Brand new build (or rebuild): dump _ctx.onnx into root cache_dir and
-                    # pass a relative trt_engine_cache_path so ORT writes .engine/.profile
-                    # into the nested subfolder (e.g. tensorrt-engines/tensorrt-engines).
+                    # Brand-new build (or rebuild): place *_ctx.onnx and its
+                    # version-tagged .engine/.profile files inside the
+                    # precision-specific folder (engine-fp16, engine-bf16, or
+                    # engine-fp32) so precisions coexist cleanly on disk.
                     model_trt_options["trt_dump_ep_context_model"] = True
-                    model_trt_options["trt_engine_cache_prefix"] = canonical_name
+                    model_trt_options["trt_engine_cache_prefix"] = versioned_prefix
                     model_trt_options["trt_ep_context_file_path"] = os.path.join(
-                        norm_cache_dir, f"{safe_prefix}_ctx.onnx"
+                        precision_cache_dir, f"{safe_prefix}_ctx.onnx"
                     )
                     model_trt_options["trt_engine_cache_path"] = (
-                        engine_subdirectory_name
-                        if os.path.isabs(norm_cache_dir)
-                        else norm_cache_dir
+                        self.PRECISION_ENGINE_SUBDIR
                     )
+                    # Supply explicit dynamic optimization profiles (e.g., RefLDM
+                    # external K/V ranges) ONLY during initial engine builds.
+                    dynamic_profile_opts = self.get_trt_dynamic_profile_options(
+                        canonical_name
+                    )
+                    if dynamic_profile_opts:
+                        model_trt_options.update(dynamic_profile_opts)
                 else:
-                    # Valid cache hit: disable ctx dumping and point trt_engine_cache_path
-                    # directly at the directory holding the cached .engine/.profile files
-                    # (ORT ignores trt_ep_context_file_path when dumping is disabled).
+                    # Valid cache hit (precision folder or legacy root fallback):
+                    # disable ctx dumping and point directly at the directory
+                    # holding the cached .engine/.profile files. Leave profile
+                    # options unset so already-expanded engines load cleanly and
+                    # can auto-expand further if larger shapes arrive later.
                     model_trt_options["trt_dump_ep_context_model"] = False
                     model_trt_options.pop("trt_ep_context_file_path", None)
                     model_trt_options["trt_engine_cache_path"] = (
-                        eng_dir or nested_cache_dir
+                        eng_dir or precision_cache_dir
                     )
                     if state == "LEGACY":
                         print(
@@ -1418,17 +2762,33 @@ class ModelsProcessor(QtCore.QObject):
                         # Remove prefix so ONNX Runtime loads generic TensorrtExecutionProvider_ files
                         model_trt_options.pop("trt_engine_cache_prefix", None)
                     else:
-                        # For EXPLICIT caches, strictly set custom prefix
-                        model_trt_options["trt_engine_cache_prefix"] = canonical_name
+                        # For EXPLICIT caches, use the exact matched cache prefix
+                        model_trt_options["trt_engine_cache_prefix"] = (
+                            matched_prefix or versioned_prefix
+                        )
 
-            _configure_trt_cache_options(cache_state, matched_engine_dir)
+            _configure_trt_cache_options(
+                cache_state,
+                matched_engine_dir,
+                cache_inspection.matched_cache_prefix
+                if cache_inspection is not None
+                else None,
+            )
 
-            # Check if the model is explicitly marked as safe for FP16 in models_data.py
-            if canonical_name in fp16_safe_models_list:
+            # Apply resolved FP16 / BF16 / FP32 preference.
+            # Only emit trt_bf16_enable when BF16 is active so older ORT builds
+            # without BF16 EP support never warn on FP16/FP32 loads.
+            if target_precision == PRECISION_FP16:
                 model_trt_options["trt_fp16_enable"] = True
+                model_trt_options.pop("trt_bf16_enable", None)
                 print(f"[INFO] FP16 Acceleration ENABLED for {canonical_name}")
+            elif target_precision == PRECISION_BF16:
+                model_trt_options["trt_fp16_enable"] = False
+                model_trt_options["trt_bf16_enable"] = True
+                print(f"[INFO] BF16 Acceleration ENABLED for {canonical_name}")
             else:
                 model_trt_options["trt_fp16_enable"] = False
+                model_trt_options.pop("trt_bf16_enable", None)
 
             # Hybrid TRT context memory sharing: when enabled, heavy models share one
             # activation buffer while lightweight models keep private contexts.
@@ -1484,12 +2844,19 @@ class ModelsProcessor(QtCore.QObject):
                             build_gate_acquired = True
 
                         # Re-check cache after acquiring the build gate (single disk pass)
-                        cache_state, matched_ctx_path, matched_engine_dir = (
-                            _detect_trt_cache()
-                        )
+                        (
+                            cache_state,
+                            matched_ctx_path,
+                            matched_engine_dir,
+                            cache_inspection,
+                        ) = _detect_trt_cache()
                         if cache_state is not None:
                             _configure_trt_cache_options(
-                                cache_state, matched_engine_dir
+                                cache_state,
+                                matched_engine_dir,
+                                cache_inspection.matched_cache_prefix
+                                if cache_inspection is not None
+                                else None,
                             )
                             cache_is_valid = True
 
@@ -1497,24 +2864,58 @@ class ModelsProcessor(QtCore.QObject):
                         print(
                             f"[INFO] TensorRT load detected for {canonical_name}. Running isolated probe..."
                         )
-                        # Clean any stale/opposite-precision _ctx.onnx before rebuilding (N-M14)
-                        stale_ctx = model_trt_options.get("trt_ep_context_file_path")
-                        legacy_base_name = os.path.splitext(
-                            os.path.basename(onnx_path)
-                        )[0]
-                        legacy_stale_ctx = (
-                            os.path.join(norm_cache_dir, f"{legacy_base_name}_ctx.onnx")
-                            if self._is_base_onnx_name_unique(legacy_base_name)
+                        stale_compat = (
+                            cache_inspection.compatibility
+                            if cache_inspection is not None
                             else None
                         )
-                        if (stale_ctx and os.path.exists(stale_ctx)) or (
-                            legacy_stale_ctx and os.path.exists(legacy_stale_ctx)
+                        rebuild_reason = ""
+                        if stale_compat is not None and stale_compat.status in (
+                            COMPAT_OUTDATED,
+                            COMPAT_UNTAGGED,
                         ):
+                            if stale_compat.status == COMPAT_OUTDATED:
+                                rebuild_reason = (
+                                    f"Existing {target_precision.upper()} engine is "
+                                    f"incompatible ({stale_compat.reason}) — rebuilding "
+                                    f"for {current_env.format_summary()}."
+                                )
+                            else:
+                                rebuild_reason = (
+                                    f"Existing {target_precision.upper()} engine is "
+                                    f"unversioned/legacy ({stale_compat.reason}) — "
+                                    f"rebuilding for {current_env.format_summary()}."
+                                )
+                            print(f"[INFO] {rebuild_reason}")
+                            if (
+                                cache_inspection is not None
+                                and cache_inspection.stale_location != "legacy"
+                            ):
+                                self._clean_tensorrt_cache(onnx_path, model_trt_options)
+                            if stale_compat.needs_timing_cache_clear:
+                                cleared_ver_timing = (
+                                    self.clear_shared_tensorrt_timing_cache(
+                                        norm_cache_dir
+                                    )
+                                )
+                                if cleared_ver_timing:
+                                    print(
+                                        "[INFO] Cleared shared TensorRT timing cache "
+                                        "after TensorRT/GPU version change."
+                                    )
+
+                        # Clean stale/corrupted artifacts ONLY inside this precision's
+                        # folder so opposite-precision caches (and legacy caches of the
+                        # opposite precision) remain preserved on disk.
+                        stale_ctx = model_trt_options.get("trt_ep_context_file_path")
+                        if stale_ctx and os.path.exists(stale_ctx):
                             self._clean_tensorrt_cache(onnx_path, model_trt_options)
 
                         try:
                             if norm_cache_dir:
                                 os.makedirs(norm_cache_dir, exist_ok=True)
+                            if precision_cache_dir:
+                                os.makedirs(precision_cache_dir, exist_ok=True)
                             # The trt engine build worker process use this SessionOptions
                             # to use only 1 thread for building engines
                             sess_options_dict = {"intra_op_num_threads": 1}
@@ -1529,36 +2930,114 @@ class ModelsProcessor(QtCore.QObject):
                             # the queued GUI signal so the probe does not immediately abort.
                             self._build_cancel_event.clear()
 
-                            # Ask the GUI thread to show the progress dialog.
-                            self.build_dialog_show.emit(
-                                "Building TensorRT Cache",
-                                "Building TensorRT engine cache for:\n"
-                                f"{os.path.basename(onnx_path)}",
-                                float(expected_seconds),
-                                self._trt_build_session_count,
+                            batch_hooks = getattr(self, "_batch_build_callbacks", None)
+                            batch_hooks_dict = (
+                                batch_hooks if isinstance(batch_hooks, dict) else None
                             )
-                            _qapp_show = QtCore.QCoreApplication.instance()
-                            if (
-                                _qapp_show is not None
-                                and QtCore.QThread.currentThread()
-                                == _qapp_show.thread()
-                            ):
-                                _qapp_show.processEvents()
+                            in_batch_mode = batch_hooks_dict is not None
+                            batch_on_stage = (
+                                batch_hooks_dict.get("on_stage")
+                                if batch_hooks_dict is not None
+                                else None
+                            )
+                            batch_on_log_init = (
+                                batch_hooks_dict.get("on_log")
+                                if batch_hooks_dict is not None
+                                else None
+                            )
+                            batch_cancel_event = (
+                                batch_hooks_dict.get("cancel_event")
+                                if batch_hooks_dict is not None
+                                else None
+                            )
+
+                            if in_batch_mode:
+                                if rebuild_reason and callable(batch_on_log_init):
+                                    batch_on_log_init(f"[INFO] {rebuild_reason}")
+                                if callable(batch_on_stage):
+                                    batch_on_stage(
+                                        rebuild_reason
+                                        or f"Starting TensorRT build probe for {canonical_name}..."
+                                    )
+                            else:
+                                # Ask the GUI thread to show the progress dialog.
+                                dialog_title = (
+                                    "Rebuilding TensorRT Cache"
+                                    if rebuild_reason
+                                    else "Building TensorRT Cache"
+                                )
+                                dialog_label = (
+                                    f"Rebuilding TensorRT engine cache for:\n"
+                                    f"{os.path.basename(onnx_path)} ({target_precision.upper()})\n\n"
+                                    f"{rebuild_reason}"
+                                    if rebuild_reason
+                                    else "Building TensorRT engine cache for:\n"
+                                    f"{os.path.basename(onnx_path)}"
+                                )
+                                self.build_dialog_show.emit(
+                                    dialog_title,
+                                    dialog_label,
+                                    float(expected_seconds),
+                                    self._trt_build_session_count,
+                                )
+                                if rebuild_reason:
+                                    self.build_dialog_log.emit(
+                                        f"[INFO] {rebuild_reason}"
+                                    )
+                                _qapp_show = QtCore.QCoreApplication.instance()
+                                if (
+                                    _qapp_show is not None
+                                    and QtCore.QThread.currentThread()
+                                    == _qapp_show.thread()
+                                ):
+                                    _qapp_show.processEvents()
+                                build_dialog_shown = True
                             build_was_triggered = True
-                            build_dialog_shown = True
 
                             probe_successful = False
-                            last_exit_code = None
-                            max_retries = 3
+                            last_exit_code: int = 1
+                            attempts_run = 0
+                            timing_cache_cleared = False
+                            max_retries = self.get_probe_max_retries()
+                            batch_on_log = (
+                                batch_hooks_dict.get("on_log")
+                                if batch_hooks_dict is not None
+                                else None
+                            )
+                            diag_store = getattr(
+                                self, "_last_probe_failure_diagnostics", None
+                            )
+                            if diag_store is None:
+                                diag_store = {}
+                                self._last_probe_failure_diagnostics = diag_store
+                            diag_store.pop(canonical_name, None)
+                            err_lines_store = getattr(
+                                self, "_last_probe_error_lines", None
+                            )
+                            if isinstance(err_lines_store, dict):
+                                err_lines_store.pop(canonical_name, None)
+
+                            def _is_retry_cancelled() -> bool:
+                                return self._build_cancel_event.is_set() or (
+                                    batch_cancel_event is not None
+                                    and batch_cancel_event.is_set()
+                                )
 
                             for attempt in range(max_retries):
+                                attempts_run = attempt + 1
                                 print(
-                                    f"[INFO] Probe attempt {attempt + 1} of {max_retries} for {canonical_name}..."
+                                    f"[INFO] Probe attempt {attempts_run} of {max_retries} for "
+                                    f"{canonical_name} ({target_precision.upper()}, opt_level={model_opt_level})..."
                                 )
                                 if attempt > 0:
-                                    self.build_dialog_stage.emit(
-                                        f"Retrying the build (attempt {attempt + 1} of {max_retries})..."
+                                    retry_stage = (
+                                        f"Retrying build ({target_precision.upper()}, opt_level={model_opt_level}, "
+                                        f"attempt {attempts_run} of {max_retries})..."
                                     )
+                                    if callable(batch_on_stage):
+                                        batch_on_stage(retry_stage)
+                                    else:
+                                        self.build_dialog_stage.emit(retry_stage)
 
                                 build_started = time.monotonic()
                                 # Pass the full providers list (with tuples) so the
@@ -1582,17 +3061,26 @@ class ModelsProcessor(QtCore.QObject):
                                     self._build_time_store.record(
                                         canonical_name, time.monotonic() - build_started
                                     )
+                                    diag_store.pop(canonical_name, None)
                                     print(
                                         f"[INFO] Probe successful for {canonical_name}. Cache should be built."
                                     )
                                     probe_successful = True
                                     break  # Exit the retry loop on success
                                 else:
-                                    print(
-                                        f"[WARN] Probe attempt {attempt + 1} failed with exit code {exitcode}."
+                                    exit_detail = describe_probe_exit_code(exitcode)
+                                    warn_line = (
+                                        f"[WARN] Probe attempt {attempts_run} of {max_retries} failed "
+                                        f"for {canonical_name} ({target_precision.upper()}, opt_level={model_opt_level}): "
+                                        f"{exit_detail}"
                                     )
+                                    print(warn_line)
+                                    if callable(batch_on_log):
+                                        batch_on_log(warn_line)
+                                    else:
+                                        self.build_dialog_log.emit(warn_line)
 
-                                    # Wipe corrupted artifacts before attempting the next retry
+                                    # Wipe partial/corrupted engine artifacts for this model
                                     print(
                                         f"[INFO] Cleaning up potentially corrupted TensorRT cache for {canonical_name}..."
                                     )
@@ -1600,27 +3088,43 @@ class ModelsProcessor(QtCore.QObject):
                                         onnx_path, model_trt_options
                                     )
 
+                                    # Clear the shared TensorRT timing cache before retrying
+                                    # (and after the final failure) so TensorRT measures fresh
+                                    # tactics instead of replaying the same cached timings.
+                                    cleared_timing = (
+                                        self.clear_shared_tensorrt_timing_cache(
+                                            norm_cache_dir
+                                        )
+                                    )
+                                    if cleared_timing:
+                                        timing_cache_cleared = True
+                                        if attempt < max_retries - 1:
+                                            cleared_line = (
+                                                "[INFO] Cleared shared TensorRT timing cache "
+                                                "so the next retry measures fresh tactic timings."
+                                            )
+                                        else:
+                                            cleared_line = (
+                                                "[INFO] Cleared shared TensorRT timing cache "
+                                                "after final failure so future retries build "
+                                                "fresh tactic timings."
+                                            )
+                                        if callable(batch_on_log):
+                                            batch_on_log(cleared_line)
+                                        else:
+                                            self.build_dialog_log.emit(cleared_line)
+
                                     if attempt < max_retries - 1:
                                         print("[INFO] Retrying in 2 seconds...")
-                                        if on_gui_thread:
-                                            backoff_deadline = time.monotonic() + 2.0
-                                            cancelled_wait = False
-                                            while time.monotonic() < backoff_deadline:
-                                                if self._build_cancel_event.is_set():
-                                                    cancelled_wait = True
-                                                    break
+                                        backoff_deadline = time.monotonic() + 2.0
+                                        cancelled_wait = False
+                                        while time.monotonic() < backoff_deadline:
+                                            if _is_retry_cancelled():
+                                                cancelled_wait = True
+                                                break
+                                            if on_gui_thread:
                                                 QtCore.QCoreApplication.processEvents()
-                                                if self._build_cancel_event.wait(
-                                                    timeout=0.05
-                                                ):
-                                                    cancelled_wait = True
-                                                    break
-                                        else:
-                                            cancelled_wait = (
-                                                self._build_cancel_event.wait(
-                                                    timeout=2.0
-                                                )
-                                            )
+                                            self._build_cancel_event.wait(timeout=0.05)
                                         if cancelled_wait:
                                             print(
                                                 f"[INFO] TensorRT build retry cancelled for {canonical_name}."
@@ -1628,9 +3132,36 @@ class ModelsProcessor(QtCore.QObject):
                                             break
 
                             if not probe_successful:
-                                raise RuntimeError(
-                                    f"[ERROR] ONNX/TensorRT probe process failed after {max_retries} attempts. Last exit code: {last_exit_code}"
+                                if _is_retry_cancelled():
+                                    raise RuntimeError(
+                                        "TensorRT engine build cancelled by user."
+                                    )
+                                # Defensive cleanup in case a timing cache file still exists
+                                # after the loop terminates.
+                                if self.clear_shared_tensorrt_timing_cache(
+                                    norm_cache_dir
+                                ):
+                                    timing_cache_cleared = True
+                                captured_errs = getattr(
+                                    self, "_last_probe_error_lines", {}
+                                ).get(canonical_name, ())
+                                diagnosis = summarize_probe_failure(
+                                    model_name=canonical_name,
+                                    exit_code=last_exit_code,
+                                    precision=target_precision,
+                                    opt_level=model_opt_level,
+                                    attempts=attempts_run,
+                                    error_lines=captured_errs,
+                                    timing_cache_cleared=timing_cache_cleared,
                                 )
+                                diag_store[canonical_name] = diagnosis
+                                if callable(batch_on_log):
+                                    batch_on_log(f"[ERROR] {diagnosis}")
+                                if callable(batch_on_stage):
+                                    batch_on_stage(
+                                        f"Build failed ({describe_probe_exit_code(last_exit_code).split(':', 1)[0]})."
+                                    )
+                                raise RuntimeError(diagnosis)
 
                         except Exception:
                             print(
@@ -1681,7 +3212,20 @@ class ModelsProcessor(QtCore.QObject):
                         pass
 
                 if build_was_triggered:
-                    if self._build_cancel_event.is_set():
+                    batch_hooks_post = getattr(self, "_batch_build_callbacks", None)
+                    batch_cancel_post = (
+                        batch_hooks_post.get("cancel_event")
+                        if isinstance(batch_hooks_post, dict)
+                        else None
+                    )
+                    batch_stage_post = (
+                        batch_hooks_post.get("on_stage")
+                        if isinstance(batch_hooks_post, dict)
+                        else None
+                    )
+                    if self._build_cancel_event.is_set() or (
+                        batch_cancel_post is not None and batch_cancel_post.is_set()
+                    ):
                         self._clean_tensorrt_cache(onnx_path, model_trt_options)
                         raise RuntimeError("TensorRT engine build cancelled by user.")
                     post_state, post_ctx_path, post_engine_dir = (
@@ -1689,13 +3233,32 @@ class ModelsProcessor(QtCore.QObject):
                     )
                     if post_state is not None:
                         matched_ctx_path = post_ctx_path
+                        matched_engine_dir = post_engine_dir
+                        if post_ctx_path:
+                            ctx_meta: dict[str, str] = {
+                                "vmf_opt_level": str(model_opt_level),
+                            }
+                            if current_env.ort_version:
+                                ctx_meta["vmf_ort_version"] = current_env.ort_version
+                            if current_env.trt_version:
+                                ctx_meta["vmf_trt_version"] = current_env.trt_version
+                            if current_env.gpu_sm:
+                                ctx_meta["vmf_gpu_sm"] = current_env.gpu_sm
+                            stamp_ctx_metadata(post_ctx_path, ctx_meta)
                         if post_engine_dir:
                             model_trt_options["trt_dump_ep_context_model"] = False
                             model_trt_options.pop("trt_ep_context_file_path", None)
                             model_trt_options["trt_engine_cache_path"] = post_engine_dir
-                    self.build_dialog_stage.emit(
-                        "Loading the built engine into the app..."
-                    )
+                            # Remove build-time profile bounds once cached so the live
+                            # session can transparently auto-expand if needed later.
+                            for profile_key in self._TRT_PROFILE_OPTION_KEYS:
+                                model_trt_options.pop(profile_key, None)
+                    if callable(batch_stage_post):
+                        batch_stage_post("Loading the built engine into the app...")
+                    else:
+                        self.build_dialog_stage.emit(
+                            "Loading the built engine into the app..."
+                        )
 
                 # Phase 4A: Direct EPContext (*_ctx.onnx) load on TRT cache hit skips
                 # full ONNX graph parsing/partitioning ONLY when the ctx model is a
@@ -1706,9 +3269,16 @@ class ModelsProcessor(QtCore.QObject):
                 # is True: ORT's EPContext path creates the TRT execution context without
                 # device memory but leaves the shared context buffer null, causing
                 # setDeviceMemory(nullptr) / enqueueV3 failures on the first run.
+                # Also skip direct EPContext load for runtime-dynamic models
+                # (e.g., RefLDM_UNET_EXTERNAL_KV): loading *_ctx.onnx locks TRT
+                # to a frozen optimization profile and crashes setInputShape()
+                # if runtime dimensions exceed [min, max], whereas loading
+                # onnx_path reuses the cached .engine on in-range shapes and
+                # lets ORT auto-expand the profile if larger shapes arrive.
                 session_load_path = onnx_path
                 if (
                     is_tensorrt_load
+                    and canonical_name not in trt_dynamic_shape_models
                     and not model_trt_options.get("trt_dump_ep_context_model", False)
                     and not model_trt_options.get(
                         "trt_context_memory_sharing_enable", False
@@ -1736,13 +3306,18 @@ class ModelsProcessor(QtCore.QObject):
                         stream_handle_str = str(int(session_cuda_stream.cuda_stream))
                         cloned_providers: list[Any] = []
                         for p in model_providers:
-                            if isinstance(p, tuple) and p[0] == "TensorrtExecutionProvider":
+                            if (
+                                isinstance(p, tuple)
+                                and p[0] == "TensorrtExecutionProvider"
+                            ):
                                 opts_copy = dict(p[1])
                                 opts_copy["user_compute_stream"] = stream_handle_str
                                 cloned_providers.append(
                                     ("TensorrtExecutionProvider", opts_copy)
                                 )
-                            elif isinstance(p, tuple) and p[0] == "CUDAExecutionProvider":
+                            elif (
+                                isinstance(p, tuple) and p[0] == "CUDAExecutionProvider"
+                            ):
                                 opts_copy = dict(p[1])
                                 opts_copy["user_compute_stream"] = stream_handle_str
                                 opts_copy.setdefault("do_copy_in_default_stream", 0)
@@ -1971,6 +3546,11 @@ class ModelsProcessor(QtCore.QObject):
                         or getattr(self, "gpu_id", 0) != gpu_id_snapshot
                         or self.is_trt_context_memory_sharing_enabled()
                         != trt_sharing_enabled
+                        or (
+                            is_tensorrt_load
+                            and self.get_model_precision(canonical_name)
+                            != target_precision
+                        )
                         or getattr(self, "_model_clear_epoch", 0)
                         != clear_epoch_snapshot
                         or getattr(self, "_model_unload_epochs", {}).get(
@@ -2025,6 +3605,7 @@ class ModelsProcessor(QtCore.QObject):
                                 # Tie stream lifetime to model_instance GC so cudaStreamDestroy
                                 # never invalidates an in-flight worker holding a session ref.
                                 try:
+
                                     def _release_stream_on_gc(
                                         _stream=session_cuda_stream,
                                         _gid=gpu_id_snapshot,
@@ -2046,6 +3627,14 @@ class ModelsProcessor(QtCore.QObject):
                             if extracted_emap is not None:
                                 self.emap = extracted_emap
                             self.models[canonical_name] = model_instance
+                            if is_tensorrt_load:
+                                loaded_precisions = getattr(
+                                    self, "_loaded_model_precisions", None
+                                )
+                                if loaded_precisions is None:
+                                    loaded_precisions = {}
+                                    self._loaded_model_precisions = loaded_precisions
+                                loaded_precisions[canonical_name] = target_precision
                             print(
                                 f"[INFO] Loading model: {canonical_name} with provider: {getattr(self, 'provider_name', None)}"
                             )
@@ -2133,8 +3722,7 @@ class ModelsProcessor(QtCore.QObject):
     ) -> Any:
         """Tunes ORT thread pools and spinning to prevent multi-model CPU oversubscription."""
         provider_names = {
-            (p[0] if isinstance(p, (tuple, list)) else p)
-            for p in (provider_list or ())
+            (p[0] if isinstance(p, (tuple, list)) else p) for p in (provider_list or ())
         }
         has_gpu_ep = bool(
             provider_names
@@ -2300,9 +3888,7 @@ class ModelsProcessor(QtCore.QObject):
 
                 # 2. Use absolute paths for the dedicated cache directory to avoid OS pathing bugs
                 cache_base = os.path.abspath("tensorrt-engines")
-                dedicated_cache_dir = os.path.join(
-                    cache_base, "dfm_caches", safe_name
-                )
+                dedicated_cache_dir = os.path.join(cache_base, "dfm_caches", safe_name)
                 os.makedirs(dedicated_cache_dir, exist_ok=True)
 
                 # 3. Route cache paths (trt_timing_cache_path expects a directory)
@@ -2556,6 +4142,9 @@ class ModelsProcessor(QtCore.QObject):
                 model_instance = candidate
                 # MP-06: unpublish first under model_lock so no new caller can grab this session
                 self.models[canonical_name] = None
+                loaded_precisions = getattr(self, "_loaded_model_precisions", None)
+                if isinstance(loaded_precisions, dict):
+                    loaded_precisions.pop(canonical_name, None)
                 if model_instance is not None:
                     session_id = id(model_instance)
                     uses_shared_trt = bool(
@@ -3101,6 +4690,44 @@ class ModelsProcessor(QtCore.QObject):
                         return True
             return False
 
+        if model_name == "FaceParser":
+            direct_faceparser_toggles = (
+                "FaceParserEnableToggle",
+                "HairMattingEnableToggle",
+                "MouthParserStretchToggle",
+                "AutoMouthExpressionEnableToggle",
+                "FaceMakeupEnableToggle",
+                "HairMakeupEnableToggle",
+                "EyeBrowsMakeupEnableToggle",
+                "LipsMakeupEnableToggle",
+            )
+            for m in all_mappings:
+                if not hasattr(m, "get"):
+                    continue
+                if any(_is_truthy(m.get(t, False)) for t in direct_faceparser_toggles):
+                    return True
+                # Parent-gated child features that invoke FaceParser
+                occluder_on = _is_truthy(m.get("OccluderEnableToggle", False))
+                xseg_on = _is_truthy(m.get("DFLXSegEnableToggle", False))
+                if _is_truthy(m.get("SemanticOcclusionGateToggle", False)) and (
+                    occluder_on or xseg_on
+                ):
+                    return True
+                if occluder_on and _is_truthy(
+                    m.get("OccluderTonguePriorityToggle", False)
+                ):
+                    return True
+                if xseg_on and (
+                    _is_truthy(m.get("XSegMouthEnableToggle", False))
+                    or _is_truthy(m.get("XSegExcludeInnerMouthToggle", False))
+                ):
+                    return True
+                if _is_truthy(
+                    m.get("TransferTextureEnableToggle", False)
+                ) and _is_truthy(m.get("ExcludeMaskEnableToggle", False)):
+                    return True
+            return False
+
         # 2. GENERAL CASE: MODELS TOGGLE MAP
         toggles = MODELS_TOGGLE_MAP.get(model_name)
         if not toggles:
@@ -3299,9 +4926,10 @@ class ModelsProcessor(QtCore.QObject):
             return nvml_result
 
         # 2. Fallback: bounded nvidia-smi query without flashing a console window on Windows
-        if (
-            not getattr(self, "_nvidia_smi_missing", False)
-            and time.monotonic() >= float(getattr(self, "_nvidia_smi_backoff_until", 0.0) or 0.0)
+        if not getattr(
+            self, "_nvidia_smi_missing", False
+        ) and time.monotonic() >= float(
+            getattr(self, "_nvidia_smi_backoff_until", 0.0) or 0.0
         ):
             try:
                 smi_gpu_id = (

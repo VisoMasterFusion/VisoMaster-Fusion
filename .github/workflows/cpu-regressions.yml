@@ -22,25 +22,23 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install CPU PyTorch
-        run: python -m pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cpu
-      # The app uses this pure-Python release on Python 3.12, but its published
-      # metadata still caps Python at 3.11. Override only this package's metadata;
-      # its darkdetect dependency remains in the normally resolved requirements.
-      - name: Install application theme with legacy Python metadata
-        run: python -m pip install --no-deps --ignore-requires-python pyqtdarktheme==2.1.0
+        run: python -m pip install torch==2.15.0 torchvision==0.29.2 --index-url https://download.pytorch.org/whl/cpu
       - name: Install application dependencies without CUDA and TensorRT
         shell: python
         run: |
           import pathlib, subprocess, sys, tempfile
           requirements = []
           for line in pathlib.Path('requirements_cu13.txt').read_text().splitlines():
-              name = line.strip().split('==')[0].strip().lower()
+              stripped = line.strip()
+              if not stripped or stripped.startswith('#'):
+                  continue
+              name = stripped.split('==')[0].strip().lower()
               if name.startswith(('nvidia-', 'tensorrt', 'cuda-')) or name in {
                   'torch', 'torchvision', 'torchaudio', 'onnxruntime-gpu',
-                  'pyqtdarktheme', 'pynvvideocodec'
+                  'pynvvideocodec'
               }:
                   continue
-              requirements.append(line)
+              requirements.append(stripped)
           requirements.extend(['onnxruntime>=1.23.2,<2', 'pytest'])
           target = pathlib.Path(tempfile.gettempdir()) / 'visomaster-cpu-ci.txt'
           target.write_text('\n'.join(requirements))

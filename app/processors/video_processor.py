@@ -1005,7 +1005,9 @@ class VideoProcessor(QObject):
             # Start recording writer BEFORE feeder so the very first completed worker
             # frame routes directly to RecordingWriterThread (no GUI-signal/direct race).
             if hasattr(self.media_pipeline, "start_recording_writer"):
-                print("[INFO] Recording mode: Starting dedicated recording writer thread.")
+                print(
+                    "[INFO] Recording mode: Starting dedicated recording writer thread."
+                )
                 self.media_pipeline.start_recording_writer(is_first_start=True)
                 print(
                     f"[INFO] Starting feeder thread via Pipeline (Mode: video, Recording: {self.recording})..."
@@ -1747,11 +1749,15 @@ class VideoProcessor(QObject):
         Private helper to robustly re-open the video capture.
         Performs up to 3 attempts with a test read to ensure the capture is
         actually functional (not just 'open' according to OpenCV).
+        If a GPU-backed capture fails verification, immediately falls back to
+        OpenCV CPU capture on the next attempt at the exact requested frame.
         """
         if not self.media_path:
             return False
 
+        use_gpu = self._prefer_gpu_decode()
         for attempt in range(3):
+            opened_as_gpu = False
             try:
                 print(f"[INFO] Re-opening video capture (attempt {attempt + 1})...")
                 # First ensure any existing capture is released
@@ -1763,8 +1769,11 @@ class VideoProcessor(QObject):
                 gpu_id = getattr(mp, "gpu_id", None) if mp is not None else None
                 self.media_capture = misc_helpers.open_video_capture(
                     self.media_path,
-                    prefer_gpu=self._prefer_gpu_decode(),
+                    prefer_gpu=use_gpu,
                     gpu_id=gpu_id,
+                )
+                opened_as_gpu = bool(
+                    getattr(self.media_capture, "is_gpu_backed", False)
                 )
                 # Explicitly enable auto-rotation to let capture handle metadata natively
                 if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
@@ -1786,13 +1795,31 @@ class VideoProcessor(QObject):
                         print(
                             f"[WARN] Attempt {attempt + 1}: Capture is open but read() failed."
                         )
-                        seek_frame = max(0, seek_frame - 1)
+                        if use_gpu:
+                            use_gpu = False
+                            print(
+                                f"[INFO] Re-open attempt {attempt + 1}: falling back to OpenCV VideoCapture on retry."
+                            )
+                            if not opened_as_gpu:
+                                seek_frame = max(0, seek_frame - 1)
+                        else:
+                            seek_frame = max(0, seek_frame - 1)
                 else:
                     print(
                         f"[WARN] Attempt {attempt + 1}: VideoCapture.isOpened() is False."
                     )
+                    if use_gpu:
+                        use_gpu = False
+                        print(
+                            f"[INFO] Re-open attempt {attempt + 1}: falling back to OpenCV VideoCapture on retry."
+                        )
             except Exception as e:
                 print(f"[WARN] Attempt {attempt + 1}: Exception during re-open: {e}")
+                if use_gpu:
+                    use_gpu = False
+                    print(
+                        f"[INFO] Re-open attempt {attempt + 1}: falling back to OpenCV VideoCapture on retry."
+                    )
 
             # Cleanup before retry
             if self.media_capture:
@@ -2778,9 +2805,7 @@ class VideoProcessor(QObject):
 
             # 6. Calculate audio segment times.
             self.play_end_time, end_frame_for_calc, _, duration_probed = (
-                VideoProcessor._run_blocking_off_gui(
-                    self._compute_play_end, owner=self
-                )
+                VideoProcessor._run_blocking_off_gui(self._compute_play_end, owner=self)
             )
             actual_frames_processed = max(0, int(self.frames_written))
             # Compute source span duration (in seconds). When FPS-cap (FFmpeg input)
@@ -3800,9 +3825,7 @@ class VideoProcessor(QObject):
             print(
                 f"[INFO] Closing and waiting for active FFmpeg encoder (segment {segment_num})..."
             )
-            VideoProcessor._run_blocking_off_gui(
-                self.encoder.close_process, owner=self
-            )
+            VideoProcessor._run_blocking_off_gui(self.encoder.close_process, owner=self)
             mux_warn = getattr(self.encoder, "last_audio_mux_warning", None)
             if mux_warn:
                 print(f"[WARN] Segment {segment_num} audio mux warning: {mux_warn}")
@@ -3974,9 +3997,7 @@ class VideoProcessor(QObject):
             print(
                 f"[INFO] Finalizing: Stopping active FFmpeg process for segment {segment_num}..."
             )
-            VideoProcessor._run_blocking_off_gui(
-                self.encoder.close_process, owner=self
-            )
+            VideoProcessor._run_blocking_off_gui(self.encoder.close_process, owner=self)
 
         concatenation_successful = False
         final_file_path = ""

@@ -8,13 +8,14 @@ still adds behaviour of its own (restoring the live playback position).
 """
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
 import torch
 
 from app.processors.video_processor import VideoProcessor
+from app.processors.video_utils import vr_detection
 from app.processors.video_utils.issue_scanner import IssueScanner
 from app.processors.video_utils.sequential_detector import SequentialDetector
 
@@ -1368,12 +1369,6 @@ def test_issue_scanner_prefers_embedding_store_and_converts_bgr_to_rgb():
 
 
 # --- Contiguous decode, deferred embeddings, and VR early tile skip tests ---
-from types import SimpleNamespace
-from unittest.mock import MagicMock
-import numpy as np
-import torch
-from app.processors.video_utils.issue_scanner import IssueScanner
-from app.processors.video_utils import vr_detection
 
 
 def test_issue_scanner_contiguous_decode_deferred_embeddings_and_vr_early_tile_skip():
@@ -1423,21 +1418,36 @@ def test_issue_scanner_contiguous_decode_deferred_embeddings_and_vr_early_tile_s
     scanner._resolve_deferred_snapshot_embeddings(snap)
     assert fw.run_recognize_direct.call_count == 1
     assert "pending_cropped_face" not in snap["1"]
-    assert snap["1"]["embeddings_by_model"]["Inswapper128ArcFace"]["Auto"].shape == (512,)
+    assert snap["1"]["embeddings_by_model"]["Inswapper128ArcFace"]["Auto"].shape == (
+        512,
+    )
 
     # 2. Contiguous marker segments skip redundant seek_frame
     mw.markers = {
-        3: {"control": {"RecognitionModelSelection": "Inswapper128ArcFace"}, "parameters": {"1": {}}}
+        3: {
+            "control": {"RecognitionModelSelection": "Inswapper128ArcFace"},
+            "parameters": {"1": {}},
+        }
     }
-    vp.sequential_detector.run.return_value = (np.empty((0, 4)), np.empty((0, 5, 2)), None, None)
+    vp.sequential_detector.run.return_value = (
+        np.empty((0, 4)),
+        np.empty((0, 5, 2)),
+        None,
+        None,
+    )
     vp.sequential_detector._last_frame_embeddings = None
     fake_cap = SimpleNamespace(isOpened=lambda: True)
     frame_img = np.zeros((32, 32, 3), dtype=np.uint8)
 
     with (
-        patch("app.processors.video_utils.issue_scanner.misc_helpers.open_video_capture", return_value=fake_cap),
+        patch(
+            "app.processors.video_utils.issue_scanner.misc_helpers.open_video_capture",
+            return_value=fake_cap,
+        ),
         patch("app.processors.video_utils.issue_scanner.misc_helpers.release_capture"),
-        patch("app.processors.video_utils.issue_scanner.misc_helpers.seek_frame") as mock_seek,
+        patch(
+            "app.processors.video_utils.issue_scanner.misc_helpers.seek_frame"
+        ) as mock_seek,
         patch(
             "app.processors.video_utils.issue_scanner.misc_helpers.read_frame_gpu",
             return_value=(True, frame_img),
@@ -1465,11 +1475,17 @@ def test_issue_scanner_contiguous_decode_deferred_embeddings_and_vr_early_tile_s
             nonlocal det_calls
             det_calls += 1
             if det_calls == 1:
-                return np.array([[100.0, 80.0, 180.0, 160.0, 0.99]], dtype=np.float32), None, None
+                return (
+                    np.array([[100.0, 80.0, 180.0, 160.0, 0.99]], dtype=np.float32),
+                    None,
+                    None,
+                )
             return np.empty((0, 4), dtype=np.float32), None, None
 
         def run_detect_landmark(self, **_kw):
-            kps = np.array([[10, 10], [20, 10], [15, 15], [12, 20], [18, 20]], dtype=np.float32)
+            kps = np.array(
+                [[10, 10], [20, 10], [15, 15], [12, 20], [18, 20]], dtype=np.float32
+            )
             return kps, kps, None
 
         def run_recognize_direct(self, *_a, **_kw):
@@ -1486,10 +1502,15 @@ def test_issue_scanner_contiguous_decode_deferred_embeddings_and_vr_early_tile_s
 
     fake_conv = MagicMock()
     fake_conv.calculate_theta_phi_from_bbox.return_value = (0.0, 0.0)
-    fake_conv.get_perspective_crop.return_value = torch.zeros((3, 128, 128), dtype=torch.uint8)
+    fake_conv.get_perspective_crop.return_value = torch.zeros(
+        (3, 128, 128), dtype=torch.uint8
+    )
     fake_conv.e2p_instance = SimpleNamespace(_img_float=None)
 
-    with patch("app.processors.video_utils.vr_detection.EquirectangularConverter", return_value=fake_conv):
+    with patch(
+        "app.processors.video_utils.vr_detection.EquirectangularConverter",
+        return_value=fake_conv,
+    ):
         res = vr_detection.detect_and_embed_vr_faces(
             FakeVRRunner(),
             vr_img,
@@ -1506,7 +1527,10 @@ def test_issue_scanner_contiguous_decode_deferred_embeddings_and_vr_early_tile_s
 
     # When skip_tiles_if_all_matched returns False, the tile loop MUST execute
     det_calls = 0
-    with patch("app.processors.video_utils.vr_detection.EquirectangularConverter", return_value=fake_conv):
+    with patch(
+        "app.processors.video_utils.vr_detection.EquirectangularConverter",
+        return_value=fake_conv,
+    ):
         vr_detection.detect_and_embed_vr_faces(
             FakeVRRunner(),
             vr_img,

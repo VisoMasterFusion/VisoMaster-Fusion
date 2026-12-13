@@ -4,7 +4,6 @@ from collections import OrderedDict
 import numpy as np
 import torch
 import torch.nn.functional as F
-from torchvision import transforms
 
 from app.helpers.vr_geometry import VRGeometry
 from app.processors.utils import faceutil
@@ -330,7 +329,10 @@ class PerspectiveConverter:
             pad_b = pad_guard if y1 < self.orig_height else 0
             if pad_l or pad_r or pad_t or pad_b:
                 mask_work = F.pad(
-                    mask_float_roi, (pad_l, pad_r, pad_t, pad_b), mode="constant", value=0.0
+                    mask_float_roi,
+                    (pad_l, pad_r, pad_t, pad_b),
+                    mode="constant",
+                    value=0.0,
                 )
             else:
                 mask_work = mask_float_roi
