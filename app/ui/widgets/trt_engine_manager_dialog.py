@@ -355,49 +355,58 @@ class ModelDownloadWorker(QtCore.QThread):
         failed: list[str] = []
         total = len(self.missing_entries)
 
-        for idx, entry in enumerate(self.missing_entries, start=1):
-            asset_name = str(entry.get("model_name", "Unknown"))
-            if self.cancel_event.is_set():
-                break
+        try:
+            for idx, entry in enumerate(self.missing_entries, start=1):
+                asset_name = str(entry.get("model_name", "Unknown"))
+                if self.cancel_event.is_set():
+                    break
 
-            self.item_started.emit(idx, total, asset_name)
-            self.log_line.emit(f"[Download] ({idx}/{total}) Fetching {asset_name}...")
+                self.item_started.emit(idx, total, asset_name)
+                self.log_line.emit(f"[Download] ({idx}/{total}) Fetching {asset_name}...")
 
-            def _progress(done: int, size: int) -> None:
-                self.item_progress.emit(done, size)
+                def _progress(done: int, size: int) -> None:
+                    self.item_progress.emit(done, size)
 
-            if entry.get("multipart_zip"):
-                ok = download_multipart_zip_model(
-                    entry,
-                    skip_hash_check=skip_hash,
-                    progress_callback=_progress,
-                    cancel_event=self.cancel_event,
-                )
-            else:
-                ok = download_file(
-                    asset_name,
-                    str(entry["local_path"]),
-                    str(entry.get("hash", "")),
-                    str(entry["url"]),
-                    skip_hash_check=skip_hash,
-                    progress_callback=_progress,
-                    cancel_event=self.cancel_event,
-                )
+                try:
+                    if entry.get("multipart_zip"):
+                        ok = download_multipart_zip_model(
+                            entry,
+                            skip_hash_check=skip_hash,
+                            progress_callback=_progress,
+                            cancel_event=self.cancel_event,
+                        )
+                    else:
+                        ok = download_file(
+                            asset_name,
+                            str(entry["local_path"]),
+                            str(entry.get("hash", "")),
+                            str(entry["url"]),
+                            skip_hash_check=skip_hash,
+                            progress_callback=_progress,
+                            cancel_event=self.cancel_event,
+                        )
+                except Exception as exc:
+                    ok = False
+                    self.log_line.emit(
+                        f"[Download] Error downloading {asset_name}: {exc}"
+                    )
 
-            if self.cancel_event.is_set():
-                self.log_line.emit(
-                    f"[Download] Cancelled while downloading {asset_name}."
-                )
-                break
+                if self.cancel_event.is_set():
+                    self.log_line.emit(
+                        f"[Download] Cancelled while downloading {asset_name}."
+                    )
+                    break
 
-            if ok:
-                succeeded.append(asset_name)
-                self.log_line.emit(f"[Download] Completed {asset_name}.")
-            else:
-                failed.append(asset_name)
-                self.log_line.emit(f"[Download] Failed to download {asset_name}.")
-
-        self.downloads_finished.emit(succeeded, failed, self.cancel_event.is_set())
+                if ok:
+                    succeeded.append(asset_name)
+                    self.log_line.emit(f"[Download] Completed {asset_name}.")
+                else:
+                    failed.append(asset_name)
+                    self.log_line.emit(f"[Download] Failed to download {asset_name}.")
+        except Exception as exc:
+            self.log_line.emit(f"[Download] Unexpected download error: {exc}")
+        finally:
+            self.downloads_finished.emit(succeeded, failed, self.cancel_event.is_set())
 
 
 class EngineBuildWorker(QtCore.QThread):
@@ -427,18 +436,23 @@ class EngineBuildWorker(QtCore.QThread):
         self.cancel_event = cancel_event
 
     def run(self) -> None:
-        results = self.builder.build_models(
-            self.selected_models,
-            rebuild_existing=self.rebuild_existing,
-            cancel_event=self.cancel_event,
-            on_model_started=lambda i, n, name, prec: self.model_started.emit(
-                i, n, name, prec
-            ),
-            on_model_stage=lambda name, stage: self.model_stage.emit(name, stage),
-            on_model_log=lambda name, line: self.model_log.emit(name, line),
-            on_model_finished=lambda i, n, res: self.model_finished.emit(i, n, res),
-        )
-        self.build_completed.emit(results)
+        results: list[ModelBuildResult] = []
+        try:
+            results = self.builder.build_models(
+                self.selected_models,
+                rebuild_existing=self.rebuild_existing,
+                cancel_event=self.cancel_event,
+                on_model_started=lambda i, n, name, prec: self.model_started.emit(
+                    i, n, name, prec
+                ),
+                on_model_stage=lambda name, stage: self.model_stage.emit(name, stage),
+                on_model_log=lambda name, line: self.model_log.emit(name, line),
+                on_model_finished=lambda i, n, res: self.model_finished.emit(i, n, res),
+            )
+        except Exception as exc:
+            self.model_log.emit("", f"[ERROR] Unexpected engine build failure: {exc}")
+        finally:
+            self.build_completed.emit(results)
 
 
 class _NoWheelComboBox(QtWidgets.QComboBox):
@@ -2567,6 +2581,7 @@ class TrtEngineManagerDialog(QtWidgets.QDialog):
         worker.item_progress.connect(self._on_download_item_progress)
         worker.log_line.connect(self._append_log_line)
         worker.downloads_finished.connect(self._on_downloads_finished)
+        worker.finished.connect(worker.deleteLater)
         self._active_worker = worker
         worker.start()
 
@@ -2648,6 +2663,7 @@ class TrtEngineManagerDialog(QtWidgets.QDialog):
         worker.model_log.connect(self._on_build_model_log)
         worker.model_finished.connect(self._on_build_model_finished)
         worker.build_completed.connect(self._on_build_completed)
+        worker.finished.connect(worker.deleteLater)
         self._active_worker = worker
         worker.start()
 
@@ -2842,11 +2858,21 @@ class TrtEngineManagerDialog(QtWidgets.QDialog):
     # Dialog Close & Unsaved Changes Guard
     # ------------------------------------------------------------------
 
+    def reject(self) -> None:
+        """Route Esc / reject through closeEvent so active-worker and unsaved-changes guards run."""
+        self.close()
+
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         if self._active_worker is not None and self._active_worker.isRunning():
             event.ignore()
             self._on_cancel_operation_clicked()
             return
+        if self._active_worker is not None:
+            try:
+                self._active_worker.wait(5000)
+            except Exception:
+                pass
+            self._active_worker = None
 
         if self._has_unsaved_precision_changes:
             box = QtWidgets.QMessageBox(self)

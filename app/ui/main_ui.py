@@ -1734,7 +1734,10 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         from app.ui.widgets.trt_engine_manager_dialog import TrtEngineManagerDialog
 
         dialog = TrtEngineManagerDialog(self, initial_setup=initial_setup, parent=self)
-        dialog.exec()
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
         common_widget_actions.update_gpu_memory_progressbar(self)
 
     def open_trt_engines_folder(self) -> None:

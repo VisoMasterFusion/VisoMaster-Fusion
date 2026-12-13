@@ -1087,25 +1087,40 @@ class ModelsProcessor(QtCore.QObject):
         If ``'bf16'`` is requested on a CUDA GPU that lacks native BF16 Tensor
         Core support (compute capability < 8.0), falls back safely to ``'fp32'``.
         """
+        is_cuda = getattr(self, "device_type", "") == "cuda" and torch.cuda.is_available()
+        bf16_supported = (
+            platform_support.supports_trt_bf16(getattr(self, "gpu_id", 0))
+            if is_cuda
+            else True
+        )
         prefs = getattr(self, "precision_preferences", None)
+        explicit_override = None
         if prefs is not None and hasattr(prefs, "get_model_precision"):
-            resolved = str(prefs.get_model_precision(model_name))
+            if hasattr(prefs, "get_explicit_override"):
+                try:
+                    explicit_override = prefs.get_explicit_override(model_name)
+                except Exception:
+                    explicit_override = None
+            try:
+                resolved = str(
+                    prefs.get_model_precision(model_name, bf16_supported=bf16_supported)
+                )
+            except TypeError:
+                resolved = str(prefs.get_model_precision(model_name))
         else:
-            resolved = TrtPrecisionPreferences.get_default_precision(model_name)
+            resolved = TrtPrecisionPreferences.get_default_precision(
+                model_name, bf16_supported=bf16_supported
+            )
 
         if resolved == PRECISION_BF16 and not is_model_bf16_whitelisted(model_name):
             return PRECISION_FP32
 
-        if (
-            resolved == PRECISION_BF16
-            and getattr(self, "device_type", "") == "cuda"
-            and torch.cuda.is_available()
-            and not platform_support.supports_trt_bf16(getattr(self, "gpu_id", 0))
-        ):
-            print(
-                f"[WARN] BF16 requested for {model_name}, but GPU does not support "
-                "TensorRT BF16 (requires sm_80+ / RTX 30-series or newer). Falling back to FP32."
-            )
+        if resolved == PRECISION_BF16 and not bf16_supported:
+            if explicit_override == PRECISION_BF16:
+                print(
+                    f"[WARN] BF16 requested for {model_name}, but GPU does not support "
+                    "TensorRT BF16 (requires sm_80+ / RTX 30-series or newer). Falling back to FP32."
+                )
             return PRECISION_FP32
 
         return resolved
