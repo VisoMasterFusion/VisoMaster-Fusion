@@ -145,14 +145,25 @@ def _run_supervised() -> int:
 
 if __name__ == "__main__":
     try:
-        if os.name == "nt" and os.environ.get("VISOMASTER_WATCHDOG_CHILD") != "1":
+        watchdog_disabled = (
+            os.environ.get("VISOMASTER_DISABLE_WATCHDOG") == "1"
+            or sys.gettrace() is not None
+        )
+        if (
+            os.name == "nt"
+            and not watchdog_disabled
+            and os.environ.get("VISOMASTER_WATCHDOG_CHILD") != "1"
+        ):
             from app.recording_watchdog import WatchdogUnavailable
 
             try:
                 sys.exit(_run_supervised())
             except WatchdogUnavailable as exc:
-                print(f"[WARN] Recording watchdog unavailable; starting normally: {exc}", flush=True)
-        if os.name == "nt":
+                print(
+                    f"[WARN] Recording watchdog unavailable; starting normally: {exc}",
+                    flush=True,
+                )
+        if os.name == "nt" and not watchdog_disabled:
             from app.recording_watchdog import wait_for_watchdog
 
             wait_for_watchdog()

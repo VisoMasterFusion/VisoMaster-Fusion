@@ -626,7 +626,11 @@ class FFmpegEncoder:
         if fragmented:
             gop_seconds = 10
             gop_frames = max(1, round(fps * gop_seconds))
-            if native_sdr_settings:
+            resolved_vcodec = (
+                args[args.index("-c:v") + 1] if "-c:v" in args else ""
+            )
+            is_nvenc_codec = resolved_vcodec.endswith("_nvenc")
+            if native_sdr_settings and is_nvenc_codec:
                 tuning = {
                     "high_quality": "hq",
                     "low_latency": "ll",
@@ -643,13 +647,20 @@ class FFmpegEncoder:
                 bsf = bt709_vui_bsf_for_codec(sdr_codec)
                 if bsf:
                     args.extend(["-bsf:v", bsf])
-            args.extend([
-                "-g", str(gop_frames),
-                "-forced-idr", "1",
-                "-force_key_frames", f"expr:gte(t,n_forced*{gop_seconds})",
-                "-movflags", "+empty_moov+default_base_moof+frag_keyframe",
-                "-flush_packets", "1",
-            ])
+            frag_args = ["-g", str(gop_frames)]
+            if is_nvenc_codec:
+                frag_args.extend(["-forced-idr", "1"])
+            frag_args.extend(
+                [
+                    "-force_key_frames",
+                    f"expr:gte(t,n_forced*{gop_seconds})",
+                    "-movflags",
+                    "+empty_moov+default_base_moof+frag_keyframe",
+                    "-flush_packets",
+                    "1",
+                ]
+            )
+            args.extend(frag_args)
         args.append(output_filename)
 
         try:

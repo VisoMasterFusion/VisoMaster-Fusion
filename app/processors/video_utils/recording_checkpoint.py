@@ -940,7 +940,7 @@ class RecordingCheckpoint:
                 result = _run_mux(args, progress)
             result.check_returncode()
             if result.stderr.strip():
-                raise CheckpointError(f"FFmpeg reported errors: {result.stderr}")
+                print(f"[WARN] Recovery: FFmpeg mux warnings: {result.stderr.strip()}", flush=True)
             print(f"[INFO] Recovery: mux finished in {perf_counter() - mux_started:.2f}s; checking output frame count.", flush=True)
             output_frames, output_streams = _probe_segment(temporary, finalized=True)
             if output_frames != frame_count:

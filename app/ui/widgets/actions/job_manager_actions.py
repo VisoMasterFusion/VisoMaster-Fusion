@@ -38,7 +38,6 @@ from app.ui.widgets.actions import save_load_actions
 from app.ui.widgets import ui_workers
 from app.helpers.typing_helper import ParametersTypes, MarkerTypes
 from app.processors.video_utils.recovery_session import synchronized
-from app.processors.video_utils.recording_checkpoint import _resolve_path
 import app.helpers.miscellaneous as misc_helpers
 from app.ui.widgets import widget_components
 
@@ -652,7 +651,8 @@ def _load_batch_input_faces(main_window: "MainWindow", data: dict) -> None:
     )
     if getattr(processor, "input_face_settings", None) != signature:
         card_actions.clear_input_faces(main_window)
-        processor.input_face_settings = signature
+        if processor is not None:
+            processor.input_face_settings = signature
     missing = {face_id: entry for face_id, entry in expected.items() if face_id not in main_window.input_faces}
     if missing:
         _load_job_input_faces(main_window, {"input_faces_data": missing})
@@ -2138,7 +2138,9 @@ def _unload_unused_models_between_jobs(main_window: "MainWindow") -> int:
 
     if unloaded_count > 0:
         fw = getattr(main_window, "function_worker", None)
-        safe_empty = getattr(fw, "safe_empty_cuda_cache", None) if fw is not None else None
+        safe_empty = (
+            getattr(fw, "safe_empty_cuda_cache", None) if fw is not None else None
+        )
         if callable(safe_empty):
             safe_empty(run_gc=True)
         else:
@@ -2428,12 +2430,14 @@ def start_job_processor(
             )
             key = "ForceFragmentedRecordingToggle"
             main_window.control[key] = bool(saved_control.get(key))
-        elif directory is not None:
-            snapshot = _serialize_job_data(main_window, recovery_kv_dir=directory / "kv")
-            pending_recovery_snapshot = snapshot
-            main_window.workspace_snapshot_before_batch = snapshot
         else:
-            snapshot_dict = _serialize_job_data(main_window)
+            snapshot_dict = (
+                _serialize_job_data(main_window, recovery_kv_dir=directory / "kv")
+                if directory is not None
+                else _serialize_job_data(main_window)
+            )
+            if directory is not None:
+                pending_recovery_snapshot = snapshot_dict
             prev_snapshot = getattr(main_window, "workspace_snapshot_before_batch", None)
             if isinstance(prev_snapshot, (str, os.PathLike)):
                 try:
@@ -2680,6 +2684,7 @@ class JobProcessor(QThread):
             for attr in ("processing", "recording", "is_processing_segments", "_finalizing_depth")
         ):
             self.cancel_teardown_complete.set()
+            self.processing_stopped_event.set()
         self.cancel_requested_event.set()
         if reason:
             print(f"[INFO] JobProcessor cancellation requested: {reason}")
