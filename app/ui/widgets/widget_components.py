@@ -1208,6 +1208,7 @@ class TargetFaceCardButton(CardButton):
         ] = {}  # Key: embedding_swap_model, Value: np.ndarray
         self.assigned_kv_map: Dict | None = None
         self._assigned_kv_average_mode: bool | None = None
+        self._assigned_kv_merge_sig: tuple[bool, bool, int] | None = None
         self._kv_state: tuple[Dict | None, bool | None] | None = None
 
         # Face re-aging: aged versions of embedding/KV map (populated by Apply button)
@@ -1565,8 +1566,17 @@ class TargetFaceCardButton(CardButton):
             or control.get("DenoiserAfterRestorersToggle", False)
         )
 
-        # 1. READ THE NEW TOGGLE
-        average_kv_maps = control.get("AverageKVToggle", True)
+        # 1. READ K/V MERGE CONTROLS
+        average_kv_maps = bool(control.get("AverageKVToggle", True))
+        kv_token_merge_enabled = bool(control.get("KVTokenMergeToggle", False))
+        kv_token_merge_max_sources = max(
+            1, int(control.get("KVTokenMergeMaxSourcesSlider", 3))
+        )
+        kv_merge_sig = (
+            average_kv_maps,
+            kv_token_merge_enabled,
+            kv_token_merge_max_sources,
+        )
 
         # Build the K/V map completely locally and publish atomically at the end so
         # sibling worker threads never see assigned_kv_map=None mid-recalculation.
@@ -1657,51 +1667,35 @@ class TargetFaceCardButton(CardButton):
             # 3. Merge all collected KV Maps and strictly enforce VRAM localization
             if all_kv_maps:
                 import torch
+                from app.processors.utils.kv_token_merge import build_merged_kv_map
 
                 target_device = main_window.models_processor.device
 
-                if len(all_kv_maps) == 1:
-                    # Make sure even single cached maps are pushed to the GPU
-                    local_kv_map: dict[str, dict[str, torch.Tensor]] = {}
-                    for layer_key, layer_dict in all_kv_maps[0].items():
-                        local_kv_map[layer_key] = {
-                            k: v.to(target_device) for k, v in layer_dict.items()
-                        }
-                    new_kv_map = local_kv_map
-                else:
-                    merge_mode_str = "Averaging" if average_kv_maps else "Concatenating"
-                    print(
-                        f"[INFO] {merge_mode_str} K/V maps across {len(all_kv_maps)} prioritized sources..."
-                    )
-                    merged_kv_map: dict[str, dict[str, torch.Tensor]] = {}
-                    first_map = all_kv_maps[0]
+                if len(all_kv_maps) > 1:
+                    if average_kv_maps:
+                        print(
+                            f"[INFO] Averaging K/V maps across {len(all_kv_maps)} prioritized sources..."
+                        )
+                    elif (
+                        kv_token_merge_enabled
+                        and len(all_kv_maps) > kv_token_merge_max_sources
+                    ):
+                        print(
+                            f"[INFO] Concatenating K/V maps across {len(all_kv_maps)} prioritized sources "
+                            f"(High-Res 32x32 Token Merge budget: {kv_token_merge_max_sources})..."
+                        )
+                    else:
+                        print(
+                            f"[INFO] Concatenating K/V maps across {len(all_kv_maps)} prioritized sources..."
+                        )
 
-                    for layer_key, layer_dict in first_map.items():
-                        merged_kv_map[layer_key] = {}
-                        for kv_key in layer_dict.keys():
-                            tensors_to_merge = []
-                            for m in all_kv_maps:
-                                if layer_key in m and kv_key in m[layer_key]:
-                                    tensors_to_merge.append(m[layer_key][kv_key])
-
-                            if tensors_to_merge:
-                                # Force all tensors onto the target VRAM device before operations
-                                tensors_to_merge = [
-                                    t.to(target_device) for t in tensors_to_merge
-                                ]
-
-                                # 3. DYNAMICALLY MERGE BASED ON THE TOGGLE
-                                if average_kv_maps:
-                                    stacked = torch.stack(tensors_to_merge, dim=0)
-                                    merged_tensor = torch.mean(stacked, dim=0)
-                                else:
-                                    # Concatenate along the sequence dimension (-1)
-                                    # to expand the attention window
-                                    merged_tensor = torch.cat(tensors_to_merge, dim=-1)
-
-                                merged_kv_map[layer_key][kv_key] = merged_tensor
-
-                    new_kv_map = merged_kv_map
+                new_kv_map = build_merged_kv_map(
+                    all_kv_maps,
+                    target_device,
+                    average_kv_maps=average_kv_maps,
+                    token_merge_enabled=kv_token_merge_enabled,
+                    token_merge_max_sources=kv_token_merge_max_sources,
+                )
 
         if (
             new_kv_map is not None
@@ -1716,8 +1710,10 @@ class TargetFaceCardButton(CardButton):
                 pass
 
         new_kv_avg_mode = bool(average_kv_maps) if new_kv_map is not None else None
+        new_kv_sig = kv_merge_sig if new_kv_map is not None else None
         self._kv_absent_sig = None
         self._assigned_kv_average_mode = new_kv_avg_mode
+        self._assigned_kv_merge_sig = new_kv_sig
         # Publish assigned_kv_map BEFORE _kv_state so concurrent workers observing
         # _kv_state immediately see the finished map rather than stale None.
         self.assigned_kv_map = new_kv_map
@@ -1922,6 +1918,7 @@ class TargetFaceCardButton(CardButton):
         # widget object; Python-side attributes survive until GC runs otherwise.
         self.assigned_kv_map = None
         self._assigned_kv_average_mode = None
+        self._assigned_kv_merge_sig = None
         self._kv_state = None
         self._kv_absent_sig = None
         self.aged_kv_map = None

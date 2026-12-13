@@ -895,10 +895,15 @@ class FaceRestorers:
         kv_tensor_map: Optional[Dict[str, Dict[str, torch.Tensor]]],
         bind_device: Any,
     ) -> Dict[str, torch.Tensor]:
-        """Formats external K/V tensors once for reuse across all DDIM steps."""
+        """Formats external K/V tensors once for reuse across all DDIM/DPM steps.
+
+        Uses zero-copy ``unsqueeze(0)`` views whenever the source tensor already
+        resides on ``bind_device`` as contiguous float32.
+        """
         if not kv_tensor_map or ort_session is None:
             return {}
         onnx_kv_input_names_to_shape = self._get_ref_ldm_kv_specs(ort_session)
+        target_dev = torch.device(bind_device)
         prepared: Dict[str, torch.Tensor] = {}
         for pt_module_name, kv_pair in kv_tensor_map.items():
             onnx_base_name = pt_module_name.replace(".", "_")
@@ -912,22 +917,136 @@ class FaceRestorers:
                 k_tensor_original is not None
                 and k_name_onnx in onnx_kv_input_names_to_shape
             ):
-                prepared[k_name_onnx] = (
-                    k_tensor_original.unsqueeze(0)
-                    .to(device=bind_device, dtype=torch.float32)
-                    .contiguous()
-                )
+                if (
+                    k_tensor_original.device == target_dev
+                    and k_tensor_original.dtype == torch.float32
+                    and k_tensor_original.is_contiguous()
+                ):
+                    prepared[k_name_onnx] = k_tensor_original.unsqueeze(0)
+                else:
+                    prepared[k_name_onnx] = (
+                        k_tensor_original.unsqueeze(0)
+                        .to(device=target_dev, dtype=torch.float32, non_blocking=True)
+                        .contiguous()
+                    )
 
             if (
                 v_tensor_original is not None
                 and v_name_onnx in onnx_kv_input_names_to_shape
             ):
-                prepared[v_name_onnx] = (
-                    v_tensor_original.unsqueeze(0)
-                    .to(device=bind_device, dtype=torch.float32)
-                    .contiguous()
-                )
+                if (
+                    v_tensor_original.device == target_dev
+                    and v_tensor_original.dtype == torch.float32
+                    and v_tensor_original.is_contiguous()
+                ):
+                    prepared[v_name_onnx] = v_tensor_original.unsqueeze(0)
+                else:
+                    prepared[v_name_onnx] = (
+                        v_tensor_original.unsqueeze(0)
+                        .to(device=target_dev, dtype=torch.float32, non_blocking=True)
+                        .contiguous()
+                    )
         return prepared
+
+    def build_ref_ldm_unet_iobinding(
+        self,
+        ort_session: Any,
+        *,
+        x_noisy_plus_lq_latent: torch.Tensor,
+        timesteps_tensor: torch.Tensor,
+        is_ref_flag_tensor: torch.Tensor,
+        use_reference_exclusive_path_globally_tensor: torch.Tensor,
+        prepared_kv_tensors: Dict[str, torch.Tensor],
+        output_unet_tensor: torch.Tensor,
+    ) -> Tuple[Any, List[torch.Tensor]]:
+        """Pre-binds all 37 RefLDM UNet GPU buffers once for reuse across a full sampling loop.
+
+        Callers must keep the returned ``keep_alive_tensors`` alive for as long as the
+        binding is reused and mutate ``x_noisy_plus_lq_latent`` / ``timesteps_tensor``
+        strictly in-place so buffer addresses never change.
+        """
+        onnx_output_name = "unet_output"
+        io_binding = ort_session.io_binding()
+        bind_device_type = self.models_processor.device_type
+        bind_device = self.models_processor.device
+        bind_device_id = self.models_processor.binding_device_id
+
+        io_binding.bind_input(
+            name="x_noisy_plus_lq_latent",
+            device_type=bind_device_type,
+            device_id=bind_device_id,
+            element_type=np.float32,
+            shape=tuple(x_noisy_plus_lq_latent.shape),
+            buffer_ptr=x_noisy_plus_lq_latent.data_ptr(),
+        )
+        io_binding.bind_input(
+            name="timesteps",
+            device_type=bind_device_type,
+            device_id=bind_device_id,
+            element_type=np.int64,
+            shape=tuple(timesteps_tensor.shape),
+            buffer_ptr=timesteps_tensor.data_ptr(),
+        )
+        io_binding.bind_input(
+            name="is_ref_flag_input",
+            device_type=bind_device_type,
+            device_id=bind_device_id,
+            element_type=np.bool_,
+            shape=tuple(is_ref_flag_tensor.shape),
+            buffer_ptr=is_ref_flag_tensor.data_ptr(),
+        )
+        io_binding.bind_input(
+            name="use_reference_exclusive_path_globally_input",
+            device_type=bind_device_type,
+            device_id=bind_device_id,
+            element_type=np.bool_,
+            shape=tuple(use_reference_exclusive_path_globally_tensor.shape),
+            buffer_ptr=use_reference_exclusive_path_globally_tensor.data_ptr(),
+        )
+
+        onnx_kv_input_names_to_shape = self._get_ref_ldm_kv_specs(ort_session)
+        zero_kv_tensors: Optional[Dict[str, torch.Tensor]] = None
+        if any(
+            onnx_kv_name not in prepared_kv_tensors
+            for onnx_kv_name in onnx_kv_input_names_to_shape
+        ):
+            zero_kv_tensors = self._get_ref_ldm_zero_kv_tensors(
+                ort_session, onnx_kv_input_names_to_shape, bind_device
+            )
+
+        keep_alive_tensors: List[torch.Tensor] = [
+            x_noisy_plus_lq_latent,
+            timesteps_tensor,
+            is_ref_flag_tensor,
+            use_reference_exclusive_path_globally_tensor,
+            output_unet_tensor,
+        ]
+        keep_alive_tensors.extend(prepared_kv_tensors.values())
+        if zero_kv_tensors:
+            keep_alive_tensors.extend(zero_kv_tensors.values())
+
+        for onnx_kv_name in onnx_kv_input_names_to_shape:
+            tensor_to_bind = prepared_kv_tensors.get(onnx_kv_name)
+            if tensor_to_bind is None:
+                tensor_to_bind = zero_kv_tensors[onnx_kv_name]  # type: ignore[index]
+            io_binding.bind_input(
+                name=onnx_kv_name,
+                device_type=bind_device_type,
+                device_id=bind_device_id,
+                element_type=np.float32,
+                shape=tuple(tensor_to_bind.shape),
+                buffer_ptr=tensor_to_bind.data_ptr(),
+            )
+
+        io_binding.bind_output(
+            name=onnx_output_name,
+            device_type=bind_device_type,
+            device_id=bind_device_id,
+            element_type=np.float32,
+            shape=tuple(output_unet_tensor.shape),
+            buffer_ptr=output_unet_tensor.data_ptr(),
+        )
+        return io_binding, keep_alive_tensors
 
     def _get_ref_ldm_zero_kv_tensors(
         self,
@@ -987,6 +1106,8 @@ class FaceRestorers:
         *,
         prepared_kv_tensors: Optional[Dict[str, torch.Tensor]] = None,
         io_binding: Any = None,
+        prebound_io_binding: Any = None,
+        prebound_session: Any = None,
     ) -> bool:
         """Runs the UNet denoiser model with external K/V inputs."""
         model_name = self.models_processor.main_window.fixed_unet_model_name
@@ -997,6 +1118,12 @@ class FaceRestorers:
                 f"[ERROR] UNet model '{model_name}' not loaded when run_ref_ldm_unet was called."
             )
             return False
+
+        if prebound_io_binding is not None and ort_session is prebound_session:
+            self._run_model_with_lazy_build_check(
+                model_name, ort_session, prebound_io_binding
+            )
+            return True
 
         onnx_output_name = "unet_output"
         if io_binding is None:

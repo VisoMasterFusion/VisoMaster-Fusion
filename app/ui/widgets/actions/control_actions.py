@@ -520,6 +520,8 @@ def handle_denoiser_state_change(
                     target_face.assigned_kv_map = None
                 if hasattr(target_face, "_assigned_kv_average_mode"):
                     target_face._assigned_kv_average_mode = None
+                if hasattr(target_face, "_assigned_kv_merge_sig"):
+                    target_face._assigned_kv_merge_sig = None
                 if hasattr(target_face, "_kv_state"):
                     target_face._kv_state = None
                 if hasattr(target_face, "aged_kv_map"):
@@ -551,14 +553,15 @@ def handle_denoiser_state_change(
 
 
 def handle_average_kv_toggle_change(
-    main_window: "MainWindow", new_value: bool, control_name: str
+    main_window: "MainWindow", new_value: Any, control_name: str
 ) -> None:
     """
-    Dynamically handles the Average K/V toggle state change.
+    Dynamically handles K/V merge mode state changes (``AverageKVToggle``,
+    ``KVTokenMergeToggle``, and ``KVTokenMergeMaxSourcesSlider``).
 
     Why: Synchronizes the main UI control dictionary before triggering VRAM tensor recalculations.
     If we do not explicitly set the control value here, the downstream `calculate_assigned_input_embedding`
-    will read the out-of-sync previous state, causing inverted logic (ON triggers Concatenation, OFF triggers Averaging).
+    will read the out-of-sync previous state.
     """
     # 1. FORCE UI STATE SYNCHRONIZATION
     # Ensure the control dictionary knows the new value before calculation methods read it.
@@ -576,6 +579,8 @@ def handle_average_kv_toggle_change(
                 target_face.assigned_kv_map = None
             if hasattr(target_face, "_assigned_kv_average_mode"):
                 target_face._assigned_kv_average_mode = None
+            if hasattr(target_face, "_assigned_kv_merge_sig"):
+                target_face._assigned_kv_merge_sig = None
             if hasattr(target_face, "_kv_state"):
                 target_face._kv_state = None
             if hasattr(target_face, "aged_kv_map"):

@@ -1,0 +1,479 @@
+"""Unit tests for ReF-LDM denoiser optimizations:
+- Resolution-aware bipartite K/V token merging (ToMe)
+- DPM-Solver++ (2M) sampler accuracy and step count
+- Limited-interval CFG unconditional call skipping
+- Pre-bound IOBinding reuse across Full Restore loops (with reload fallback)
+- UI layout metadata and target-face KV state invalidation
+"""
+
+from __future__ import annotations
+
+import math
+import threading
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+
+from app.processors.face_denoiser import FaceDenoiser
+from app.processors.face_restorers import FaceRestorers
+from app.processors.utils.kv_token_merge import (
+    build_merged_kv_map,
+    merge_kv_tokens_bipartite,
+)
+from app.processors.workers.frame_worker_pipeline import ensure_target_face_kv_map
+from app.ui.widgets.denoiser_layout_data import DENOISER_LAYOUT_DATA
+
+
+def test_merge_kv_tokens_bipartite_exact_target_and_duplicate_preservation():
+    torch.manual_seed(42)
+    # Construct 12x tokens made of 4 distinct clusters with near-duplicates + 1 outlier
+    h, d = 4, 8
+    base_k = torch.randn(h, d, 16)
+    base_v = torch.randn(h, d, 16)
+    k_in = torch.cat(
+        [base_k + 1e-4 * torch.randn_like(base_k) for _ in range(6)], dim=-1
+    )
+    v_in = torch.cat(
+        [base_v + 1e-4 * torch.randn_like(base_v) for _ in range(6)], dim=-1
+    )
+    # Inject a strongly unique token at index 0
+    unique_k = torch.full((h, d, 1), 10.0)
+    unique_k[0, 0, 0] = -10.0
+    unique_v = torch.full((h, d, 1), 7.5)
+    k_in[:, :, 0:1] = unique_k
+    v_in[:, :, 0:1] = unique_v
+
+    k_out, v_out = merge_kv_tokens_bipartite(
+        k_in, v_in, target_tokens=24, chunk_size=16
+    )
+    assert k_out.shape == (h, d, 24)
+    assert v_out.shape == (h, d, 24)
+    assert torch.isfinite(k_out).all()
+    assert torch.isfinite(v_out).all()
+
+    # The unique outlier token must survive virtually intact
+    diffs = (k_out - unique_k).abs().amax(dim=(0, 1))
+    best_idx = int(diffs.argmin().item())
+    assert float(diffs[best_idx].item()) < 1e-3
+    assert torch.allclose(v_out[:, :, best_idx : best_idx + 1], unique_v, atol=1e-3)
+
+
+def test_build_merged_kv_map_compresses_only_high_res_layers():
+    torch.manual_seed(7)
+    sources = [
+        {
+            "input_blocks.4.1.attention": {
+                "k": torch.randn(2, 4, 1024),
+                "v": torch.randn(2, 4, 1024),
+            },
+            "input_blocks.7.1.attention": {
+                "k": torch.randn(2, 4, 256),
+                "v": torch.randn(2, 4, 256),
+            },
+            "middle_block.1.attention": {
+                "k": torch.randn(4, 4, 64),
+                "v": torch.randn(4, 4, 64),
+            },
+        }
+        for _ in range(6)
+    ]
+
+    merged = build_merged_kv_map(
+        sources,
+        target_device="cpu",
+        average_kv_maps=False,
+        token_merge_enabled=True,
+        token_merge_max_sources=2,
+    )
+
+    # High-res 32x32 compressed from 6*1024 -> 2*1024
+    assert merged["input_blocks.4.1.attention"]["k"].shape == (2, 4, 2048)
+    assert merged["input_blocks.4.1.attention"]["v"].shape == (2, 4, 2048)
+    # Mid-res 16x16 and low-res 8x8 keep all 6 concatenated sources untouched
+    assert merged["input_blocks.7.1.attention"]["k"].shape == (2, 4, 6 * 256)
+    assert merged["middle_block.1.attention"]["k"].shape == (4, 4, 6 * 64)
+
+
+def _build_recording_denoiser(
+    *,
+    target_x0_latent: torch.Tensor | None = None,
+    use_real_face_restorers: bool = False,
+):
+    """Build a CPU FaceDenoiser that records UNet calls, timesteps, and IOBinding reuse."""
+    call_log: list[dict] = []
+    final_decoded_latent: list[torch.Tensor] = []
+
+    class _FakeIOBinding:
+        def __init__(self) -> None:
+            self.inputs: dict[str, tuple] = {}
+            self.outputs: dict[str, tuple] = {}
+            self.bind_input_calls = 0
+
+        def bind_input(self, **kwargs) -> None:
+            self.inputs[kwargs["name"]] = (kwargs["shape"], kwargs["buffer_ptr"])
+            self.bind_input_calls += 1
+
+        def bind_output(self, **kwargs) -> None:
+            self.outputs[kwargs["name"]] = (kwargs["shape"], kwargs["buffer_ptr"])
+
+        def clear_binding_inputs(self) -> None:
+            self.inputs.clear()
+
+        def clear_binding_outputs(self) -> None:
+            self.outputs.clear()
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self.io_binding_creations = 0
+            self.run_calls = 0
+
+        def get_inputs(self):
+            return [
+                SimpleNamespace(
+                    name="input_blocks_4_1_attention_k_ext", shape=[1, 2, 4, 1]
+                ),
+                SimpleNamespace(
+                    name="input_blocks_4_1_attention_v_ext", shape=[1, 2, 4, 1]
+                ),
+            ]
+
+        def io_binding(self) -> _FakeIOBinding:
+            self.io_binding_creations += 1
+            return _FakeIOBinding()
+
+    fake_unet_session = _FakeSession()
+
+    class _MockMP:
+        def __init__(self) -> None:
+            self.device = "cpu"
+            self.device_type = "cpu"
+            self.binding_device_id = 0
+            self.model_lock = threading.RLock()
+            self.main_window = SimpleNamespace(
+                fixed_unet_model_name="RefLDM_UNET_EXTERNAL_KV"
+            )
+            self.models = {
+                "RefLDM_UNET_EXTERNAL_KV": fake_unet_session,
+                "RefLDMVAEEncoder": object(),
+                "RefLDMVAEDecoder": object(),
+            }
+
+        def load_model(self, name: str):
+            return self.models[name]
+
+        def check_and_clear_pending_build(self, name: str) -> bool:
+            return False
+
+    mp = _MockMP()
+
+    class _MockFW:
+        def __init__(self) -> None:
+            self.face_restorers: FaceRestorers | None = (
+                FaceRestorers(mp, self)  # type: ignore[arg-type]
+                if use_real_face_restorers
+                else None
+            )
+
+        def run_ort_with_iobinding(self, session, io_binding) -> None:
+            session.run_calls += 1
+
+        def run_vae_encoder(
+            self, img_bchw: torch.Tensor, out_latent: torch.Tensor
+        ) -> bool:
+            out_latent.zero_()
+            return True
+
+        def run_ref_ldm_unet(
+            self,
+            *,
+            x_noisy_plus_lq_latent: torch.Tensor,
+            timesteps_tensor: torch.Tensor,
+            is_ref_flag_tensor: torch.Tensor,
+            use_reference_exclusive_path_globally_tensor: torch.Tensor,
+            kv_tensor_map: dict | None,
+            output_unet_tensor: torch.Tensor,
+            prepared_kv_tensors: dict | None = None,
+            prebound_io_binding=None,
+            prebound_session=None,
+        ) -> bool:
+            t_val = int(timesteps_tensor.item())
+            is_cond = bool(use_reference_exclusive_path_globally_tensor.item())
+            call_log.append(
+                {
+                    "t": t_val,
+                    "is_cond": is_cond,
+                    "used_prebound": prebound_io_binding is not None,
+                }
+            )
+            if use_real_face_restorers and self.face_restorers is not None:
+                self.face_restorers.run_ref_ldm_unet(
+                    x_noisy_plus_lq_latent=x_noisy_plus_lq_latent,
+                    timesteps_tensor=timesteps_tensor,
+                    is_ref_flag_tensor=is_ref_flag_tensor,
+                    use_reference_exclusive_path_globally_tensor=use_reference_exclusive_path_globally_tensor,
+                    kv_tensor_map=kv_tensor_map,
+                    output_unet_tensor=output_unet_tensor,
+                    prepared_kv_tensors=prepared_kv_tensors,
+                    prebound_io_binding=prebound_io_binding,
+                    prebound_session=prebound_session,
+                )
+            if target_x0_latent is not None:
+                # Exact analytical noise eps = (x_t - sqrt(a_t) * x0) / sqrt(1 - a_t)
+                a_bar = float(denoiser.alphas_cumprod_np[t_val])
+                sqrt_a = math.sqrt(a_bar)
+                sqrt_1ma = math.sqrt(max(1e-8, 1.0 - a_bar))
+                xt = x_noisy_plus_lq_latent[:, :8]
+                eps = (xt - sqrt_a * target_x0_latent) / sqrt_1ma
+                output_unet_tensor.copy_(eps)
+            else:
+                output_unet_tensor.zero_()
+            return True
+
+        def run_vae_decoder(self, latent: torch.Tensor, out_img: torch.Tensor) -> bool:
+            final_decoded_latent.append(latent.clone())
+            out_img.zero_()
+            return True
+
+    fw = _MockFW()
+    denoiser = FaceDenoiser(mp, fw)  # type: ignore[arg-type]
+    return denoiser, fake_unet_session, call_log, final_decoded_latent
+
+
+def test_dpm_solver_2m_converges_to_exact_x0_in_6_steps():
+    target_x0 = torch.full((1, 8, 64, 64), 0.75, dtype=torch.float32)
+    denoiser, _, call_log, decoded = _build_recording_denoiser(
+        target_x0_latent=target_x0
+    )
+    img = torch.full((3, 512, 512), 128, dtype=torch.uint8)
+    kv = {
+        "input_blocks.4.1.attention": {
+            "k": torch.zeros(2, 4, 8),
+            "v": torch.zeros(2, 4, 8),
+        }
+    }
+
+    out = denoiser.apply_denoiser_unet(
+        img,
+        reference_kv_map=kv,
+        use_reference_exclusive_path=True,
+        denoiser_mode="Full Restore (DPM++ 2M)",
+        denoiser_ddim_steps=6,
+        denoiser_cfg_scale=1.0,
+        enable_color_correction=False,
+    )
+
+    assert out.shape == (3, 512, 512)
+    assert len(call_log) == 6
+    # Strictly descending log-SNR uniform timesteps from 900 down to 1
+    ts = [c["t"] for c in call_log]
+    assert ts[0] == 900 and ts[-1] == 1
+    assert ts == sorted(ts, reverse=True)
+    # Exact ODE reconstruction of constant x0 latent
+    assert len(decoded) == 1
+    assert torch.allclose(decoded[0], target_x0, atol=1e-3)
+
+
+def test_dpm_solver_2m_log_snr_schedule_has_uniform_step_ratios():
+    denoiser, _, _, _ = _build_recording_denoiser()
+    ac = np.clip(denoiser.alphas_cumprod_np, 1e-8, 1.0 - 1e-8)
+    lambdas = 0.5 * (np.log(ac) - np.log(1.0 - ac))
+    for n_steps in (5, 6, 7, 10):
+        asc = denoiser.make_dpm_timesteps(n_steps, denoiser.alphas_cumprod_np)
+        desc = np.flip(asc)
+        assert len(desc) == n_steps
+        h = np.diff(lambdas[desc])
+        assert (h > 0).all()
+        inv_2r = [0.5 * float(h[k]) / float(h[k - 1]) for k in range(1, len(h))]
+        # Every log-SNR step ratio must remain near 0.5 (no overshoot near t=0)
+        assert all(0.45 <= val <= 0.55 for val in inv_2r)
+
+
+def test_limited_interval_cfg_skips_late_unconditional_passes():
+    denoiser, _, call_log_full, _ = _build_recording_denoiser()
+    img = torch.full((3, 512, 512), 128, dtype=torch.uint8)
+    kv = {
+        "input_blocks.4.1.attention": {
+            "k": torch.zeros(2, 4, 8),
+            "v": torch.zeros(2, 4, 8),
+        }
+    }
+
+    # Baseline full CFG over 10 steps -> 10 cond + 10 uncond = 20 UNet calls
+    denoiser.apply_denoiser_unet(
+        img,
+        reference_kv_map=kv,
+        use_reference_exclusive_path=True,
+        denoiser_mode="Full Restore (DPM++ 2M)",
+        denoiser_ddim_steps=10,
+        denoiser_cfg_scale=1.2,
+        enable_color_correction=False,
+        limited_cfg_enabled=False,
+    )
+    assert sum(1 for c in call_log_full if c["is_cond"]) == 10
+    assert sum(1 for c in call_log_full if not c["is_cond"]) == 10
+
+    # Limited-interval CFG at 0.60 over 10 steps -> 10 cond + 6 uncond = 16 calls
+    denoiser2, _, call_log_lim, _ = _build_recording_denoiser()
+    denoiser2.apply_denoiser_unet(
+        img,
+        reference_kv_map=kv,
+        use_reference_exclusive_path=True,
+        denoiser_mode="Full Restore (DPM++ 2M)",
+        denoiser_ddim_steps=10,
+        denoiser_cfg_scale=1.2,
+        enable_color_correction=False,
+        limited_cfg_enabled=True,
+        cfg_interval_end=0.60,
+    )
+    assert sum(1 for c in call_log_lim if c["is_cond"]) == 10
+    assert sum(1 for c in call_log_lim if not c["is_cond"]) == 6
+
+
+def test_prebound_iobinding_reused_once_per_pass_for_cond_and_uncond():
+    denoiser, fake_session, call_log, _ = _build_recording_denoiser(
+        use_real_face_restorers=True
+    )
+    img = torch.full((3, 512, 512), 128, dtype=torch.uint8)
+    kv = {
+        "input_blocks.4.1.attention": {
+            "k": torch.zeros(2, 4, 8),
+            "v": torch.zeros(2, 4, 8),
+        }
+    }
+
+    denoiser.apply_denoiser_unet(
+        img,
+        reference_kv_map=kv,
+        use_reference_exclusive_path=True,
+        denoiser_mode="Full Restore (DDIM)",
+        denoiser_ddim_steps=10,
+        denoiser_cfg_scale=1.2,
+        enable_color_correction=False,
+        limited_cfg_enabled=True,
+        cfg_interval_end=0.60,
+    )
+
+    # 10 cond + 6 uncond = 16 ORT runs, but ONLY 2 IOBinding creations (cond + uncond)!
+    assert fake_session.run_calls == 16
+    assert fake_session.io_binding_creations == 2
+    assert all(c["used_prebound"] for c in call_log)
+
+
+def test_ensure_target_face_kv_map_rebuilds_when_token_merge_changes():
+    recalc_calls: list[dict] = []
+    target_face = SimpleNamespace(
+        assigned_kv_map={"layer": {"k": torch.zeros(1), "v": torch.zeros(1)}},
+        _kv_state=({"layer": {"k": torch.zeros(1), "v": torch.zeros(1)}}, False),
+        _assigned_kv_average_mode=False,
+        _assigned_kv_merge_sig=(False, False, 3),
+        assigned_input_faces={"f1": object()},
+        assigned_merged_embeddings={},
+        main_window=None,
+    )
+
+    def _recalc(control_override=None):
+        recalc_calls.append(dict(control_override or {}))
+        avg_flag = bool(control_override.get("AverageKVToggle", True))
+        new_sig = (
+            avg_flag,
+            bool(control_override.get("KVTokenMergeToggle", False)),
+            int(control_override.get("KVTokenMergeMaxSourcesSlider", 3)),
+        )
+        target_face._assigned_kv_average_mode = avg_flag
+        target_face._assigned_kv_merge_sig = new_sig
+        target_face._kv_state = (target_face.assigned_kv_map, avg_flag)
+
+    target_face.calculate_assigned_input_embedding = _recalc
+    worker = SimpleNamespace(
+        function_worker=None, models_processor=None, main_window=None
+    )
+
+    base_control = {
+        "DenoiserUNetEnableBeforeRestorersToggle": True,
+        "AverageKVToggle": False,
+        "KVTokenMergeToggle": False,
+        "KVTokenMergeMaxSourcesSlider": 3,
+    }
+    # Matches existing signature -> no rebuild
+    ensure_target_face_kv_map(worker, target_face, base_control)
+    assert len(recalc_calls) == 0
+
+    # Enabling token merge -> triggers rebuild
+    ensure_target_face_kv_map(
+        worker, target_face, {**base_control, "KVTokenMergeToggle": True}
+    )
+    assert len(recalc_calls) == 1
+
+    # Changing budget 3 -> 4 -> triggers rebuild
+    ensure_target_face_kv_map(
+        worker,
+        target_face,
+        {**base_control, "KVTokenMergeToggle": True, "KVTokenMergeMaxSourcesSlider": 4},
+    )
+    assert len(recalc_calls) == 2
+
+
+def test_denoiser_layout_exposes_new_optimization_controls():
+    section = DENOISER_LAYOUT_DATA["ReF-LDM Denoiser"]
+    assert "KVTokenMergeToggle" in section
+    assert section["KVTokenMergeToggle"]["parentToggle"] == "AverageKVToggle"
+    assert section["KVTokenMergeToggle"]["requiredToggleValue"] is False
+    assert "KVTokenMergeMaxSourcesSlider" in section
+    assert "DenoiserLimitedCFGToggle" in section
+    assert "DenoiserCFGIntervalEndDecimalSlider" in section
+    for suffix in ("Before", "AfterFirst", "After"):
+        opts = section[f"DenoiserModeSelection{suffix}"]["options"]
+        assert "Full Restore (DPM++ 2M)" in opts
+
+
+def test_full_restore_enqueues_each_frame_contiguously_across_3_threads():
+    """Verify 3 concurrent worker threads do not interleave UNet steps round-robin."""
+    import time
+
+    step_owners: list[int] = []
+    owners_lock = threading.Lock()
+    barrier = threading.Barrier(3)
+
+    denoiser, _, _, _ = _build_recording_denoiser()
+    orig_run = denoiser.function_worker.run_ref_ldm_unet
+
+    def _tracked_run(**kwargs):
+        tid = threading.get_ident()
+        time.sleep(0.002)
+        with owners_lock:
+            step_owners.append(tid)
+        return orig_run(**kwargs)
+
+    denoiser.function_worker.run_ref_ldm_unet = _tracked_run
+    kv = {
+        "input_blocks.4.1.attention": {
+            "k": torch.zeros(2, 4, 8),
+            "v": torch.zeros(2, 4, 8),
+        }
+    }
+
+    def _worker():
+        img = torch.full((3, 512, 512), 128, dtype=torch.uint8)
+        barrier.wait()
+        denoiser.apply_denoiser_unet(
+            img,
+            reference_kv_map=kv,
+            use_reference_exclusive_path=True,
+            denoiser_mode="Full Restore (DPM++ 2M)",
+            denoiser_ddim_steps=5,
+            denoiser_cfg_scale=1.0,
+            enable_color_correction=False,
+        )
+
+    threads = [threading.Thread(target=_worker) for _ in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(step_owners) == 15
+    # Must form 3 contiguous runs of 5 steps (no round-robin interleaving)
+    runs = [step_owners[0:5], step_owners[5:10], step_owners[10:15]]
+    assert all(len(set(run)) == 1 for run in runs)
+    assert len({run[0] for run in runs}) == 3

@@ -1298,6 +1298,8 @@ class FunctionWorker:
         color_mask: Optional[torch.Tensor] = None,
         coarse_grain_reduction: float = 0.0,
         micro_grain_strength: float = 0.0,
+        limited_cfg_enabled: bool = False,
+        cfg_interval_end: float = 0.6,
     ) -> torch.Tensor:
         return self.face_denoiser.apply_denoiser_unet(
             image_cxhxw_uint8=image_cxhxw_uint8,
@@ -1314,6 +1316,8 @@ class FunctionWorker:
             color_mask=color_mask,
             coarse_grain_reduction=coarse_grain_reduction,
             micro_grain_strength=micro_grain_strength,
+            limited_cfg_enabled=limited_cfg_enabled,
+            cfg_interval_end=cfg_interval_end,
         )
 
     def run_vae_encoder(
@@ -1338,6 +1342,8 @@ class FunctionWorker:
         *,
         prepared_kv_tensors: Optional[Dict[str, torch.Tensor]] = None,
         io_binding: Any = None,
+        prebound_io_binding: Any = None,
+        prebound_session: Any = None,
     ) -> bool:
         return bool(
             self.face_restorers.run_ref_ldm_unet(
@@ -1349,6 +1355,8 @@ class FunctionWorker:
                 output_unet_tensor,
                 prepared_kv_tensors=prepared_kv_tensors,
                 io_binding=io_binding,
+                prebound_io_binding=prebound_io_binding,
+                prebound_session=prebound_session,
             )
         )
 

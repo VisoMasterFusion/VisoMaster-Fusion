@@ -212,6 +212,15 @@ def ensure_target_face_kv_map(
         return
 
     desired_avg_mode = bool(control.get("AverageKVToggle", True))
+    desired_token_merge = bool(control.get("KVTokenMergeToggle", False))
+    desired_token_merge_budget = max(
+        1, int(control.get("KVTokenMergeMaxSourcesSlider", 3))
+    )
+    desired_kv_sig = (
+        desired_avg_mode,
+        desired_token_merge,
+        desired_token_merge_budget,
+    )
 
     def _needs_promotion() -> bool:
         current_kv = getattr(target_face, "assigned_kv_map", None)
@@ -221,10 +230,17 @@ def ensure_target_face_kv_map(
         else:
             existing_kv = current_kv
             existing_avg_mode = getattr(target_face, "_assigned_kv_average_mode", None)
-        return (
-            current_kv is None
-            or existing_kv is None
-            or (existing_avg_mode is not None and existing_avg_mode != desired_avg_mode)
+        if current_kv is None or existing_kv is None:
+            return True
+        existing_merge_sig = getattr(target_face, "_assigned_kv_merge_sig", None)
+        if existing_merge_sig is not None:
+            return existing_merge_sig != desired_kv_sig
+        if existing_avg_mode is None:
+            return False
+        # Legacy state without _assigned_kv_merge_sig: rebuild if AverageKVToggle
+        # changed or if token merging is requested while AverageKVToggle is OFF.
+        return existing_avg_mode != desired_avg_mode or (
+            (not desired_avg_mode) and desired_token_merge
         )
 
     if not _needs_promotion():
@@ -437,6 +453,13 @@ class PipelineProcessor:
             else 0.0
         )
 
+        limited_cfg_enabled_val: bool = bool(
+            control.get("DenoiserLimitedCFGToggle", False)
+        )
+        cfg_interval_end_val: float = float(
+            control.get("DenoiserCFGIntervalEndDecimalSlider", 0.60)
+        )
+
         if not kv_map and use_exclusive_path:
             return image_tensor_cxhxw_uint8
 
@@ -454,6 +477,8 @@ class PipelineProcessor:
             color_mask=color_mask,
             coarse_grain_reduction=coarse_grain_reduction_val,
             micro_grain_strength=micro_grain_val,
+            limited_cfg_enabled=limited_cfg_enabled_val,
+            cfg_interval_end=cfg_interval_end_val,
         )
 
         denoised_image = torch.clamp(denoised_image, 0, 255)

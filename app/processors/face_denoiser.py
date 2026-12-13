@@ -2,7 +2,8 @@ import os
 import threading
 import gc
 import traceback
-from typing import TYPE_CHECKING, Dict, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, Optional, Union
+from contextlib import nullcontext
 from collections import OrderedDict
 
 import torch
@@ -58,6 +59,12 @@ class FaceDenoiser:
         self._ddim_schedule_cache: OrderedDict = OrderedDict()
         self._ddim_cache_lock = threading.Lock()
         self._DDIM_CACHE_MAX = 20
+
+        # Enqueues each frame's Full Restore UNet steps contiguously on RefLDM's
+        # shared async CUDA stream so 3+ worker threads do not interleave step-by-step
+        # (which causes N-frame convoy bursts followed by pauses on playback).
+        # Held only during async GPU kernel submission (~1 ms), never blocking VAE/OSDFace/etc.
+        self._full_restore_loop_lock = threading.Lock()
 
     @staticmethod
     def print_tensor_stats(tensor: torch.Tensor, name: str, enabled: bool = True):
@@ -152,6 +159,37 @@ class FaceDenoiser:
         if verbose:
             print(f"Selected DDPM timesteps for DDIM sampler (0-indexed): {steps_out}")
         return steps_out
+
+    @staticmethod
+    def make_dpm_timesteps(
+        num_steps: int,
+        alphas_cumprod: np.ndarray,
+        t_start: int = 900,
+        t_end: int = 1,
+    ) -> np.ndarray:
+        """Build strictly ascending DDPM indices spaced uniformly in log-SNR (lambda).
+
+        Uniform log-SNR spacing keeps step sizes ``h_k = lambda_{k+1} - lambda_k``
+        nearly constant so the DPM-Solver++ (2M) ratio ``1 / (2 * r_k)`` stays near
+        ``0.5`` instead of exploding near ``t = 0`` (which causes severe overshoot
+        distortion under linear timestep spacing).
+        """
+        num_ddpm = len(alphas_cumprod)
+        hi = max(0, min(int(t_start), num_ddpm - 1))
+        lo = max(0, min(int(t_end), hi))
+        n = max(1, min(int(num_steps), hi - lo + 1))
+        if n == 1:
+            return np.array([hi], dtype=np.int64)
+
+        ac = np.clip(alphas_cumprod, 1e-8, 1.0 - 1e-8)
+        lambdas = 0.5 * (np.log(ac) - np.log(1.0 - ac))
+        lam_grid = np.linspace(lambdas[lo], lambdas[hi], n)
+        # Map each target log-SNR to its nearest discrete DDPM index in [lo, hi]
+        sub_lambdas = lambdas[lo : hi + 1]
+        raw = [lo + int(np.argmin(np.abs(sub_lambdas - l_val))) for l_val in lam_grid]
+        steps = np.unique(np.asarray(raw, dtype=np.int64))
+        steps.sort()
+        return steps
 
     @staticmethod
     def make_ddim_sampling_parameters(
@@ -388,11 +426,14 @@ class FaceDenoiser:
         color_mask: Optional[torch.Tensor] = None,
         coarse_grain_reduction: float = 0.0,
         micro_grain_strength: float = 0.0,
+        limited_cfg_enabled: bool = False,
+        cfg_interval_end: float = 0.6,
     ) -> torch.Tensor:
         """
         Runs the Diffusion-based Denoiser/Restorer (ReF-LDM).
-        Supports 'Single Step' (Fast) and 'Full Restore' (DDIM) modes.
-        Features NaN-safe DDIM scheduling and post-VAE hot-pixel blowout neutralization.
+        Supports 'Single Step (Fast)', 'Full Restore (DDIM)', and 'Full Restore (DPM++ 2M)' modes.
+        Features NaN-safe DDIM / DPM-Solver++ (2M) scheduling, optional limited-interval CFG,
+        reused pre-bound IOBindings, and post-VAE hot-pixel blowout neutralization.
         """
         import math
 
@@ -402,6 +443,9 @@ class FaceDenoiser:
         ENABLE_COLOR_MATCH: bool = enable_color_correction
         COARSE_GRAIN_LAMBDA: float = max(0.0, min(1.0, float(coarse_grain_reduction)))
         MICRO_GRAIN_STRENGTH: float = max(0.0, min(1.0, float(micro_grain_strength)))
+        LIMITED_CFG_ENABLED: bool = bool(limited_cfg_enabled)
+        CFG_INTERVAL_END: float = max(0.1, min(1.0, float(cfg_interval_end)))
+        FULL_RESTORE_MODES = ("Full Restore (DDIM)", "Full Restore (DPM++ 2M)")
 
         DEBUG_DENOISER: bool = os.environ.get("VISOMASTER_DEBUG_DENOISER", "0") == "1"
         unet_model_name: str = self.models_processor.main_window.fixed_unet_model_name
@@ -468,7 +512,7 @@ class FaceDenoiser:
                 return image_cxhxw_uint8
 
         if (
-            denoiser_mode == "Full Restore (DDIM)"
+            denoiser_mode in FULL_RESTORE_MODES
             and use_reference_exclusive_path
             and not kv_tensor_map_for_this_run
         ):
@@ -629,12 +673,14 @@ class FaceDenoiser:
             else:
                 final_denoised_latent_x0_scaled = raw_estimated_x0
 
-        # --- PROCESS: Full Restore (DDIM) ---
-        elif denoiser_mode == "Full Restore (DDIM)":
+        # --- PROCESS: Full Restore (DDIM / DPM++ 2M) ---
+        elif denoiser_mode in FULL_RESTORE_MODES:
+            use_dpm2m: bool = denoiser_mode == "Full Restore (DPM++ 2M)"
             num_ddpm_timesteps: int = self.alphas_cumprod_np.shape[0]
             ddim_cache_key = (
+                "dpm2m" if use_dpm2m else "ddim",
                 int(denoiser_ddim_steps),
-                round(float(denoiser_ddim_eta), 6),
+                0.0 if use_dpm2m else round(float(denoiser_ddim_eta), 6),
                 str(self.models_processor.device),
             )
             cached_schedule = None
@@ -645,20 +691,160 @@ class FaceDenoiser:
                     if cached_schedule is not None:
                         self._ddim_schedule_cache.move_to_end(ddim_cache_key)
 
+            # Precomputed schedule views (populated from cache or computed once)
+            ddim_sqrt_alphas_view: Optional[torch.Tensor] = None
+            ddim_inv_sqrt_alphas_view: Optional[torch.Tensor] = None
+            ddim_sqrt_alphas_prev_view: Optional[torch.Tensor] = None
+            ddim_sigmas_view: Optional[torch.Tensor] = None
+            ddim_sqrt_one_minus_alphas_view: Optional[torch.Tensor] = None
+            ddim_inv_sqrt_one_minus_alphas_view: Optional[torch.Tensor] = None
+            ddim_dir_coeffs_view: Optional[torch.Tensor] = None
+            dpm_alpha_view: Optional[torch.Tensor] = None
+            dpm_inv_alpha_view: Optional[torch.Tensor] = None
+            dpm_sigma_view: Optional[torch.Tensor] = None
+            dpm_sigma_ratio_view: Optional[torch.Tensor] = None
+            dpm_coeff_x0_view: Optional[torch.Tensor] = None
+            dpm_inv_2r_view: Optional[torch.Tensor] = None
+
             if cached_schedule is not None:
-                (
-                    alphas_e,
-                    alphas_prev_e,
-                    sigmas_e,
-                    sqrt_one_minus_e,
-                    time_range_ddpm_indices,
-                ) = cached_schedule
-                ddim_alphas_view = faceutil._cache_wait_and_record(alphas_e)
-                ddim_alphas_prev_view = faceutil._cache_wait_and_record(alphas_prev_e)
-                ddim_sigmas_view = faceutil._cache_wait_and_record(sigmas_e)
-                ddim_sqrt_one_minus_alphas_view = faceutil._cache_wait_and_record(
-                    sqrt_one_minus_e
+                if use_dpm2m:
+                    (
+                        dpm_alpha_e,
+                        dpm_inv_alpha_e,
+                        dpm_sigma_e,
+                        dpm_sigma_ratio_e,
+                        dpm_coeff_x0_e,
+                        dpm_inv_2r_e,
+                        ts_gpu_e,
+                        time_range_ddpm_indices,
+                    ) = cached_schedule
+                    dpm_alpha_view = faceutil._cache_wait_and_record(dpm_alpha_e)
+                    dpm_inv_alpha_view = faceutil._cache_wait_and_record(
+                        dpm_inv_alpha_e
+                    )
+                    dpm_sigma_view = faceutil._cache_wait_and_record(dpm_sigma_e)
+                    dpm_sigma_ratio_view = faceutil._cache_wait_and_record(
+                        dpm_sigma_ratio_e
+                    )
+                    dpm_coeff_x0_view = faceutil._cache_wait_and_record(dpm_coeff_x0_e)
+                    dpm_inv_2r_view = faceutil._cache_wait_and_record(dpm_inv_2r_e)
+                    timesteps_gpu = faceutil._cache_wait_and_record(ts_gpu_e)
+                else:
+                    (
+                        sqrt_a_e,
+                        inv_sqrt_a_e,
+                        sqrt_a_prev_e,
+                        sigmas_e,
+                        sqrt_one_minus_e,
+                        inv_sqrt_one_minus_e,
+                        dir_coeffs_e,
+                        ts_gpu_e,
+                        time_range_ddpm_indices,
+                    ) = cached_schedule
+                    ddim_sqrt_alphas_view = faceutil._cache_wait_and_record(sqrt_a_e)
+                    ddim_inv_sqrt_alphas_view = faceutil._cache_wait_and_record(
+                        inv_sqrt_a_e
+                    )
+                    ddim_sqrt_alphas_prev_view = faceutil._cache_wait_and_record(
+                        sqrt_a_prev_e
+                    )
+                    ddim_sigmas_view = faceutil._cache_wait_and_record(sigmas_e)
+                    ddim_sqrt_one_minus_alphas_view = faceutil._cache_wait_and_record(
+                        sqrt_one_minus_e
+                    )
+                    ddim_inv_sqrt_one_minus_alphas_view = (
+                        faceutil._cache_wait_and_record(inv_sqrt_one_minus_e)
+                    )
+                    ddim_dir_coeffs_view = faceutil._cache_wait_and_record(dir_coeffs_e)
+                    timesteps_gpu = faceutil._cache_wait_and_record(ts_gpu_e)
+            elif use_dpm2m:
+                _dpm_asc_np: np.ndarray = self.make_dpm_timesteps(
+                    num_steps=denoiser_ddim_steps,
+                    alphas_cumprod=self.alphas_cumprod_np,
                 )
+                time_range_ddpm_indices = np.flip(_dpm_asc_np).copy()
+                n_steps = len(time_range_ddpm_indices)
+                alphas_bar = np.clip(
+                    self.alphas_cumprod_np[time_range_ddpm_indices], 1e-8, 1.0 - 1e-8
+                )
+                alpha_np = np.sqrt(alphas_bar)
+                sigma_np = np.sqrt(np.clip(1.0 - alphas_bar, 1e-8, 1.0))
+                lambda_np = np.log(alpha_np) - np.log(sigma_np)
+
+                sigma_ratio_np = np.ones(n_steps, dtype=np.float64)
+                coeff_x0_np = np.zeros(n_steps, dtype=np.float64)
+                inv_2r_np = np.zeros(n_steps, dtype=np.float64)
+                lower_order_final = n_steps < 15
+                for k in range(n_steps - 1):
+                    h_k = float(lambda_np[k + 1] - lambda_np[k])
+                    sigma_ratio_np[k] = float(sigma_np[k + 1] / max(sigma_np[k], 1e-8))
+                    # -alpha_{t+1} * (exp(-h_k) - 1) = alpha_{t+1} * (-expm1(-h_k))
+                    coeff_x0_np[k] = float(-alpha_np[k + 1] * math.expm1(-h_k))
+                    is_final_transition = k == (n_steps - 2)
+                    if k >= 1 and not (lower_order_final and is_final_transition):
+                        h_prev = float(lambda_np[k] - lambda_np[k - 1])
+                        r_k = h_prev / max(h_k, 1e-8)
+                        inv_2r_val = (1.0 / (2.0 * r_k)) if r_k > 1e-6 else 0.0
+                        # Cap extrapolation factor to prevent discrete-grid overshoot
+                        inv_2r_np[k] = min(inv_2r_val, 0.55)
+
+                view_shape_dpm: tuple[int, int, int, int] = (-1, 1, 1, 1)
+                dev = self.models_processor.device
+                dpm_alpha_view = (
+                    torch.from_numpy(alpha_np)
+                    .float()
+                    .to(dev, non_blocking=True)
+                    .view(view_shape_dpm)
+                )
+                dpm_inv_alpha_view = (
+                    torch.from_numpy(1.0 / np.clip(alpha_np, 1e-8, None))
+                    .float()
+                    .to(dev, non_blocking=True)
+                    .view(view_shape_dpm)
+                )
+                dpm_sigma_view = (
+                    torch.from_numpy(sigma_np)
+                    .float()
+                    .to(dev, non_blocking=True)
+                    .view(view_shape_dpm)
+                )
+                dpm_sigma_ratio_view = (
+                    torch.from_numpy(sigma_ratio_np)
+                    .float()
+                    .to(dev, non_blocking=True)
+                    .view(view_shape_dpm)
+                )
+                dpm_coeff_x0_view = (
+                    torch.from_numpy(coeff_x0_np)
+                    .float()
+                    .to(dev, non_blocking=True)
+                    .view(view_shape_dpm)
+                )
+                dpm_inv_2r_view = (
+                    torch.from_numpy(inv_2r_np)
+                    .float()
+                    .to(dev, non_blocking=True)
+                    .view(view_shape_dpm)
+                )
+                timesteps_gpu = torch.from_numpy(
+                    time_range_ddpm_indices.astype(np.int64)
+                ).to(dev, non_blocking=True)
+
+                if ddim_lock is not None:
+                    dpm_entry = (
+                        faceutil._cache_record_ready(dpm_alpha_view),
+                        faceutil._cache_record_ready(dpm_inv_alpha_view),
+                        faceutil._cache_record_ready(dpm_sigma_view),
+                        faceutil._cache_record_ready(dpm_sigma_ratio_view),
+                        faceutil._cache_record_ready(dpm_coeff_x0_view),
+                        faceutil._cache_record_ready(dpm_inv_2r_view),
+                        faceutil._cache_record_ready(timesteps_gpu),
+                        time_range_ddpm_indices,
+                    )
+                    with ddim_lock:
+                        if len(self._ddim_schedule_cache) >= self._DDIM_CACHE_MAX:
+                            self._ddim_schedule_cache.popitem(last=False)
+                        self._ddim_schedule_cache[ddim_cache_key] = dpm_entry
             else:
                 _ddim_raw_ddpm_timesteps_np: np.ndarray = self.make_ddim_timesteps(
                     ddim_discr_method="uniform",
@@ -675,51 +861,76 @@ class FaceDenoiser:
                     )
                 )
 
+                dev = self.models_processor.device
                 ddim_sigmas: torch.Tensor = (
-                    torch.from_numpy(_ddim_sigmas_np)
-                    .float()
-                    .to(self.models_processor.device, non_blocking=True)
+                    torch.from_numpy(_ddim_sigmas_np).float().to(dev, non_blocking=True)
                 )
                 ddim_alphas: torch.Tensor = (
-                    torch.from_numpy(_ddim_alphas_np)
-                    .float()
-                    .to(self.models_processor.device, non_blocking=True)
+                    torch.from_numpy(_ddim_alphas_np).float().to(dev, non_blocking=True)
                 )
                 ddim_alphas_prev: torch.Tensor = (
                     torch.from_numpy(_ddim_alphas_prev_np)
                     .float()
-                    .to(self.models_processor.device, non_blocking=True)
+                    .to(dev, non_blocking=True)
                 )
 
+                ddim_sqrt_alphas = torch.sqrt(ddim_alphas).clamp(min=1e-8)
+                ddim_inv_sqrt_alphas = 1.0 / ddim_sqrt_alphas
+                ddim_sqrt_alphas_prev = torch.sqrt(ddim_alphas_prev)
                 ddim_sqrt_one_minus_alphas: torch.Tensor = torch.sqrt(
                     torch.clamp(1.0 - ddim_alphas, min=0.0)
                 )
+                ddim_inv_sqrt_one_minus_alphas = 1.0 / ddim_sqrt_one_minus_alphas.clamp(
+                    min=1e-8
+                )
+                ddim_dir_coeffs = torch.sqrt(
+                    torch.clamp(1.0 - ddim_alphas_prev - ddim_sigmas**2, min=1e-8)
+                )
 
                 # --- OPTIMIZATION: Pre-view schedule tensors for O(1) direct indexing ---
-                # We reshape to (N, 1, 1, 1) so PyTorch automatically broadcasts to (1, 8, H, W)
+                # Reshape to (N, 1, 1, 1) so PyTorch automatically broadcasts to (1, 8, H, W)
                 view_shape: tuple[int, int, int, int] = (-1, 1, 1, 1)
-                ddim_alphas_view = ddim_alphas.view(view_shape)
-                ddim_alphas_prev_view = ddim_alphas_prev.view(view_shape)
+                ddim_sqrt_alphas_view = ddim_sqrt_alphas.view(view_shape)
+                ddim_inv_sqrt_alphas_view = ddim_inv_sqrt_alphas.view(view_shape)
+                ddim_sqrt_alphas_prev_view = ddim_sqrt_alphas_prev.view(view_shape)
                 ddim_sigmas_view = ddim_sigmas.view(view_shape)
                 ddim_sqrt_one_minus_alphas_view = ddim_sqrt_one_minus_alphas.view(
                     view_shape
                 )
+                ddim_inv_sqrt_one_minus_alphas_view = (
+                    ddim_inv_sqrt_one_minus_alphas.view(view_shape)
+                )
+                ddim_dir_coeffs_view = ddim_dir_coeffs.view(view_shape)
                 time_range_ddpm_indices = np.flip(_ddim_raw_ddpm_timesteps_np).copy()
+                timesteps_gpu = torch.from_numpy(
+                    time_range_ddpm_indices.astype(np.int64)
+                ).to(dev, non_blocking=True)
 
                 if ddim_lock is not None:
-                    entry = (
-                        faceutil._cache_record_ready(ddim_alphas_view),
-                        faceutil._cache_record_ready(ddim_alphas_prev_view),
+                    ddim_entry = (
+                        faceutil._cache_record_ready(ddim_sqrt_alphas_view),
+                        faceutil._cache_record_ready(ddim_inv_sqrt_alphas_view),
+                        faceutil._cache_record_ready(ddim_sqrt_alphas_prev_view),
                         faceutil._cache_record_ready(ddim_sigmas_view),
                         faceutil._cache_record_ready(ddim_sqrt_one_minus_alphas_view),
+                        faceutil._cache_record_ready(
+                            ddim_inv_sqrt_one_minus_alphas_view
+                        ),
+                        faceutil._cache_record_ready(ddim_dir_coeffs_view),
+                        faceutil._cache_record_ready(timesteps_gpu),
                         time_range_ddpm_indices,
                     )
                     with ddim_lock:
                         if len(self._ddim_schedule_cache) >= self._DDIM_CACHE_MAX:
                             self._ddim_schedule_cache.popitem(last=False)
-                        self._ddim_schedule_cache[ddim_cache_key] = entry
+                        self._ddim_schedule_cache[ddim_cache_key] = ddim_entry
 
             total_steps: int = len(time_range_ddpm_indices)
+            cfg_active_steps: int = (
+                max(1, min(total_steps, int(round(total_steps * CFG_INTERVAL_END))))
+                if LIMITED_CFG_ENABLED
+                else total_steps
+            )
 
             noise_init: torch.Tensor = torch.randn(
                 lq_latent_x0_scaled_for_unet.shape,
@@ -746,6 +957,7 @@ class FaceDenoiser:
             pred_x0_scaled_current_step: torch.Tensor = torch.empty_like(
                 lq_latent_x0_scaled_for_unet
             )
+            prev_pred_x0_dpm: Optional[torch.Tensor] = None
             ts_unet: torch.Tensor = torch.empty(
                 (1,), dtype=torch.int64, device=self.models_processor.device
             )
@@ -755,8 +967,10 @@ class FaceDenoiser:
                 if denoiser_cfg_scale != 1.0 and kv_tensor_map_for_this_run is not None
                 else None
             )
-            noise_ddim_buffer: torch.Tensor = torch.empty_like(
-                lq_latent_x0_scaled_for_unet
+            noise_ddim_buffer: Optional[torch.Tensor] = (
+                torch.empty_like(lq_latent_x0_scaled_for_unet)
+                if (not use_dpm2m and denoiser_ddim_eta > 0.0)
+                else None
             )
 
             # Pre-allocate the 16-channel UNet input buffer once.
@@ -772,10 +986,15 @@ class FaceDenoiser:
             # Biological latent dynamic envelope for VQGAN (codebook upper bound is ~2.8)
             LATENT_DYNAMIC_BOUND: float = 2.8
 
-            # Pre-format external K/V tensors once for all DDIM steps (per-step io_binding
-            # is created fresh inside run_ref_ldm_unet so async ort_stream steps and
-            # mid-loop session reloads never race or alias a stale IOBinding).
+            # Pre-format external K/V tensors and pre-bind local cond/uncond IOBinding
+            # instances ONCE for the entire sampling loop. Because all input/output buffers
+            # are updated in-place and run_ref_ldm_unet verifies ``ort_session is
+            # prebound_session``, this eliminates 37 per-step Python bindings while
+            # remaining safe across concurrent workers and mid-loop session reloads.
             prepared_kv_for_loop = None
+            cond_prebound_io = None
+            uncond_prebound_io = None
+            prebound_keep_alive: list[torch.Tensor] = []
             _unet_name = getattr(
                 getattr(self.models_processor, "main_window", None),
                 "fixed_unet_model_name",
@@ -785,8 +1004,8 @@ class FaceDenoiser:
                 self.models_processor.models.get(_unet_name) if _unet_name else None
             )
             _fr = getattr(self.function_worker, "face_restorers", None)
-            if _unet_sess is not None:
-                if _fr is not None and hasattr(_fr, "prepare_ref_ldm_kv_tensors"):
+            if _unet_sess is not None and _fr is not None:
+                if hasattr(_fr, "prepare_ref_ldm_kv_tensors"):
                     try:
                         prepared_kv_for_loop = _fr.prepare_ref_ldm_kv_tensors(
                             _unet_sess,
@@ -795,6 +1014,40 @@ class FaceDenoiser:
                         )
                     except Exception:
                         prepared_kv_for_loop = None
+                if (
+                    prepared_kv_for_loop is not None
+                    and hasattr(_fr, "build_ref_ldm_unet_iobinding")
+                    and hasattr(_unet_sess, "io_binding")
+                ):
+                    try:
+                        cond_prebound_io, cond_ka = _fr.build_ref_ldm_unet_iobinding(
+                            _unet_sess,
+                            x_noisy_plus_lq_latent=ddim_unet_input_16_channel,
+                            timesteps_tensor=ts_unet,
+                            is_ref_flag_tensor=is_ref_flag_tensor_for_unet,
+                            use_reference_exclusive_path_globally_tensor=actual_use_exclusive_path_tensor_for_unet,
+                            prepared_kv_tensors=prepared_kv_for_loop,
+                            output_unet_tensor=e_t_cond,
+                        )
+                        prebound_keep_alive.extend(cond_ka)
+                        if e_t_uncond is not None:
+                            (
+                                uncond_prebound_io,
+                                uncond_ka,
+                            ) = _fr.build_ref_ldm_unet_iobinding(
+                                _unet_sess,
+                                x_noisy_plus_lq_latent=ddim_unet_input_16_channel,
+                                timesteps_tensor=ts_unet,
+                                is_ref_flag_tensor=is_ref_flag_tensor_for_unet,
+                                use_reference_exclusive_path_globally_tensor=false_tensor_for_unet,
+                                prepared_kv_tensors={},
+                                output_unet_tensor=e_t_uncond,
+                            )
+                            prebound_keep_alive.extend(uncond_ka)
+                    except Exception:
+                        cond_prebound_io = None
+                        uncond_prebound_io = None
+                        prebound_keep_alive.clear()
 
             def _call_unet_step(
                 *,
@@ -802,7 +1055,25 @@ class FaceDenoiser:
                 kv_map: Optional[Dict],
                 output_tensor: torch.Tensor,
                 prepared_kv: Optional[Dict[str, torch.Tensor]],
+                prebound_io: Any = None,
             ) -> bool:
+                if prebound_io is not None and _unet_sess is not None:
+                    try:
+                        return bool(
+                            self.function_worker.run_ref_ldm_unet(
+                                x_noisy_plus_lq_latent=ddim_unet_input_16_channel,
+                                timesteps_tensor=ts_unet,
+                                is_ref_flag_tensor=is_ref_flag_tensor_for_unet,
+                                use_reference_exclusive_path_globally_tensor=exclusive_flag,
+                                kv_tensor_map=kv_map,
+                                output_unet_tensor=output_tensor,
+                                prepared_kv_tensors=prepared_kv,
+                                prebound_io_binding=prebound_io,
+                                prebound_session=_unet_sess,
+                            )
+                        )
+                    except TypeError:
+                        pass
                 if prepared_kv is not None:
                     try:
                         return bool(
@@ -829,91 +1100,153 @@ class FaceDenoiser:
                     )
                 )
 
-            for i, step_ddpm_idx in enumerate(time_range_ddpm_indices):
-                index_for_schedules: int = total_steps - 1 - i
-                ts_unet.fill_(step_ddpm_idx)
-                # Update only the dynamic noisy channels (0-7) in-place.
-                ddim_unet_input_16_channel[:, :8] = current_latent_xt_scaled
+            last_step_idx: int = total_steps - 1
+            _loop_lock = getattr(self, "_full_restore_loop_lock", None)
+            with _loop_lock if _loop_lock is not None else nullcontext():
+                for i in range(total_steps):
+                    ts_unet.copy_(timesteps_gpu[i : i + 1], non_blocking=True)
+                    # Update only the dynamic noisy channels (0-7) in-place.
+                    ddim_unet_input_16_channel[:, :8] = current_latent_xt_scaled
 
-                if (
-                    _call_unet_step(
-                        exclusive_flag=actual_use_exclusive_path_tensor_for_unet,
-                        kv_map=kv_tensor_map_for_this_run,
-                        output_tensor=e_t_cond,
-                        prepared_kv=prepared_kv_for_loop,
-                    )
-                    is False
-                ):
-                    return image_cxhxw_uint8
-
-                if denoiser_cfg_scale != 1.0 and e_t_uncond is not None:
-                    # We re-use ddim_unet_input_16_channel directly.
                     if (
                         _call_unet_step(
-                            exclusive_flag=false_tensor_for_unet,
-                            kv_map=None,
-                            output_tensor=e_t_uncond,
-                            prepared_kv={},
+                            exclusive_flag=actual_use_exclusive_path_tensor_for_unet,
+                            kv_map=kv_tensor_map_for_this_run,
+                            output_tensor=e_t_cond,
+                            prepared_kv=prepared_kv_for_loop,
+                            prebound_io=cond_prebound_io,
                         )
                         is False
                     ):
                         return image_cxhxw_uint8
 
-                    # Sanitized CFG delta calculation to prevent contrast runaway
-                    cond_clean = torch.nan_to_num(
-                        e_t_cond, nan=0.0, posinf=3.5, neginf=-3.5
-                    )
-                    uncond_clean = torch.nan_to_num(
-                        e_t_uncond, nan=0.0, posinf=3.5, neginf=-3.5
-                    )
-                    cfg_diff = torch.clamp(cond_clean - uncond_clean, -2.5, 2.5)
-                    e_t = uncond_clean + cfg_diff * denoiser_cfg_scale
-                else:
-                    e_t = torch.nan_to_num(e_t_cond, nan=0.0, posinf=3.5, neginf=-3.5)
+                    if (
+                        denoiser_cfg_scale != 1.0
+                        and e_t_uncond is not None
+                        and i < cfg_active_steps
+                    ):
+                        # We re-use ddim_unet_input_16_channel directly.
+                        if (
+                            _call_unet_step(
+                                exclusive_flag=false_tensor_for_unet,
+                                kv_map=None,
+                                output_tensor=e_t_uncond,
+                                prepared_kv={},
+                                prebound_io=uncond_prebound_io,
+                            )
+                            is False
+                        ):
+                            return image_cxhxw_uint8
 
-                # --- OPTIMIZATION: Direct indexing replaces extract_into_tensor_torch ---
-                a_t = ddim_alphas_view[index_for_schedules]
-                a_prev = ddim_alphas_prev_view[index_for_schedules]
-                sigma_t = ddim_sigmas_view[index_for_schedules]
-                sqrt_one_minus_a_t = ddim_sqrt_one_minus_alphas_view[
-                    index_for_schedules
-                ]
+                        # Sanitized CFG delta calculation to prevent contrast runaway
+                        cond_clean = torch.nan_to_num(
+                            e_t_cond, nan=0.0, posinf=3.5, neginf=-3.5
+                        )
+                        uncond_clean = torch.nan_to_num(
+                            e_t_uncond, nan=0.0, posinf=3.5, neginf=-3.5
+                        )
+                        cfg_diff = torch.clamp(cond_clean - uncond_clean, -2.5, 2.5)
+                        e_t = uncond_clean + cfg_diff * denoiser_cfg_scale
+                    else:
+                        e_t = torch.nan_to_num(
+                            e_t_cond, nan=0.0, posinf=3.5, neginf=-3.5
+                        )
 
-                sqrt_a_t: torch.Tensor = torch.sqrt(a_t).clamp(min=1e-8)
-                pred_x0_raw: torch.Tensor = (
-                    current_latent_xt_scaled - sqrt_one_minus_a_t * e_t
-                ) / sqrt_a_t
+                    if use_dpm2m:
+                        assert dpm_inv_alpha_view is not None
+                        assert dpm_sigma_view is not None
+                        assert dpm_sigma_ratio_view is not None
+                        assert dpm_coeff_x0_view is not None
+                        assert dpm_inv_2r_view is not None
 
-                # Arrest early-step division explosion and sanitize NaNs
-                pred_x0_scaled_current_step = torch.nan_to_num(
-                    pred_x0_raw,
-                    nan=0.0,
-                    posinf=LATENT_DYNAMIC_BOUND,
-                    neginf=-LATENT_DYNAMIC_BOUND,
-                ).clamp_(-LATENT_DYNAMIC_BOUND, LATENT_DYNAMIC_BOUND)
+                        pred_x0_raw = (
+                            current_latent_xt_scaled - dpm_sigma_view[i] * e_t
+                        ) * dpm_inv_alpha_view[i]
+                        pred_x0_scaled_current_step = torch.nan_to_num(
+                            pred_x0_raw,
+                            nan=0.0,
+                            posinf=LATENT_DYNAMIC_BOUND,
+                            neginf=-LATENT_DYNAMIC_BOUND,
+                        ).clamp_(-LATENT_DYNAMIC_BOUND, LATENT_DYNAMIC_BOUND)
 
-                e_t_consistent: torch.Tensor = (
-                    current_latent_xt_scaled - sqrt_a_t * pred_x0_scaled_current_step
-                ) / sqrt_one_minus_a_t.clamp(min=1e-8)
+                        if i < last_step_idx:
+                            if prev_pred_x0_dpm is None:
+                                d_t = pred_x0_scaled_current_step
+                            else:
+                                inv_2r = dpm_inv_2r_view[i]
+                                d_t = (
+                                    pred_x0_scaled_current_step
+                                    + inv_2r
+                                    * (pred_x0_scaled_current_step - prev_pred_x0_dpm)
+                                ).clamp_(-LATENT_DYNAMIC_BOUND, LATENT_DYNAMIC_BOUND)
 
-                dir_xt = torch.sqrt(
-                    torch.clamp(1.0 - a_prev - sigma_t**2, min=1e-8)
-                ) * torch.nan_to_num(e_t_consistent, nan=0.0, posinf=3.5, neginf=-3.5)
+                            current_latent_xt_scaled = torch.nan_to_num(
+                                dpm_sigma_ratio_view[i] * current_latent_xt_scaled
+                                + dpm_coeff_x0_view[i] * d_t,
+                                nan=0.0,
+                                posinf=LATENT_DYNAMIC_BOUND,
+                                neginf=-LATENT_DYNAMIC_BOUND,
+                            )
+                            prev_pred_x0_dpm = pred_x0_scaled_current_step
+                    else:
+                        assert ddim_sqrt_alphas_view is not None
+                        assert ddim_inv_sqrt_alphas_view is not None
+                        assert ddim_sqrt_alphas_prev_view is not None
+                        assert ddim_sigmas_view is not None
+                        assert ddim_sqrt_one_minus_alphas_view is not None
+                        assert ddim_inv_sqrt_one_minus_alphas_view is not None
+                        assert ddim_dir_coeffs_view is not None
 
-                if denoiser_ddim_eta > 0.0:
-                    noise_ddim_buffer.normal_(generator=rng)
-                    noise_ddim = sigma_t * noise_ddim_buffer
-                else:
-                    noise_ddim = 0.0
+                        index_for_schedules: int = last_step_idx - i
+                        sqrt_a_t = ddim_sqrt_alphas_view[index_for_schedules]
+                        sqrt_one_minus_a_t = ddim_sqrt_one_minus_alphas_view[
+                            index_for_schedules
+                        ]
 
-                current_latent_xt_scaled = torch.nan_to_num(
-                    torch.sqrt(a_prev) * pred_x0_scaled_current_step
-                    + dir_xt
-                    + noise_ddim,
-                    nan=0.0,
-                    posinf=LATENT_DYNAMIC_BOUND,
-                    neginf=-LATENT_DYNAMIC_BOUND,
-                )
+                        pred_x0_raw = (
+                            current_latent_xt_scaled - sqrt_one_minus_a_t * e_t
+                        ) * ddim_inv_sqrt_alphas_view[index_for_schedules]
+
+                        # Arrest early-step division explosion and sanitize NaNs
+                        pred_x0_scaled_current_step = torch.nan_to_num(
+                            pred_x0_raw,
+                            nan=0.0,
+                            posinf=LATENT_DYNAMIC_BOUND,
+                            neginf=-LATENT_DYNAMIC_BOUND,
+                        ).clamp_(-LATENT_DYNAMIC_BOUND, LATENT_DYNAMIC_BOUND)
+
+                        if i < last_step_idx:
+                            e_t_consistent = (
+                                current_latent_xt_scaled
+                                - sqrt_a_t * pred_x0_scaled_current_step
+                            ) * ddim_inv_sqrt_one_minus_alphas_view[index_for_schedules]
+
+                            dir_xt = ddim_dir_coeffs_view[
+                                index_for_schedules
+                            ] * torch.nan_to_num(
+                                e_t_consistent, nan=0.0, posinf=3.5, neginf=-3.5
+                            )
+
+                            if noise_ddim_buffer is not None:
+                                noise_ddim_buffer.normal_(generator=rng)
+                                noise_ddim = (
+                                    ddim_sigmas_view[index_for_schedules]
+                                    * noise_ddim_buffer
+                                )
+                            else:
+                                noise_ddim = 0.0
+
+                            current_latent_xt_scaled = torch.nan_to_num(
+                                ddim_sqrt_alphas_prev_view[index_for_schedules]
+                                * pred_x0_scaled_current_step
+                                + dir_xt
+                                + noise_ddim,
+                                nan=0.0,
+                                posinf=LATENT_DYNAMIC_BOUND,
+                                neginf=-LATENT_DYNAMIC_BOUND,
+                            )
+
+            del cond_prebound_io, uncond_prebound_io, prebound_keep_alive
 
             if COARSE_GRAIN_LAMBDA > 0.0:
                 latent_delta_ddim: torch.Tensor = (

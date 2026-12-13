@@ -64,6 +64,11 @@ from app.processors.models_data import (
 # --- Constants ---
 DENOISER_MODE_SINGLE_STEP = "Single Step (Fast)"
 DENOISER_MODE_FULL_RESTORE = "Full Restore (DDIM)"
+DENOISER_MODE_FULL_RESTORE_DPM2M = "Full Restore (DPM++ 2M)"
+DENOISER_FULL_RESTORE_MODES = (
+    DENOISER_MODE_FULL_RESTORE,
+    DENOISER_MODE_FULL_RESTORE_DPM2M,
+)
 
 ParametersWidgetTypes = Dict[
     str,
@@ -1556,8 +1561,8 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         is_single_step_mode = current_mode == DENOISER_MODE_SINGLE_STEP
         set_widget_visibility(single_step_widget, is_single_step_mode)
 
-        # Set visibility for Full Restore (DDIM) controls
-        is_full_restore_mode = current_mode == DENOISER_MODE_FULL_RESTORE
+        # Set visibility for Full Restore (DDIM / DPM++ 2M) controls
+        is_full_restore_mode = current_mode in DENOISER_FULL_RESTORE_MODES
         set_widget_visibility(ddim_steps_widget, is_full_restore_mode)
         set_widget_visibility(cfg_scale_widget, is_full_restore_mode)
 
