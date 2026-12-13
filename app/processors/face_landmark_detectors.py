@@ -650,13 +650,16 @@ class FaceLandmarkDetectors:
             call_kwargs["head_bboxes"] = work_heads
 
         # Call the specific detection function with kwargs
-        kpss_5, kpss, scores = detection_function(
-            work_img,
-            bbox=work_bbox,
-            det_kpss=work_det_kpss,
-            from_points=effective_from_points,
-            **call_kwargs,
-        )
+        try:
+            kpss_5, kpss, scores = detection_function(
+                work_img,
+                bbox=work_bbox,
+                det_kpss=work_det_kpss,
+                from_points=effective_from_points,
+                **call_kwargs,
+            )
+        except faceutil.FaceAlignmentError:
+            return [], [], []
 
         if (roi_ox != 0.0 or roi_oy != 0.0) and len(kpss_5) > 0:
             kpss_5_arr = np.asarray(kpss_5, dtype=np.float32).copy()

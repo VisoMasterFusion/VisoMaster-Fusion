@@ -821,6 +821,7 @@ class SequentialDetector:
         def _extract_embedding_for_face(
             face_bbox: numpy.ndarray, face_kps5: numpy.ndarray
         ) -> Optional[numpy.ndarray]:
+            recognition_image, recognition_kps = frame_tensor, face_kps5
             if use_cpu_roi_detection and frame_rgb is not None:
                 rx1, ry1, rx2, ry2 = faceutil.compute_face_box_roi(
                     int(frame_rgb.shape[0]),
@@ -830,18 +831,22 @@ class SequentialDetector:
                     scale=2.5,
                     min_side=128,
                 )
-                rec_roi = _upload_face_roi(rx1, ry1, rx2, ry2)
-                local_kps5 = face_kps5.astype(numpy.float32, copy=True)
-                local_kps5[:, 0] -= rx1
-                local_kps5[:, 1] -= ry1
+                recognition_image = _upload_face_roi(rx1, ry1, rx2, ry2)
+                recognition_kps = face_kps5.astype(numpy.float32, copy=True)
+                recognition_kps[:, 0] -= rx1
+                recognition_kps[:, 1] -= ry1
+            try:
                 emb, _ = self.main_window.function_worker.run_recognize_direct(
-                    rec_roi, local_kps5, "Auto", rec_model
+                    recognition_image, recognition_kps, "Auto", rec_model
                 )
-                del rec_roi
-            else:
-                emb, _ = self.main_window.function_worker.run_recognize_direct(
-                    frame_tensor, face_kps5, "Auto", rec_model
+            except faceutil.FaceAlignmentError as error:
+                print(
+                    f"[WARN] Frame {frame_number}: "
+                    f"skipping face during detection: {error}"
                 )
+                return None
+            finally:
+                del recognition_image
             if emb is None or not isinstance(emb, numpy.ndarray) or emb.size == 0:
                 return None
             return emb

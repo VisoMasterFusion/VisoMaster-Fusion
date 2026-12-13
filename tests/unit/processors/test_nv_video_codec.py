@@ -56,6 +56,24 @@ def _base_sdr_control(**overrides):
     return ctrl
 
 
+def test_network_opencv_preview_uses_bounded_ffmpeg_open(monkeypatch):
+    from app.processors.video_utils.nv_video_codec import open_opencv_video_capture
+
+    capture = MagicMock()
+    monkeypatch.setattr(cv2, "VideoCapture", capture)
+    monkeypatch.setattr(cv2.videoio_registry, "hasBackend", lambda backend: backend == cv2.CAP_FFMPEG)
+    path = r"\\server\share\video.mp4"
+
+    open_video_capture(path, prefer_gpu=False, opencv_open_timeout_ms=15000)
+    assert capture.call_args.args == (path, cv2.CAP_FFMPEG, [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 15000])
+    open_opencv_video_capture(path, open_timeout_ms=5000, thumbnail=True)
+    assert capture.call_args.args[:2] == (path, cv2.CAP_FFMPEG)
+    params = capture.call_args.args[2]
+    assert params[:4] == [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000]
+    open_video_capture("local.mp4", prefer_gpu=False)
+    capture.assert_called_with("local.mp4")
+
+
 # ---------------------------------------------------------------------------
 # Pure tensor helpers (run on CPU or CUDA)
 # ---------------------------------------------------------------------------

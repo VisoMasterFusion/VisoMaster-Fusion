@@ -550,6 +550,8 @@ class IssueScanner:
             face_emb, _ = self.main_window.function_worker.run_recognize_direct(
                 image_tensor, full_face_kps, similarity_type, recognition_model
             )
+        except faceutil.FaceAlignmentError:
+            return numpy.array([])
         finally:
             del image_tensor
         return face_emb if isinstance(face_emb, numpy.ndarray) else numpy.array([])
@@ -1225,14 +1227,15 @@ class IssueScanner:
                                 ):
                                     continue
                                 if frame_tensor is not None:
-                                    face_emb, _ = (
-                                        self.main_window.function_worker.run_recognize_direct(
+                                    try:
+                                        face_emb, _ = self.main_window.function_worker.run_recognize_direct(
                                             frame_tensor,
                                             face_kps,
                                             similarity_type,
                                             recognition_model,
                                         )
-                                    )
+                                    except faceutil.FaceAlignmentError:
+                                        continue
                                 elif frame_rgb is not None:
                                     fh, fw = frame_rgb.shape[:2]
                                     rx1, ry1, rx2, ry2 = faceutil.compute_face_box_roi(
@@ -1263,6 +1266,8 @@ class IssueScanner:
                                                 recognition_model,
                                             )
                                         )
+                                    except faceutil.FaceAlignmentError:
+                                        continue
                                     finally:
                                         del roi_tensor
                                 else:

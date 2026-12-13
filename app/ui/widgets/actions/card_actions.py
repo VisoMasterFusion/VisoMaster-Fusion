@@ -13,6 +13,7 @@ from PySide6 import QtGui
 import app.ui.widgets.actions.common_actions as common_widget_actions
 from app.ui.widgets.actions import list_view_actions
 import app.helpers.miscellaneous as misc_helpers
+from app.processors.utils.faceutil import FaceAlignmentError
 
 if TYPE_CHECKING:
     from app.ui.main_ui import MainWindow
@@ -426,14 +427,15 @@ def find_target_faces(main_window: "MainWindow", clear_removed_faces: bool = Fal
                 )
 
                 for face_kps in kpss_5:
-                    face_emb, cropped_img = (
-                        main_window.function_worker.run_recognize_direct(
+                    try:
+                        face_emb, cropped_img = main_window.function_worker.run_recognize_direct(
                             img,
                             face_kps,
                             similarity_type,
                             recognition_model,
                         )
-                    )
+                    except FaceAlignmentError:
+                        continue
                     faces_list.append([face_kps, face_emb, cropped_img, img])
 
             if faces_list:

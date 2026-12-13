@@ -22,6 +22,7 @@ from app.helpers.vr_geometry import (
     vr_rotation_matrix_np,
 )
 from app.helpers.vr_utils import EquirectangularConverter
+from app.processors.utils.faceutil import FaceAlignmentError
 
 VR_FOV_SCALE_FACTOR: float = 1.5
 VR_TILE_FOV_DEG: float = 90.0
@@ -648,19 +649,22 @@ def detect_and_embed_vr_faces(
             embeddings: dict[str, np.ndarray] = {}
             thumbnail_hwc: torch.Tensor | None = None
             if extract_embeddings:
-                for rec_model in rec_models:
-                    emb, cropped_thumb = runner.run_recognize_direct(
-                        face_crop,
-                        kps_5_np,
-                        similarity_type,
-                        rec_model,
-                    )
-                    if isinstance(emb, np.ndarray) and emb.size > 0:
-                        embeddings[rec_model] = emb
-                    if thumbnail_hwc is None and isinstance(
-                        cropped_thumb, torch.Tensor
-                    ):
-                        thumbnail_hwc = cropped_thumb
+                try:
+                    for rec_model in rec_models:
+                        emb, cropped_thumb = runner.run_recognize_direct(
+                            face_crop,
+                            kps_5_np,
+                            similarity_type,
+                            rec_model,
+                        )
+                        if isinstance(emb, np.ndarray) and emb.size > 0:
+                            embeddings[rec_model] = emb
+                        if thumbnail_hwc is None and isinstance(
+                            cropped_thumb, torch.Tensor
+                        ):
+                            thumbnail_hwc = cropped_thumb
+                except FaceAlignmentError:
+                    continue
 
             out.append(
                 VRFaceDetection(

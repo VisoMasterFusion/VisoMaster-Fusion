@@ -3,7 +3,6 @@ import torch
 import threading
 import weakref
 from collections import OrderedDict
-from skimage import transform as trans
 from torchvision.transforms import v2
 from app.processors.utils import faceutil
 from app.processors.models_data import models_dir
@@ -358,10 +357,11 @@ class FaceSwappers:
         BUGFIX: Resolves skimage deprecation warning while keeping exact
         mathematical alignment required by CSCS.
         """
-        # OPTIMIZED: Fix deprecation warning using from_estimate
-        tform = trans.SimilarityTransform.from_estimate(
+        tform = faceutil.estimate_face_similarity(
             face_kps, self.models_processor.FFHQ_kps
         )
+        if tform is None:
+            raise faceutil.FaceAlignmentError("Could not align landmarks for CSCS")
 
         # GPU Accelerated Affine Transformation (img is already a GPU Tensor here)
         # We preserve the exact center=(0,0) geometry required by CSCS models.

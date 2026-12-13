@@ -1253,9 +1253,13 @@ class FaceDetectors:
                 # Handle multi-rotation logic (filter by pose-tolerant roll angle)
                 if do_rotation:
                     for i in range(len(pos_kpss)):
-                        roll_angle_deg = faceutil.estimate_face_roll_angle_deg(
-                            pos_kpss[i]
-                        )
+                        kps_i = pos_kpss[i]
+                        if not np.all(np.isfinite(kps_i)) or (
+                            np.ptp(kps_i[:, 0]) <= 1e-3 and np.ptp(kps_i[:, 1]) <= 1e-3
+                        ):
+                            pos_scores[i] = -np.inf
+                            continue
+                        roll_angle_deg = faceutil.estimate_face_roll_angle_deg(kps_i)
                         # Discard faces that are sideways/upside-down in this rotated pass
                         if abs(roll_angle_deg) > 60.0:
                             pos_scores[i] = 0.0
@@ -1417,9 +1421,13 @@ class FaceDetectors:
                 # Handle multi-rotation logic (filter by pose-tolerant roll angle)
                 if do_rotation:
                     for i in range(len(pos_kpss)):
-                        roll_angle_deg = faceutil.estimate_face_roll_angle_deg(
-                            pos_kpss[i]
-                        )
+                        kps_i = pos_kpss[i]
+                        if not np.all(np.isfinite(kps_i)) or (
+                            np.ptp(kps_i[:, 0]) <= 1e-3 and np.ptp(kps_i[:, 1]) <= 1e-3
+                        ):
+                            pos_scores[i] = -np.inf
+                            continue
+                        roll_angle_deg = faceutil.estimate_face_roll_angle_deg(kps_i)
                         # Discard faces that are sideways/upside-down in this rotated pass
                         if abs(roll_angle_deg) > 60.0:
                             pos_scores[i] = 0.0
@@ -1556,9 +1564,13 @@ class FaceDetectors:
                         score_raw.flatten()
                     )  # Flatten again after filtering
                     for i in range(len(kpss_raw)):
-                        roll_angle_deg = faceutil.estimate_face_roll_angle_deg(
-                            kpss_raw[i]
-                        )
+                        kps_i = kpss_raw[i]
+                        if not np.all(np.isfinite(kps_i)) or (
+                            np.ptp(kps_i[:, 0]) <= 1e-3 and np.ptp(kps_i[:, 1]) <= 1e-3
+                        ):
+                            score_raw_flat_filtered[i] = -np.inf
+                            continue
+                        roll_angle_deg = faceutil.estimate_face_roll_angle_deg(kps_i)
                         if abs(roll_angle_deg) > 60.0:
                             score_raw_flat_filtered[i] = (
                                 0.0  # Modify the flattened copy
@@ -2041,9 +2053,13 @@ class FaceDetectors:
                         pos_scores.flatten()
                     )  # Flatten again after filtering
                     for i in range(len(pos_kpss)):
-                        roll_angle_deg = faceutil.estimate_face_roll_angle_deg(
-                            pos_kpss[i]
-                        )
+                        kps_i = pos_kpss[i]
+                        if not np.all(np.isfinite(kps_i)) or (
+                            np.ptp(kps_i[:, 0]) <= 1e-3 and np.ptp(kps_i[:, 1]) <= 1e-3
+                        ):
+                            pos_scores_flat_filtered[i] = -np.inf
+                            continue
+                        roll_angle_deg = faceutil.estimate_face_roll_angle_deg(kps_i)
                         if abs(roll_angle_deg) > 60.0:
                             pos_scores_flat_filtered[i] = (
                                 0.0  # Modify the flattened copy
