@@ -2334,10 +2334,9 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         for button in text_utility_buttons:
             if button is None:
                 continue
-            self._set_compact_control_font(button)
-            text_width = QtGui.QFontMetrics(button.font()).horizontalAdvance(button.text())
-            icon_width = 0 if button.icon().isNull() else button.iconSize().width() + 16
-            button.setFixedWidth(text_width + icon_width + 18)
+            button.ensurePolished()
+            button.setMinimumSize(button.sizeHint())
+            button.setFixedHeight(max(target_height, button.sizeHint().height()))
 
         self._sync_media_controls_balance()
 
@@ -2381,7 +2380,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         )
         self.mediaControlsCenterLayout.setContentsMargins(0, 0, 0, 0)
         self.mediaControlsCenterLayout.setSpacing(2)
-        self.mediaControlsCenterLayout.setAlignment(QtCore.Qt.AlignmentFlag.AlignLeft)
+        self.mediaControlsCenterLayout.setAlignment(QtCore.Qt.AlignmentFlag.AlignHCenter)
         self.mediaControlsViewportLayout.addItem(
             QtWidgets.QSpacerItem(
                 0,
@@ -2403,7 +2402,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             0,
             2,
         )
-        self.mediaControlsViewportLayout.setColumnStretch(0, 0)
+        self.mediaControlsViewportLayout.setColumnStretch(0, 1)
         self.mediaControlsViewportLayout.setColumnStretch(2, 1)
 
         top_layout.addWidget(self.mediaControlsViewportWidget, 1)
@@ -2907,7 +2906,14 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         if main_layout is None:
             return
 
-        main_spacing = 2
+        visible_items = [
+            main_layout.itemAt(index) for index in range(main_layout.count())
+            if not main_layout.itemAt(index).isEmpty()
+        ]
+        content_width = sum(item.sizeHint().width() for item in visible_items)
+        gaps = max(1, len(visible_items) - 1)
+        free_width = self.mediaControlsViewportWidget.contentsRect().width() - content_width
+        main_spacing = max(2, min(8, free_width // gaps))
         separator_margin = 3
 
         main_layout.setSpacing(main_spacing)
@@ -2943,12 +2949,15 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             offset_layout.setContentsMargins(0, 30, 0, 0)  # push list down 30px
             offset_layout.setSpacing(0)
             self.gridLayout_2.removeWidget(self.targetFacesList)
-            offset_layout.addWidget(self.targetFacesList, 0, QtCore.Qt.AlignmentFlag.AlignLeft)
+            offset_layout.addWidget(self.targetFacesList)
             self.gridLayout_2.addWidget(self._faces_list_offset_container, 1, 1, 1, 1)
 
         batch_button = getattr(self, "batchImageButton", None)
         if batch_button is not None:
-            self.targetFacesList.setFixedWidth(batch_button.parentWidget().layout().sizeHint().width())
+            row_width = batch_button.parentWidget().layout().sizeHint().width()
+            self.targetFacesList.setMinimumWidth(max(_FACES_LIST_MIN_WIDTH, row_width))
+        self.gridLayout_2.setColumnStretch(1, 1)
+        self.gridLayout_2.setColumnStretch(2, 2)
         self.targetFacesList.setMinimumHeight(_FACES_PANEL_ROW_HEIGHT)
         self.targetFacesList.setMaximumHeight(_FACES_PANEL_ROW_HEIGHT)
 
@@ -3137,11 +3146,9 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         batch_layout.addWidget(self.batchallImageButton)
         batch_layout.addStretch()
         for button in (self.batchImageButton, self.batchallImageButton):
-            self._set_compact_control_font(button)
             policy = button.sizePolicy()
             policy.setHorizontalPolicy(QtWidgets.QSizePolicy.Policy.Fixed)
             button.setSizePolicy(policy)
-        self._set_compact_control_font(self.openEditorButton)
 
         self.inputEmbeddingsSearchBox.setMaximumWidth(_EMBEDDINGS_SEARCH_MAX_WIDTH)
         search = self.inputEmbeddingsSearchBox
@@ -3328,9 +3335,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
     def _restore_faces_strip_to_panel(self):
         """Restores widgets to their original left panel seamlessly."""
         if getattr(self, "_faces_list_offset_container", None) is not None:
-            self._faces_list_offset_container.layout().addWidget(
-                self.targetFacesList, 0, QtCore.Qt.AlignmentFlag.AlignLeft
-            )
+            self._faces_list_offset_container.layout().addWidget(self.targetFacesList)
             self.gridLayout_2.addWidget(self._faces_list_offset_container, 1, 1, 1, 1)
         else:
             self.gridLayout_2.addWidget(self.targetFacesList, 1, 1, 1, 1)

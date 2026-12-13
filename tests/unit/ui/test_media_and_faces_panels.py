@@ -82,6 +82,42 @@ def test_network_video_stays_selectable_without_a_thumbnail(qapp, monkeypatch, t
     assert not image.isNull()
 
 
+def test_media_toolbar_stays_centered_and_fits_scan_tools(qapp):
+    from app.ui.main_ui import MainWindow
+
+    host = QtWidgets.QWidget()
+    host.mediaLayout = host
+    host.horizontalLayoutMediaButtons = QtWidgets.QHBoxLayout(host)
+    host._sync_media_controls_balance = lambda: MainWindow._sync_media_controls_balance(host)
+    host._queue_media_controls_balance = host._sync_media_controls_balance
+    for name in (
+        "addMarkerButton", "removeMarkerButton", "previousMarkerButton", "nextMarkerButton",
+        "frameRewindButton", "buttonMediaRecord", "buttonMediaPlay", "frameAdvanceButton",
+        "liveSoundButton", "viewFullScreenButton", "theatreModeButton",
+    ):
+        setattr(host, name, QtWidgets.QPushButton(host))
+    host.scanToolsToggleButton = QtWidgets.QPushButton("Scan Tools", host)
+    scan_font = host.scanToolsToggleButton.font()
+    scan_font.setPointSize(18)
+    host.scanToolsToggleButton.setFont(scan_font)
+    MainWindow._install_media_controls_layout(host)
+    MainWindow._normalize_media_control_button_sizes(host)
+    host.show()
+    for width in (640, 1080):
+        host.resize(width, 80)
+        host._sync_media_controls_balance()
+        qapp.processEvents()
+        first = host.addMarkerButton
+        last = host.scanToolsToggleButton
+        viewport = host.mediaControlsViewportWidget
+        left = first.mapTo(viewport, QtCore.QPoint()).x()
+        right = last.mapTo(viewport, QtCore.QPoint(last.width(), 0)).x()
+        assert abs(left + right - viewport.width()) <= 2
+        assert last.width() >= last.sizeHint().width()
+        assert last.height() >= last.sizeHint().height()
+    host.close()
+
+
 def _make_dummy_pixmap(
     w: int = 32, h: int = 32, color: str = "#336699"
 ) -> QtGui.QPixmap:
