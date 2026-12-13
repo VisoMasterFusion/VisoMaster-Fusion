@@ -7,7 +7,10 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
-from app.processors.models_data import trt_context_memory_sharing_models
+from app.processors.models_data import (
+    trt_context_memory_sharing_models,
+    trt_dynamic_shape_models,
+)
 from app.processors.models_processor import ModelsProcessor
 
 
@@ -159,9 +162,12 @@ def test_load_model_skips_direct_ep_context_when_trt_context_memory_sharing_enab
     trt_context_memory_sharing_enable=True; heavy models must load onnx_path directly
     while non-sharing loads still use the fast EPContext path."""
     heavy_model = "RefLDMVAEEncoder"
-    light_model = "RetinaFace"
+    light_model = "Inswapper128ArcFace"
+    dynamic_model = "RetinaFace"
     assert heavy_model in trt_context_memory_sharing_models
     assert light_model not in trt_context_memory_sharing_models
+    assert light_model not in trt_dynamic_shape_models
+    assert dynamic_model in trt_dynamic_shape_models
 
     onnx_file = tmp_path / "model.onnx"
     ctx_file = tmp_path / "model_ctx.onnx"
@@ -173,6 +179,7 @@ def test_load_model_skips_direct_ep_context_when_trt_context_memory_sharing_enab
         (heavy_model, True, str(onnx_file), True),
         (heavy_model, False, str(ctx_file), False),
         (light_model, True, str(ctx_file), False),
+        (dynamic_model, True, str(onnx_file), False),
     ]
 
     for model_name, toggle_value, expected_path, expected_sharing in cases:

@@ -524,10 +524,10 @@ def test_occlusion_mask_controls_schema_and_faceparser_lifecycle():
     assert top_level_mask_toggles == [
         "BordermaskEnableToggle",
         "ProfileAngleMaskEnableToggle",
-        "SegGuardEnableToggle",
-        "SemanticOcclusionGateToggle",
         "OccluderEnableToggle",
         "DFLXSegEnableToggle",
+        "SegGuardEnableToggle",
+        "SemanticOcclusionGateToggle",
         "XSegMouthEnableToggle",
         "ClipEnableToggle",
     ]
