@@ -152,6 +152,76 @@ def test_load_model_respects_trt_context_memory_sharing_toggle():
         assert (id(session) in mp.trt_shared_context_sessions) is toggle_value
 
 
+def test_load_model_skips_direct_ep_context_when_trt_context_memory_sharing_enabled(
+    tmp_path,
+):
+    """ORT EPContext (*_ctx.onnx) fails enqueueV3 with setDeviceMemory(nullptr) when
+    trt_context_memory_sharing_enable=True; heavy models must load onnx_path directly
+    while non-sharing loads still use the fast EPContext path."""
+    heavy_model = "RefLDMVAEEncoder"
+    light_model = "RetinaFace"
+    assert heavy_model in trt_context_memory_sharing_models
+    assert light_model not in trt_context_memory_sharing_models
+
+    onnx_file = tmp_path / "model.onnx"
+    ctx_file = tmp_path / "model_ctx.onnx"
+    onnx_file.write_bytes(b"onnx")
+    ctx_file.write_bytes(b"ctx")
+
+    cases = [
+        # (model_name, toggle_enabled, expected_load_path, expected_sharing)
+        (heavy_model, True, str(onnx_file), True),
+        (heavy_model, False, str(ctx_file), False),
+        (light_model, True, str(ctx_file), False),
+    ]
+
+    for model_name, toggle_value, expected_path, expected_sharing in cases:
+        captured: list[tuple[str, list]] = []
+
+        def fake_inference_session(path, sess_options=None, providers=None):
+            captured.append((path, providers))
+            return object()
+
+        mp = _make_processor(
+            provider_name="TensorRT-Engine",
+            control={"TrtContextMemorySharingToggle": toggle_value},
+        )
+        mp.models[model_name] = None
+        mp.models_path[model_name] = str(onnx_file)
+        mp.main_window.model_loading_signal = MagicMock()
+        mp.main_window.model_loaded_signal = MagicMock()
+        mp._ensure_trt_ready_onnx = lambda _name, p: p
+        mp._resolve_valid_tensorrt_cache = lambda _name, _p: (
+            "EXPLICIT",
+            str(ctx_file),
+            str(tmp_path),
+        )
+        mp._is_ep_context_safe_for_direct_load = lambda *_a: True
+
+        with (
+            patch(
+                "app.processors.models_processor.onnxruntime.InferenceSession",
+                side_effect=fake_inference_session,
+            ),
+            patch(
+                "app.processors.models_processor.onnxruntime.SessionOptions",
+                return_value=SimpleNamespace(log_severity_level=3),
+            ),
+            patch(
+                "app.processors.models_processor.QtCore.QCoreApplication.instance",
+                return_value=None,
+            ),
+        ):
+            session = mp.load_model(model_name)
+
+        assert session is not None
+        assert len(captured) == 1
+        loaded_path, providers = captured[0]
+        assert loaded_path == expected_path
+        trt_opts = dict(providers[0][1])
+        assert trt_opts["trt_context_memory_sharing_enable"] is expected_sharing
+
+
 def test_control_action_commits_value_and_reloads_only_when_needed():
     from app.ui.widgets.actions import control_actions
 
