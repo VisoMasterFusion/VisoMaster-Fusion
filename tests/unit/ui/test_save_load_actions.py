@@ -297,6 +297,15 @@ def sample_markers(sample_params_dict, default_params_data):
     }
 
 
+def test_sanitize_markers_restores_missing_control_dict(mock_main_window):
+    from app.ui.widgets.actions.save_load_actions import sanitize_markers_dictionary
+
+    markers = sanitize_markers_dictionary(
+        mock_main_window, {1: {"parameters": {}}, 2: {"control": None}}
+    )
+    assert markers[1]["control"] == markers[2]["control"] == {}
+
+
 def test_convert_markers_to_dict(mock_main_window, sample_markers):
     result = convert_markers_to_supported_type(mock_main_window, sample_markers, dict)
     for frame_id, marker_data in result.items():

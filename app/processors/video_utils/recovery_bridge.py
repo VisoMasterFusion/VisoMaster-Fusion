@@ -148,6 +148,8 @@ def begin_recording(main_window, *, job_context: bool, batch_processing: bool) -
                     changed = sorted(
                         option for option in actual_value.keys() & expected_value.keys()
                         if option not in video_control_actions.APPLICATION_CONTROL_KEYS
+                        # The interrupted recording already carries its own strategy.
+                        and option != "ForceFragmentedRecordingToggle"
                         and actual_value[option] != expected_value[option]
                     )
                     if changed:

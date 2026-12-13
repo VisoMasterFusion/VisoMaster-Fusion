@@ -2,8 +2,8 @@
 
 import ctypes
 from contextlib import contextmanager
-from ctypes import wintypes
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -12,6 +12,9 @@ import time
 from typing import Callable
 import uuid
 
+if os.name == "nt":
+    from ctypes import wintypes
+
 from app.processors.video_utils.recovery_session import (
     KEEP_RECOVERY_FILES,
     MANUAL_RECOVERY_ENV,
@@ -19,6 +22,7 @@ from app.processors.video_utils.recovery_session import (
     RECOVERY_DEFERRED_EXIT_CODE,
     CheckpointError,
     has_active_recovery,
+    load_session,
 )
 _READY_ENV = "VISOMASTER_WATCHDOG_READY"
 
@@ -30,6 +34,8 @@ class WatchdogUnavailable(OSError):
 @contextmanager
 def claim_recovery_directory(directory: Path):
     """Keep other watchdogs from adopting this directory while it is in use."""
+    if os.name != "nt":
+        raise WatchdogUnavailable("Recording watchdog requires Windows")
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
     kernel.CreateMutexW.restype = wintypes.HANDLE
@@ -271,6 +277,26 @@ def run_child(command: list[str], environment: dict[str, str], directory: Path) 
                 ready.unlink()
 
 
+def _recovery_position(directory: Path) -> tuple[int, int]:
+    """Read committed queue and frame progress without scanning video files."""
+    state = load_session(directory) or {}
+    finished_jobs = 0
+    if state.get("kind") == "batch":
+        finished_jobs = len(state.get("completed", ()))  # Includes skipped jobs.
+        state = state.get("current_recording") or {}
+    frame = -1
+    if state.get("strategy") == "resume" and state.get("checkpoint_path"):
+        try:
+            with Path(state["checkpoint_path"]).open(encoding="utf-8") as stream:
+                checkpoint = json.load(stream)
+            completed = len(checkpoint["completed"])
+            if completed:
+                frame = checkpoint["segments"][completed - 1][1]
+        except (OSError, ValueError, TypeError, KeyError, IndexError):
+            pass  # A crash can precede the first checkpoint write.
+    return finished_jobs, frame
+
+
 def supervise(
     command: list[str],
     environment: dict[str, str],
@@ -278,10 +304,11 @@ def supervise(
     can_resume: Callable[[], bool],
     *,
     max_restarts: int = 1000,
+    max_stalled_restarts: int = 3,
     resume_on_start: bool = False,
 ) -> int:
     """Restart failed children only when a recoverable task exists."""
-    if max_restarts < 0:
+    if max_restarts < 0 or max_stalled_restarts < 0:
         raise ValueError("Invalid watchdog restart limit")
     child_env = dict(environment)
     child_env.pop("VISOMASTER_RESUME_RECORDING", None)
@@ -290,6 +317,8 @@ def supervise(
         child_env["VISOMASTER_RESUME_RECORDING"] = "1"
         child_env[MANUAL_RECOVERY_ENV] = "1"
     restarts = 0
+    stalled_restarts = 0
+    last_position = None
     print(f"[INFO] Recording watchdog started; recovery directory: {directory}", flush=True)
     while True:
         exit_code = run_child(command, child_env, directory)
@@ -308,7 +337,19 @@ def supervise(
         if restarts >= max_restarts:
             print(f"[ERROR] Recording watchdog restart limit reached; kept recovery files in {directory}.", flush=True)
             return exit_code
+        position = _recovery_position(directory)
+        if last_position is None or position > last_position:
+            last_position = position
+            stalled_restarts = 0
+        elif stalled_restarts >= max_stalled_restarts:
+            print(
+                f"[ERROR] Recording watchdog stopped after {max_stalled_restarts} "
+                f"restarts without checkpoint progress; kept recovery files in {directory}.",
+                flush=True,
+            )
+            return exit_code
         restarts += 1
+        stalled_restarts += 1
         print(
             f"[WARN] Application exited with code {exit_code}; "
             f"resuming recording (attempt {restarts}/{max_restarts}).",
@@ -316,4 +357,4 @@ def supervise(
         )
         child_env["VISOMASTER_RESUME_RECORDING"] = "1"
         child_env.pop(MANUAL_RECOVERY_ENV, None)
-        time.sleep(2)
+        time.sleep(2 ** min(stalled_restarts, 5))

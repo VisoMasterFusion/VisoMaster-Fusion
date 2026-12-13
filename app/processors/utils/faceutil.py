@@ -904,7 +904,9 @@ class FaceAlignmentError(ValueError):
     """The detected landmarks could not be aligned to a face template."""
 
 
-def _estimate_face_similarity(lmk, template):
+def estimate_face_similarity(lmk, template):
+    if not (np.isfinite(lmk).all() and np.isfinite(template).all()):
+        return None
     if hasattr(trans.SimilarityTransform, "from_estimate"):
         tform = trans.SimilarityTransform.from_estimate(lmk, template)
         if not tform:
@@ -1709,7 +1711,7 @@ def get_face_orientation(face_size, lmk):
     try:
         with np.errstate(over="raise", invalid="raise", divide="raise"):
             template = (float(face_size) / 112.0) * arcface_src[0]
-            tform = _estimate_face_similarity(lmk, template)
+            tform = estimate_face_similarity(lmk, template)
     except (FloatingPointError, np.linalg.LinAlgError):
         return None
     return np.rad2deg(tform.rotation) if tform is not None else None

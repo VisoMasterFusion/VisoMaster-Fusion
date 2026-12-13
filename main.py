@@ -152,9 +152,10 @@ if __name__ == "__main__":
                 sys.exit(_run_supervised())
             except WatchdogUnavailable as exc:
                 print(f"[WARN] Recording watchdog unavailable; starting normally: {exc}", flush=True)
-        from app.recording_watchdog import wait_for_watchdog
+        if os.name == "nt":
+            from app.recording_watchdog import wait_for_watchdog
 
-        wait_for_watchdog()
+            wait_for_watchdog()
         sys.exit(_run_app())
     except KeyboardInterrupt:
         pass

@@ -2056,6 +2056,9 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         ):
             self._retiring_scan_workers.clear()
 
+        if cancelled_job is not None:
+            self.video_processor.stop_processing(refresh_current_frame=False)
+
         # Stop active and retiring job processor threads if running
         job_procs = []
         job_proc = getattr(self, "job_processor", None)
@@ -2099,7 +2102,8 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                 pass
 
         list_view_actions.stop_filter_workers(self)
-        self.video_processor.stop_processing(refresh_current_frame=False)
+        if cancelled_job is None:
+            self.video_processor.stop_processing(refresh_current_frame=False)
         thumb_track = getattr(self, "thumbnailTrack", None)
         if thumb_track is None:
             tl = getattr(self, "timelineContainer", None)

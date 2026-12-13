@@ -42,17 +42,23 @@ def test_batch_cancel_can_leave_recording_running_for_finalization():
         processor = SimpleNamespace(
             cancel_requested_event=threading.Event(),
             recovery_state=None,
-            main_window=SimpleNamespace(video_processor=SimpleNamespace(stop_processing=MagicMock())),
+            main_window=SimpleNamespace(video_processor=SimpleNamespace(
+                recording=True, stop_processing=MagicMock(),
+            )),
             master_assets_loaded_event=threading.Event(),
             job_settings_loaded_event=threading.Event(),
             job_settings_cleared_event=threading.Event(),
             processing_started_event=threading.Event(),
             processing_stopped_event=threading.Event(),
             processing_heartbeat_event=threading.Event(),
+            cancel_teardown_complete=threading.Event(),
         )
         JobProcessor.request_cancel(processor, "manual stop", stop_processing=False)
         assert processor.cancel_requested_event.is_set()
+        assert not processor.cancel_teardown_complete.is_set()
         processor.main_window.video_processor.stop_processing.assert_not_called()
+        JobProcessor.handle_processing_stopped(processor)
+        assert processor.cancel_teardown_complete.is_set()
         """
     )
     subprocess.run([sys.executable, "-c", script], check=True, capture_output=True, text=True)
@@ -572,7 +578,11 @@ def test_job_processor_always_emits_done_and_aborts_on_load_error(qapp, tmp_path
     stop_calls: list[bool] = []
     proc.all_jobs_done_signal.connect(lambda: done_calls.append(True))
     proc.job_failed_signal.connect(lambda j, m: failed_calls.append((j, m)))
-    proc.stop_processing_signal.connect(lambda untoggle: stop_calls.append(untoggle))
+    def acknowledge_stop(untoggle):
+        stop_calls.append(untoggle)
+        proc.handle_processing_stopped()
+
+    proc.stop_processing_signal.connect(acknowledge_stop)
 
     ok = proc._trigger_and_wait_for_processing("job1")
     assert ok is False
@@ -905,7 +915,7 @@ def test_resume_current_job_restores_effective_recording_controls(monkeypatch):
     jma.load_job_settings(window, job)
 
     assert window.job_processor.job_settings_load_error is None
-    assert window.control["ForceFragmentedRecordingToggle"] is True
+    assert window.control["ForceFragmentedRecordingToggle"] is False
     assert load_controls.call_args.args[1]["control"] == recorded_controls
     assert load_controls.call_args.kwargs["preserve_auto_swap"] is True
     assert load_markers.call_args.args[1]["job_marker_pairs"] == [[11, 14]]
@@ -1167,6 +1177,7 @@ def test_failed_recording_start_wakes_job_processor():
         ),
         processing_started_event=threading.Event(),
         processing_stopped_event=threading.Event(),
+        cancel_requested_event=threading.Event(),
     )
     JobProcessor.handle_processing_stopped(processor)
     assert processor.processing_started_event.is_set()
@@ -1249,10 +1260,11 @@ def test_job_processor_continues_without_archiving_failed_or_edited_jobs(tmp_pat
         reason = {"incomplete": "incomplete video", "encoder": "encoder failed", "settings": "invalid settings"}
         assert state.skipped_jobs == ["first: " + reason[failure]]
 
-def test_recoverable_timeout_marks_error_before_waiting_for_teardown():
+@pytest.mark.parametrize("strategy", ["restart", "resume"])
+def test_timeout_marks_error_before_waiting_for_teardown(strategy):
     from app.ui.widgets.actions.job_manager_actions import JobProcessor
 
-    processor = SimpleNamespace(recovery_state={"strategy": "resume"})
+    processor = SimpleNamespace(recovery_state={"strategy": strategy})
     job = SimpleNamespace(
         main_window=SimpleNamespace(video_processor=processor),
         processing_stopped_event=MagicMock(),

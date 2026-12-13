@@ -2215,6 +2215,14 @@ def record_video(main_window: "MainWindow", checked: bool):
     # Check if Batch processing
     is_batch_processing = getattr(main_window, "is_batch_processing", False)
 
+    if checked and job_mgr_flag:
+        job = getattr(main_window, "job_processor", None)
+        cancelled = getattr(job, "cancel_requested_event", None)
+        if cancelled is not None and cancelled.is_set() is True:
+            main_window.job_manager_initiated_record = False
+            reset_media_buttons(main_window)
+            return
+
     def reject_start(title, message):
         report_recording_error(main_window, title, message)
         if job_mgr_flag or is_batch_processing:

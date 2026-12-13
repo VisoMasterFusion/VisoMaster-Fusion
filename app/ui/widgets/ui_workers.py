@@ -14,6 +14,7 @@ from PySide6 import QtCore as qtc
 from PySide6.QtGui import QImage
 
 from app.helpers import miscellaneous as misc_helpers
+from app.processors.utils.faceutil import FaceAlignmentError
 from app.ui.widgets.actions import common_actions as common_widget_actions
 from app.ui.widgets.actions import filter_actions
 
@@ -833,6 +834,9 @@ class InputFacesLoaderWorker(qtc.QThread):
                         image_file_path, face_img, embedding_store, q_image, face_id
                     )
 
+                except FaceAlignmentError:
+                    self.file_skipped.emit(folder_key)
+                    continue
                 except Exception as e:
                     print(
                         f"[ERROR] InputFacesLoaderWorker: Failed to process {image_file_path}. Reason: {e}"

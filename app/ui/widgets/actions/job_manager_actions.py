@@ -1989,9 +1989,6 @@ def load_job_settings(main_window: "MainWindow", job_data: dict):
                 recovery_directory(), active_recording["snapshot"]
             )
             processor.restored_recording_snapshot = (active_recording["snapshot"], recorded)
-            main_window.control["ForceFragmentedRecordingToggle"] = (
-                active_recording["strategy"] == "resume"
-            )
             effective_keys = (
                 "control", "selected_media_id", "selected_target_face_id", "target_faces_data",
                 "markers", "job_marker_pairs", "dropped_frames", "swap_faces_enabled", "edit_faces_enabled",
@@ -2429,12 +2426,8 @@ def start_job_processor(
             main_window.control["ConfirmRecordingRecoveryToggle"] = bool(
                 saved_control.get("ConfirmRecordingRecoveryToggle", True)
             )
-            active = recovery_state.get("current_recording") or {}
             key = "ForceFragmentedRecordingToggle"
-            if key in saved_control and active:
-                main_window.control[key] = active.get("strategy") == "resume"
-            else:
-                main_window.control[key] = bool(saved_control.get(key))
+            main_window.control[key] = bool(saved_control.get(key))
         elif directory is not None:
             snapshot = _serialize_job_data(main_window, recovery_kv_dir=directory / "kv")
             pending_recovery_snapshot = snapshot
@@ -2537,8 +2530,12 @@ def _stop_processing_on_main_thread(
             finally:
                 main_window.job_manager_initiated_record = False
     vp = getattr(main_window, "video_processor", None)
+    processor = getattr(main_window, "job_processor", None)
     if vp is not None:
         vp.stop_processing()
+        if processor is not None and not getattr(vp, "_finalizing_depth", 0):
+            # Startup timeouts can leave nothing active to emit processing_stopped.
+            processor.processing_stopped_event.set()
 
 
 class RecordingTeardownTimeout(RuntimeError):
@@ -2625,6 +2622,7 @@ class JobProcessor(QThread):
         self.processing_stopped_event = threading.Event()
         self.processing_heartbeat_event = threading.Event()  # For watchdog
         self.cancel_requested_event = threading.Event()
+        self.cancel_teardown_complete = threading.Event()
         self.job_settings_clear_error: str | None = None
 
         # Connect to the video processor's signals.
@@ -2658,6 +2656,8 @@ class JobProcessor(QThread):
         """Slot to receive signal from VideoProcessor when recording/processing stops."""
         print("[INFO] JobProcessor received processing stopped signal.")
         self.processing_stopped_event.set()
+        if self.cancel_requested_event.is_set():
+            self.cancel_teardown_complete.set()
         if getattr(self.main_window.video_processor, "last_processing_error", None):
             self.processing_started_event.set()  # Also release a failed startup.
 
@@ -2674,13 +2674,13 @@ class JobProcessor(QThread):
             return
 
         self.batch_cancelled = True
+        processor = self.main_window.video_processor
+        if not any(
+            getattr(processor, attr, False)
+            for attr in ("processing", "recording", "is_processing_segments", "_finalizing_depth")
+        ):
+            self.cancel_teardown_complete.set()
         self.cancel_requested_event.set()
-        if getattr(self, "recovery_state", None) is not None:
-            try:
-                self._finish_recovery_batch(succeeded=False)
-            except Exception as exc:
-                print(f"[ERROR] Could not persist batch cancellation: {exc}")
-                traceback.print_exc()
         if reason:
             print(f"[INFO] JobProcessor cancellation requested: {reason}")
         else:
@@ -2691,13 +2691,12 @@ class JobProcessor(QThread):
         self.job_settings_loaded_event.set()
         self.job_settings_cleared_event.set()
         self.processing_started_event.set()
-        self.processing_stopped_event.set()
         self.processing_heartbeat_event.set()
 
         # Stop active processing if one is running.
         if stop_processing:
             try:
-                self.main_window.video_processor.stop_processing()
+                processor.stop_processing()
             except Exception as e:
                 print(f"[WARN] Error while stopping active processing for cancel: {e}")
 
@@ -2889,16 +2888,13 @@ class JobProcessor(QThread):
 
     def _stop_failed_recording(self, job_name: str, error: str, *, untoggle: bool = False) -> None:
         processor = self.main_window.video_processor
-        recovery = getattr(processor, "recovery_state", None)
-        recoverable = isinstance(recovery, dict) and recovery.get("strategy") == "resume"
-        writer = None
-        if recoverable:
-            pipeline = getattr(processor, "media_pipeline", None)
-            writer = getattr(pipeline, "_recording_writer_thread", None)
-            processor.last_processing_error = error
+        pipeline = getattr(processor, "media_pipeline", None)
+        writer = getattr(pipeline, "_recording_writer_thread", None)
+        processor.last_processing_error = error
+        self.processing_stopped_event.clear()
         self.stop_processing_signal.emit(untoggle)
         self.job_failed_signal.emit(job_name, error)
-        if not recoverable:
+        if self.cancel_requested_event.is_set():
             return
         stopped = self.processing_stopped_event.wait(timeout=180)
         if self.cancel_requested_event.is_set():
@@ -3087,7 +3083,14 @@ class JobProcessor(QThread):
             self.job_failed_signal.emit("Batch", str(exc))
         finally:
             try:
-                self._finish_recovery_batch(succeeded=self.batch_succeeded)
+                cancelled = self.cancel_requested_event.is_set()
+                if cancelled and not self.cancel_teardown_complete.wait(timeout=180):
+                    print(
+                        "[WARN] Batch cancellation timed out waiting for recording teardown; "
+                        "recovery was kept."
+                    )
+                else:
+                    self._finish_recovery_batch(succeeded=self.batch_succeeded and not cancelled)
             except Exception as exc:
                 self.batch_succeeded = False
                 print(f"[ERROR] Could not finalize batch recovery journal: {exc}")

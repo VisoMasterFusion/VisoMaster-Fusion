@@ -1,5 +1,6 @@
 import os
 import sys
+import json
 
 import psutil
 import pytest
@@ -186,7 +187,7 @@ def test_second_instance_starts_without_prompting_for_live_task(tmp_path, monkey
     assert launches[-1] == (running, "1")
 
 
-def test_supervisor_caps_restarts_even_when_failures_are_far_apart(tmp_path, monkeypatch):
+def test_supervisor_caps_total_restarts_even_when_checkpoint_advances(tmp_path, monkeypatch):
     from app.processors.video_utils.recovery_session import CUDA_FATAL_EXIT_CODE
 
     launches = []
@@ -197,9 +198,36 @@ def test_supervisor_caps_restarts_even_when_failures_are_far_apart(tmp_path, mon
 
     monkeypatch.setattr(recording_watchdog, "run_child", fail)
     monkeypatch.setattr(recording_watchdog.time, "sleep", lambda _seconds: None)
-    monkeypatch.setattr(recording_watchdog.time, "monotonic", lambda: len(launches) * 3600)
+    monkeypatch.setattr(recording_watchdog, "_recovery_position", lambda _directory: (0, len(launches)))
     assert recording_watchdog.supervise(["app"], {}, tmp_path, lambda: True) == CUDA_FATAL_EXIT_CODE
     assert len(launches) == 1001  # Initial launch followed by 1,000 restarts.
+
+
+def test_supervisor_stops_repeated_crashes_at_the_same_checkpoint(tmp_path, monkeypatch):
+    from app.processors.video_utils.recovery_session import save_session
+
+    launches = []
+    delays = []
+    manifest = tmp_path / "recording.json"
+    save_session(tmp_path, {
+        "version": 1, "status": "active", "kind": "recording",
+        "strategy": "resume", "checkpoint_path": str(manifest),
+    })
+
+    def fail(*_args):
+        launches.append(1)
+        # A committed frame advance during the third launch resets the retry budget.
+        if len(launches) == 3:
+            manifest.write_text(
+                json.dumps({"completed": [{}], "segments": [[0, 500]]}), encoding="utf-8"
+            )
+        return 86
+
+    monkeypatch.setattr(recording_watchdog, "run_child", fail)
+    monkeypatch.setattr(recording_watchdog.time, "sleep", delays.append)
+    assert recording_watchdog.supervise(["app"], {}, tmp_path, lambda: True) == 86
+    assert delays == [2, 4, 2, 4, 8]
+    assert len(launches) == 6
 
 
 @pytest.mark.parametrize("keep_files", [False, True])

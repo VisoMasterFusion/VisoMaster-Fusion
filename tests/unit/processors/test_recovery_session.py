@@ -441,6 +441,7 @@ def test_resume_checks_recording_controls_and_reports_changed_keys(
         )
     snapshot["control"].update(
         {
+            "ForceFragmentedRecordingToggle": False,
             "ConfirmRecordingRecoveryToggle": True, "KeepFoundFacesToggle": False,
             "ThemeSelection": "current", "NewOptionToggle": True,
         }

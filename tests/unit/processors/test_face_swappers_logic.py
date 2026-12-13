@@ -7,10 +7,19 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
+import pytest
 import torch
 
 from app.processors.face_swappers import FaceSwappers
 from app.processors.utils.dfm_model import DFMModel
+from app.processors.utils.faceutil import FaceAlignmentError
+
+
+def test_cscs_rejects_degenerate_landmarks_before_affine():
+    template = np.array([[0, 0], [1, 0], [0.5, 0.5], [0, 1], [1, 1]], dtype=np.float32)
+    swapper = SimpleNamespace(models_processor=SimpleNamespace(FFHQ_kps=template))
+    with pytest.raises(FaceAlignmentError):
+        FaceSwappers.preprocess_image_cscs(swapper, None, np.zeros_like(template))
 
 
 def test_run_inswapper_copies_result_back_to_non_contiguous_output():

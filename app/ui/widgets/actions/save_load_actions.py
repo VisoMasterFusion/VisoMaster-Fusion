@@ -213,6 +213,8 @@ def sanitize_markers_dictionary(
                 if key in default_control
                 and key not in video_control_actions.PROTECTED_MARKER_CONTROL_KEYS
             }
+        else:
+            marker_payload["control"] = {}
 
         # 2. Sanitize Parameters (mapped by face_id)
         if "parameters" in marker_payload:
