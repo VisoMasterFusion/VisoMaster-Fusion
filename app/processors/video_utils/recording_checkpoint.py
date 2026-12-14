@@ -251,20 +251,27 @@ def _source_audio_timing(path: Path) -> tuple[bool, float]:
             errors="replace",
             timeout=120,
         )
-        if result.stderr.strip():
-            raise CheckpointError(f"ffprobe reported errors for {path}: {result.stderr}")
         data = json.loads(result.stdout)
         streams = data["streams"]
+        if not isinstance(streams, list) or any(
+            not isinstance(stream, dict) or not isinstance(stream.get("codec_type"), str)
+            for stream in streams
+        ):
+            raise ValueError("Invalid source stream metadata")
+        video = next((stream for stream in streams if stream["codec_type"] == "video"), None)
+        if video is None:
+            raise ValueError("Source video stream is missing")
+        if result.stderr.strip():
+            print(f"[WARN] Recovery: source metadata probe diagnostics for {path}: {result.stderr.strip()}", flush=True)
         has_audio = any(stream.get("codec_type") == "audio" for stream in streams)
         if not has_audio:
             return False, 0.0
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
         raise CheckpointError(f"Cannot inspect source audio {path}: {exc}") from exc
     try:
-        video = next(stream for stream in streams if stream.get("codec_type") == "video")
         offset = float(video["start_time"]) - float(data["format"]["start_time"])
         return True, max(0.0, offset) if math.isfinite(offset) else 0.0
-    except (StopIteration, ValueError, TypeError, KeyError):
+    except (ValueError, TypeError, KeyError):
         return True, 0.0
 
 
@@ -940,7 +947,7 @@ class RecordingCheckpoint:
                 result = _run_mux(args, progress)
             result.check_returncode()
             if result.stderr.strip():
-                print(f"[WARN] Recovery: FFmpeg mux warnings: {result.stderr.strip()}", flush=True)
+                raise CheckpointError(f"FFmpeg reported errors: {result.stderr}")
             print(f"[INFO] Recovery: mux finished in {perf_counter() - mux_started:.2f}s; checking output frame count.", flush=True)
             output_frames, output_streams = _probe_segment(temporary, finalized=True)
             if output_frames != frame_count:

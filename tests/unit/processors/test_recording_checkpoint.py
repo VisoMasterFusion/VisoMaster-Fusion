@@ -945,3 +945,23 @@ def test_ffmpeg_nvenc_fragmented_recording_finalizes(tmp_path, interrupt):
         np.arange(len(kept_frames)) / fps,
         atol=0.0001,
     )
+
+
+def test_source_audio_probe_uses_stream_metadata_despite_diagnostics(monkeypatch, tmp_path, capsys):
+    from app.processors.video_utils import recording_checkpoint as module
+
+    result = subprocess.CompletedProcess(
+        [], 0,
+        json.dumps({"streams": [
+            {"codec_type": "video", "start_time": "2"},
+            {"codec_type": "audio"},
+        ], "format": {"start_time": "1"}}),
+        "Referenced QT chapter track not found\nOther container metadata diagnostic",
+    )
+    monkeypatch.setattr(module.subprocess, "run", lambda *args, **kwargs: result)
+    source = tmp_path / "source.mp4"
+    assert module._source_audio_timing(source) == (True, 1.0)
+    assert result.stderr in capsys.readouterr().out
+    result.stdout = '{"streams": [{"codec_type": "audio"}]}'
+    with pytest.raises(module.CheckpointError, match="Source video stream is missing"):
+        module._source_audio_timing(source)

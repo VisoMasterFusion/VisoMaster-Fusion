@@ -2678,6 +2678,7 @@ class JobProcessor(QThread):
             return
 
         self.batch_cancelled = True
+        self.cancel_requested_event.set()
         processor = self.main_window.video_processor
         if not any(
             getattr(processor, attr, False)
@@ -2685,7 +2686,6 @@ class JobProcessor(QThread):
         ):
             self.cancel_teardown_complete.set()
             self.processing_stopped_event.set()
-        self.cancel_requested_event.set()
         if reason:
             print(f"[INFO] JobProcessor cancellation requested: {reason}")
         else:
