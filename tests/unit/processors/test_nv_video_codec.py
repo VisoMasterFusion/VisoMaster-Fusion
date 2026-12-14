@@ -168,7 +168,7 @@ def test_missing_pynv_module_does_not_crash_and_falls_back(tmp_path, monkeypatch
 
 
 @pytest.mark.gpu
-def test_nv_vram_encode_and_decode_roundtrip(tmp_path):
+def test_nv_vram_encode_and_decode_roundtrip(tmp_path, monkeypatch):
     _requires_pynv()
 
     out_mp4 = str(tmp_path / "vram_roundtrip.mp4")
@@ -227,6 +227,16 @@ def test_nv_vram_encode_and_decode_roundtrip(tmp_path):
         assert int(stream["nb_read_frames"]) == num_frames
         assert stream["avg_frame_rate"] == "30000/1001"
 
+    from PyNvVideoCodec import SimpleDecoder
+
+    native_seeks = []
+    native_seek = SimpleDecoder.seek_to_index
+
+    def track_seek(decoder, frame):
+        native_seeks.append(frame)
+        return native_seek(decoder, frame)
+
+    monkeypatch.setattr(SimpleDecoder, "seek_to_index", track_seek)
     cap = open_video_capture(out_mp4)
     try:
         assert isinstance(cap, NvVideoCapture)
@@ -235,6 +245,8 @@ def test_nv_vram_encode_and_decode_roundtrip(tmp_path):
         assert int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) == height
         assert int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) == num_frames
         assert abs(cap.get(cv2.CAP_PROP_FPS) - fps) < 0.05
+        assert misc_helpers.seek_frame(cap, 0) is True
+        assert native_seeks == []
 
         decoded_count = 0
         for i in range(num_frames):
