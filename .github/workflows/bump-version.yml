@@ -1,8 +1,7 @@
 name: Bump Version on Merge
 
 on:
-  pull_request_target:
-    types: [closed]
+  push:
     branches: [dev]
 
 concurrency:
@@ -11,7 +10,7 @@ concurrency:
 
 jobs:
   bump-version:
-    if: github.event.pull_request.merged == true
+    if: github.actor != 'github-actions[bot]'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -20,25 +19,61 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          # Check out the base branch only; do not run code from the PR head.
-          # GITHUB_TOKEN can push the bump, but usually will not trigger downstream workflows.
           token: ${{ github.token }}
-          ref: ${{ github.event.pull_request.base.ref }}
+          ref: ${{ github.ref_name }}
 
-      - name: Determine bump type from PR labels
+      - name: Determine bump type from merged PR labels
         id: bump
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          BASE_REF: ${{ github.ref_name }}
         run: |
-          LABELS=$(echo '${{ toJSON(github.event.pull_request.labels.*.name) }}')
-          if echo "$LABELS" | grep -qi '"major"'; then
-            echo "type=major" >> "$GITHUB_OUTPUT"
-          elif echo "$LABELS" | grep -qi '"minor"'; then
-            echo "type=minor" >> "$GITHUB_OUTPUT"
-          elif echo "$LABELS" | grep -qi '"patch"'; then
-            echo "type=patch" >> "$GITHUB_OUTPUT"
-          else
-            echo "type=none" >> "$GITHUB_OUTPUT"
-            echo "No version label found — skipping bump."
-          fi
+          import json, os, urllib.request
+
+          sha = os.environ["SHA"]
+          base_ref = os.environ["BASE_REF"]
+          url = f"https://api.github.com/repos/{os.environ['REPO']}/commits/{sha}/pulls"
+          req = urllib.request.Request(
+              url,
+              headers={
+                  "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              },
+          )
+          with urllib.request.urlopen(req) as resp:
+              prs = json.loads(resp.read().decode())
+
+          merged_prs = [
+              pr for pr in prs
+              if pr.get("merged_at") and pr.get("base", {}).get("ref") == base_ref
+          ]
+          exact_prs = [pr for pr in merged_prs if pr.get("merge_commit_sha") == sha]
+          target_prs = exact_prs or merged_prs
+
+          labels = {
+              label["name"].lower()
+              for pr in target_prs
+              for label in pr.get("labels", [])
+          }
+
+          if "major" in labels:
+              bump_type = "major"
+          elif "minor" in labels:
+              bump_type = "minor"
+          elif "patch" in labels:
+              bump_type = "patch"
+          else:
+              bump_type = "none"
+              print("No version label found on merged PR — skipping bump.")
+
+          pr_nums = [pr.get("number") for pr in target_prs]
+          print(f"Matched PR(s): {pr_nums}, labels: {sorted(labels)}, bump: {bump_type}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"type={bump_type}\n")
 
       - name: Bump version.json
         if: steps.bump.outputs.type != 'none'
@@ -73,4 +108,4 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add version.json
           git commit -m "chore: bump version to ${{ steps.version.outputs.new_version }} [skip ci]"
-          git push origin HEAD:${{ github.event.pull_request.base.ref }}
+          git push origin HEAD:${{ github.ref_name }}
