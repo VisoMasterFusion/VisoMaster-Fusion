@@ -385,6 +385,7 @@ class NvVideoCapture:
         self._closed = False
         self._decoder: Any = None
         self._stream: Optional[torch.cuda.Stream] = None
+        self._initial_frame: Optional[torch.Tensor] = None
         self._orientation_auto = hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO")
 
         if not media_path or not os.path.isfile(media_path):
@@ -452,11 +453,10 @@ class NvVideoCapture:
                     raise RuntimeError(
                         f"Unsupported decoded tensor dtype: {test_tensor.dtype} (expected uint8)"
                     )
+                # Keep a copy of the verified frame. The decoder is already at frame 1.
+                self._initial_frame = test_tensor.clone()
                 del test_tensor, test_batch
             self._stream.synchronize()
-            self._decoder.seek_to_index(0)
-            self._pos = 0
-            self._needs_seek = False
         except Exception:
             self.release()
             raise
@@ -509,6 +509,9 @@ class NvVideoCapture:
                 target = int(round(value))
                 if target < 0:
                     target = 0
+                if target == 0 and self._initial_frame is not None:
+                    return True
+                self._initial_frame = None
                 try:
                     self._decoder.seek_to_index(target)
                     self._pos = target
@@ -558,15 +561,15 @@ class NvVideoCapture:
                     self._needs_seek = False
 
                 with torch.cuda.stream(self._stream):
-                    batch = self._decoder.get_batch_frames(1)
-                    if not batch:
-                        return False, None
-
-                    decoded_frame = batch[0]
-                    # Clone out of NVDEC's internal surface pool so downstream queues
-                    # never alias or exhaust decoder surfaces.
-                    tensor_chw = torch.from_dlpack(decoded_frame).clone()
-                    del decoded_frame, batch
+                    tensor_chw = self._initial_frame
+                    self._initial_frame = None
+                    if tensor_chw is None:
+                        batch = self._decoder.get_batch_frames(1)
+                        if not batch:
+                            return False, None
+                        # Clone out of NVDEC's internal surface pool for downstream queues.
+                        tensor_chw = torch.from_dlpack(batch[0]).clone()
+                        del batch
 
                     # Apply container display rotation when auto-orientation is enabled,
                     # avoiding double-rotation if caller also passed media_rotation.
@@ -630,6 +633,7 @@ class NvVideoCapture:
                     platform_support.blocking_stream_sync(stream=stream)
                 except Exception:
                     pass
+            self._initial_frame = None
             if dec is not None:
                 del dec
             self._stream = None
