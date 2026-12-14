@@ -135,8 +135,8 @@ model sidecar into `model_assets`, and verifies the final SHA256 hash.
 
 On Windows, either:
 
-- Run: `winget install -e --id Gyan.FFmpeg --version 7.1.1`
-- Or download https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-7.1.1-essentials_build.zip, unzip it, and add `\<unzipped ffmpeg path>\bin` to your Windows `PATH`
+- Run: `winget install -e --id Gyan.FFmpeg --version 9.1`
+- Or download https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip, unzip it, and add `\<unzipped ffmpeg path>\bin` to your Windows `PATH`
 
 **6. Run the application**
 
