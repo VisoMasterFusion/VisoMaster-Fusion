@@ -26,6 +26,7 @@ import os
 import shutil
 import subprocess
 import threading
+from time import perf_counter
 from typing import Any, Mapping, Optional, Tuple, Union
 
 import cv2
@@ -384,6 +385,7 @@ class NvVideoCapture:
         self._closed = False
         self._decoder: Any = None
         self._stream: Optional[torch.cuda.Stream] = None
+        self._initial_frame: Optional[torch.Tensor] = None
         self._orientation_auto = hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO")
 
         if not media_path or not os.path.isfile(media_path):
@@ -451,11 +453,10 @@ class NvVideoCapture:
                     raise RuntimeError(
                         f"Unsupported decoded tensor dtype: {test_tensor.dtype} (expected uint8)"
                     )
+                # Keep a copy of the verified frame. The decoder is already at frame 1.
+                self._initial_frame = test_tensor.clone()
                 del test_tensor, test_batch
             self._stream.synchronize()
-            self._decoder.seek_to_index(0)
-            self._pos = 0
-            self._needs_seek = False
         except Exception:
             self.release()
             raise
@@ -508,6 +509,9 @@ class NvVideoCapture:
                 target = int(round(value))
                 if target < 0:
                     target = 0
+                if target == 0 and self._initial_frame is not None:
+                    return True
+                self._initial_frame = None
                 try:
                     self._decoder.seek_to_index(target)
                     self._pos = target
@@ -557,15 +561,15 @@ class NvVideoCapture:
                     self._needs_seek = False
 
                 with torch.cuda.stream(self._stream):
-                    batch = self._decoder.get_batch_frames(1)
-                    if not batch:
-                        return False, None
-
-                    decoded_frame = batch[0]
-                    # Clone out of NVDEC's internal surface pool so downstream queues
-                    # never alias or exhaust decoder surfaces.
-                    tensor_chw = torch.from_dlpack(decoded_frame).clone()
-                    del decoded_frame, batch
+                    tensor_chw = self._initial_frame
+                    self._initial_frame = None
+                    if tensor_chw is None:
+                        batch = self._decoder.get_batch_frames(1)
+                        if not batch:
+                            return False, None
+                        # Clone out of NVDEC's internal surface pool for downstream queues.
+                        tensor_chw = torch.from_dlpack(batch[0]).clone()
+                        del batch
 
                     # Apply container display rotation when auto-orientation is enabled,
                     # avoiding double-rotation if caller also passed media_rotation.
@@ -629,6 +633,7 @@ class NvVideoCapture:
                     platform_support.blocking_stream_sync(stream=stream)
                 except Exception:
                     pass
+            self._initial_frame = None
             if dec is not None:
                 del dec
             self._stream = None
@@ -640,10 +645,31 @@ class NvVideoCapture:
             pass
 
 
+def open_opencv_video_capture(
+    media_path: str, *, open_timeout_ms: int | None = None, thumbnail: bool = False,
+) -> cv2.VideoCapture:
+    open_timeout = getattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC", None)
+    registry = getattr(cv2, "videoio_registry", None)
+    if open_timeout_ms is None or open_timeout is None or not (
+        registry and registry.hasBackend(cv2.CAP_FFMPEG)
+    ):
+        return cv2.VideoCapture(media_path)
+
+    params = [open_timeout, open_timeout_ms]
+    if thumbnail:
+        if hasattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC"):
+            params.extend([cv2.CAP_PROP_READ_TIMEOUT_MSEC, open_timeout_ms])
+        if hasattr(cv2, "CAP_PROP_N_THREADS"):
+            params.extend([cv2.CAP_PROP_N_THREADS, 1])
+    return cv2.VideoCapture(media_path, cv2.CAP_FFMPEG, params)
+
+
 def open_video_capture(
     media_path: str,
     prefer_gpu: bool = True,
     gpu_id: Optional[int] = None,
+    *,
+    opencv_open_timeout_ms: int | None = None,
 ) -> Union[NvVideoCapture, cv2.VideoCapture]:
     """Opens a video file using NVDEC (``NvVideoCapture``) with OpenCV fallback.
 
@@ -653,15 +679,16 @@ def open_video_capture(
     - The file uses an unsupported codec/pixel format/container (e.g., ProRes, FFV1)
     """
     if prefer_gpu and media_path and is_pynv_available():
+        start = perf_counter()
         try:
             return NvVideoCapture(media_path, gpu_id=gpu_id)
         except Exception as e:
             print(
                 f"[INFO] PyNvVideoCodec unavailable for '{os.path.basename(str(media_path))}' "
-                f"({e}); falling back to OpenCV VideoCapture."
+                f"after {perf_counter() - start:.3f}s ({e}); falling back to OpenCV VideoCapture."
             )
 
-    cap_cv = cv2.VideoCapture(media_path)
+    cap_cv = open_opencv_video_capture(media_path, open_timeout_ms=opencv_open_timeout_ms)
     if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
         cap_cv.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
     return cap_cv

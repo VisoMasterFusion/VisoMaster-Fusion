@@ -1,5 +1,7 @@
 import os
+from bisect import bisect_right
 import time
+import math
 import threading
 import queue
 import subprocess
@@ -34,6 +36,8 @@ if TYPE_CHECKING:
 # Constants used for handling media tails and read errors
 TAIL_TOLERANCE = 30
 MAX_CONSECUTIVE_ERRORS = 300
+TAIL_READ_ATTEMPTS = 3
+RECORDING_READ_RETRY_SECONDS = 2.0
 TAIL_PENDING_STALL_TIMEOUT_SEC = 8.0
 
 
@@ -168,6 +172,9 @@ class MediaPipeline(QObject):
         self._preserve_skip_counts_on_start: bool = False
         self._last_applied_display_marker_key: Optional[int] = None
 
+        self.recording_input_eof: bool | None = None
+        self.recording_tail_shortfall = 0
+
         # --- Persistent CUDA Stream & Pinned Ring Buffers ---
         self._detector_stream: Optional[torch.cuda.Stream] = None
         self._video_pinned_ring_buffer: List[numpy.ndarray] = []
@@ -300,6 +307,13 @@ class MediaPipeline(QObject):
         # Evicting a future frame would permanently stall display_next_frame()
         # once next_frame_to_display reaches that frame number.
         curr: int = self.vp.next_frame_to_display
+        if (
+            draining_tail
+            and getattr(self.vp, "rolling_recording", None) is not None
+            and frame_number < curr
+        ):
+            # A frame arriving after the recording cursor advanced is stale.
+            return
         has_nonlinear_path: bool = False
         valid_future_path: set[int] = set()
         linear_tail_start: Optional[int] = None
@@ -478,6 +492,15 @@ class MediaPipeline(QObject):
             self._pending_preceding_marker_sync = False
             self._webcam_consecutive_read_errors = 0
 
+            self._capped_markers = {}
+            if getattr(self.vp, "_used_ffmpeg_cap", False):
+                for source_frame in sorted(self.main_window.markers):
+                    output_frame = math.ceil(
+                        source_frame * self.vp.fps / self.vp.recording_source_fps
+                    )
+                    self._capped_markers[output_frame] = source_frame
+            self._capped_marker_frames = list(self._capped_markers)
+
         if self.vp.file_type == "webcam":
             # Single stage for real-time webcam (I/O bound to sensor framerate)
             self.feeder_thread = threading.Thread(target=self._feed_webcam, daemon=True)
@@ -531,6 +554,50 @@ class MediaPipeline(QObject):
             return ctrl.get(key, default)
         return default
 
+    def _open_verified_software_tail(self, frame_number, anchor, target_height):
+        """Resume at a tail index only after verifying the preceding decoded frame."""
+        path = getattr(self.vp, "media_path", None)
+        if not path:
+            return None
+        capture = cv2.VideoCapture(
+            str(path),
+            cv2.CAP_FFMPEG,
+            [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 2000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 1000],
+        )
+        verified = False
+        try:
+            if not capture.isOpened():
+                return None
+            capture.set(cv2.CAP_PROP_ORIENTATION_AUTO, 0)
+            previous = frame_number - 1
+            if not capture.set(cv2.CAP_PROP_POS_FRAMES, previous):
+                return None
+            ok, reference = misc_helpers.read_frame(
+                capture, self.vp.media_rotation, preview_target_height=target_height
+            )
+            if not ok or capture.get(cv2.CAP_PROP_POS_FRAMES) != frame_number:
+                return None
+            if isinstance(anchor, torch.Tensor):
+                if tuple(anchor.shape[1:]) != reference.shape[:2]:
+                    return None
+            elif anchor.shape != reference.shape:
+                return None
+            stride = max(1, min(reference.shape[:2]) // 48)
+            reference = reference[::stride, ::stride]
+            if isinstance(anchor, torch.Tensor):
+                anchor = anchor[:, ::stride, ::stride].permute(1, 2, 0).cpu().numpy()[..., ::-1]
+            else:
+                anchor = anchor[::stride, ::stride]
+            difference = numpy.abs(reference.astype(numpy.int16) - anchor)
+            # The decoders can round RGB conversion slightly differently.
+            if numpy.mean(difference) > 6 or numpy.quantile(difference, 0.95) > 20:
+                return None
+            verified = True
+            return capture
+        finally:
+            if not verified:
+                misc_helpers.release_capture(capture)
+
     def _decode_loop(self) -> None:
         """
         STAGE 1: Dedicated Decoder Thread.
@@ -538,6 +605,29 @@ class MediaPipeline(QObject):
         Completely decoupled from the heavy AI inference workers and slider thread limits.
         """
         is_segment_mode = self.vp.is_processing_segments
+        checkpointed_segment = is_segment_mode and getattr(self.vp, "segment_checkpoint", None) is not None
+        checkpointed_recording = getattr(self.vp, "rolling_recording", None) is not None
+        expected_end = self.vp.max_frame_number if checkpointed_recording else None
+        self.recording_input_eof = None
+        self.recording_tail_shortfall = 0
+        read_failure_deadline = None
+        failed_native_frames = []
+        capture_positioned = True
+        tail_anchor = None
+        software_tail = None
+        tail_probe_attempted = False
+        rolling = getattr(self.vp, "rolling_recording", None)
+        grid_fps = float(getattr(rolling, "fps", 0))
+        fps_grid = (
+            rolling.checkpoint
+            if checkpointed_recording
+            and self.vp.ffmpeg_input_sp
+            and grid_fps.is_integer()
+            and grid_fps > 0
+            and rolling.checkpoint.data["segments"][0][0] == 0
+            and self.vp.recovery_state.get("capped_video_offset", 0) == 0
+            else None
+        )
         is_playing_segments = getattr(self.vp, "is_playing_segments", False)
 
         def stop_flag_check():
@@ -635,7 +725,7 @@ class MediaPipeline(QObject):
                         self.consecutive_read_errors = 0
                         continue
                 else:
-                    if self.vp.current_frame_number > self.vp.max_frame_number:
+                    if not checkpointed_recording and self.vp.current_frame_number > self.vp.max_frame_number:
                         is_playback_loop_enabled = self._get_decoder_control(
                             "VideoPlaybackLoopToggle", False
                         )
@@ -653,42 +743,18 @@ class MediaPipeline(QObject):
                         else:
                             break
 
-                # 2. Handle Manual Frame Drops (supports both standard capture & FPS-cap FFmpeg pipe)
-                if (
-                    is_segment_mode or self.vp.recording
-                ) and self.vp.current_frame_number in dropped_frames_set:
-                    if self.vp.ffmpeg_input_sp:
-                        ret_drop, _ = self.vp._read_frame_from_ffmpeg_input_stream()
-                        if not ret_drop:
-                            fn = self.vp.current_frame_number
-                            with self.state_lock:
-                                clamped_end = max(
-                                    self.vp.next_frame_to_display - 1, fn - 1
-                                )
-                                if (
-                                    is_segment_mode
-                                    and self.vp.current_segment_end_frame is not None
-                                ):
-                                    self.vp.current_segment_end_frame = min(
-                                        self.vp.current_segment_end_frame, clamped_end
-                                    )
-                                else:
-                                    self.vp.max_frame_number = min(
-                                        self.vp.max_frame_number, clamped_end
-                                    )
-                            break
-                        self._mark_skipped_frame(
-                            self.vp.current_frame_number, "manual_drop"
-                        )
-                        self.vp.current_frame_number += 1
-                        continue
-
+                # 2. Native capture can coalesce consecutive manual drops into one seek.
+                drop_current_frame = (
+                    (is_segment_mode or self.vp.recording)
+                    and self.vp.current_frame_number in dropped_frames_set
+                )
+                if drop_current_frame and not self.vp.ffmpeg_input_sp:
                     # Coalesce consecutive dropped frames into a single seek_frame() call
                     end_limit = (
                         self.vp.current_segment_end_frame
                         if is_segment_mode
                         and self.vp.current_segment_end_frame is not None
-                        else self.vp.max_frame_number
+                        else math.inf if checkpointed_recording else self.vp.max_frame_number
                     )
                     while (
                         stop_flag_check()
@@ -700,9 +766,10 @@ class MediaPipeline(QObject):
                         )
                         self.vp.current_frame_number += 1
                     if self.vp.current_frame_number <= end_limit:
-                        misc_helpers.seek_frame(
-                            self.vp.media_capture, self.vp.current_frame_number
-                        )
+                        capture = software_tail if software_tail is not None else self.vp.media_capture
+                        seek_ok = misc_helpers.seek_frame(capture, self.vp.current_frame_number)
+                        if checkpointed_recording:
+                            capture_positioned = bool(seek_ok)
                     continue
 
                 # 3. Determine Input Resolution (frozen during recording/segment export so
@@ -720,27 +787,74 @@ class MediaPipeline(QObject):
                 # 4. Read Frame (PyNvVideoCodec VRAM path when available, OpenCV/FFmpeg CPU fallback)
                 if self.vp.ffmpeg_input_sp:
                     ret, frame_raw = self.vp._read_frame_from_ffmpeg_input_stream()
-                else:
+                    if ret and drop_current_frame:
+                        self._mark_skipped_frame(self.vp.current_frame_number, "manual_drop")
+                        self.vp.current_frame_number += 1
+                        continue
+                elif capture_positioned:
+                    capture = software_tail if software_tail is not None else self.vp.media_capture
                     ret, frame_raw = misc_helpers.read_frame_gpu(
-                        self.vp.media_capture,
+                        capture,
                         self.vp.media_rotation,
                         preview_target_height=target_height,
                     )
+                else:
+                    ret, frame_raw = False, None
 
+                if checkpointed_recording and not self.vp.ffmpeg_input_sp and not ret:
+                    current = self.vp.current_frame_number
+                    remaining = expected_end - current + 1
+                    if (
+                        not tail_probe_attempted
+                        and not failed_native_frames
+                        and 0 < remaining <= TAIL_TOLERANCE
+                        and tail_anchor is not None
+                        and tail_anchor[0] == current - 1
+                    ):
+                        tail_probe_attempted = True
+                        try:
+                            software_tail = self._open_verified_software_tail(
+                                current, tail_anchor[1], target_height
+                            )
+                        except (cv2.error, OSError) as exc:
+                            print(f"[WARN] Decoder Thread: software tail check failed: {exc}")
+                        tail_anchor = None
+                        if software_tail is not None:
+                            print(
+                                "[INFO] Decoder Thread: software decoder matched the preceding "
+                                f"frame; checking the tail from frame {current}."
+                            )
+                            capture_positioned = True
+                            ret, frame_raw = misc_helpers.read_frame(
+                                software_tail, self.vp.media_rotation,
+                                preview_target_height=target_height,
+                            )
                 # 5. Handle Read Errors and EOF
                 if not ret:
                     if self.vp.ffmpeg_input_sp:
-                        remaining_frames = (
-                            self.vp.max_frame_number - self.vp.current_frame_number
-                        )
-                        eof_like = (
-                            self.vp.current_frame_number
-                            >= self.vp.max_frame_number - TAIL_TOLERANCE
-                            or remaining_frames <= MAX_CONSECUTIVE_ERRORS
-                        )
-                        if eof_like:
+                        planned_end = expected_end if checkpointed_recording else self.vp.max_frame_number
+                        remaining_frames = planned_end - self.vp.current_frame_number + 1
+                        if checkpointed_recording:
+                            try:
+                                exit_code = self.vp.ffmpeg_input_sp.wait(timeout=0.25)
+                            except subprocess.TimeoutExpired:
+                                exit_code = None
+                            clean_eof = (
+                                exit_code == 0
+                                and not getattr(self.vp, "ffmpeg_input_read_failed", False)
+                                and remaining_frames <= 1
+                            )
+                        else:
+                            exit_code = None
+                            clean_eof = (
+                                (drop_current_frame and not checkpointed_segment)
+                                or remaining_frames <= MAX_CONSECUTIVE_ERRORS + 1
+                            )
+                        if clean_eof:
                             print(
-                                "[INFO] Decoder Thread: FFmpeg input stream EOF reached."
+                                "[INFO] Decoder Thread: FFmpeg input stream EOF reached "
+                                f"at output frame {self.vp.current_frame_number} "
+                                f"(expected end={planned_end})."
                             )
                         else:
                             self.consecutive_read_errors += 1
@@ -749,28 +863,80 @@ class MediaPipeline(QObject):
                             )
                             self.stopped_by_error_limit = True
                             print(
-                                f"[WARN] Decoder Thread: FFmpeg input stream terminated early at {self.vp.current_frame_number}. Treating as corrupted input."
+                                "[WARN] Decoder Thread: FFmpeg input stopped "
+                                f"at frame {self.vp.current_frame_number}, expected through "
+                                f"{planned_end} (exit={exit_code}, "
+                                f"remaining={remaining_frames})."
                             )
                         fn = self.vp.current_frame_number
                         with self.state_lock:
-                            clamped_end = max(self.vp.next_frame_to_display - 1, fn - 1)
-                            if (
-                                is_segment_mode
-                                and self.vp.current_segment_end_frame is not None
-                            ):
+                            last_read = fn - 1
+                            if not checkpointed_recording:
+                                last_read = max(self.vp.next_frame_to_display - 1, last_read)
+                            # The cap is a stream. Its actual EOF defines the final
+                            # frame, and the consumer must still drain queued frames.
+                            if is_segment_mode and self.vp.current_segment_end_frame is not None:
                                 self.vp.current_segment_end_frame = min(
-                                    self.vp.current_segment_end_frame, clamped_end
+                                    self.vp.current_segment_end_frame, last_read
                                 )
                             else:
-                                self.vp.max_frame_number = min(
-                                    self.vp.max_frame_number, clamped_end
+                                self.vp.max_frame_number = (
+                                    last_read if checkpointed_recording
+                                    else min(self.vp.max_frame_number, last_read)
                                 )
+                            self.recording_input_eof = clean_eof
                         break
 
                     fn = self.vp.current_frame_number
+                    if checkpointed_recording:
+                        failed_native_frames.append(fn)
+                        first_failure = failed_native_frames[0]
+                        now = time.monotonic()
+                        if read_failure_deadline is None:
+                            read_failure_deadline = now + RECORDING_READ_RETRY_SECONDS
+                        self.consecutive_read_errors += 1
+                        attempt_limit = (
+                            TAIL_READ_ATTEMPTS if first_failure >= expected_end - TAIL_TOLERANCE
+                            else MAX_CONSECUTIVE_ERRORS
+                        )
+                        if (
+                            self.consecutive_read_errors >= attempt_limit
+                            or now >= read_failure_deadline
+                        ):
+                            shortfall = expected_end - first_failure + 1
+                            accepted_tail = (
+                                software_tail is not None and 0 < shortfall <= TAIL_TOLERANCE
+                            )
+                            clean_eof = first_failure > expected_end or accepted_tail
+                            with self.state_lock:
+                                self.vp.max_frame_number = first_failure - 1
+                                self.recording_input_eof = clean_eof
+                                self.recording_tail_shortfall = shortfall if accepted_tail else 0
+                                self.stopped_by_error_limit = not clean_eof
+                            if clean_eof:
+                                self.consecutive_read_errors = 0
+                                if accepted_tail:
+                                    print(
+                                        f"[INFO] Decoder Thread: accepting verified short tail at frame "
+                                        f"{first_failure}; estimated shortfall={shortfall} "
+                                        f"(tolerance={TAIL_TOLERANCE})."
+                                    )
+                                else:
+                                    print(f"[INFO] Decoder Thread: reached input end at frame {first_failure}.")
+                            else:
+                                print(
+                                    "[WARN] Decoder Thread: recording stopped after failed reads "
+                                    f"at frame {first_failure} (expected end={expected_end})."
+                                )
+                            break
+                        self.vp.current_frame_number += 1
+                        capture = software_tail if software_tail is not None else self.vp.media_capture
+                        capture_positioned = bool(misc_helpers.seek_frame(capture, self.vp.current_frame_number))
+                        continue
                     if (
-                        is_segment_mode or is_playing_segments
-                    ) and self.vp.current_segment_end_frame is not None:
+                        (is_playing_segments or (is_segment_mode and not checkpointed_segment))
+                        and self.vp.current_segment_end_frame is not None
+                    ):
                         if fn >= self.vp.current_segment_end_frame - TAIL_TOLERANCE:
                             if is_playing_segments:
                                 print(
@@ -919,8 +1085,29 @@ class MediaPipeline(QObject):
                 if frame_raw is None:
                     continue
 
+                if failed_native_frames:
+                    for frame in failed_native_frames:
+                        self._mark_skipped_frame(frame, "read_error")
+                    failed_native_frames.clear()
                 self.consecutive_read_errors = 0
+                read_failure_deadline = None
                 frame_num_to_process = self.vp.current_frame_number
+                if (
+                    checkpointed_recording
+                    and not self.vp.ffmpeg_input_sp
+                    and not tail_probe_attempted
+                    and frame_num_to_process >= expected_end - TAIL_TOLERANCE
+                ):
+                    tail_anchor = (frame_num_to_process, frame_raw)
+                if fps_grid is not None and frame_num_to_process % int(grid_fps) == 0:
+                    try:
+                        fps_grid.remember_fps_frame(frame_num_to_process, frame_raw)
+                    except OSError as exc:
+                        print(f"[WARN] Recovery: could not save FPS grid signature: {exc}")
+                        fps_grid = None
+                if checkpointed_recording and frame_num_to_process > self.vp.max_frame_number:
+                    with self.state_lock:
+                        self.vp.max_frame_number = frame_num_to_process
 
                 # 6. Push to Intermediate Queue
                 # We use a loop with timeout so the thread can gracefully exit if stop_flag_check() becomes False
@@ -935,6 +1122,9 @@ class MediaPipeline(QObject):
                         continue
 
             except Exception as e:
+                from app.processors.video_utils.recovery_session import exit_on_cuda_error
+
+                exit_on_cuda_error(e)
                 print(
                     f"[ERROR] Error in _decode_loop (Mode: {'Segment' if is_segment_mode else 'Standard'}): {e}"
                 )
@@ -947,6 +1137,8 @@ class MediaPipeline(QObject):
                 break
 
         # --- SHUTDOWN & CLEANUP ---
+        if software_tail is not None:
+            misc_helpers.release_capture(software_tail)
         print("[INFO] Decoder Thread finished.")
 
         if self.total_skipped_frames > 0:
@@ -1070,6 +1262,11 @@ class MediaPipeline(QObject):
         last_marker_key: Optional[int] = None
         last_marker_obj_id: Optional[int] = None
         prev_frame_num: Optional[int] = None
+        rolling = getattr(self.vp, "rolling_recording", None)
+        resume_at = rolling.next_frame if rolling is not None else None
+        restore_preceding_marker = (
+            resume_at is not None and resume_at > rolling.checkpoint.data["segments"][0][0]
+        )
         self.ui_state_is_dirty = True
         current_frame_shape: Optional[Tuple[int, ...]] = None
 
@@ -1193,8 +1390,10 @@ class MediaPipeline(QObject):
                         last_marker_key = None
                         last_marker_obj_id = None
                     marker_key = self._resolve_marker_frame(
-                        frame_num_to_process, include_preceding=is_non_contiguous
+                        frame_num_to_process,
+                        include_preceding=is_non_contiguous or restore_preceding_marker,
                     )
+                    restore_preceding_marker = False
                     marker_data = (
                         self.main_window.markers.get(marker_key)
                         if marker_key is not None
@@ -1399,6 +1598,9 @@ class MediaPipeline(QObject):
                         continue
 
             except Exception as e:
+                from app.processors.video_utils.recovery_session import exit_on_cuda_error
+
+                exit_on_cuda_error(e)
                 print(
                     f"[ERROR] Error in _detector_loop (Mode: {'Segment' if is_segment_mode else 'Standard'}): {e}"
                 )
@@ -1440,13 +1642,15 @@ class MediaPipeline(QObject):
                     continue
 
         # --- Synchronize & Restore Default CUDA Stream (keep _detector_stream persistent) ---
-        if (
-            device_type == "cuda"
-            and torch.cuda.is_available()
-            and detector_stream is not None
-        ):
-            detector_stream.synchronize()
-            torch.cuda.set_stream(torch.cuda.default_stream(gpu_id))
+        if device_type == "cuda" and torch.cuda.is_available() and detector_stream is not None:
+            try:
+                detector_stream.synchronize()
+                torch.cuda.set_stream(torch.cuda.default_stream(gpu_id))
+            except Exception as exc:
+                from app.processors.video_utils.recovery_session import exit_on_cuda_error
+
+                exit_on_cuda_error(exc)
+                print(f"[WARN] Detector stream synchronization failed: {exc}")
 
         print("[INFO] Detector Thread finished.")
 
@@ -1697,11 +1901,21 @@ class MediaPipeline(QObject):
         markers = getattr(self.main_window, "markers", None)
         if not markers:
             return None
+        rolling = getattr(self.vp, "rolling_recording", None)
+        first_frame = rolling.checkpoint.data["segments"][0][0] if rolling is not None else 0
+        if frame_num < first_frame:
+            return None
         if (
             self.vp._used_ffmpeg_cap
             and self.vp.fps > 0
             and self.vp.recording_source_fps > 0
         ):
+            if rolling is not None:
+                marker_frames = self._capped_marker_frames
+                index = bisect_right(marker_frames, frame_num) - 1
+                if index >= 0 and marker_frames[index] >= first_frame:
+                    return self._capped_markers[marker_frames[index]]
+                return None
             source_frame = self.vp.output_to_source_frame(frame_num)
             if source_frame in markers:
                 return source_frame
@@ -1713,7 +1927,7 @@ class MediaPipeline(QObject):
             return frame_num
         if include_preceding:
             preceding = [
-                m for m in markers.keys() if isinstance(m, int) and m <= frame_num
+                m for m in markers.keys() if isinstance(m, int) and first_frame <= m <= frame_num
             ]
             return max(preceding) if preceding else None
         return None
@@ -1867,17 +2081,15 @@ class MediaPipeline(QObject):
                     ):
                         hit_eof = True
                 else:
-                    if self.vp.next_frame_to_display > self.vp.max_frame_number:
+                    if MediaPipeline._past_last_input_frame(self):
                         hit_eof = True
 
                 if hit_eof:
                     pending_tasks = self.vp._safe_unfinished_tasks()
                     pending_signals = getattr(self, "_pending_display_signals", 0)
-                    is_drain_complete = (not self.frames_to_display) and (
-                        (pending_tasks == 0 and pending_signals == 0)
-                        or self.vp.tail_force_finalize_due_to_stall
-                    )
-                    if is_drain_complete:
+                    if not self.frames_to_display and MediaPipeline._tail_work_finished(
+                        self, pending_tasks, pending_signals
+                    ):
                         self._recording_writer_active = False
                         should_emit_drain_complete = True
 
@@ -1892,10 +2104,9 @@ class MediaPipeline(QObject):
                         pending_signals_now = getattr(
                             self, "_pending_display_signals", 0
                         )
-                        if (
-                            self.vp._safe_unfinished_tasks() == 0
-                            and pending_signals_now == 0
-                        ) or self.vp.tail_force_finalize_due_to_stall:
+                        if MediaPipeline._tail_work_finished(
+                            self, self.vp._safe_unfinished_tasks(), pending_signals_now
+                        ):
                             frame_number_to_display = min(self.frames_to_display)
 
                     original_frame = frame_number_to_display
@@ -1947,7 +2158,7 @@ class MediaPipeline(QObject):
                             else:
                                 self.vp.tail_pending_stall_start_sec = 0.0
 
-                            if still_waiting:
+                            if still_waiting or pending_signals:
                                 self._recording_cv.wait(timeout=0.05)
                                 continue
                             if self.frames_to_display:
@@ -1964,6 +2175,11 @@ class MediaPipeline(QObject):
                                 )
                                 self.vp.last_processing_error = fatal_error_msg
                                 self._recording_writer_active = False
+                                if (
+                                    getattr(self.vp, "rolling_recording", None) is not None
+                                    and self.recording_input_eof is True
+                                ):
+                                    should_emit_drain_complete = True
                         else:
                             feeder_alive = bool(
                                 self.feeder_thread and self.feeder_thread.is_alive()
@@ -2031,7 +2247,12 @@ class MediaPipeline(QObject):
                 if is_segment_mode
                 else "recording"
             )
-            if self.vp.encoder.is_running():
+            if getattr(self.vp, "rolling_recording", None) is not None or getattr(
+                self.vp, "segment_checkpoint", None
+            ) is not None:
+                if not self._write_recording_frame(frame, frame_number_to_display, session_id=session_id):
+                    return
+            elif self.vp.encoder.is_running():
                 if self.vp.encoder.write_frame(frame):
                     self._consecutive_write_failures = 0
                     with self.state_lock:
@@ -2245,6 +2466,17 @@ class MediaPipeline(QObject):
                 f"[INFO] Buffering... {len(self.frames_to_display)} / {self.vp.preroll_target}"
             )
 
+    def _past_last_input_frame(self) -> bool:
+        return self.vp.next_frame_to_display > self.vp.max_frame_number and (
+            getattr(self.vp, "rolling_recording", None) is None
+            or self.recording_input_eof is not None
+        )
+
+    def _tail_work_finished(self, pending_tasks: int, pending_signals: int) -> bool:
+        return pending_signals == 0 and (
+            pending_tasks == 0 or self.vp.tail_force_finalize_due_to_stall
+        )
+
     def is_draining_tail(self) -> bool:
         """Checks if the file is finished reading and we are just waiting for the final worker threads to finish encoding."""
         if not (self.vp.recording or self.vp.is_processing_segments):
@@ -2353,6 +2585,80 @@ class MediaPipeline(QObject):
         self.vp.stop_processing()
         return True
 
+    def _recording_write_failed(self, error: str, session_id: int | None, *, tail=False) -> bool:
+        print(f"[ERROR] {error}")
+        self.vp.last_processing_error = error
+        if session_id is None:
+            if tail:
+                self.vp._finalize_default_style_recording()
+            else:
+                self.vp.stop_processing()
+        else:
+            with self.state_lock:
+                self._recording_writer_active = False
+            if tail:
+                self.recording_drain_complete_signal.emit(session_id, False)
+            else:
+                self.vp.fatal_processing_error_signal.emit(error)
+        return False
+
+    def _write_recording_frame(self, frame, frame_number: int, *, session_id: int | None = None) -> bool:
+        rolling = getattr(self.vp, "rolling_recording", None)
+        if rolling is not None:
+            try:
+                rolling.write(frame, frame_number)
+            except Exception as exc:
+                from app.processors.video_utils.recovery_session import exit_on_cuda_error
+
+                exit_on_cuda_error(exc)
+                error = f"Recording checkpoint failed at frame {frame_number}: {exc}"
+                return MediaPipeline._recording_write_failed(
+                    self, error, session_id, tail=(
+                        getattr(self, "recording_input_eof", None) is True
+                        and frame_number >= self.vp.max_frame_number - TAIL_TOLERANCE
+                    ),
+                )
+            self.vp.frames_written += 1
+            self.vp.last_displayed_frame = frame_number
+            return True
+        checkpoint = getattr(self.vp, "segment_checkpoint", None)
+        try:
+            if checkpoint is not None:
+                previous = self.vp.last_displayed_frame
+                if previous is None:
+                    previous = self.vp.segments_to_process[self.vp.current_segment_index][0] - 1
+                checkpoint.record_gap(previous + 1, frame_number - 1)
+            encoder_running = self.vp.encoder.is_running()
+            written = encoder_running and self.vp.encoder.write_frame(frame)
+        except Exception as exc:
+            if checkpoint is None:
+                raise
+            from app.processors.video_utils.recovery_session import exit_on_cuda_error
+
+            exit_on_cuda_error(exc)
+            error = f"Video encoder failed to write frame {frame_number}: {exc}"
+            return MediaPipeline._recording_write_failed(self, error, session_id)
+        if written:
+            self.vp.frames_written += 1
+            self.vp.last_displayed_frame = frame_number
+            if self.vp.frames_written == 1:
+                print(f"[INFO] Recording: first frame submitted to encoder, frame={frame_number}.", flush=True)
+            return True
+
+        mode = (
+            f"segment {self.vp.current_segment_index + 1}"
+            if self.vp.is_processing_segments
+            else "recording"
+        )
+        if checkpoint is None:
+            if encoder_running:
+                print(f"[WARN] Error writing frame {frame_number} to video encoder during {mode}.")
+            else:
+                print(f"[WARN] Video encoder not available for {mode} when trying to write frame {frame_number}.")
+            return True
+        error = f"Video encoder failed to write frame {frame_number} during {mode}."
+        return MediaPipeline._recording_write_failed(self, error, session_id)
+
     def display_next_frame(self) -> None:
         """
         The Core Consumer Loop.
@@ -2386,7 +2692,7 @@ class MediaPipeline(QObject):
                         and self.vp.next_frame_to_display > self._wrap_frame_target
                     ):
                         hit_eof = True
-                    elif self.vp.next_frame_to_display > self.vp.max_frame_number:
+                    elif MediaPipeline._past_last_input_frame(self):
                         hit_eof = True
                     elif is_playing_segments and self.vp.segments_to_process:
                         final_segment_end = self.vp.segments_to_process[-1][1]
@@ -2398,9 +2704,8 @@ class MediaPipeline(QObject):
                 pending_tasks = self.vp._safe_unfinished_tasks()
                 with self.state_lock:
                     pending_signals = getattr(self, "_pending_display_signals", 0)
-                is_drain_complete = not self.frames_to_display and (
-                    (pending_tasks == 0 and pending_signals == 0)
-                    or self.vp.tail_force_finalize_due_to_stall
+                is_drain_complete = not self.frames_to_display and MediaPipeline._tail_work_finished(
+                    self, pending_tasks, pending_signals
                 )
 
                 if self.vp.is_processing_segments:
@@ -2496,16 +2801,16 @@ class MediaPipeline(QObject):
                 draining_tail
                 and self.frames_to_display
                 and frame_number_to_display not in self.frames_to_display
+                and MediaPipeline._tail_work_finished(
+                    self, self.vp._safe_unfinished_tasks(), getattr(self, "_pending_display_signals", 0)
+                )
             ):
-                with self.state_lock:
-                    pending_signals_now = getattr(self, "_pending_display_signals", 0)
-                if (
-                    self.vp._safe_unfinished_tasks() == 0 and pending_signals_now == 0
-                ) or self.vp.tail_force_finalize_due_to_stall:
-                    # The next frame will not come (lost or skipped): flush what is
-                    # left. While a worker or queued signal may still deliver it, wait
-                    # for it instead, or a late frame would be written out of order.
-                    frame_number_to_display = min(self.frames_to_display)
+                # The next frame will not come (lost or skipped): flush what is
+                # left. Wait for both the workers and their queued GUI signals
+                # before treating a missing frame as a gap.
+                frame_number_to_display = min(self.frames_to_display)
+                if getattr(self.vp, "rolling_recording", None) is not None:
+                    self.vp.next_frame_to_display = frame_number_to_display
 
             original_frame = frame_number_to_display
             skipped_jump_target = None
@@ -2560,6 +2865,18 @@ class MediaPipeline(QObject):
             if frame_number_to_display not in self.frames_to_display:
                 if draining_tail:
                     if self._handle_tail_drain_wait(frame_number_to_display):
+                        if (
+                            getattr(self.vp, "rolling_recording", None) is not None
+                            and self.recording_input_eof is True
+                            and frame_number_to_display <= self.vp.max_frame_number
+                            and MediaPipeline._tail_work_finished(
+                                self, self.vp._safe_unfinished_tasks(), self._pending_display_signals
+                            )
+                        ):
+                            self.vp.last_processing_error = (
+                                f"Recording ended before producing tail frame {frame_number_to_display}."
+                            )
+                            self.vp._finalize_default_style_recording()
                         return
                     # Tail drain finished (no work in flight or stall timeout forced).
                     # Flush any remaining buffered future frames, or finalize immediately.
@@ -2570,6 +2887,14 @@ class MediaPipeline(QObject):
                         if self.vp.is_processing_segments:
                             self.vp.stop_current_segment()
                         elif self.vp.recording:
+                            if (
+                                getattr(self.vp, "rolling_recording", None) is not None
+                                and self.recording_input_eof is True
+                                and frame_number_to_display <= self.vp.max_frame_number
+                            ):
+                                self.vp.last_processing_error = (
+                                    f"Recording ended before producing tail frame {frame_number_to_display}."
+                                )
                             self.vp._finalize_default_style_recording()
                         else:
                             self.vp.stop_processing()
@@ -2603,42 +2928,46 @@ class MediaPipeline(QObject):
             self.vp.send_frame_to_virtualcam(frame)
 
         if self.vp.is_processing_segments or self.vp.recording:
-            log_prefix = (
-                f"segment {self.vp.current_segment_index + 1}"
-                if self.vp.is_processing_segments
-                else "recording"
-            )
-            if self.vp.encoder.is_running():
-                if self.vp.encoder.write_frame(frame):
-                    self._consecutive_write_failures = 0
-                    with self.state_lock:
-                        self.vp.frames_written += 1
-                        self.vp.last_displayed_frame = frame_number_to_display
-                else:
-                    self._consecutive_write_failures = (
-                        getattr(self, "_consecutive_write_failures", 0) + 1
-                    )
-                    print(
-                        f"[WARN] Error writing frame {frame_number_to_display} to video encoder during {log_prefix} ({self._consecutive_write_failures}/5)."
-                    )
-                    if self._consecutive_write_failures >= 5:
-                        err_msg = (
-                            f"Video encoder failed {self._consecutive_write_failures} consecutive times "
-                            f"during {log_prefix} (last frame {frame_number_to_display}). Aborting recording."
-                        )
-                        print(f"[ERROR] {err_msg}")
-                        if hasattr(self.vp, "fatal_processing_error_signal"):
-                            self.vp.fatal_processing_error_signal.emit(err_msg)
-                        return
+            if getattr(self.vp, "rolling_recording", None) is not None or getattr(self.vp, "segment_checkpoint", None) is not None:
+                if not self._write_recording_frame(frame, frame_number_to_display):
+                    return
             else:
-                err_msg = (
-                    f"Video encoder stopped unexpectedly during {log_prefix} "
-                    f"at frame {frame_number_to_display}. Aborting recording."
+                log_prefix = (
+                    f"segment {self.vp.current_segment_index + 1}"
+                    if self.vp.is_processing_segments
+                    else "recording"
                 )
-                print(f"[ERROR] {err_msg}")
-                if hasattr(self.vp, "fatal_processing_error_signal"):
-                    self.vp.fatal_processing_error_signal.emit(err_msg)
-                return
+                if self.vp.encoder.is_running():
+                    if self.vp.encoder.write_frame(frame):
+                        self._consecutive_write_failures = 0
+                        with self.state_lock:
+                            self.vp.frames_written += 1
+                            self.vp.last_displayed_frame = frame_number_to_display
+                    else:
+                        self._consecutive_write_failures = (
+                            getattr(self, "_consecutive_write_failures", 0) + 1
+                        )
+                        print(
+                            f"[WARN] Error writing frame {frame_number_to_display} to video encoder during {log_prefix} ({self._consecutive_write_failures}/5)."
+                        )
+                        if self._consecutive_write_failures >= 5:
+                            err_msg = (
+                                f"Video encoder failed {self._consecutive_write_failures} consecutive times "
+                                f"during {log_prefix} (last frame {frame_number_to_display}). Aborting recording."
+                            )
+                            print(f"[ERROR] {err_msg}")
+                            if hasattr(self.vp, "fatal_processing_error_signal"):
+                                self.vp.fatal_processing_error_signal.emit(err_msg)
+                            return
+                else:
+                    err_msg = (
+                        f"Video encoder stopped unexpectedly during {log_prefix} "
+                        f"at frame {frame_number_to_display}. Aborting recording."
+                    )
+                    print(f"[ERROR] {err_msg}")
+                    if hasattr(self.vp, "fatal_processing_error_signal"):
+                        self.vp.fatal_processing_error_signal.emit(err_msg)
+                    return
 
         if self.vp.file_type != "webcam":
             use_preceding_marker = bool(

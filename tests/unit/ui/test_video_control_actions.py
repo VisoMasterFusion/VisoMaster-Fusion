@@ -17,6 +17,46 @@ def _stub(name: str) -> MagicMock:
     return m
 
 
+def test_remove_other_faces_preserves_timeline_data(video_actions_env):
+    slider = MagicMock()
+    window = SimpleNamespace(
+        videoSeekSlider=slider,
+        markers={
+            10: {"parameters": {"removed": {}}},
+            20: {"parameters": {"kept": {}, "removed": {}}},
+            30: {"parameters": {"removed": {}}, "control": {"setting": True}},
+        },
+        issue_frames_by_face={"kept": {21}},
+        dropped_frames={22},
+        job_marker_pairs=[(5, 40)],
+    )
+
+    video_actions_env.module.remove_face_parameters_and_control_from_markers(
+        window, "removed", preserve_other_markers=True
+    )
+
+    assert window.markers == {
+        20: {"parameters": {"kept": {}}},
+        30: {"parameters": {}, "control": {"setting": True}},
+    }
+    slider.remove_marker_and_paint.assert_called_once_with(10)
+    assert window.issue_frames_by_face == {"kept": {21}}
+    assert window.dropped_frames == {22}
+    assert window.job_marker_pairs == [(5, 40)]
+
+
+def test_batch_recording_error_is_recorded_without_popup(video_actions_env):
+    processor = SimpleNamespace()
+    window = SimpleNamespace(video_processor=processor, is_batch_processing=True)
+    dialog = video_actions_env.common_widget_actions.create_and_show_messagebox
+    dialog.reset_mock()
+
+    video_actions_env.module.report_recording_error(window, "Recording Error", "Encoder failed.")
+
+    assert processor.last_processing_error == "Encoder failed."
+    dialog.assert_not_called()
+
+
 @pytest.fixture(scope="function")
 def video_actions_env():
     stubbed_modules = {
@@ -1034,6 +1074,57 @@ def test_record_video_skips_prompt_before_manual_stop_when_setting_disabled(
 
     assert _FakePromptBox.instances == []
     main_window.video_processor._finalize_default_style_recording.assert_called_once()
+
+
+def test_start_recording_clears_journal_when_start_returns_without_processing(
+    video_actions_env,
+):
+    processor = SimpleNamespace(
+        recovery_state={"strategy": "resume"},
+        processing=False,
+        recording=False,
+        is_processing_segments=False,
+    )
+    processor._close_recording_journal = MagicMock(
+        side_effect=lambda **_: setattr(processor, "recovery_state", None)
+    )
+    window = SimpleNamespace(video_processor=processor)
+
+    video_actions_env.module._start_recording_with_recovery(window, lambda: None)
+
+    processor._close_recording_journal.assert_called_once_with(cancelled=True)
+    assert processor.recovery_state is None
+
+
+def test_start_recording_keeps_journal_while_recording(video_actions_env):
+    state = {"strategy": "resume"}
+    processor = SimpleNamespace(
+        recovery_state=state,
+        processing=True,
+        recording=True,
+        is_processing_segments=False,
+        _close_recording_journal=MagicMock(),
+    )
+    video_actions_env.module._start_recording_with_recovery(
+        SimpleNamespace(video_processor=processor), lambda: None
+    )
+    assert processor.recovery_state is state
+    processor._close_recording_journal.assert_not_called()
+
+
+def test_record_video_cancels_batch_without_aborting_partial_recording(video_actions_env):
+    main_window = _make_record_stop_window(recording=True, confirm_before_stop=False)
+    main_window.job_processor = SimpleNamespace(
+        isRunning=lambda: True, request_cancel=MagicMock()
+    )
+
+    video_actions_env.record_video(main_window, checked=False)
+
+    main_window.job_processor.request_cancel.assert_called_once_with(
+        "Cancelled by user via Record stop while batch queue is active.",
+        stop_processing=False,
+    )
+    main_window.video_processor._finalize_default_style_recording.assert_called_once_with()
 
 
 def test_record_video_skips_prompt_for_job_manager_stop_even_when_enabled(

@@ -2613,7 +2613,8 @@ def test_frame_worker_pinned_d2h_conversion_exact_and_non_aliasing():
     assert tuple(int(v) for v in bgr1[8, 8]) == (10, 120, 240)
 
 
-def test_media_pipeline_recording_writer_thread_orders_frames_and_drains():
+@pytest.mark.parametrize("checkpointed", [False, True])
+def test_media_pipeline_recording_writer_thread_orders_frames_and_drains(checkpointed):
     written: list[tuple[int, str]] = []
     drain_events: list[bool] = []
     drain_done = threading.Event()
@@ -2626,6 +2627,13 @@ def test_media_pipeline_recording_writer_thread_orders_frames_and_drains():
         def write_frame(self, frame):
             written.append((int(frame[0, 0, 0]), threading.current_thread().name))
             return True
+
+    encoder = FakeEncoder()
+    written_indexes = []
+
+    def write_checkpointed(frame, frame_number):
+        written_indexes.append(frame_number)
+        encoder.write_frame(frame)
 
     vp = SimpleNamespace(
         processing=True,
@@ -2643,7 +2651,8 @@ def test_media_pipeline_recording_writer_thread_orders_frames_and_drains():
         last_displayed_frame=None,
         tail_pending_stall_start_sec=0.0,
         tail_force_finalize_due_to_stall=False,
-        encoder=FakeEncoder(),
+        encoder=encoder,
+        rolling_recording=SimpleNamespace(write=write_checkpointed) if checkpointed else None,
         virtcam=None,
         gpu_memory_update_timer=MagicMock(),
         processing_started_signal=MagicMock(),
@@ -2673,6 +2682,7 @@ def test_media_pipeline_recording_writer_thread_orders_frames_and_drains():
     pipe._last_recording_ui_update_sec = 0.0
     pipe.frames_to_display = {}
     pipe.skipped_frames = set()
+    pipe.recording_input_eof = True
     feeder_alive = True
     pipe.feeder_thread = SimpleNamespace(is_alive=lambda: feeder_alive)
     pipe.detector_thread = SimpleNamespace(is_alive=lambda: False)
@@ -2710,6 +2720,7 @@ def test_media_pipeline_recording_writer_thread_orders_frames_and_drains():
     pipe.stop_recording_writer()
 
     assert [val for val, _ in written] == [0, 1, 2]
+    assert written_indexes == ([0, 1, 2] if checkpointed else [])
     assert all(tname == "RecordingWriterThread" for _, tname in written)
     assert vp.frames_written == 3
     assert drain_events == [(active_sid, False)]

@@ -14,6 +14,7 @@ from PySide6 import QtCore as qtc
 from PySide6.QtGui import QImage
 
 from app.helpers import miscellaneous as misc_helpers
+from app.processors.utils.faceutil import FaceAlignmentError
 from app.ui.widgets.actions import common_actions as common_widget_actions
 from app.ui.widgets.actions import filter_actions
 
@@ -307,6 +308,13 @@ class TargetMediaLoaderWorker(qtc.QThread):
             else:
                 q_image, metadata = thumbnail_result, None
 
+            if (
+                (q_image is None or q_image.isNull()) and file_type == "video"
+                and misc_helpers.is_network_media_path(media_file_path)
+            ):
+                # Keep the file selectable if the network preview could not be read.
+                q_image = QImage(160, 90, QImage.Format.Format_RGB32)
+                q_image.fill(qtc.Qt.GlobalColor.darkGray)
             if q_image and not q_image.isNull():
                 q_image.setText("viso_folder_key", folder_key)
                 return (
@@ -323,6 +331,8 @@ class TargetMediaLoaderWorker(qtc.QThread):
 
         # Determine thread count safely, capping at 16 to avoid OS resource exhaustion
         max_workers = min(16, (os.cpu_count() or 1) + 4)
+        if any(misc_helpers.is_network_media_path(path) for path, _, _ in paired_entries):
+            max_workers = min(max_workers, 4)
 
         executor = ThreadPoolExecutor(max_workers=max_workers)
         try:
@@ -824,6 +834,9 @@ class InputFacesLoaderWorker(qtc.QThread):
                         image_file_path, face_img, embedding_store, q_image, face_id
                     )
 
+                except FaceAlignmentError:
+                    self.file_skipped.emit(folder_key)
+                    continue
                 except Exception as e:
                     print(
                         f"[ERROR] InputFacesLoaderWorker: Failed to process {image_file_path}. Reason: {e}"

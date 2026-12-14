@@ -1693,12 +1693,20 @@ class VRProcessor:
             dynamic_fov_for_crop = _fd["fov_used_for_crop"]
             similarity_type = "Auto"
 
-            face_emb_crop, _ = self.worker.function_worker.run_recognize_direct(
-                face_crop_tensor,
-                kps_on_crop,
-                similarity_type,
-                control["RecognitionModelSelection"],
-            )
+            try:
+                face_emb_crop, _ = self.worker.function_worker.run_recognize_direct(
+                    face_crop_tensor,
+                    kps_on_crop,
+                    similarity_type,
+                    control["RecognitionModelSelection"],
+                )
+            except faceutil.FaceAlignmentError as error:
+                print(
+                    f"[WARN] Frame {self.worker.frame_number}: skipping VR face: {error}"
+                )
+                del _fd["face_crop_tensor"]
+                del face_crop_tensor
+                continue
 
             try:
                 best_target_button_vr, best_params_for_target_vr, match_score_vr = (

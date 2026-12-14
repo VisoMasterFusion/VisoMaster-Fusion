@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
 from PySide6 import QtWidgets
 
 from app.ui.widgets.actions import list_view_actions
@@ -523,8 +524,9 @@ def test_set_target_folder_auto_watch_false_when_inactive_preserves_loaded_media
     assert main_window.parameters == {"f1": {"SwapModelSelection": "Inswapper128"}}
 
 
+@pytest.mark.parametrize("scan_on_bind", [True, False])
 def test_set_target_folder_auto_watch_false_after_active_clears_media(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, scan_on_bind
 ):
     media_file = tmp_path / "clip.mp4"
     media_file.write_bytes(b"00")
@@ -553,20 +555,33 @@ def test_set_target_folder_auto_watch_false_after_active_clears_media(
         video_processor=MagicMock(),
         scene=MagicMock(),
     )
-    monkeypatch.setattr(
-        list_view_actions,
-        "scan_and_append_new_target_media",
-        lambda _mw: None,
-    )
+    scan = MagicMock()
+    monkeypatch.setattr(list_view_actions, "scan_and_append_new_target_media", scan)
 
-    list_view_actions.set_target_folder_auto_watch(main_window, True)
+    list_view_actions.set_target_folder_auto_watch(main_window, True, scan_on_bind=scan_on_bind)
     assert main_window._target_folder_watch_active is True
+    assert scan.call_count == int(scan_on_bind)
 
     list_view_actions.set_target_folder_auto_watch(main_window, False)
     assert main_window._target_folder_watch_active is False
     assert list_widget.count() == 0
     assert main_window.target_videos == {}
     assert main_window.selected_video_button is None
+
+
+def test_target_folder_watch_defers_network_scan_until_loader_finishes(monkeypatch):
+    worker = SimpleNamespace(isRunning=MagicMock(return_value=True))
+    window = SimpleNamespace(video_loader_worker=worker, _target_folder_watch_timer=MagicMock())
+    get_path = MagicMock(return_value="")
+    monkeypatch.setattr(list_view_actions, "_get_target_folder_path", get_path)
+
+    list_view_actions.scan_and_append_new_target_media(window)
+    get_path.assert_not_called()
+    window._target_folder_watch_timer.start.assert_called_once()
+
+    worker.isRunning.return_value = False
+    list_view_actions.scan_and_append_new_target_media(window)
+    get_path.assert_called_once_with(window)
 
 
 def test_prune_missing_and_remove_subfolder_target_media(tmp_path):
@@ -678,15 +693,16 @@ def test_delete_all_target_media_releases_handles_before_trash(tmp_path, monkeyp
     assert events.index("cap_release") < events.index(f"trash:{f}")
 
 
-def test_select_media_passes_drag_drop_folder_keys_for_files_list(monkeypatch):
+@pytest.mark.parametrize("source_type", ["files", "folder"])
+def test_select_media_starts_loader_and_configures_folder_watch(monkeypatch, source_type):
     from app.ui.widgets.actions import target_videos_list_actions
 
     sortable_widgets = list_view_actions.sortable_widgets
-    captured: dict = {}
+    calls = MagicMock()
     monkeypatch.setattr(
         list_view_actions,
         "_start_target_media_worker",
-        lambda _mw, **kw: captured.update(kw),
+        calls.load,
     )
     monkeypatch.setattr(
         list_view_actions, "clear_stop_loading_target_media", lambda *_a, **_k: None
@@ -695,7 +711,7 @@ def test_select_media_passes_drag_drop_folder_keys_for_files_list(monkeypatch):
         list_view_actions.card_actions, "clear_target_faces", lambda *_a, **_k: None
     )
     monkeypatch.setattr(
-        list_view_actions, "set_target_folder_auto_watch", lambda *_a, **_k: None
+        list_view_actions, "set_target_folder_auto_watch", calls.watch
     )
     monkeypatch.setattr(
         target_videos_list_actions,
@@ -707,16 +723,18 @@ def test_select_media_passes_drag_drop_folder_keys_for_files_list(monkeypatch):
         "getOpenFileNames",
         lambda *_a, **_k: (["a.mp4", "b.mp4"], ""),
     )
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getExistingDirectory", lambda **_kw: "E:/media")
 
     mw = SimpleNamespace(
-        control={},
+        control={"AutoLoadTargetFolderToggle": True},
         last_target_media_folder_path="",
         _loaded_target_folder_paths=[],
         _dropped_target_file_paths=[],
         targetVideosPathLineEdit=MagicMock(),
     )
-    list_view_actions.select_target_medias(mw, source_type="files")
-    assert captured["folder_keys"] == [
-        sortable_widgets.DRAG_DROP_FOLDER_KEY,
-        sortable_widgets.DRAG_DROP_FOLDER_KEY,
-    ]
+    list_view_actions.select_target_medias(mw, source_type=source_type)
+    if source_type == "folder":
+        calls.watch.assert_called_once_with(mw, True, scan_on_bind=False)
+        assert [entry[0] for entry in calls.mock_calls] == ["watch", "load"]
+    else:
+        assert calls.load.call_args.kwargs["folder_keys"] == [sortable_widgets.DRAG_DROP_FOLDER_KEY] * 2

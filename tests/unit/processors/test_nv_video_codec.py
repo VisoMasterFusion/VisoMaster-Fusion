@@ -56,6 +56,24 @@ def _base_sdr_control(**overrides):
     return ctrl
 
 
+def test_network_opencv_preview_uses_bounded_ffmpeg_open(monkeypatch):
+    from app.processors.video_utils.nv_video_codec import open_opencv_video_capture
+
+    capture = MagicMock()
+    monkeypatch.setattr(cv2, "VideoCapture", capture)
+    monkeypatch.setattr(cv2.videoio_registry, "hasBackend", lambda backend: backend == cv2.CAP_FFMPEG)
+    path = r"\\server\share\video.mp4"
+
+    open_video_capture(path, prefer_gpu=False, opencv_open_timeout_ms=15000)
+    assert capture.call_args.args == (path, cv2.CAP_FFMPEG, [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 15000])
+    open_opencv_video_capture(path, open_timeout_ms=5000, thumbnail=True)
+    assert capture.call_args.args[:2] == (path, cv2.CAP_FFMPEG)
+    params = capture.call_args.args[2]
+    assert params[:4] == [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000]
+    open_video_capture("local.mp4", prefer_gpu=False)
+    capture.assert_called_with("local.mp4")
+
+
 # ---------------------------------------------------------------------------
 # Pure tensor helpers (run on CPU or CUDA)
 # ---------------------------------------------------------------------------
@@ -150,7 +168,7 @@ def test_missing_pynv_module_does_not_crash_and_falls_back(tmp_path, monkeypatch
 
 
 @pytest.mark.gpu
-def test_nv_vram_encode_and_decode_roundtrip(tmp_path):
+def test_nv_vram_encode_and_decode_roundtrip(tmp_path, monkeypatch):
     _requires_pynv()
 
     out_mp4 = str(tmp_path / "vram_roundtrip.mp4")
@@ -209,6 +227,16 @@ def test_nv_vram_encode_and_decode_roundtrip(tmp_path):
         assert int(stream["nb_read_frames"]) == num_frames
         assert stream["avg_frame_rate"] == "30000/1001"
 
+    from PyNvVideoCodec import SimpleDecoder
+
+    native_seeks = []
+    native_seek = SimpleDecoder.seek_to_index
+
+    def track_seek(decoder, frame):
+        native_seeks.append(frame)
+        return native_seek(decoder, frame)
+
+    monkeypatch.setattr(SimpleDecoder, "seek_to_index", track_seek)
     cap = open_video_capture(out_mp4)
     try:
         assert isinstance(cap, NvVideoCapture)
@@ -217,6 +245,8 @@ def test_nv_vram_encode_and_decode_roundtrip(tmp_path):
         assert int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) == height
         assert int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) == num_frames
         assert abs(cap.get(cv2.CAP_PROP_FPS) - fps) < 0.05
+        assert misc_helpers.seek_frame(cap, 0) is True
+        assert native_seeks == []
 
         decoded_count = 0
         for i in range(num_frames):
