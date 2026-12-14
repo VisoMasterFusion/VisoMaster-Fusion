@@ -853,6 +853,23 @@ def set_up_menu_actions(main_window: "MainWindow"):
         main_window.menuEdit.addSeparator()
         main_window.menuEdit.addAction(main_window.actionEdit_ResetParameters)
 
+    if not hasattr(main_window, "menuModels"):
+        # Insert the top-level Models menu directly before Help (File | Edit | View | Models | Help).
+        main_window.menuModels = QtWidgets.QMenu("Models", main_window.topMenuBar)
+        main_window.menuModels.setObjectName("menuModels")
+        main_window.actionModels_TrtEngineManager = QtGui.QAction(
+            "TensorRT Engine Manager...", main_window
+        )
+        main_window.actionModels_OpenEnginesFolder = QtGui.QAction(
+            "Open TensorRT Engines Folder", main_window
+        )
+        main_window.menuModels.addAction(main_window.actionModels_TrtEngineManager)
+        main_window.menuModels.addSeparator()
+        main_window.menuModels.addAction(main_window.actionModels_OpenEnginesFolder)
+        main_window.topMenuBar.insertMenu(
+            main_window.menuHelp.menuAction(), main_window.menuModels
+        )
+
     if not hasattr(main_window, "actionHelp_QuickStartGuide"):
         main_window.actionHelp_QuickStartGuide = QtGui.QAction(
             "Quick Start Guide", main_window
@@ -950,6 +967,14 @@ def set_up_menu_actions(main_window: "MainWindow"):
     )
     main_window.actionEdit_ResetParameters.triggered.connect(
         partial(common_widget_actions.reset_selected_face_parameters, main_window)
+    )
+    main_window.actionModels_TrtEngineManager.triggered.connect(
+        lambda _checked=False: main_window.open_trt_engine_manager_dialog(
+            initial_setup=False
+        )
+    )
+    main_window.actionModels_OpenEnginesFolder.triggered.connect(
+        lambda _checked=False: main_window.open_trt_engines_folder()
     )
     main_window.actionView_Help_Shortcuts.triggered.connect(
         partial(list_view_actions.show_shortcuts, main_window)

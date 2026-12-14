@@ -8,6 +8,8 @@ uses a small (90×180) equirectangular so they execute quickly.
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import numpy as np
 import pytest
 import torch
@@ -17,7 +19,9 @@ from app.helpers.vr_utils import (
     EquirectangularConverter,
     PerspectiveConverter,
 )
+from app.processors.external import Equirec2Perspec_vr as E2P
 from app.processors.external import Equirec2Perspec_vr as e2p_mod
+from app.processors.external import Perspec2Equirec_vr as P2E
 from app.processors.external import Perspec2Equirec_vr as p2e_mod
 from app.processors.external.Equirec2Perspec_vr import (
     Equirectangular as E2P_Equirectangular,
@@ -698,14 +702,6 @@ def test_vr_cache_byte_budget_evicts_while_keeping_at_least_one_entry(monkeypatc
 
 
 # --- VR 8K ROI-sliced E2P, GPU-direct P2E, ROI-only stitch, and zero-copy converter tests ---
-from unittest.mock import patch
-import numpy as np
-import pytest
-import torch
-from app.helpers.vr_geometry import VRGeometry
-from app.helpers.vr_utils import EquirectangularConverter, PerspectiveConverter
-from app.processors.external import Equirec2Perspec_vr as E2P
-from app.processors.external import Perspec2Equirec_vr as P2E
 
 
 def _make_textured_frame(h: int, w: int, seed: int = 42) -> torch.Tensor:

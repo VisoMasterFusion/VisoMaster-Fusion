@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from contextlib import contextmanager
+import queue
+import subprocess
 import threading
+import time
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import MagicMock, patch
@@ -13,6 +18,9 @@ import torch
 
 from app.processors.face_reaging import FaceReaging
 from app.processors.models_processor import ModelsProcessor
+from app.processors.video_processor import VideoProcessor
+from app.processors.video_utils.media_pipeline import MediaPipeline
+from app.processors.workers.frame_worker import FrameWorker
 from app.processors.workers.function_worker import FunctionWorker
 
 
@@ -596,6 +604,9 @@ def test_clear_gpu_memory_offloads_source_kv_maps_to_cpu_and_clears_caches():
         target_faces={
             "t1": SimpleNamespace(
                 assigned_kv_map={"l0": {"k": torch.ones(2)}},
+                _assigned_kv_average_mode=False,
+                _kv_state=({"l0": {"k": torch.ones(2)}}, False),
+                _kv_absent_sig=(("i1",), ()),
                 aged_kv_map={"l0": {"k": torch.ones(2)}},
             )
         },
@@ -636,6 +647,9 @@ def test_clear_gpu_memory_offloads_source_kv_maps_to_cpu_and_clears_caches():
 
     assert mw.current_kv_tensors_map is None
     assert mw.target_faces["t1"].assigned_kv_map is None
+    assert mw.target_faces["t1"]._assigned_kv_average_mode is None
+    assert mw.target_faces["t1"]._kv_state is None
+    assert mw.target_faces["t1"]._kv_absent_sig is None
     assert mw.target_faces["t1"].aged_kv_map is None
     assert src_card.kv_map["l0"]["k"].device.type == "cpu"
     assert not src_card.kv_map["l0"]["k"].is_cuda
@@ -730,10 +744,11 @@ def test_ensure_target_face_kv_map_promotes_rebuilds_and_skips_no_kv():
 
     def _calc(control_override=None):
         received_overrides.append(control_override)
-        tf.assigned_kv_map = {"l0": {"k": torch.ones(2), "v": torch.ones(2)}}
-        tf._assigned_kv_average_mode = bool(
-            (control_override or {}).get("AverageKVToggle", True)
-        )
+        new_kv = {"l0": {"k": torch.ones(2), "v": torch.ones(2)}}
+        new_avg = bool((control_override or {}).get("AverageKVToggle", True))
+        tf.assigned_kv_map = new_kv
+        tf._assigned_kv_average_mode = new_avg
+        tf._kv_state = (new_kv, new_avg)
 
     tf.calculate_assigned_input_embedding = _calc
     worker = SimpleNamespace(
@@ -759,6 +774,16 @@ def test_ensure_target_face_kv_map_promotes_rebuilds_and_skips_no_kv():
     ensure_target_face_kv_map(worker, tf, control_avg)
     assert len(received_overrides) == 2
     assert tf._assigned_kv_average_mode is True
+
+    # 2b. Rebuilds after clear_gpu_memory resets assigned_kv_map and _kv_state,
+    # and even defensively if assigned_kv_map is None while _kv_state is stale.
+    stale_kv = tf.assigned_kv_map
+    tf.assigned_kv_map = None
+    tf._kv_state = (stale_kv, True)
+    ensure_target_face_kv_map(worker, tf, control_avg)
+    assert len(received_overrides) == 3
+    assert tf.assigned_kv_map is not None
+    assert tf._kv_state == (tf.assigned_kv_map, True)
 
     # 3. Skips retry when merged embeddings contain no KV data
     mw = SimpleNamespace(
@@ -1312,22 +1337,6 @@ def test_worker_pool_single_frame_handoff_retiring_join_and_debounced_cleanup(
 
 
 # --- Stability, deadlock, ORT/TRT lifecycle, and async stream regression tests ---
-from collections import OrderedDict
-from contextlib import contextmanager
-import queue
-import subprocess
-import threading
-import time
-from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
-import numpy as np
-import pytest
-import torch
-from app.processors.models_processor import ModelsProcessor
-from app.processors.video_processor import VideoProcessor
-from app.processors.video_utils.media_pipeline import MediaPipeline
-from app.processors.workers.frame_worker import FrameWorker
-from app.processors.workers.function_worker import FunctionWorker
 
 
 def _make_lifecycle_function_worker():
@@ -1375,9 +1384,7 @@ def test_safe_empty_cuda_cache_uses_exclusive_ort_gate(monkeypatch):
     monkeypatch.setattr(
         torch.cuda, "synchronize", lambda *_a, **_kw: events.append("cuda_sync")
     )
-    monkeypatch.setattr(
-        torch.cuda, "empty_cache", lambda: events.append("empty_cache")
-    )
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty_cache"))
 
     fw.safe_empty_cuda_cache(run_gc=False, synchronize=True)
 
@@ -1640,9 +1647,7 @@ def test_stop_processing_joins_feeder_before_releasing_capture_and_resetting_det
             self._alive = False
 
     vp.feeder_thread = FakeFeeder()
-    vp.sequential_detector.reset_state.side_effect = lambda: events.append(
-        "seq_reset"
-    )
+    vp.sequential_detector.reset_state.side_effect = lambda: events.append("seq_reset")
     vp.join_and_clear_threads.side_effect = lambda: events.append("workers_join")
     monkeypatch.setattr(
         vp_mod.misc_helpers,
@@ -1723,9 +1728,7 @@ def test_finalize_segment_concatenation_stops_threads_before_closing_encoder(
         gpu_memory_update_timer=SimpleNamespace(
             stop=lambda: events.append("stop_gpu_timer")
         ),
-        preroll_timer=SimpleNamespace(
-            stop=lambda: events.append("stop_preroll_timer")
-        ),
+        preroll_timer=SimpleNamespace(stop=lambda: events.append("stop_preroll_timer")),
         media_pipeline=SimpleNamespace(
             precise_metronome=SimpleNamespace(
                 stop=lambda: events.append("stop_metronome")
@@ -1782,9 +1785,7 @@ def test_single_frame_handoff_discards_pending_request_when_video_processing():
 
     wpm = WorkerPoolManager.__new__(WorkerPoolManager)
     wpm.main_window = SimpleNamespace(
-        video_processor=SimpleNamespace(
-            processing=True, is_processing_segments=False
-        )
+        video_processor=SimpleNamespace(processing=True, is_processing_segments=False)
     )
     wpm.pending_single_frame_request = {
         "frame_number": 5,
@@ -1900,9 +1901,7 @@ def test_calculate_assigned_input_embedding_publishes_atomically_and_guards_ui(
         selected_target_face_id="face-1",
         current_kv_tensors_map="sentinel_ui_kv",
         input_faces={"in-1": input_btn},
-        function_worker=SimpleNamespace(
-            denoiser_kv_extraction_lock=threading.Lock()
-        ),
+        function_worker=SimpleNamespace(denoiser_kv_extraction_lock=threading.Lock()),
         models_processor=SimpleNamespace(device="cpu"),
         video_processor=SimpleNamespace(ui_state_is_dirty=False),
     )
@@ -1926,7 +1925,9 @@ def test_ensure_target_face_kv_map_caches_kv_absent_sig():
 
     calc_mock = MagicMock()
     mw = SimpleNamespace(
-        merged_embeddings={"emb-legacy": SimpleNamespace(kv_map=None, kv_map_list=None)},
+        merged_embeddings={
+            "emb-legacy": SimpleNamespace(kv_map=None, kv_map_list=None)
+        },
         embedding_tab_states=[],
         input_faces={},
     )
@@ -2293,7 +2294,9 @@ def test_frame_edits_zero_head_sliders_bypass_rotation_matrix(monkeypatch):
             "scale": torch.ones((1, 1)),
             "t": torch.zeros((1, 3)),
         },
-        lp_appearance_feature_extractor=lambda *_a, **_kw: torch.zeros((1, 32, 16, 16, 16)),
+        lp_appearance_feature_extractor=lambda *_a, **_kw: torch.zeros(
+            (1, 32, 16, 16, 16)
+        ),
         lp_stitching=lambda _src, dst, *_a, **_kw: dst,
         lp_warp_decode=lambda *_a, **_kw: torch.zeros((1, 3, 512, 512)),
         lp_warping_spade_fix=lambda *_a, **_kw: torch.zeros((3, 512, 512)),
@@ -2460,7 +2463,10 @@ def test_models_processor_stream_attachment_ctx_fallback_and_unload_order(tmp_pa
     mp.device_type = "cuda"
     mp.provider_name = "TensorRT-Engine"
     mp.providers = [
-        ("TensorrtExecutionProvider", {"device_id": 0, "trt_engine_cache_path": str(tmp_path)}),
+        (
+            "TensorrtExecutionProvider",
+            {"device_id": 0, "trt_engine_cache_path": str(tmp_path)},
+        ),
         ("CUDAExecutionProvider", {"device_id": 0, "do_copy_in_default_stream": 0}),
     ]
     mp.trt_ep_options = {"device_id": 0, "trt_engine_cache_path": str(tmp_path)}
@@ -2512,10 +2518,18 @@ def test_models_processor_stream_attachment_ctx_fallback_and_unload_order(tmp_pa
         return fake_sess
 
     with (
-        patch("app.processors.models_processor.torch.cuda.is_available", return_value=True),
+        patch(
+            "app.processors.models_processor.torch.cuda.is_available", return_value=True
+        ),
         patch("app.processors.models_processor.torch.cuda.Stream", FakeCudaStream),
-        patch("app.processors.models_processor.onnxruntime.InferenceSession", side_effect=fake_infer_session),
-        patch("app.processors.models_processor.QtCore.QCoreApplication.instance", return_value=None),
+        patch(
+            "app.processors.models_processor.onnxruntime.InferenceSession",
+            side_effect=fake_infer_session,
+        ),
+        patch(
+            "app.processors.models_processor.QtCore.QCoreApplication.instance",
+            return_value=None,
+        ),
     ):
         loaded = mp.load_model("DummyModel")
 
@@ -2539,9 +2553,17 @@ def test_models_processor_stream_attachment_ctx_fallback_and_unload_order(tmp_pa
         order.append("sync")
 
     with (
-        patch("app.processors.models_processor.torch.cuda.is_available", return_value=True),
-        patch("app.processors.models_processor.torch.cuda.is_initialized", return_value=True),
-        patch("app.processors.models_processor.torch.cuda.synchronize", side_effect=fake_sync),
+        patch(
+            "app.processors.models_processor.torch.cuda.is_available", return_value=True
+        ),
+        patch(
+            "app.processors.models_processor.torch.cuda.is_initialized",
+            return_value=True,
+        ),
+        patch(
+            "app.processors.models_processor.torch.cuda.synchronize",
+            side_effect=fake_sync,
+        ),
         patch("app.processors.models_processor.torch.cuda.empty_cache"),
     ):
         mp.unload_model("DummyModel", force_immediate=True)
@@ -2565,14 +2587,26 @@ def test_models_processor_nvidia_smi_backoff_and_deferred_unloads_jit():
     mp.face_denoiser = None
 
     with (
-        patch("app.processors.models_processor.gpu_memory.get_cuda_pci_bus_id", return_value=None),
-        patch("app.processors.models_processor.gpu_memory.query_nvml_gpu_memory", return_value=None),
-        patch("app.processors.models_processor.gpu_memory.resolve_cuda_visible_device_token", return_value="0"),
+        patch(
+            "app.processors.models_processor.gpu_memory.get_cuda_pci_bus_id",
+            return_value=None,
+        ),
+        patch(
+            "app.processors.models_processor.gpu_memory.query_nvml_gpu_memory",
+            return_value=None,
+        ),
+        patch(
+            "app.processors.models_processor.gpu_memory.resolve_cuda_visible_device_token",
+            return_value="0",
+        ),
         patch(
             "app.processors.models_processor.sp.check_output",
             side_effect=subprocess.TimeoutExpired("nvidia-smi", 2),
         ) as mock_smi,
-        patch("app.processors.models_processor.torch.cuda.is_available", return_value=False),
+        patch(
+            "app.processors.models_processor.torch.cuda.is_available",
+            return_value=False,
+        ),
     ):
         assert mp.get_gpu_memory() == (0, 0)
         assert mock_smi.call_count == 1
@@ -2584,7 +2618,10 @@ def test_models_processor_nvidia_smi_backoff_and_deferred_unloads_jit():
     mp.is_model_active_in_ui = lambda name: name == "KeepMe"
     mp.unload_model = lambda name, force_immediate=False: unloaded.append(name)
 
-    with patch("app.processors.models_processor.QtCore.QCoreApplication.instance", return_value=None):
+    with patch(
+        "app.processors.models_processor.QtCore.QCoreApplication.instance",
+        return_value=None,
+    ):
         mp.check_deferred_unloads(current_displayed_frame=15)
 
     assert unloaded == ["DropMe"]
@@ -2596,7 +2633,7 @@ def test_frame_worker_pinned_d2h_conversion_exact_and_non_aliasing():
     t1 = torch.zeros((3, 16, 20), dtype=torch.uint8)
     t1[0] = 240  # R
     t1[1] = 120  # G
-    t1[2] = 10   # B
+    t1[2] = 10  # B
 
     t2 = torch.zeros((3, 16, 20), dtype=torch.uint8)
     t2[0] = 5
@@ -2733,10 +2770,14 @@ def test_media_pipeline_recording_writer_thread_orders_frames_and_drains(checkpo
 
 
 def test_video_processor_run_blocking_off_gui_sync_without_gui():
-    with patch("app.processors.video_processor.QCoreApplication.instance", return_value=None):
+    with patch(
+        "app.processors.video_processor.QCoreApplication.instance", return_value=None
+    ):
         assert VideoProcessor._run_blocking_off_gui(lambda: 42) == 42
         with pytest.raises(ValueError, match="boom"):
-            VideoProcessor._run_blocking_off_gui(lambda: (_ for _ in ()).throw(ValueError("boom")))
+            VideoProcessor._run_blocking_off_gui(
+                lambda: (_ for _ in ()).throw(ValueError("boom"))
+            )
 
 
 def test_ep_context_direct_load_safety_guard(tmp_path):
@@ -2745,8 +2786,12 @@ def test_ep_context_direct_load_safety_guard(tmp_path):
     from onnx import TensorProto, helper
 
     def _write_model(path, inputs, outputs, ep_engine_name=None):
-        in_vi = [helper.make_tensor_value_info(n, TensorProto.FLOAT, [1, 3]) for n in inputs]
-        out_vi = [helper.make_tensor_value_info(n, TensorProto.FLOAT, [1, 3]) for n in outputs]
+        in_vi = [
+            helper.make_tensor_value_info(n, TensorProto.FLOAT, [1, 3]) for n in inputs
+        ]
+        out_vi = [
+            helper.make_tensor_value_info(n, TensorProto.FLOAT, [1, 3]) for n in outputs
+        ]
         if ep_engine_name is not None:
             node = helper.make_node(
                 "EPContext",
@@ -2756,7 +2801,9 @@ def test_ep_context_direct_load_safety_guard(tmp_path):
                 ep_cache_context=ep_engine_name,
             )
         else:
-            node = helper.make_node("Identity", inputs=[inputs[0]], outputs=[outputs[0]])
+            node = helper.make_node(
+                "Identity", inputs=[inputs[0]], outputs=[outputs[0]]
+            )
         graph = helper.make_graph([node], "g", in_vi, out_vi)
         onnx.save(helper.make_model(graph), str(path))
 
@@ -2771,20 +2818,33 @@ def test_ep_context_direct_load_safety_guard(tmp_path):
     (eng_dir / eng_ok).write_bytes(b"e")
     _write_model(src_ok, ["target", "source"], ["output"])
     _write_model(ctx_ok, ["target", "source"], ["output"], ep_engine_name=eng_ok)
-    assert mp._is_ep_context_safe_for_direct_load(str(ctx_ok), str(src_ok), str(eng_dir))
+    assert mp._is_ep_context_safe_for_direct_load(
+        str(ctx_ok), str(src_ok), str(eng_dir)
+    )
 
     # 2. Multi-subgraph sibling (_1_ alongside _0_) -> unsafe even if I/O matched
     (eng_dir / "OkModel_1111_1_sm120.engine").write_bytes(b"e")
-    assert not mp._is_ep_context_safe_for_direct_load(str(ctx_ok), str(src_ok), str(eng_dir))
+    assert not mp._is_ep_context_safe_for_direct_load(
+        str(ctx_ok), str(src_ok), str(eng_dir)
+    )
 
     # 3. Partial subgraph (like PerformRecastWarpingModule missing feature_3d) -> unsafe
     src_warp = tmp_path / "warp.onnx"
     ctx_warp = tmp_path / "warp_ctx.onnx"
     eng_warp = "Warp_2222_0_sm120.engine"
     (eng_dir / eng_warp).write_bytes(b"e")
-    _write_model(src_warp, ["feature_3d", "kp_driving", "kp_source"], ["occlusion_map", "out"])
-    _write_model(ctx_warp, ["/model/GridSample_output_0", "occlusion_map"], ["out"], ep_engine_name=eng_warp)
-    assert not mp._is_ep_context_safe_for_direct_load(str(ctx_warp), str(src_warp), str(eng_dir))
+    _write_model(
+        src_warp, ["feature_3d", "kp_driving", "kp_source"], ["occlusion_map", "out"]
+    )
+    _write_model(
+        ctx_warp,
+        ["/model/GridSample_output_0", "occlusion_map"],
+        ["out"],
+        ep_engine_name=eng_warp,
+    )
+    assert not mp._is_ep_context_safe_for_direct_load(
+        str(ctx_warp), str(src_warp), str(eng_dir)
+    )
 
     # 4. Reordered multi-output (like RetinaFace / YawNet) -> unsafe
     src_yaw = tmp_path / "yaw.onnx"
@@ -2793,7 +2853,9 @@ def test_ep_context_direct_load_safety_guard(tmp_path):
     (eng_dir / eng_yaw).write_bytes(b"e")
     _write_model(src_yaw, ["images"], ["cos_sin", "kappa"])
     _write_model(ctx_yaw, ["images"], ["kappa", "cos_sin"], ep_engine_name=eng_yaw)
-    assert not mp._is_ep_context_safe_for_direct_load(str(ctx_yaw), str(src_yaw), str(eng_dir))
+    assert not mp._is_ep_context_safe_for_direct_load(
+        str(ctx_yaw), str(src_yaw), str(eng_dir)
+    )
 
 
 def test_dfm_unload_lock_order_prevents_abba_deadlock():
@@ -2833,7 +2895,10 @@ def test_dfm_unload_lock_order_prevents_abba_deadlock():
     )
 
     with (
-        patch("app.processors.models_processor.torch.cuda.is_available", return_value=False),
+        patch(
+            "app.processors.models_processor.torch.cuda.is_available",
+            return_value=False,
+        ),
     ):
         mp.unload_dfm_model("test.dfm", force_immediate=True)
 
@@ -2904,7 +2969,9 @@ def test_recording_writer_aborts_on_mid_video_producer_crash():
     )
 
     pipe.start_recording_writer(is_first_start=True)
-    assert fatal_done.wait(timeout=3.0), "Mid-video producer crash did not emit fatal error"
+    assert fatal_done.wait(timeout=3.0), (
+        "Mid-video producer crash did not emit fatal error"
+    )
     pipe.stop_recording_writer()
     assert len(fatal_events) == 1
     assert drain_events == []

@@ -313,10 +313,9 @@ class DFMModel:
                             if existing is None:
                                 # Clone out of ORT's ephemeral OrtValue buffer so deleting
                                 # io_binding below cannot invalidate the returned tensor.
-                                gpu_extracted[idx] = (
-                                    torch.from_dlpack(ort_values[idx].to_dlpack())
-                                    .to(device=self.device, copy=True)
-                                )
+                                gpu_extracted[idx] = torch.from_dlpack(
+                                    ort_values[idx].to_dlpack()
+                                ).to(device=self.device, copy=True)
                         binding_outputs = gpu_extracted
                         extracted_on_gpu = True
                 except Exception:
@@ -528,10 +527,10 @@ class DFMModel:
                 img -= 1.0
             else:
                 img /= 255.0
-        elif img.dtype in [torch.float32, torch.float64]:
+        elif img.is_floating_point():
+            img = img.to(torch.float32)
             if from_tanh:
-                img += 1.0
-                img /= 2.0
+                img = (img + 1.0) / 2.0
 
         return img
 
@@ -539,15 +538,15 @@ class DFMModel:
         """
         Convert to uint8
 
-        if current image dtype is float32/64, then image will be multiplied by *255
+        if current image dtype is floating point (fp16/bf16/fp32/fp64),
+        promote to float32, scale by 255, round, and clamp to [0, 255].
         """
-        if img.dtype in [torch.float32, torch.float64]:
+        if img.is_floating_point():
+            img = img.to(torch.float32)
             if from_tanh:
-                img += 1.0
-                img /= 2.0
+                img = (img + 1.0) / 2.0
 
-            img *= 255.0
-            img = torch.clamp(img, 0, 255)
+            img = (img * 255.0).round().clamp(0, 255)
 
         return img.to(torch.uint8)
 

@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Dict
 import uuid
 
@@ -5,6 +6,7 @@ import numpy
 import cv2
 import torch
 import gc
+from scipy.optimize import linear_sum_assignment
 from torchvision.transforms import v2
 from PySide6 import QtGui
 
@@ -47,6 +49,10 @@ def clear_target_faces(main_window: "MainWindow", refresh_frame=True):
             target_face.aged_input_embedding.clear()
         if hasattr(target_face, "assigned_kv_map"):
             target_face.assigned_kv_map = None
+        if hasattr(target_face, "_assigned_kv_average_mode"):
+            target_face._assigned_kv_average_mode = None
+        if hasattr(target_face, "_kv_state"):
+            target_face._kv_state = None
         if hasattr(target_face, "aged_kv_map"):
             target_face.aged_kv_map = None
         target_face.deleteLater()
@@ -195,6 +201,85 @@ def uncheck_all_merged_embeddings(main_window: "MainWindow"):
         torch.cuda.empty_cache()
 
 
+def select_new_faces_for_target_list(
+    detected_faces: list,
+    existing_target_faces: dict,
+    face_parameters: Mapping,
+    default_parameters: Mapping | None,
+    removed_embeddings: list,
+    recognition_model: str,
+    function_worker,
+) -> list:
+    """Return only newly discovered faces from a single frame using 1-to-1 matching.
+
+    Distinct faces physically present at the same time in the same frame are
+    never compared against each other, and each pre-existing target face (or
+    removed face embedding) can claim at most one face in this frame. This
+    prevents two similar-looking people in the same shot from suppressing each
+    other when clicking Find Faces.
+    """
+    if not detected_faces:
+        return []
+
+    raw_default_data = getattr(default_parameters, "data", None)
+    if isinstance(default_parameters, Mapping):
+        default_params = dict(default_parameters)
+    elif isinstance(raw_default_data, Mapping):
+        default_params = dict(raw_default_data)
+    else:
+        default_params = {}
+    default_params.setdefault("SimilarityThresholdSlider", 60.0)
+
+    unmatched_indices = list(range(len(detected_faces)))
+
+    # 1. Optimal 1-to-1 Hungarian match against pre-existing target faces only
+    if existing_target_faces:
+        detected_embeddings = [face[1] for face in detected_faces]
+        assignments = misc_helpers.assign_faces_to_targets(
+            detected_embeddings,
+            function_worker,
+            existing_target_faces,
+            face_parameters,
+            default_params,
+            recognition_model,
+            only_best_match=True,
+        )
+        unmatched_indices = [
+            idx
+            for idx, (assigned_target, _params, _score) in enumerate(assignments)
+            if assigned_target is None
+        ]
+
+    # 2. Optimal 1-to-1 match remaining faces against user-removed embeddings (>= 60.0)
+    if unmatched_indices and removed_embeddings:
+        num_rem_faces = len(unmatched_indices)
+        num_removed = len(removed_embeddings)
+        invalid_cost = 1e6
+        cost_matrix = numpy.full(
+            (num_rem_faces, num_removed), invalid_cost, dtype=numpy.float64
+        )
+        eligible_matrix = numpy.zeros((num_rem_faces, num_removed), dtype=bool)
+        for row_i, face_idx in enumerate(unmatched_indices):
+            face_emb = detected_faces[face_idx][1]
+            for col_j, removed_emb in enumerate(removed_embeddings):
+                sim = float(function_worker.findCosineDistance(removed_emb, face_emb))
+                if sim >= 60.0:
+                    eligible_matrix[row_i, col_j] = True
+                    cost_matrix[row_i, col_j] = -sim
+
+        row_ind, col_ind = linear_sum_assignment(cost_matrix)
+        suppressed_rows = {
+            int(r) for r, c in zip(row_ind, col_ind) if eligible_matrix[r, c]
+        }
+        unmatched_indices = [
+            face_idx
+            for row_i, face_idx in enumerate(unmatched_indices)
+            if row_i not in suppressed_rows
+        ]
+
+    return [detected_faces[idx] for idx in unmatched_indices]
+
+
 def find_target_faces(main_window: "MainWindow", clear_removed_faces: bool = False):
     from app.ui.widgets.actions import video_control_actions
 
@@ -220,10 +305,13 @@ def find_target_faces(main_window: "MainWindow", clear_removed_faces: bool = Fal
                 video_processor.stop_processing(refresh_current_frame=False)
                 media_capture = video_processor.media_capture
             if media_capture:
+                frame_num = video_processor.current_frame_number
+                if not getattr(video_processor, "processing", False) and hasattr(
+                    main_window, "videoSeekSlider"
+                ):
+                    frame_num = main_window.videoSeekSlider.value()
                 # Position frame before read
-                media_capture.set(
-                    cv2.CAP_PROP_POS_FRAMES, video_processor.current_frame_number
-                )
+                misc_helpers.seek_frame(media_capture, frame_num)
                 # Pass rotation
                 ret, frame = misc_helpers.read_frame(
                     media_capture, video_processor.media_rotation
@@ -273,7 +361,7 @@ def find_target_faces(main_window: "MainWindow", clear_removed_faces: bool = Fal
             faces_list: list = []
             similarity_type = str("Auto")
             recognition_model = str(
-                control.get("RecognitionModelSelection", "arcface_128")
+                control.get("RecognitionModelSelection", "Inswapper128ArcFace")
             )
 
             if control.get("VR180ModeEnableToggle", False):
@@ -314,15 +402,19 @@ def find_target_faces(main_window: "MainWindow", clear_removed_faces: bool = Fal
                         ]
                     )
             else:
+                detect_mode = str(control.get("DetectorModelSelection", "RetinaFace"))
+                detector_input_size = misc_helpers.resolve_detector_input_size(
+                    control, detect_mode
+                )
                 _, kpss_5, _ = main_window.function_worker.run_detect(
                     img,
-                    control.get("DetectorModelSelection", "retinaface_10g"),
-                    max_num=control.get("MaxFacesToDetectSlider", 1),
+                    detect_mode,
+                    max_num=control.get("MaxFacesToDetectSlider", 20),
                     score=float(control.get("DetectorScoreSlider", 50)) / 100.0,
-                    input_size=(512, 512),
+                    input_size=detector_input_size,
                     use_landmark_detection=control.get("LandmarkDetectToggle", False),
                     landmark_detect_mode=control.get(
-                        "LandmarkDetectModelSelection", "2D106Det"
+                        "LandmarkDetectModelSelection", "203"
                     ),
                     landmark_score=float(control.get("LandmarkDetectScoreSlider", 50))
                     / 100.0,
@@ -330,6 +422,8 @@ def find_target_faces(main_window: "MainWindow", clear_removed_faces: bool = Fal
                     rotation_angles=[0]
                     if not control.get("AutoRotationToggle", False)
                     else [0, 90, 180, 270],
+                    use_mean_eyes=control.get("LandmarkMeanEyesToggle", False),
+                    bypass_bytetrack=True,
                 )
 
                 for face_kps in kpss_5:
@@ -348,96 +442,142 @@ def find_target_faces(main_window: "MainWindow", clear_removed_faces: bool = Fal
                 removed_embeddings = (
                     getattr(main_window, "_removed_target_face_embeddings", []) or []
                 )
+                faces_to_add = select_new_faces_for_target_list(
+                    faces_list,
+                    dict(main_window.target_faces),
+                    main_window.parameters,
+                    getattr(main_window, "default_parameters", None),
+                    removed_embeddings,
+                    recognition_model,
+                    main_window.function_worker,
+                )
 
-                # Loop through all faces in video frame
-                for face in faces_list:
-                    found = False
-                    # Check if this face has already been found
-                    for face_id, target_face in main_window.target_faces.items():
-                        parameters = main_window.parameters[target_face.face_id]
-                        threshhold = parameters.get("SimilarityThresholdSlider", 60.0)
-                        if main_window.function_worker.findCosineDistance(
-                            target_face.get_embedding(recognition_model),
-                            face[1],
-                        ) >= float(threshhold):
-                            found = True
-                            break
+                # Add only faces not already matched 1-to-1 to an existing or removed face
+                for face in faces_to_add:
+                    face_img = face[2].cpu().numpy()
+                    face_img = face_img[..., ::-1]  # Swap the channels from RGB to BGR
+                    face_img = numpy.ascontiguousarray(face_img)
 
-                    # Skip faces the user removed until Find Faces is pressed again
-                    if not found and removed_embeddings:
-                        for removed_emb in removed_embeddings:
-                            if (
-                                main_window.function_worker.findCosineDistance(
-                                    removed_emb, face[1]
-                                )
-                                >= 60.0
-                            ):
-                                found = True
-                                break
+                    # Make native Qimage
+                    height, width, channel = face_img.shape
+                    bytes_per_line = 3 * width
+                    q_image = QtGui.QImage(
+                        face_img.data,
+                        width,
+                        height,
+                        bytes_per_line,
+                        QtGui.QImage.Format_BGR888,
+                    ).copy()
 
-                    if not found:
-                        face_img = face[2].cpu().numpy()
-                        face_img = face_img[
-                            ..., ::-1
-                        ]  # Swap the channels from RGB to BGR
-                        face_img = numpy.ascontiguousarray(face_img)
+                    # Only store the embedding for the currently selected recognition model
+                    embedding_store: Dict[str, numpy.ndarray] = {}
+                    selected_recognition_model = control.get(
+                        "RecognitionModelSelection", "Inswapper128ArcFace"
+                    )
 
-                        # Make native Qimage
-                        height, width, channel = face_img.shape
-                        bytes_per_line = 3 * width
-                        q_image = QtGui.QImage(
-                            face_img.data,
-                            width,
-                            height,
-                            bytes_per_line,
-                            QtGui.QImage.Format_BGR888,
-                        ).copy()
+                    # The embedding for the selected model was already calculated
+                    embedding_store[str(selected_recognition_model)] = face[1]
 
-                        # Only store the embedding for the currently selected recognition model
-                        embedding_store: Dict[str, numpy.ndarray] = {}
-                        selected_recognition_model = control.get(
-                            "RecognitionModelSelection", "arcface_128"
-                        )
-
-                        # The embedding for the selected model was already calculated
-                        embedding_store[str(selected_recognition_model)] = face[1]
-
-                        face_id = str(uuid.uuid1())
-
-                        # Pass QImage instead of Pixmap
-                        list_view_actions.add_media_thumbnail_to_target_faces_list(
-                            main_window, face_img, embedding_store, q_image, face_id
-                        )
-
-                        if control.get("KeepInputToggle", False) or control.get(
-                            "AutoSwapToggle", False
+                    # Capture a compact loose unaligned BGR ROI + local kps_5 so
+                    # lazy extraction for other recognition models (e.g. SimSwap,
+                    # GhostFace, CSCS) never double-warps the 112x112 thumbnail.
+                    source_roi_bgr = None
+                    source_kps_5_local = None
+                    try:
+                        src_tensor_chw = face[3]
+                        face_kps_orig = face[0]
+                        if (
+                            isinstance(src_tensor_chw, torch.Tensor)
+                            and src_tensor_chw.ndim == 3
+                            and face_kps_orig is not None
+                            and len(face_kps_orig) == 5
                         ):
-                            new_target_face = main_window.target_faces.get(face_id)
-                            if new_target_face:
-                                # Assign checked Input Faces
-                                for (
-                                    input_face_id,
-                                    input_face_button,
-                                ) in main_window.input_faces.items():
-                                    if input_face_button.isChecked():
-                                        new_target_face.assigned_input_faces[
-                                            input_face_id
-                                        ] = input_face_button.embedding_store
+                            from app.processors.utils import faceutil
 
-                                # Assign checked Embeddings
-                                for (
-                                    embed_id,
-                                    embed_button,
-                                ) in list_view_actions.get_all_merged_embeddings(
-                                    main_window
-                                ).items():
-                                    if embed_button.isChecked():
-                                        new_target_face.assigned_merged_embeddings[
-                                            embed_id
-                                        ] = embed_button.embedding_store
+                            src_h_t, src_w_t = (
+                                int(src_tensor_chw.shape[1]),
+                                int(src_tensor_chw.shape[2]),
+                            )
+                            rx1, ry1, rx2, ry2 = faceutil.compute_face_box_roi(
+                                src_h_t,
+                                src_w_t,
+                                kps=face_kps_orig,
+                                scale=2.5,
+                                min_side=128,
+                            )
+                            roi_rgb_np = (
+                                src_tensor_chw[:, ry1:ry2, rx1:rx2]
+                                .permute(1, 2, 0)
+                                .detach()
+                                .cpu()
+                                .numpy()
+                            )
+                            roi_bgr = numpy.ascontiguousarray(roi_rgb_np[..., ::-1])
+                            loc_kps = numpy.asarray(
+                                face_kps_orig, dtype=numpy.float32
+                            ).copy()
+                            loc_kps[:, 0] -= float(rx1)
+                            loc_kps[:, 1] -= float(ry1)
+                            rh, rw = roi_bgr.shape[:2]
+                            max_side = max(rh, rw)
+                            if max_side > 256:
+                                s_down = 256.0 / float(max_side)
+                                new_w_r = max(1, int(round(rw * s_down)))
+                                new_h_r = max(1, int(round(rh * s_down)))
+                                roi_bgr = cv2.resize(
+                                    roi_bgr,
+                                    (new_w_r, new_h_r),
+                                    interpolation=cv2.INTER_AREA,
+                                )
+                                loc_kps[:, 0] *= new_w_r / float(rw)
+                                loc_kps[:, 1] *= new_h_r / float(rh)
+                            source_roi_bgr = roi_bgr
+                            source_kps_5_local = loc_kps
+                    except Exception:
+                        source_roi_bgr = None
+                        source_kps_5_local = None
 
-                                # Recalculate assigned embeddings
-                                new_target_face.calculate_assigned_input_embedding()
+                    face_id = str(uuid.uuid1())
+
+                    # Pass QImage instead of Pixmap (keep exact 5-arg signature for
+                    # compatibility with callers/mocks, then attach loose ROI fields).
+                    list_view_actions.add_media_thumbnail_to_target_faces_list(
+                        main_window, face_img, embedding_store, q_image, face_id
+                    )
+                    created_tf = main_window.target_faces.get(face_id)
+                    if created_tf is not None:
+                        created_tf._source_roi = source_roi_bgr
+                        created_tf._source_kps_5 = source_kps_5_local
+
+                    if control.get("KeepInputToggle", False) or control.get(
+                        "AutoSwapToggle", False
+                    ):
+                        new_target_face = main_window.target_faces.get(face_id)
+                        if new_target_face:
+                            # Assign checked Input Faces
+                            for (
+                                input_face_id,
+                                input_face_button,
+                            ) in main_window.input_faces.items():
+                                if input_face_button.isChecked():
+                                    new_target_face.assigned_input_faces[
+                                        input_face_id
+                                    ] = input_face_button.embedding_store
+
+                            # Assign checked Embeddings
+                            for (
+                                embed_id,
+                                embed_button,
+                            ) in list_view_actions.get_all_merged_embeddings(
+                                main_window
+                            ).items():
+                                if embed_button.isChecked():
+                                    new_target_face.assigned_merged_embeddings[
+                                        embed_id
+                                    ] = embed_button.embedding_store
+
+                            # Recalculate assigned embeddings
+                            new_target_face.calculate_assigned_input_embedding()
 
             # Select the first target face if no target face is already selected
             if main_window.target_faces and not main_window.selected_target_face_id:

@@ -1,10 +1,12 @@
 import logging
+import math
 import threading
 from itertools import product as product
-from typing import TYPE_CHECKING, List, Dict, Optional, Any, Callable
+from typing import TYPE_CHECKING, List, Dict, Optional, Any, Callable, Sequence
 
 import torch
 import numpy as np
+from scipy.optimize import linear_sum_assignment
 from torchvision.transforms import v2
 
 if TYPE_CHECKING:
@@ -13,6 +15,293 @@ if TYPE_CHECKING:
 from app.processors.utils import faceutil
 
 logger = logging.getLogger(__name__)
+
+
+def assign_head_bboxes_to_faces(
+    head_bboxes: np.ndarray | Sequence[np.ndarray] | None,
+    face_bboxes: np.ndarray | Sequence[np.ndarray] | None,
+) -> list[np.ndarray | None]:
+    """Exclusively assign whole-head boxes to detected faces (1-to-1 Hungarian).
+
+    Prevents two closely embracing faces from both selecting the same head box
+    when running HRFFA or YawNet. Returns a list aligned 1-to-1 with
+    ``face_bboxes`` where each entry is either the matched head box row (preserving
+    any score column) or ``None`` when no head box covers that face.
+    """
+    if face_bboxes is None or len(face_bboxes) == 0:
+        return []
+    num_faces = len(face_bboxes)
+    if head_bboxes is None or len(head_bboxes) == 0:
+        return [None] * num_faces
+
+    heads = np.asarray(head_bboxes, dtype=np.float32)
+    if heads.ndim == 1:
+        heads = heads.reshape(1, -1)
+    if heads.ndim != 2 or heads.shape[1] < 4 or heads.shape[0] == 0:
+        return [None] * num_faces
+
+    faces = np.asarray(face_bboxes, dtype=np.float32)
+    if faces.ndim == 1:
+        faces = faces.reshape(1, -1)
+    if faces.ndim != 2 or faces.shape[1] < 4:
+        return [None] * num_faces
+
+    num_heads = heads.shape[0]
+    invalid_cost = 1e6
+    cost_matrix = np.full((num_faces, num_heads), invalid_cost, dtype=np.float64)
+
+    for face_idx in range(num_faces):
+        fx1, fy1, fx2, fy2 = (float(v) for v in faces[face_idx, :4])
+        face_w = max(0.0, fx2 - fx1)
+        face_h = max(0.0, fy2 - fy1)
+        face_area = face_w * face_h
+        if face_area <= 1e-6:
+            continue
+        fcx = 0.5 * (fx1 + fx2)
+        fcy = 0.5 * (fy1 + fy2)
+
+        for head_idx in range(num_heads):
+            hx1, hy1, hx2, hy2 = (float(v) for v in heads[head_idx, :4])
+            head_w = max(1.0, hx2 - hx1)
+            head_h = max(1.0, hy2 - hy1)
+            ix1 = max(hx1, fx1)
+            iy1 = max(hy1, fy1)
+            ix2 = min(hx2, fx2)
+            iy2 = min(hy2, fy2)
+            inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+            containment = inter / face_area
+
+            hcx = 0.5 * (hx1 + hx2)
+            hcy = 0.5 * (hy1 + hy2)
+            head_diag = max(1.0, math.hypot(head_w, head_h))
+            norm_dist = math.hypot(hcx - fcx, hcy - fcy) / head_diag
+
+            # Candidate is valid if the head box covers >= 40% of the face OR
+            # its padded bounds contain the face center with some overlap.
+            margin_x = 0.15 * head_w
+            margin_y = 0.15 * head_h
+            center_inside = (hx1 - margin_x) <= fcx <= (hx2 + margin_x) and (
+                hy1 - margin_y
+            ) <= fcy <= (hy2 + margin_y)
+            if containment >= 0.40 or (center_inside and containment > 0.05):
+                cost_matrix[face_idx, head_idx] = (1.0 - containment) + 0.5 * norm_dist
+
+    assigned: list[np.ndarray | None] = [None] * num_faces
+    row_ind, col_ind = linear_sum_assignment(cost_matrix)
+    for face_idx, head_idx in zip(row_ind, col_ind):
+        if cost_matrix[face_idx, head_idx] < invalid_cost * 0.5:
+            assigned[int(face_idx)] = heads[int(head_idx)].copy()
+    return assigned
+
+
+def mask_neighbor_faces_in_crop(
+    crop_img: torch.Tensor,
+    target_bbox: np.ndarray,
+    neighbor_bboxes: Sequence[np.ndarray] | None,
+) -> torch.Tensor:
+    """Suppress pixels belonging strictly to neighboring faces inside a landmark crop.
+
+    Operates on a small local ROI clone (CHW tensor) so single-face frames pay
+    zero cost. Preserves the target face's inner core and only fills pixels on
+    the neighbor side of the midpoint bisector between target and neighbor.
+    """
+    if (
+        not neighbor_bboxes
+        or not isinstance(crop_img, torch.Tensor)
+        or crop_img.ndim != 3
+    ):
+        return crop_img
+
+    _, roi_h, roi_w = crop_img.shape
+    if roi_h <= 0 or roi_w <= 0:
+        return crop_img
+
+    tx1, ty1, tx2, ty2 = (
+        float(v) for v in np.asarray(target_bbox, dtype=np.float32)[:4]
+    )
+    tw = max(1.0, tx2 - tx1)
+    th = max(1.0, ty2 - ty1)
+    tcx = 0.5 * (tx1 + tx2)
+    tcy = 0.5 * (ty1 + ty2)
+
+    # Protected inner 70% core of the target face so we never erase target features
+    core_x1 = tx1 + 0.15 * tw
+    core_x2 = tx2 - 0.15 * tw
+    core_y1 = ty1 + 0.15 * th
+    core_y2 = ty2 - 0.15 * th
+
+    fill_color = (
+        crop_img.float()
+        .mean(dim=(1, 2))
+        .round()
+        .clamp(0.0, 255.0)
+        .to(crop_img.dtype)
+        .view(-1, 1, 1)
+    )
+
+    for nb in neighbor_bboxes:
+        if nb is None:
+            continue
+        nb_arr = np.asarray(nb, dtype=np.float32).reshape(-1)
+        if nb_arr.size < 4:
+            continue
+        nx1, ny1, nx2, ny2 = (float(v) for v in nb_arr[:4])
+        ix1 = max(0, int(math.floor(nx1)))
+        iy1 = max(0, int(math.floor(ny1)))
+        ix2 = min(roi_w, int(math.ceil(nx2)))
+        iy2 = min(roi_h, int(math.ceil(ny2)))
+        if ix2 <= ix1 or iy2 <= iy1:
+            continue
+
+        ncx = 0.5 * (nx1 + nx2)
+        ncy = 0.5 * (ny1 + ny2)
+        dx = ncx - tcx
+        dy = ncy - tcy
+        dist = math.hypot(dx, dy)
+        if dist < 1e-3:
+            continue
+
+        mid_x = 0.5 * (tcx + ncx)
+        mid_y = 0.5 * (tcy + ncy)
+
+        yy = torch.arange(iy1, iy2, device=crop_img.device, dtype=torch.float32).view(
+            -1, 1
+        )
+        xx = torch.arange(ix1, ix2, device=crop_img.device, dtype=torch.float32).view(
+            1, -1
+        )
+
+        # Neighbor side of the Voronoi bisector AND outside the target's protected core
+        on_neighbor_side = ((xx - mid_x) * dx + (yy - mid_y) * dy) > 0.0
+        outside_target_core = ~(
+            (xx >= core_x1) & (xx <= core_x2) & (yy >= core_y1) & (yy <= core_y2)
+        )
+        suppress_mask = (on_neighbor_side & outside_target_core).unsqueeze(0)
+        if suppress_mask.any():
+            patch = crop_img[:, iy1:iy2, ix1:ix2]
+            crop_img[:, iy1:iy2, ix1:ix2] = torch.where(
+                suppress_mask, fill_color, patch
+            )
+
+    return crop_img
+
+
+def _prepare_neighbor_masked_roi(
+    img: torch.Tensor,
+    bbox: np.ndarray,
+    det_kpss: Any,
+    neighbor_bboxes: Sequence[np.ndarray] | None,
+    head_bboxes: Any = None,
+) -> tuple[torch.Tensor, np.ndarray, Any, Any, tuple[float, float]]:
+    """Extract and mask a small local ROI around ``bbox`` only when a neighbor overlaps.
+
+    Returns ``(roi_img, local_bbox, local_det_kpss, local_head_bboxes, (offset_x, offset_y))``.
+    When no neighbor overlaps the padded crop region, returns the original inputs
+    untouched with offset ``(0.0, 0.0)`` and zero memory copies.
+    """
+    if (
+        not neighbor_bboxes
+        or not isinstance(img, torch.Tensor)
+        or img.ndim != 3
+        or bbox is None
+    ):
+        return img, bbox, det_kpss, head_bboxes, (0.0, 0.0)
+
+    _, img_h, img_w = img.shape
+    tb = np.asarray(bbox, dtype=np.float32).reshape(-1)
+    if tb.size < 4:
+        return img, bbox, det_kpss, head_bboxes, (0.0, 0.0)
+
+    tx1, ty1, tx2, ty2 = (float(v) for v in tb[:4])
+    max_side = max(1.0, tx2 - tx1, ty2 - ty1)
+    check_pad = 0.75 * max_side
+
+    nearby_neighbors: list[np.ndarray] = []
+    for nb in neighbor_bboxes:
+        if nb is None:
+            continue
+        nb_arr = np.asarray(nb, dtype=np.float32).reshape(-1)
+        if nb_arr.size < 4:
+            continue
+        if (
+            nb_arr[2] >= (tx1 - check_pad)
+            and nb_arr[0] <= (tx2 + check_pad)
+            and nb_arr[3] >= (ty1 - check_pad)
+            and nb_arr[1] <= (ty2 + check_pad)
+        ):
+            nearby_neighbors.append(nb_arr[:4])
+
+    if not nearby_neighbors:
+        return img, bbox, det_kpss, head_bboxes, (0.0, 0.0)
+
+    roi_pad = 1.25 * max_side
+    rx1 = max(0, int(math.floor(tx1 - roi_pad)))
+    ry1 = max(0, int(math.floor(ty1 - roi_pad)))
+    rx2 = min(int(img_w), int(math.ceil(tx2 + roi_pad)))
+    ry2 = min(int(img_h), int(math.ceil(ty2 + roi_pad)))
+
+    if head_bboxes is not None and len(head_bboxes) > 0:
+        hb_arr = np.asarray(head_bboxes, dtype=np.float32)
+        if hb_arr.ndim == 1:
+            hb_arr = hb_arr.reshape(1, -1)
+        if hb_arr.ndim == 2 and hb_arr.shape[1] >= 4:
+            rx1 = max(
+                0, min(rx1, int(math.floor(float(hb_arr[:, 0].min()) - 0.2 * max_side)))
+            )
+            ry1 = max(
+                0, min(ry1, int(math.floor(float(hb_arr[:, 1].min()) - 0.2 * max_side)))
+            )
+            rx2 = min(
+                int(img_w),
+                max(rx2, int(math.ceil(float(hb_arr[:, 2].max()) + 0.2 * max_side))),
+            )
+            ry2 = min(
+                int(img_h),
+                max(ry2, int(math.ceil(float(hb_arr[:, 3].max()) + 0.2 * max_side))),
+            )
+
+    if rx2 <= rx1 or ry2 <= ry1:
+        return img, bbox, det_kpss, head_bboxes, (0.0, 0.0)
+
+    roi_clone = img[:, ry1:ry2, rx1:rx2].clone()
+    local_bbox = tb.copy()
+    local_bbox[0] -= rx1
+    local_bbox[2] -= rx1
+    local_bbox[1] -= ry1
+    local_bbox[3] -= ry1
+
+    local_neighbors: list[np.ndarray] = []
+    for nb_arr in nearby_neighbors:
+        shifted_nb = nb_arr.copy()
+        shifted_nb[0] -= rx1
+        shifted_nb[2] -= rx1
+        shifted_nb[1] -= ry1
+        shifted_nb[3] -= ry1
+        local_neighbors.append(shifted_nb)
+
+    roi_clone = mask_neighbor_faces_in_crop(roi_clone, local_bbox, local_neighbors)
+
+    local_det_kpss = det_kpss
+    if det_kpss is not None and len(det_kpss) > 0:
+        local_det_kpss = np.asarray(det_kpss, dtype=np.float32).copy()
+        local_det_kpss[:, 0] -= rx1
+        local_det_kpss[:, 1] -= ry1
+
+    local_head_bboxes = head_bboxes
+    if head_bboxes is not None and len(head_bboxes) > 0:
+        local_head_bboxes = np.asarray(head_bboxes, dtype=np.float32).copy()
+        if local_head_bboxes.ndim == 1:
+            local_head_bboxes = local_head_bboxes.reshape(1, -1)
+        local_head_bboxes[:, [0, 2]] -= rx1
+        local_head_bboxes[:, [1, 3]] -= ry1
+
+    return (
+        roi_clone,
+        local_bbox,
+        local_det_kpss,
+        local_head_bboxes,
+        (float(rx1), float(ry1)),
+    )
 
 
 def _kps5_is_degenerate(kps5: np.ndarray, detect_mode: str = "203") -> bool:
@@ -248,16 +537,16 @@ class FaceLandmarkDetectors:
         detect_mode: str = "203",
         score: float = 0.5,
         from_points: bool = False,
-        **kwargs: dict,
+        **kwargs: Any,
     ) -> tuple[np.ndarray | list, np.ndarray | list, np.ndarray | list]:
         """
         Main dispatcher function to run a specific landmark detector.
         It handles model loading, caching, and calling the correct processing function.
         Accepts **kwargs to pass optional parameters like 'use_mean_eyes' to detectors.
         """
-        kpss_5: list = []
-        kpss: list = []
-        scores: list = []
+        kpss_5: np.ndarray | list = []
+        kpss: np.ndarray | list = []
+        scores: np.ndarray | list = []
 
         # Look up the detector information from the map.
         detector_info = self.detector_map.get(detect_mode)
@@ -296,28 +585,92 @@ class FaceLandmarkDetectors:
         # where the keypoint-based warp simply cannot work.
         has_valid_det_kpss = det_kpss is not None and len(det_kpss) >= 5
         is_degenerate = False
-        if has_valid_det_kpss:
+        # Only run 5-point degeneracy check on actual 5-point layouts; >5-point
+        # inputs (e.g. 68/98/203 passed to detect_landmark_203) use full-landmark
+        # similarity fitting where indices 0..4 are jaw contour points, not eyes/nose/mouth.
+        if det_kpss is not None and len(det_kpss) == 5:
             try:
                 is_degenerate = _kps5_is_degenerate(det_kpss, detect_mode=detect_mode)
             except TypeError:
                 is_degenerate = _kps5_is_degenerate(det_kpss)
 
-        # Fallback to BBox if keypoints are missing or face angle is too extreme
+        # Fallback to BBox if keypoints are missing or face angle is too extreme.
+        # Drop degenerate keypoints so _prepare_crop never spins the bbox fallback
+        # using collapsed profile eye coordinates, while preserving a safe roll
+        # angle from the vertical eye_center -> mouth_center axis for rolled profiles.
         effective_from_points = bool(
             from_points and has_valid_det_kpss and not is_degenerate
         )
+        effective_det_kpss = None if is_degenerate else det_kpss
+
+        fallback_roll_deg: float | None = None
+        if (
+            is_degenerate
+            and det_kpss is not None
+            and len(det_kpss) == 5
+            and bbox is not None
+        ):
+            pts5 = np.asarray(det_kpss, dtype=np.float64)
+            bbox_arr = np.asarray(bbox, dtype=np.float64).reshape(-1)
+            if (
+                pts5.shape == (5, 2)
+                and np.all(np.isfinite(pts5))
+                and bbox_arr.size >= 4
+            ):
+                max_bbox_side = max(
+                    1.0,
+                    float(bbox_arr[2] - bbox_arr[0]),
+                    float(bbox_arr[3] - bbox_arr[1]),
+                )
+                eye_mid = 0.5 * (pts5[0] + pts5[1])
+                mouth_mid = 0.5 * (pts5[3] + pts5[4])
+                if (
+                    math.hypot(mouth_mid[0] - eye_mid[0], mouth_mid[1] - eye_mid[1])
+                    >= 0.15 * max_bbox_side
+                ):
+                    fallback_roll_deg = faceutil.estimate_face_roll_angle_deg(pts5)
+
+        neighbor_bboxes = kwargs.pop("neighbor_bboxes", None)
+        call_kwargs = dict(kwargs)
+        if fallback_roll_deg is not None:
+            call_kwargs["fallback_roll_deg"] = fallback_roll_deg
+
+        # Automatically mask overlapping neighbor faces inside a small local ROI
+        # so landmark regressors lock exclusively onto the target face.
+        work_img, work_bbox, work_det_kpss, work_heads, (roi_ox, roi_oy) = (
+            _prepare_neighbor_masked_roi(
+                img,
+                bbox,
+                effective_det_kpss,
+                neighbor_bboxes,
+                head_bboxes=call_kwargs.get("head_bboxes"),
+            )
+        )
+        if work_heads is not call_kwargs.get("head_bboxes"):
+            call_kwargs["head_bboxes"] = work_heads
 
         # Call the specific detection function with kwargs
         try:
             kpss_5, kpss, scores = detection_function(
-                img,
-                bbox=bbox,
-                det_kpss=det_kpss,
+                work_img,
+                bbox=work_bbox,
+                det_kpss=work_det_kpss,
                 from_points=effective_from_points,
-                **kwargs,
+                **call_kwargs,
             )
         except faceutil.FaceAlignmentError:
             return [], [], []
+
+        if (roi_ox != 0.0 or roi_oy != 0.0) and len(kpss_5) > 0:
+            kpss_5_arr = np.asarray(kpss_5, dtype=np.float32).copy()
+            kpss_5_arr[:, 0] += roi_ox
+            kpss_5_arr[:, 1] += roi_oy
+            kpss_5 = kpss_5_arr
+            if len(kpss) > 0:
+                kpss_arr = np.asarray(kpss, dtype=np.float32).copy()
+                kpss_arr[:, 0] += roi_ox
+                kpss_arr[:, 1] += roi_oy
+                kpss = kpss_arr
 
         # --- Filtering Logic ---
         # We check if detection produced a result.
@@ -409,6 +762,7 @@ class FaceLandmarkDetectors:
         warp_mode: str | None = None,
         scale: float = 1.5,
         vy_ratio: float = 0.0,
+        fallback_roll_deg: float | None = None,
     ) -> tuple[torch.Tensor | None, np.ndarray | None, np.ndarray | None]:
         """
         Prepares a cropped and warped face image for a landmark detector.
@@ -418,8 +772,6 @@ class FaceLandmarkDetectors:
             Tuple[torch.Tensor, np.ndarray, np.ndarray]: The cropped image, the forward transform matrix (M),
                                                           and the inverse transform matrix (IM).
         """
-        import math
-
         if not from_points:
             # Align the face using the bounding box center and size.
             w, h = (bbox[2] - bbox[0]), (bbox[3] - bbox[1])
@@ -428,13 +780,28 @@ class FaceLandmarkDetectors:
             center = (bbox[2] + bbox[0]) / 2, (bbox[3] + bbox[1]) / 2
             _scale = target_size / (max(w, h) * scale)
 
-            # Correct math implementation to upright tilted faces in fallback mode.
+            # Upright tilted faces in bbox-fallback mode:
+            # 1) Prefer eye-line roll when eyes are clearly separated.
+            # 2) Otherwise fall back to eye-mid -> mouth-mid roll (handles lying/rolled profiles).
             angle = 0.0
-            if det_kpss is not None and len(det_kpss) >= 2:
+            if det_kpss is not None and len(det_kpss) == 5:
                 dx = det_kpss[1][0] - det_kpss[0][0]
                 dy = det_kpss[1][1] - det_kpss[0][1]
-                if math.hypot(dx, dy) > 1e-3:
+                if math.hypot(dx, dy) > 0.15 * max(float(w), float(h)):
                     angle = math.degrees(math.atan2(-dy, dx))
+                else:
+                    eye_mid_x = 0.5 * (float(det_kpss[0][0]) + float(det_kpss[1][0]))
+                    eye_mid_y = 0.5 * (float(det_kpss[0][1]) + float(det_kpss[1][1]))
+                    mouth_mid_x = 0.5 * (float(det_kpss[3][0]) + float(det_kpss[4][0]))
+                    mouth_mid_y = 0.5 * (float(det_kpss[3][1]) + float(det_kpss[4][1]))
+                    if math.hypot(
+                        mouth_mid_x - eye_mid_x, mouth_mid_y - eye_mid_y
+                    ) > 0.15 * max(float(w), float(h)):
+                        angle = -faceutil.estimate_face_roll_angle_deg(det_kpss)
+            elif fallback_roll_deg is not None and math.isfinite(
+                float(fallback_roll_deg)
+            ):
+                angle = -float(fallback_roll_deg)
 
             aimg, M = faceutil.transform(img, center, target_size, _scale, angle)
             IM = faceutil.invertAffineTransform(M)
@@ -549,7 +916,12 @@ class FaceLandmarkDetectors:
                 return [], [], []
             center = (bbox[2] + bbox[0]) / 2, (bbox[3] + bbox[1]) / 2
             _scale = 512.0 / (max(w, h) * 1.5)
-            image, M = faceutil.transform(img, center, 512, _scale, 0)
+            rotation = 0.0
+            if det_kpss is not None and len(det_kpss) == 5:
+                rotation = -faceutil.estimate_face_roll_angle_deg(det_kpss)
+            elif kwargs.get("fallback_roll_deg") is not None:
+                rotation = -float(kwargs["fallback_roll_deg"])
+            image, M = faceutil.transform(img, center, 512, _scale, rotation)
         else:
             image, M = faceutil.warp_face_by_face_landmark_5(
                 img,
@@ -614,17 +986,31 @@ class FaceLandmarkDetectors:
         landmarks = landmarks[mask]
 
         if len(scores) > 0:
-            # Sort directly on the GPU
-            order = torch.argsort(scores, descending=True)
-
-            # Transfer ONLY the best result to the CPU
-            best_landmark = landmarks[order[0]].cpu().numpy()
-            best_score = scores[order[0]].cpu().item()
-
-            # Reshape to standard (5, 2) format
-            best_landmark = np.array(
-                [[best_landmark[i], best_landmark[i + 1]] for i in range(0, 10, 2)]
+            # Prefer the detection centered in the 512x512 crop (our target face)
+            # instead of global highest score, so an embracing partner near the
+            # crop edge cannot hijack this face's 5-point landmarks.
+            candidate_kps = landmarks.view(-1, 5, 2)
+            candidate_centers = candidate_kps.mean(dim=1)
+            crop_center = torch.tensor(
+                [256.0, 256.0], dtype=torch.float32, device=target_device
             )
+            center_dists = torch.linalg.norm(candidate_centers - crop_center, dim=1)
+            center_radius = 0.38 * 512.0
+            near_center_mask = center_dists <= center_radius
+            if near_center_mask.any():
+                # Combine proximity and confidence among candidates near crop center
+                near_indices = torch.nonzero(near_center_mask, as_tuple=False).squeeze(
+                    1
+                )
+                near_scores = scores[near_indices]
+                near_dists = center_dists[near_indices] / center_radius
+                combined_rank = near_scores - 0.35 * near_dists
+                chosen_idx = near_indices[int(torch.argmax(combined_rank).item())]
+            else:
+                chosen_idx = torch.argmin(center_dists)
+
+            best_landmark = candidate_kps[chosen_idx].cpu().numpy()
+            best_score = scores[chosen_idx].cpu().item()
 
             # Transform landmarks back to the original image's coordinate space.
             IM = faceutil.invertAffineTransform(M)
@@ -686,7 +1072,13 @@ class FaceLandmarkDetectors:
         self, img, bbox, det_kpss, from_points=False, **kwargs
     ):
         aimg, _, IM = self._prepare_crop(
-            img, bbox, det_kpss, from_points, target_size=192, warp_mode="arcface128"
+            img,
+            bbox,
+            det_kpss,
+            from_points,
+            target_size=192,
+            warp_mode="arcface128",
+            fallback_roll_deg=kwargs.get("fallback_roll_deg"),
         )
         if aimg is None:
             return [], [], []
@@ -782,7 +1174,13 @@ class FaceLandmarkDetectors:
         self, img, bbox, det_kpss, from_points=False, **kwargs
     ):
         aimg, _, IM = self._prepare_crop(
-            img, bbox, det_kpss, from_points, target_size=192, warp_mode="arcface128"
+            img,
+            bbox,
+            det_kpss,
+            from_points,
+            target_size=192,
+            warp_mode="arcface128",
+            fallback_roll_deg=kwargs.get("fallback_roll_deg"),
         )
         if aimg is None:
             return [], [], []
@@ -835,6 +1233,7 @@ class FaceLandmarkDetectors:
             warp_mode=warp_mode,
             scale=1.5,
             vy_ratio=-0.1,
+            fallback_roll_deg=kwargs.get("fallback_roll_deg"),
         )
         if aimg is None:
             return [], [], []
@@ -869,18 +1268,6 @@ class FaceLandmarkDetectors:
         # Extract the 'use_mean_eyes' parameter from kwargs, default to False.
         use_mean_eyes = kwargs.get("use_mean_eyes", False)
 
-        # Ensure the 'FaceBlendShapes' dependency is loaded before we proceed
-        if not self.models_processor.models.get("FaceBlendShapes"):
-            # We use load_model, which handles caching. If it fails, it will return None.
-            if not self.models_processor.load_model("FaceBlendShapes"):
-                print(
-                    "[ERROR] Failed to load dependency 'FaceBlendShapes'. Aborting landmark detection."
-                )
-                return [], [], []  # Fail fast
-            else:
-                with self._cache_lock:
-                    self.active_landmark_models.add("FaceBlendShapes")
-
         aimg, _, IM = self._prepare_crop(
             img,
             bbox,
@@ -889,6 +1276,7 @@ class FaceLandmarkDetectors:
             target_size=256,
             warp_mode="arcfacemap",
             scale=1.5,
+            fallback_roll_deg=kwargs.get("fallback_roll_deg"),
         )
         if aimg is None:
             return [], [], []
@@ -907,25 +1295,12 @@ class FaceLandmarkDetectors:
         if len(landmarks) > 0:
             landmark = faceutil.trans_points3d(landmarks[0], IM)[:, :2].reshape(-1, 2)
 
-            # This model uses a second network ('FaceBlendShapes') to get scores.
-            with self._cache_lock:
-                self.active_landmark_models.add("FaceBlendShapes")
-            landmark_for_score = landmark[self.models_processor.LandmarksSubsetIdxs]
-            landmark_for_score = torch.from_numpy(
-                np.expand_dims(landmark_for_score, axis=0).astype(np.float32)
-            ).to(self.models_processor.device)
-            landmark_score = []
-            net_outs = self._run_onnx_binding(
-                "FaceBlendShapes", {"input_points": landmark_for_score}, ["output"]
-            )
-            if net_outs and len(net_outs) > 0:
-                landmark_score = net_outs[0].flatten()
-
-            # Pass 'use_mean_eyes' to the converter.
+            # Skip unused FaceBlendShapes forward pass (its 52 expression scores
+            # were never used for filtering or alignment).
             landmark_5 = faceutil.convert_face_landmark_478_to_5(
                 landmark, use_mean_eyes=use_mean_eyes
             )
-            return landmark_5, landmark, landmark_score
+            return landmark_5, landmark, []
         return [], [], []
 
     def _prepare_upright_square_crop(
@@ -934,6 +1309,7 @@ class FaceLandmarkDetectors:
         bbox: np.ndarray,
         det_kpss: np.ndarray | None,
         crop_scale: float,
+        fallback_roll_deg: float | None = None,
     ) -> tuple[torch.Tensor | None, np.ndarray | None]:
         """
         Crop for TUFA / ORFormer: an upright square of side ``crop_scale * max(w, h)``
@@ -947,10 +1323,11 @@ class FaceLandmarkDetectors:
         caller's flag is ignored rather than silently producing an out-of-distribution
         crop. See onnx-export-notes.md §4.
 
-        Roll correction from the eye keypoints IS kept (``_prepare_crop`` does this for
-        the bbox path): both models trained with +-15 deg rotation augmentation, so
-        uprighting keeps the face inside that range, whereas a heavily rolled face
-        would be far outside it.
+        Roll correction from the eye keypoints (or vertical eye->mouth fallback on
+        rolled profiles) IS kept (``_prepare_crop`` does this for the bbox path):
+        both models trained with +-15 deg rotation augmentation, so uprighting keeps
+        the face inside that range, whereas a heavily rolled face would be far
+        outside it.
         """
         aimg, _M, IM = self._prepare_crop(
             img,
@@ -959,6 +1336,7 @@ class FaceLandmarkDetectors:
             from_points=False,
             target_size=256,
             scale=crop_scale,
+            fallback_roll_deg=fallback_roll_deg,
         )
         if aimg is None:
             return None, None
@@ -970,7 +1348,13 @@ class FaceLandmarkDetectors:
         self, img, bbox, det_kpss, from_points=False, **kwargs
     ):
         """TUFA, 98-point WFLW topology. Output is normalised, hence the * 256.0."""
-        aimg, IM = self._prepare_upright_square_crop(img, bbox, det_kpss, 1.15)
+        aimg, IM = self._prepare_upright_square_crop(
+            img,
+            bbox,
+            det_kpss,
+            1.15,
+            fallback_roll_deg=kwargs.get("fallback_roll_deg"),
+        )
         if aimg is None:
             return [], [], []
 
@@ -997,7 +1381,14 @@ class FaceLandmarkDetectors:
         structure prompt baked into the graph differs — so the * 256.0 denormalisation,
         the 1.15 crop scale and the "no confidence head" behaviour all carry over.
         """
-        aimg, IM = self._prepare_upright_square_crop(img, bbox, det_kpss, 1.15)
+        use_mean_eyes = kwargs.get("use_mean_eyes", False)
+        aimg, IM = self._prepare_upright_square_crop(
+            img,
+            bbox,
+            det_kpss,
+            1.15,
+            fallback_roll_deg=kwargs.get("fallback_roll_deg"),
+        )
         if aimg is None:
             return [], [], []
 
@@ -1010,7 +1401,9 @@ class FaceLandmarkDetectors:
         pred = net_outs[0].reshape((-1, 2)) * 256.0
         pred = faceutil.trans_points2d(pred, IM)
 
-        landmark_5, _ = faceutil.convert_face_landmark_314_to_5(pred, np.zeros(314))
+        landmark_5, _ = faceutil.convert_face_landmark_314_to_5(
+            pred, np.zeros(314), use_mean_eyes=use_mean_eyes
+        )
         return landmark_5, pred, []
 
     # --- HRFFA -------------------------------------------------------------
@@ -1167,23 +1560,26 @@ class FaceLandmarkDetectors:
 
         best: np.ndarray | None = None
         if head_bboxes is not None and len(head_bboxes) > 0 and face_area > 0.0:
-            heads = np.asarray(head_bboxes, dtype=np.float32).reshape(-1, 5)
-            ix1 = np.maximum(heads[:, 0], fx1)
-            iy1 = np.maximum(heads[:, 1], fy1)
-            ix2 = np.minimum(heads[:, 2], fx2)
-            iy2 = np.minimum(heads[:, 3], fy2)
-            inter = np.clip(ix2 - ix1, 0, None) * np.clip(iy2 - iy1, 0, None)
-            containment = inter / face_area
+            heads = np.asarray(head_bboxes, dtype=np.float32)
+            if heads.ndim == 1:
+                heads = heads.reshape(1, -1)
+            if heads.ndim == 2 and heads.shape[1] >= 4:
+                ix1 = np.maximum(heads[:, 0], fx1)
+                iy1 = np.maximum(heads[:, 1], fy1)
+                ix2 = np.minimum(heads[:, 2], fx2)
+                iy2 = np.minimum(heads[:, 3], fy2)
+                inter = np.clip(ix2 - ix1, 0, None) * np.clip(iy2 - iy1, 0, None)
+                containment = inter / face_area
 
-            candidates = np.flatnonzero(containment >= 0.5)
-            if len(candidates) > 0:
-                fcx, fcy = (fx1 + fx2) / 2.0, (fy1 + fy2) / 2.0
-                hcx = (heads[candidates, 0] + heads[candidates, 2]) / 2.0
-                hcy = (heads[candidates, 1] + heads[candidates, 3]) / 2.0
-                dist = np.hypot(hcx - fcx, hcy - fcy)
-                # Highest containment wins; centre distance only breaks near-ties.
-                order = np.lexsort((dist, -containment[candidates]))
-                best = heads[candidates[order[0]], :4].copy()
+                candidates = np.flatnonzero(containment >= 0.5)
+                if len(candidates) > 0:
+                    fcx, fcy = (fx1 + fx2) / 2.0, (fy1 + fy2) / 2.0
+                    hcx = (heads[candidates, 0] + heads[candidates, 2]) / 2.0
+                    hcy = (heads[candidates, 1] + heads[candidates, 3]) / 2.0
+                    dist = np.hypot(hcx - fcx, hcy - fcy)
+                    # Highest containment wins; centre distance only breaks near-ties.
+                    order = np.lexsort((dist, -containment[candidates]))
+                    best = heads[candidates[order[0]], :4].copy()
 
         if best is not None:
             return best
@@ -1421,7 +1817,13 @@ class FaceLandmarkDetectors:
         score threshold or against a detector confidence — only against other points on
         the same face.
         """
-        aimg, IM = self._prepare_upright_square_crop(img, bbox, det_kpss, 1.20)
+        aimg, IM = self._prepare_upright_square_crop(
+            img,
+            bbox,
+            det_kpss,
+            1.20,
+            fallback_roll_deg=kwargs.get("fallback_roll_deg"),
+        )
         if aimg is None:
             return [], [], []
 

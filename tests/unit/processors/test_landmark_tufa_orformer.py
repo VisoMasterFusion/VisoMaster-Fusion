@@ -452,3 +452,102 @@ def test_refine_landmarks_keeps_orformer_keypoints_despite_a_low_score():
     )
 
     np.testing.assert_allclose(kpss_5[0], refined_5)
+
+
+def test_prepare_crop_uprights_rolled_profile_via_fallback_roll_deg():
+    from unittest.mock import patch
+
+    inst = FaceLandmarkDetectors.__new__(FaceLandmarkDetectors)
+    seen_angles: list[float] = []
+
+    def _fake_transform(img, center, target_size, scale, angle):
+        seen_angles.append(float(angle))
+        return torch.zeros((3, target_size, target_size), dtype=torch.uint8), np.eye(
+            2, 3, dtype=np.float32
+        )
+
+    img = torch.zeros((3, 256, 256), dtype=torch.uint8)
+    bbox = np.array([60.0, 60.0, 160.0, 160.0], dtype=np.float32)
+    with patch(
+        "app.processors.face_landmark_detectors.faceutil.transform",
+        side_effect=_fake_transform,
+    ):
+        inst._prepare_crop(
+            img, bbox, None, from_points=False, target_size=256, fallback_roll_deg=85.0
+        )
+    assert len(seen_angles) == 1
+    assert seen_angles[0] == pytest.approx(-85.0)
+
+
+def test_tufa314_forwards_use_mean_eyes_flag():
+    from unittest.mock import patch
+
+    inst = FaceLandmarkDetectors.__new__(FaceLandmarkDetectors)
+    inst._prepare_upright_square_crop = lambda *_a, **_k: (
+        torch.zeros((1, 3, 256, 256), dtype=torch.float32),
+        np.eye(2, 3, dtype=np.float32),
+    )
+    inst._run_onnx_binding = lambda *_a, **_k: [
+        np.full((1, 314, 2), 0.5, dtype=np.float32)
+    ]
+
+    seen_mean_eyes: list[bool] = []
+
+    def _spy_convert(pts, scores, use_mean_eyes=False):
+        seen_mean_eyes.append(bool(use_mean_eyes))
+        return np.zeros((5, 2), dtype=np.float32), np.zeros(5, dtype=np.float32)
+
+    with patch(
+        "app.processors.face_landmark_detectors.faceutil.convert_face_landmark_314_to_5",
+        side_effect=_spy_convert,
+    ):
+        inst.detect_face_landmark_tufa314(
+            torch.zeros((3, 256, 256), dtype=torch.uint8),
+            np.array([10.0, 10.0, 110.0, 110.0], dtype=np.float32),
+            None,
+            use_mean_eyes=True,
+        )
+    assert seen_mean_eyes == [True]
+
+
+def test_detect_face_landmark_5_prefers_crop_center_over_higher_scoring_edge_neighbor():
+    import threading
+    from unittest.mock import patch
+
+    inst = FaceLandmarkDetectors.__new__(FaceLandmarkDetectors)
+    inst._cache_lock = threading.Lock()
+    inst._anchor_lock = threading.Lock()
+    inst.landmark_5_scale1_cache = {}
+    inst.models_processor = SimpleNamespace(device=torch.device("cpu"))
+
+    # Two anchors: anchor 0 at edge (0.05, 0.05) with HIGHER score 0.99;
+    # anchor 1 at crop center (0.50, 0.50) with score 0.85 -> must pick center!
+    priors = torch.tensor(
+        [
+            [0.05, 0.05, 0.2, 0.2],
+            [0.50, 0.50, 0.2, 0.2],
+        ],
+        dtype=torch.float32,
+    )
+    inst._ensure_landmark_5_anchors = lambda *_a, **_k: priors
+    conf = np.array([[[0.01, 0.99], [0.15, 0.85]]], dtype=np.float32)
+    landmarks = np.zeros((1, 2, 10), dtype=np.float32)
+    inst._run_onnx_binding = lambda *_a, **_k: [conf, landmarks]
+
+    img = torch.zeros((3, 512, 512), dtype=torch.uint8)
+    bbox = np.array([150.0, 150.0, 350.0, 350.0], dtype=np.float32)
+    with patch(
+        "app.processors.face_landmark_detectors.faceutil.transform",
+        return_value=(
+            torch.zeros((3, 512, 512), dtype=torch.uint8),
+            np.eye(2, 3, dtype=np.float32),
+        ),
+    ):
+        kps5, _, score_arr = inst.detect_face_landmark_5(
+            img, bbox, None, from_points=False
+        )
+
+    assert len(kps5) == 5
+    # Center anchor decodes to (256, 256), NOT edge anchor (25.6, 25.6)
+    assert float(np.mean(kps5[:, 0])) > 200.0
+    assert float(score_arr[0]) == pytest.approx(0.85)

@@ -810,7 +810,7 @@ def test_nv_video_encoder_passes_gpu_id_to_create_encoder(monkeypatch, tmp_path)
             return b""
 
         def EndEncode(self):
-            return b""
+            return []
 
     def _fake_create_encoder(w, h, fmt, use_cpu, **kwargs):
         captured_kwargs.update(kwargs)
@@ -852,7 +852,11 @@ def test_nv_video_encoder_passes_gpu_id_to_create_encoder(monkeypatch, tmp_path)
 
 
 def test_stripped_rgb_to_nv12_matches_bt709_across_strip_boundaries():
-    from app.processors.video_utils.nv_video_codec import _rgb_chw_to_nv12_bt709
+    from app.processors.video_utils.nv_video_codec import (
+        _downsample_rgb_chroma_left_cosited,
+        _rgb_chw_to_nv12_bt709,
+        _rgb_chw_to_p010_bt709,
+    )
 
     # Height > 512 (strip boundary) and even -> verifies multi-strip stitching
     h, w = 520, 64
@@ -875,9 +879,7 @@ def test_stripped_rgb_to_nv12_matches_bt709_across_strip_boundaries():
     )
     assert torch.max(torch.abs(nv12[:h, :].int() - y_ref.int())).item() <= 1
 
-    chroma_rgb = torch.nn.functional.avg_pool2d(
-        src_f.unsqueeze(0), kernel_size=2, stride=2
-    ).squeeze(0)
+    chroma_rgb = _downsample_rgb_chroma_left_cosited(src_f)
     c_scale = 224.0 / 255.0
     u_ref = (
         (
@@ -911,6 +913,74 @@ def test_stripped_rgb_to_nv12_matches_bt709_across_strip_boundaries():
     assert torch.max(torch.abs(uv_plane[:, 0::2].int() - u_ref.int())).item() <= 1
     assert torch.max(torch.abs(uv_plane[:, 1::2].int() - v_ref.int())).item() <= 1
 
+    # Verify 10-bit P010 strip conversion produces MSB-aligned BT.709 10-bit values
+    p010_dtype = getattr(torch, "uint16", torch.int16)
+    p010 = torch.empty((h * 3 // 2, w), dtype=p010_dtype)
+    _rgb_chw_to_p010_bt709(rgb, p010)
+    y10_actual = p010[:h, :].to(torch.int32) & 0xFFFF
+    y10_ref = (
+        64.0
+        + (0.2126 * src_f[0] + 0.7152 * src_f[1] + 0.0722 * src_f[2]) * (876.0 / 255.0)
+    ).round().clamp(64.0, 940.0).to(torch.int32) << 6
+    assert torch.max(torch.abs(y10_actual - y10_ref)).item() <= 64
+    assert int((y10_actual & 0x3F).max().item()) == 0
+
+
+def test_nv_video_encoder_prefers_p010_for_hevc_and_falls_back_to_nv12(
+    monkeypatch, tmp_path
+):
+    import types
+    from app.processors.video_utils import nv_video_codec
+
+    tried_formats: list[str] = []
+
+    class _FakeEncoder:
+        def GetNumBFrames(self):
+            return 0
+
+        def GetSequenceParams(self):
+            return b""
+
+        def EndEncode(self):
+            return []
+
+    def _fake_create_encoder(w, h, fmt, use_cpu, **kwargs):
+        tried_formats.append(fmt)
+        if fmt == "P010":
+            raise RuntimeError("P010 unsupported")
+        return _FakeEncoder()
+
+    def _stop_after_create(*args, **kwargs):
+        raise RuntimeError("stop-after-create")
+
+    class _FakeStream:
+        cuda_stream = 12345
+
+        def __init__(self, device=None):
+            self.device = device
+
+    fake_nvc = types.SimpleNamespace(
+        CreateEncoder=_fake_create_encoder,
+        FFmpegMuxer=_stop_after_create,
+        MEDIA_FORMAT=types.SimpleNamespace(MP4=0),
+    )
+    monkeypatch.setattr(nv_video_codec, "_PYNV_AVAILABLE", True)
+    monkeypatch.setattr(nv_video_codec, "_PYNV_MODULE", fake_nvc)
+    monkeypatch.setattr(nv_video_codec, "is_pynv_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "init", lambda: None)
+    monkeypatch.setattr(torch.cuda, "Stream", _FakeStream)
+
+    enc = nv_video_codec.NvVideoEncoder()
+    enc.start(
+        output_filename=str(tmp_path / "out_hevc.mp4"),
+        out_width=64,
+        out_height=64,
+        fps=30.0,
+        control={"PyNvVideoCodecEncodeToggle": True, "NvEncCodecSelection": "hevc"},
+        ffquality=18,
+    )
+    assert tried_formats == ["P010", "NV12"]
+
 
 def test_nvenc_remux_timeout_minimum_and_large_file_scaling(tmp_path, monkeypatch):
     import os
@@ -925,3 +995,761 @@ def test_nvenc_remux_timeout_minimum_and_large_file_scaling(tmp_path, monkeypatc
     monkeypatch.setattr(os.path, "getsize", lambda _p: 20 * 1024 * 1024 * 1024)
     t_large = NvVideoEncoder._remux_timeout_for_file(str(small))
     assert t_large > t_small
+
+
+# ---------------------------------------------------------------------------
+# PyNvVideoCodec 3.0.0: 10/12-bit uint16 RGBP, List[dict] packets, & fallbacks
+# ---------------------------------------------------------------------------
+
+
+def test_decoded_rgbp_to_uint8_chw_10bit_rounding_and_shapes():
+    from app.processors.video_utils.nv_video_codec import _decoded_rgbp_to_uint8_chw
+
+    devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    for dev in devices:
+        # uint8 detaches cleanly via clone
+        src_u8 = torch.randint(0, 256, (3, 32, 48), dtype=torch.uint8, device=dev)
+        out_u8 = _decoded_rgbp_to_uint8_chw(src_u8)
+        assert out_u8.dtype == torch.uint8
+        assert out_u8.shape == (3, 32, 48)
+        assert out_u8.data_ptr() != src_u8.data_ptr()
+        assert torch.equal(out_u8, src_u8)
+
+        # uint16 multi-strip (> 512 rows) converts v << 8 with 0 error and clamps 65535 -> 255
+        vals_8 = torch.arange(256, dtype=torch.int32, device=dev)
+        vals_16 = (vals_8 << 8).to(torch.uint16)
+        grid_16 = vals_16.view(1, 1, 256).expand(3, 520, 256).contiguous()
+        out_from_16 = _decoded_rgbp_to_uint8_chw(grid_16)
+        assert out_from_16.dtype == torch.uint8
+        assert out_from_16.shape == (3, 520, 256)
+        expected_8 = vals_8.to(torch.uint8).view(1, 1, 256).expand(3, 520, 256)
+        assert torch.equal(out_from_16, expected_8)
+
+        # Rounding and saturation boundary values
+        edge_16 = (
+            torch.tensor(
+                [0, 127, 128, 32762, 65280, 65407, 65408, 65535],
+                dtype=torch.uint16,
+                device=dev,
+            )
+            .view(1, 1, 8)
+            .expand(3, 2, 8)
+            .contiguous()
+        )
+        out_edge = _decoded_rgbp_to_uint8_chw(edge_16)
+        assert out_edge[0, 0].cpu().tolist() == [0, 0, 1, 128, 255, 255, 255, 255]
+
+    # Unsupported dtype and shape raise RuntimeError
+    with pytest.raises(RuntimeError, match="Unsupported decoded tensor dtype"):
+        _decoded_rgbp_to_uint8_chw(torch.zeros((3, 16, 16), dtype=torch.float32))
+    with pytest.raises(RuntimeError, match="Unexpected decoded tensor shape"):
+        _decoded_rgbp_to_uint8_chw(torch.zeros((4, 16, 16), dtype=torch.uint8))
+
+
+def test_nv_video_encoder_mux_packets_v3_list_of_dicts_and_mux_error():
+    muxed: list[tuple] = []
+
+    class _FakeMuxer:
+        def __init__(self, fail_on_idx: int | None = None):
+            self.fail_on_idx = fail_on_idx
+
+        def Mux(self, data, pts, dts, duration, stream_idx, is_key, numb):
+            if self.fail_on_idx is not None and numb == self.fail_on_idx:
+                return False
+            muxed.append((data, pts, dts, duration, stream_idx, is_key, numb))
+            return True
+
+    enc = NvVideoEncoder()
+    enc._muxer = _FakeMuxer()
+    enc._pts_inc = 3000
+    enc._num_b_frames = 3
+    enc._out_packet_idx = 0
+
+    # Empty list is a no-op
+    enc._mux_packets([])
+    assert muxed == []
+
+    # PyNvVideoCodec 3.0 List[dict] packets with B-frame reorder timestamps & keyframe types
+    enc._mux_packets(
+        [
+            {"data": b"\x00\x01idr", "timestamp": 0, "picture_type": 3, "stats": {}},
+            {"data": b"", "timestamp": 1, "picture_type": 0},  # empty data skipped
+            {"data": b"\x00\x01p", "timestamp": 4, "picture_type": 0},
+            {"data": b"\x00\x01i", "timestamp": 2, "picture_type": 2},
+        ]
+    )
+    assert len(muxed) == 3
+    assert muxed[0] == (b"\x00\x01idr", 0, -9000, 3000, 0, 1, 0)
+    assert muxed[1] == (b"\x00\x01p", 12000, -6000, 3000, 0, 0, 1)
+    assert muxed[2] == (b"\x00\x01i", 6000, -3000, 3000, 0, 1, 2)
+
+    # Defensive handling of legacy raw bytes
+    enc._mux_packets(b"\x00\x01legacy")
+    assert len(muxed) == 4
+    assert muxed[3][0] == b"\x00\x01legacy"
+
+    # Mux() returning False surfaces RuntimeError
+    enc._muxer = _FakeMuxer(fail_on_idx=4)
+    with pytest.raises(RuntimeError, match="FFmpegMuxer.Mux returned False"):
+        enc._mux_packets([{"data": b"\x00\x01bad", "timestamp": 5, "picture_type": 0}])
+
+
+def _write_colored_test_mp4(
+    path: str, num_frames: int = 12, w: int = 160, h: int = 96
+) -> None:
+    writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), 25.0, (w, h))
+    for i in range(num_frames):
+        frame = np.full((h, w, 3), (i * 20) % 256, dtype=np.uint8)
+        writer.write(frame)
+    writer.release()
+
+
+def _install_mock_simple_decoder(monkeypatch, decoder_cls):
+    import contextlib
+    import types
+    from app.processors.utils import platform_support
+    from app.processors.video_utils import nv_video_codec
+
+    class _FakeStream:
+        cuda_stream = 98765
+
+        def __init__(self, device=None):
+            self.device = device
+
+        def synchronize(self):
+            pass
+
+    fake_nvc = types.SimpleNamespace(
+        SimpleDecoder=decoder_cls,
+        OutputColorType=types.SimpleNamespace(RGBP=2),
+    )
+    monkeypatch.setattr(nv_video_codec, "_PYNV_AVAILABLE", True)
+    monkeypatch.setattr(nv_video_codec, "_PYNV_MODULE", fake_nvc)
+    monkeypatch.setattr(nv_video_codec, "is_pynv_available", lambda: True)
+    monkeypatch.setattr(
+        nv_video_codec,
+        "probe_video_info_ffprobe",
+        lambda _p: nv_video_codec.VideoProbeInfo(
+            format_name="mov,mp4,m4a,3gp,3g2,mj2",
+            codec_name="h264",
+            width=160,
+            height=96,
+            rotation=0,
+            has_video=True,
+            probed=True,
+        ),
+    )
+    monkeypatch.setattr(nv_video_codec, "probe_video_rotation_ffprobe", lambda _p: 0)
+    monkeypatch.setattr(torch.cuda, "init", lambda: None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.cuda, "Stream", _FakeStream)
+    monkeypatch.setattr(torch.cuda, "stream", lambda _s: contextlib.nullcontext())
+    monkeypatch.setattr(torch, "from_dlpack", lambda x: x)
+    monkeypatch.setattr(
+        platform_support, "blocking_stream_sync", lambda stream=None: None
+    )
+
+
+def test_nv_video_capture_midstream_read_error_falls_back_to_opencv(
+    tmp_path, monkeypatch
+):
+    src_mp4 = str(tmp_path / "midstream_fail.mp4")
+    _write_colored_test_mp4(src_mp4, num_frames=12)
+
+    class _FailingMidstreamDecoder:
+        def __init__(self, path, **kwargs):
+            self.pos = 0
+
+        def get_stream_metadata(self):
+            return SimpleNamespace(
+                width=160,
+                height=96,
+                num_frames=12,
+                average_fps=25.0,
+                bitrate=0,
+                codec_name="h264",
+            )
+
+        def seek_to_index(self, idx):
+            self.pos = int(idx)
+
+        def get_batch_frames(self, n):
+            if self.pos >= 2:
+                raise RuntimeError("simulated NVDEC decode error at frame 2")
+            t = torch.full((3, 96, 160), (self.pos * 20) % 256, dtype=torch.uint8)
+            self.pos += 1
+            return [t]
+
+    _install_mock_simple_decoder(monkeypatch, _FailingMidstreamDecoder)
+
+    # 1. Verify read_frame_gpu transitions seamlessly from GPU tensor to OpenCV ndarray at frame 2
+    cap = open_video_capture(src_mp4, prefer_gpu=True)
+    try:
+        assert isinstance(cap, NvVideoCapture)
+        assert cap.is_gpu_backed is True
+
+        ok0, f0 = misc_helpers.read_frame_gpu(cap)
+        assert ok0 is True and isinstance(f0, torch.Tensor)
+        ok1, f1 = misc_helpers.read_frame_gpu(cap)
+        assert ok1 is True and isinstance(f1, torch.Tensor)
+
+        # Frame 2 fails on NVDEC -> transparent OpenCV fallback returns CPU BGR frame 2
+        ok2, f2 = misc_helpers.read_frame_gpu(cap)
+        assert ok2 is True and isinstance(f2, np.ndarray)
+        assert f2.shape == (96, 160, 3)
+        assert cap.is_gpu_backed is False
+        assert cap.isOpened() is True
+        assert int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) == 160
+        assert int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) == 96
+
+        # Subsequent reads and seeks continue working via OpenCV
+        assert misc_helpers.seek_frame(cap, 5) is True
+        ok5, f5 = misc_helpers.read_frame(cap)
+        assert ok5 is True and isinstance(f5, np.ndarray)
+        assert f5.shape == (96, 160, 3)
+    finally:
+        misc_helpers.release_capture(cap)
+        assert cap.isOpened() is False
+
+    # 2. Verify misc_helpers.read_frame also retries seamlessly on mid-stream fallback
+    cap2 = open_video_capture(src_mp4, prefer_gpu=True)
+    try:
+        assert cap2.is_gpu_backed is True
+        for _ in range(3):
+            ok, frame_bgr = misc_helpers.read_frame(cap2)
+            assert ok is True and isinstance(frame_bgr, np.ndarray)
+            assert frame_bgr.shape == (96, 160, 3)
+        assert cap2.is_gpu_backed is False
+    finally:
+        misc_helpers.release_capture(cap2)
+
+
+def test_nv_video_capture_seek_error_falls_back_to_opencv(tmp_path, monkeypatch):
+    src_mp4 = str(tmp_path / "seek_fail.mp4")
+    _write_colored_test_mp4(src_mp4, num_frames=12)
+
+    class _FailingSeekDecoder:
+        def __init__(self, path, **kwargs):
+            self.pos = 0
+
+        def get_stream_metadata(self):
+            return SimpleNamespace(
+                width=160,
+                height=96,
+                num_frames=12,
+                average_fps=25.0,
+                bitrate=0,
+                codec_name="h264",
+            )
+
+        def seek_to_index(self, idx):
+            if idx >= 12:
+                raise IndexError("past EOF")
+            if idx == 6:
+                raise RuntimeError("simulated seek failure at frame 6")
+            self.pos = int(idx)
+
+        def get_batch_frames(self, n):
+            t = torch.full((3, 96, 160), 50, dtype=torch.uint8)
+            self.pos += 1
+            return [t]
+
+    _install_mock_simple_decoder(monkeypatch, _FailingSeekDecoder)
+
+    cap = open_video_capture(src_mp4, prefer_gpu=True)
+    try:
+        assert isinstance(cap, NvVideoCapture)
+        assert cap.is_gpu_backed is True
+
+        # Seeking past EOF must NOT spuriously trigger OpenCV fallback
+        assert misc_helpers.seek_frame(cap, 15) is True
+        assert cap.is_gpu_backed is True
+        eof_ok, eof_f = misc_helpers.read_frame_gpu(cap)
+        assert eof_ok is False and eof_f is None
+        assert cap.is_gpu_backed is True
+
+        # Seeking to a valid in-range index that fails in NVDEC activates OpenCV fallback
+        assert misc_helpers.seek_frame(cap, 6) is True
+        assert cap.is_gpu_backed is False
+        ok6, f6 = misc_helpers.read_frame_gpu(cap)
+        assert ok6 is True and isinstance(f6, np.ndarray)
+        assert f6.shape == (96, 160, 3)
+    finally:
+        misc_helpers.release_capture(cap)
+
+
+def test_reopen_video_capture_falls_back_to_opencv_after_gpu_read_failure(
+    tmp_path, monkeypatch
+):
+    from app.processors.video_processor import VideoProcessor
+
+    src_mp4 = str(tmp_path / "reopen_fallback.mp4")
+    _write_colored_test_mp4(src_mp4, num_frames=10)
+
+    open_calls: list[bool] = []
+    seek_calls: list[tuple[bool, int]] = []
+
+    class _BrokenGpuCap:
+        is_gpu_backed = True
+
+        def isOpened(self):
+            return True
+
+        def set(self, prop_id, val):
+            if prop_id == cv2.CAP_PROP_POS_FRAMES:
+                seek_calls.append((True, int(val)))
+            return True
+
+        def read_gpu(self, rotation=0, target_height=None):
+            return False, None
+
+        def release(self):
+            pass
+
+    real_cv_open = cv2.VideoCapture
+
+    def _fake_open_video_capture(path, prefer_gpu=True, gpu_id=None):
+        open_calls.append(bool(prefer_gpu))
+        if prefer_gpu:
+            return _BrokenGpuCap()
+        cap = real_cv_open(path)
+        if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
+            cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
+        return cap
+
+    orig_seek = misc_helpers.seek_frame
+
+    def _spy_seek(cap, frame_num):
+        if not getattr(cap, "is_gpu_backed", False):
+            seek_calls.append((False, int(frame_num)))
+        return orig_seek(cap, frame_num)
+
+    monkeypatch.setattr(misc_helpers, "open_video_capture", _fake_open_video_capture)
+    monkeypatch.setattr(misc_helpers, "seek_frame", _spy_seek)
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+
+    vp = VideoProcessor.__new__(VideoProcessor)
+    vp.media_path = src_mp4
+    vp.media_capture = None
+    vp.current_frame_number = 0
+    vp.next_frame_to_display = 0
+    vp.main_window = SimpleNamespace(
+        control={"PyNvVideoCodecDecodeToggle": True},
+        models_processor=SimpleNamespace(gpu_id=0),
+    )
+
+    try:
+        assert vp._reopen_video_capture(seek_frame=5) is True
+        # Attempt 1 tried GPU, failed test read; Attempt 2 immediately fell back to OpenCV at exact frame 5
+        assert open_calls == [True, False]
+        assert (False, 5) in seek_calls
+        assert getattr(vp.media_capture, "is_gpu_backed", False) is False
+        assert vp.current_frame_number == 5
+    finally:
+        if vp.media_capture is not None:
+            misc_helpers.release_capture(vp.media_capture)
+
+
+@pytest.mark.gpu
+def test_mpegts_and_gif_capture_behavior(tmp_path):
+    _requires_pynv()
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg required to synthesize MPEG-TS and GIF test clips")
+
+    assert ".ts" in misc_helpers.video_extensions
+
+    ts_path = str(tmp_path / "sample_stream.ts")
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:duration=0.4:rate=25",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-f",
+            "mpegts",
+            ts_path,
+        ],
+        check=True,
+    )
+    cap_ts = open_video_capture(ts_path, prefer_gpu=True)
+    try:
+        assert isinstance(cap_ts, NvVideoCapture)
+        assert cap_ts.is_gpu_backed is True
+        ok, frame_gpu = misc_helpers.read_frame_gpu(cap_ts)
+        assert ok is True and isinstance(frame_gpu, torch.Tensor)
+        assert frame_gpu.shape == (3, 180, 320)
+        assert frame_gpu.dtype == torch.uint8
+    finally:
+        misc_helpers.release_capture(cap_ts)
+
+    gif_path = str(tmp_path / "anim.gif")
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=160x90:d=0.3:r=10",
+            gif_path,
+        ],
+        check=True,
+    )
+    cap_gif = open_video_capture(gif_path, prefer_gpu=True)
+    try:
+        assert isinstance(cap_gif, cv2.VideoCapture)
+        assert cap_gif.isOpened() is True
+        ok_g, frame_g = misc_helpers.read_frame_gpu(cap_gif)
+        assert ok_g is True and isinstance(frame_g, np.ndarray)
+    finally:
+        misc_helpers.release_capture(cap_gif)
+
+
+@pytest.mark.gpu
+def test_10bit_hevc_and_h264_444_fallback(tmp_path):
+    _requires_pynv()
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg required to synthesize 10-bit HEVC and fallback clips")
+
+    # 1. 10-bit HEVC should decode directly on GPU via NvVideoCapture returning uint8 CUDA tensor
+    hevc10_mp4 = str(tmp_path / "hevc_10bit.mp4")
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x8040C0:s=320x180:d=0.3:r=30",
+            "-c:v",
+            "libx265",
+            "-pix_fmt",
+            "yuv420p10le",
+            hevc10_mp4,
+        ],
+        check=True,
+    )
+    cap10 = open_video_capture(hevc10_mp4, prefer_gpu=True)
+    try:
+        assert isinstance(cap10, NvVideoCapture)
+        assert cap10.is_gpu_backed is True
+        ok, t = misc_helpers.read_frame_gpu(cap10)
+        assert ok is True and isinstance(t, torch.Tensor)
+        assert t.is_cuda is True
+        assert t.dtype == torch.uint8
+        assert t.shape == (3, 180, 320)
+    finally:
+        misc_helpers.release_capture(cap10)
+
+    # 2. Unsupported H.264 4:4:4 and tiny <144px HEVC must fall back cleanly to OpenCV
+    for name, size, args in [
+        ("h264_444.mp4", "320x180", ["-c:v", "libx264", "-pix_fmt", "yuv444p"]),
+        ("tiny_hevc.mp4", "320x64", ["-c:v", "libx265", "-pix_fmt", "yuv420p"]),
+    ]:
+        clip = str(tmp_path / name)
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                f"color=c=green:s={size}:d=0.2:r=25",
+                *args,
+                clip,
+            ],
+            check=True,
+        )
+        cap_fb = open_video_capture(clip, prefer_gpu=True)
+        try:
+            assert isinstance(cap_fb, cv2.VideoCapture)
+            assert cap_fb.isOpened() is True
+            ok_fb, frame_fb = misc_helpers.read_frame_gpu(cap_fb)
+            assert ok_fb is True and isinstance(frame_fb, np.ndarray)
+        finally:
+            misc_helpers.release_capture(cap_fb)
+
+
+def test_nv_video_capture_caches_frame0_and_skips_redundant_seeks(
+    tmp_path, monkeypatch
+):
+    src_mp4 = str(tmp_path / "cached_f0.mp4")
+    _write_colored_test_mp4(src_mp4, num_frames=10)
+
+    seek_calls: list[int] = []
+    decode_calls: list[int] = []
+
+    class _SpyDecoder:
+        def __init__(self, path, **kwargs):
+            self.pos = 0
+
+        def get_stream_metadata(self):
+            return SimpleNamespace(
+                width=160,
+                height=96,
+                num_frames=10,
+                average_fps=25.0,
+                bitrate=0,
+                codec_name="h264",
+            )
+
+        def seek_to_index(self, idx):
+            seek_calls.append(int(idx))
+            self.pos = int(idx)
+
+        def get_batch_frames(self, n):
+            decode_calls.append(self.pos)
+            t = torch.full((3, 96, 160), (self.pos * 25) % 256, dtype=torch.uint8)
+            self.pos += 1
+            return [t]
+
+    _install_mock_simple_decoder(monkeypatch, _SpyDecoder)
+
+    cap = open_video_capture(src_mp4, prefer_gpu=True)
+    try:
+        assert isinstance(cap, NvVideoCapture)
+        # Open decoded frame 0 once and did NOT call seek_to_index(0)
+        assert decode_calls == [0]
+        assert seek_calls == []
+
+        # Redundant set(0) right after open is a no-op and preserves cached frame 0
+        assert misc_helpers.seek_frame(cap, 0) is True
+        assert seek_calls == []
+
+        # First read serves cached frame 0 (with resize) without re-decoding
+        ok0, f0 = misc_helpers.read_frame_gpu(cap, preview_target_height=48)
+        assert ok0 is True and isinstance(f0, torch.Tensor)
+        assert f0.shape == (3, 48, 80)
+        assert int(f0[0, 0, 0].item()) == 0
+        assert decode_calls == [0]
+        assert seek_calls == []
+
+        # Frame 1 decodes directly from decoder position 1 with zero seeks
+        ok1, f1 = misc_helpers.read_frame_gpu(cap)
+        assert ok1 is True and isinstance(f1, torch.Tensor)
+        assert int(f1[0, 0, 0].item()) == 25
+        assert decode_calls == [0, 1]
+        assert seek_calls == []
+
+        # Redundant set(2) when already at pos 2 is skipped
+        assert misc_helpers.seek_frame(cap, 2) is True
+        assert seek_calls == []
+        ok2, f2 = misc_helpers.read_frame_gpu(cap)
+        assert ok2 is True and isinstance(f2, torch.Tensor)
+        assert int(f2[0, 0, 0].item()) == 50
+        assert decode_calls == [0, 1, 2]
+        assert seek_calls == []
+
+        # Backward seek to 0 AFTER advancing DOES call seek_to_index(0)
+        assert misc_helpers.seek_frame(cap, 0) is True
+        assert seek_calls == [0]
+        ok0_again, f0_again = misc_helpers.read_frame_gpu(cap)
+        assert ok0_again is True and isinstance(f0_again, torch.Tensor)
+        assert int(f0_again[0, 0, 0].item()) == 0
+    finally:
+        misc_helpers.release_capture(cap)
+
+
+def test_open_video_capture_skips_mkv_webm_flv_and_misnamed_mkv(tmp_path, monkeypatch):
+    if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+        pytest.skip("ffmpeg/ffprobe required for container routing tests")
+
+    from app.processors.video_utils import nv_video_codec
+
+    nv_video_codec.reset_video_probe_cache()
+
+    nv_construct_calls: list[str] = []
+
+    def _forbid_nv_capture(media_path, **kwargs):
+        nv_construct_calls.append(str(media_path))
+        raise AssertionError(
+            f"NvVideoCapture should not be constructed for {media_path}"
+        )
+
+    monkeypatch.setattr(nv_video_codec, "is_pynv_available", lambda: True)
+    monkeypatch.setattr(nv_video_codec, "NvVideoCapture", _forbid_nv_capture)
+
+    # 1. Standard .mkv, .webm, .flv containers route straight to OpenCV
+    for name, ff_args in [
+        ("clip.mkv", ["-c:v", "libx264", "-pix_fmt", "yuv420p"]),
+        (
+            "clip.webm",
+            ["-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8"],
+        ),
+        ("clip.flv", ["-c:v", "libx264", "-pix_fmt", "yuv420p"]),
+    ]:
+        p = str(tmp_path / name)
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=160x96:d=0.2:r=25",
+                *ff_args,
+                p,
+            ],
+            check=True,
+        )
+        cap = open_video_capture(p, prefer_gpu=True)
+        try:
+            assert isinstance(cap, cv2.VideoCapture)
+            assert cap.isOpened() is True
+            ok, frame = misc_helpers.read_frame_gpu(cap)
+            assert ok is True and isinstance(frame, np.ndarray)
+        finally:
+            misc_helpers.release_capture(cap)
+
+    # 2. Misnamed MKV with .mp4 extension is caught by ffprobe container check
+    disguised = str(tmp_path / "disguised_mkv.mp4")
+    shutil.copyfile(str(tmp_path / "clip.mkv"), disguised)
+    cap_d = open_video_capture(disguised, prefer_gpu=True)
+    try:
+        assert isinstance(cap_d, cv2.VideoCapture)
+        assert cap_d.isOpened() is True
+        ok_d, frame_d = misc_helpers.read_frame_gpu(cap_d)
+        assert ok_d is True and isinstance(frame_d, np.ndarray)
+    finally:
+        misc_helpers.release_capture(cap_d)
+
+    # 3. Audio-only MP4 is caught by ffprobe before SimpleDecoder touches it (and unlinks cleanly)
+    audio_mp4 = str(tmp_path / "audio_only.mp4")
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=0.2",
+            "-c:a",
+            "aac",
+            audio_mp4,
+        ],
+        check=True,
+    )
+    cap_a = open_video_capture(audio_mp4, prefer_gpu=True)
+    try:
+        assert isinstance(cap_a, cv2.VideoCapture)
+    finally:
+        misc_helpers.release_capture(cap_a)
+    os.remove(audio_mp4)
+
+    assert nv_construct_calls == []
+
+
+def test_probe_video_info_ffprobe_reused_without_double_spawn(tmp_path, monkeypatch):
+    if shutil.which("ffprobe") is None:
+        pytest.skip("ffprobe required for probe caching test")
+
+    from app.processors.video_utils import nv_video_codec
+
+    nv_video_codec.reset_video_probe_cache()
+    src_mp4 = str(tmp_path / "single_probe.mp4")
+    _write_colored_test_mp4(src_mp4, num_frames=6)
+
+    class _SimpleMockDecoder:
+        def __init__(self, path, **kwargs):
+            self.pos = 0
+
+        def get_stream_metadata(self):
+            return SimpleNamespace(
+                width=160,
+                height=96,
+                num_frames=6,
+                average_fps=25.0,
+                bitrate=0,
+                codec_name="mpeg4",
+            )
+
+        def seek_to_index(self, idx):
+            self.pos = int(idx)
+
+        def get_batch_frames(self, n):
+            t = torch.full((3, 96, 160), 42, dtype=torch.uint8)
+            self.pos += 1
+            return [t]
+
+    _install_mock_simple_decoder(monkeypatch, _SimpleMockDecoder)
+    # Restore real probe_video_info_ffprobe / probe_video_rotation_ffprobe for this test
+    monkeypatch.undo()
+
+    # Re-apply only the decoder/cuda mocks without overriding probe_video_info_ffprobe
+    import contextlib
+    import types
+    from app.processors.utils import platform_support
+
+    class _FakeStream:
+        cuda_stream = 11111
+
+        def __init__(self, device=None):
+            self.device = device
+
+        def synchronize(self):
+            pass
+
+    fake_nvc = types.SimpleNamespace(
+        SimpleDecoder=_SimpleMockDecoder,
+        OutputColorType=types.SimpleNamespace(RGBP=2),
+    )
+    monkeypatch.setattr(nv_video_codec, "_PYNV_AVAILABLE", True)
+    monkeypatch.setattr(nv_video_codec, "_PYNV_MODULE", fake_nvc)
+    monkeypatch.setattr(nv_video_codec, "is_pynv_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "init", lambda: None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.cuda, "Stream", _FakeStream)
+    monkeypatch.setattr(torch.cuda, "stream", lambda _s: contextlib.nullcontext())
+    monkeypatch.setattr(torch, "from_dlpack", lambda x: x)
+    monkeypatch.setattr(
+        platform_support, "blocking_stream_sync", lambda stream=None: None
+    )
+
+    ffprobe_calls = 0
+    real_run = subprocess.run
+
+    def _counting_run(cmd, *args, **kwargs):
+        nonlocal ffprobe_calls
+        if cmd and str(cmd[0]).lower().endswith("ffprobe"):
+            ffprobe_calls += 1
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _counting_run)
+
+    cap = open_video_capture(src_mp4, prefer_gpu=True)
+    try:
+        assert isinstance(cap, NvVideoCapture)
+        assert ffprobe_calls == 1
+        # Second open hits cache without spawning ffprobe again
+        cap2 = open_video_capture(src_mp4, prefer_gpu=True)
+        try:
+            assert isinstance(cap2, NvVideoCapture)
+            assert ffprobe_calls == 1
+        finally:
+            misc_helpers.release_capture(cap2)
+    finally:
+        misc_helpers.release_capture(cap)

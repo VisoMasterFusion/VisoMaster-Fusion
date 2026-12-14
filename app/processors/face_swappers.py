@@ -44,7 +44,7 @@ class FaceSwappers:
         )
         self._io_cache_lock = threading.Lock()
         self.resize_112 = v2.Resize(
-            (112, 112), interpolation=v2.InterpolationMode.BILINEAR, antialias=False
+            (112, 112), interpolation=v2.InterpolationMode.BILINEAR, antialias=True
         )
         self.swapper_models: list[str] = [
             "Inswapper128",
@@ -180,7 +180,12 @@ class FaceSwappers:
 
     @torch.no_grad()
     def run_recognize_direct(
-        self, img, kps, similarity_type="Auto", arcface_model="Inswapper128ArcFace"
+        self,
+        img,
+        kps,
+        similarity_type="Auto",
+        arcface_model="Inswapper128ArcFace",
+        skip_align: bool = False,
     ):
         # FS-RACE-01: protect read-modify-write of current_arcface_model with lock
         with self.models_processor.model_lock:
@@ -215,6 +220,7 @@ class FaceSwappers:
                 kps,
                 similarity_type=similarity_type,
                 ort_session=ort_session,
+                skip_align=skip_align,
             )
 
         return embedding, cropped_image
@@ -228,45 +234,61 @@ class FaceSwappers:
 
     @torch.no_grad()
     def recognize(
-        self, arcface_model, img, face_kps, similarity_type=None, ort_session=None
+        self,
+        arcface_model,
+        img,
+        face_kps,
+        similarity_type=None,
+        ort_session=None,
+        skip_align: bool = False,
     ):
         """
         Generates the face embedding using the specified ArcFace model and alignment strategy.
-        Automatically handles pose-awareness, ignoring user UI choice to prevent corrupted embeddings.
+        Honors explicit 'Opal' / 'Optimal' similarity_type; in 'Auto'/default mode uses
+        canonical arcface112 (Opal) normally and switches to 5-template arcfacemap (Optimal)
+        only on extreme yaw (> 45 deg, never pitch) to prevent mid-video embedding flips.
         """
         if ort_session is None:
             ort_session = self.models_processor.models.get(arcface_model)
         if not ort_session:
             return None, None
 
-        # --- FORCED DYNAMIC "AUTO" MODE (STATELESS) ---
-        # We ignore 'similarity_type' from UI to protect ArcFace from bad alignments (like Pearl).
-        yaw, pitch = faceutil.calc_face_yaw_pitch(face_kps)
-
-        if abs(yaw) > 30.0 or abs(pitch) > 30.0:
-            actual_mode = "Optimal"
+        if skip_align:
+            if img.shape[-2:] != (112, 112):
+                img = v2.functional.resize(
+                    img,
+                    [112, 112],
+                    interpolation=v2.InterpolationMode.BILINEAR,
+                    antialias=True,
+                )
         else:
-            actual_mode = "Opal"
+            if similarity_type == "Opal":
+                actual_mode = "Opal"
+            elif similarity_type == "Optimal":
+                actual_mode = "Optimal"
+            else:
+                yaw, _ = faceutil.calc_face_yaw_pitch(face_kps)
+                actual_mode = "Optimal" if abs(yaw) > 45.0 else "Opal"
 
-        # --- ALIGNMENT STRATEGIES (Delegated to faceutil) ---
-        if actual_mode == "Optimal":
-            # Pose-aware 7-templates alignment (arcfacemap) for side faces
-            img, _ = faceutil.warp_face_by_face_landmark_5(
-                img,
-                face_kps,
-                image_size=112,
-                mode="arcfacemap",
-                interpolation=v2.InterpolationMode.BILINEAR,
-            )
-        else:
-            # Standard frontal alignment (arcface112) for front faces
-            img, _ = faceutil.warp_face_by_face_landmark_5(
-                img,
-                face_kps,
-                image_size=112,
-                mode="arcface112",
-                interpolation=v2.InterpolationMode.BILINEAR,
-            )
+            # --- ALIGNMENT STRATEGIES (Delegated to faceutil) ---
+            if actual_mode == "Optimal":
+                # Pose-aware canonical 5-template yaw alignment (arcfacemap) for side profiles
+                img, _ = faceutil.warp_face_by_face_landmark_5(
+                    img,
+                    face_kps,
+                    image_size=112,
+                    mode="arcfacemap",
+                    interpolation=v2.InterpolationMode.BILINEAR,
+                )
+            else:
+                # Standard frontal alignment (arcface112)
+                img, _ = faceutil.warp_face_by_face_landmark_5(
+                    img,
+                    face_kps,
+                    image_size=112,
+                    mode="arcface112",
+                    interpolation=v2.InterpolationMode.BILINEAR,
+                )
 
         # --- NORMALIZATION & PRE-PROCESSING ---
         cropped_image = img.permute(1, 2, 0).clone()  # Store for display/debug (H,W,3)
@@ -349,6 +371,7 @@ class FaceSwappers:
             translate=(tform.translation[0], tform.translation[1]),
             scale=tform.scale,
             shear=0.0,
+            interpolation=v2.InterpolationMode.BILINEAR,
             center=(0, 0),
         )
 
@@ -544,22 +567,38 @@ class FaceSwappers:
             latent /= lat_norm
         return latent
 
-    def _ensure_emap(self) -> bool:
+    def _ensure_emap(self, preferred_model: str | None = None) -> bool:
         """Ensures emap is loaded without pinning an unused Inswapper128 GPU session."""
         if (
             not hasattr(self.models_processor, "emap")
             or not isinstance(self.models_processor.emap, np.ndarray)
             or self.models_processor.emap.size == 0
         ):
-            # Fast CPU-only metadata extraction from the ONNX file avoids loading a
-            # ~1-2 GB Inswapper128 GPU session solely to read its static emap matrix.
-            onnx_path = (
-                getattr(self.models_processor, "models_path", {}).get("Inswapper128")
+            models_path = (
+                getattr(self.models_processor, "models_path", {})
                 if hasattr(self.models_processor, "models_path")
-                else None
+                else {}
             )
+            candidate_names: list[str] = []
+            for name in (
+                preferred_model,
+                "Inswapper128",
+                "InStyleSwapper256 Version A",
+                "InStyleSwapper256 Version B",
+                "InStyleSwapper256 Version C",
+            ):
+                if name and name not in candidate_names:
+                    candidate_names.append(name)
+
             extracted = False
-            if onnx_path and os.path.exists(onnx_path):
+            for cand_name in candidate_names:
+                onnx_path = (
+                    models_path.get(cand_name)
+                    if isinstance(models_path, dict)
+                    else None
+                )
+                if not onnx_path or not os.path.exists(onnx_path):
+                    continue
                 try:
                     import onnx
                     from onnx import numpy_helper
@@ -571,14 +610,20 @@ class FaceSwappers:
                             emap_init = init
                             break
                     if emap_init is None and graph.initializer:
-                        emap_init = graph.initializer[-1]
+                        last_init = graph.initializer[-1]
+                        if tuple(last_init.dims) == (512, 512):
+                            emap_init = last_init
                     if emap_init is not None:
-                        self.models_processor.emap = numpy_helper.to_array(emap_init)
-                        extracted = True
+                        arr = numpy_helper.to_array(emap_init)
+                        if arr.shape == (512, 512):
+                            self.models_processor.emap = arr
+                            extracted = True
+                            break
                 except Exception as e:
                     print(
-                        f"[WARN] Direct emap extraction failed ({e}); falling back to load_model."
+                        f"[WARN] Direct emap extraction from '{cand_name}' failed ({e})."
                     )
+
             if not extracted:
                 was_loaded = bool(
                     getattr(self.models_processor, "models", {}).get("Inswapper128")
@@ -924,18 +969,19 @@ class FaceSwappers:
 
     def calc_swapper_latent_iss(
         self, source_embedding: np.ndarray, version: str = "A"
-    ) -> np.ndarray:
+    ) -> np.ndarray | None:
         # FS-PERF-05: reuse shared _ensure_emap / _calc_emap_latent helpers
-        if not self._ensure_emap():
-            print("[ERROR] Emap could not be loaded for latent calculation.")
-            src = np.asarray(source_embedding, dtype=np.float32)
-            src_norm = float(l2norm(src))
-            n_e = (
-                src / src_norm
-                if (np.isfinite(src_norm) and src_norm > 1e-12)
-                else np.zeros_like(src)
+        preferred = f"InStyleSwapper256 Version {version}"
+        try:
+            has_emap = self._ensure_emap(preferred_model=preferred)
+        except TypeError:
+            has_emap = self._ensure_emap()
+        if not has_emap:
+            print(
+                "[ERROR] Emap could not be loaded for InStyleSwapper256 "
+                "(requires Inswapper128 weights or an embedded 512x512 emap). Skipping swap."
             )
-            return n_e.reshape((1, -1))
+            return None
 
         return self._calc_emap_latent(source_embedding)
 

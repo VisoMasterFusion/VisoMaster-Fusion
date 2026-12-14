@@ -227,8 +227,7 @@ class MouthActionDetector:
                 if not providers:
                     raise RuntimeError("no ONNX Runtime execution providers available")
                 provider_names = {
-                    (p[0] if isinstance(p, (list, tuple)) else p)
-                    for p in providers
+                    (p[0] if isinstance(p, (list, tuple)) else p) for p in providers
                 }
                 if provider_names & {
                     "TensorrtExecutionProvider",
@@ -444,12 +443,13 @@ class MouthActionDetector:
                 import torch
                 import torch.nn.functional as F
 
-                if isinstance(frame_chw_uint8, torch.Tensor) and frame_chw_uint8.is_cuda:
+                if (
+                    isinstance(frame_chw_uint8, torch.Tensor)
+                    and frame_chw_uint8.is_cuda
+                ):
                     get_providers = getattr(session, "get_providers", None)
                     active_eps = (
-                        set(get_providers() or ())
-                        if callable(get_providers)
-                        else set()
+                        set(get_providers() or ()) if callable(get_providers) else set()
                     )
                     if (
                         hasattr(session, "io_binding")
@@ -488,7 +488,11 @@ class MouthActionDetector:
 
                 if not isinstance(frame_chw_uint8, np.ndarray):
                     frame_chw_np = (
-                        frame_chw_uint8.detach().contiguous().cpu().numpy().astype(np.uint8)
+                        frame_chw_uint8.detach()
+                        .contiguous()
+                        .cpu()
+                        .numpy()
+                        .astype(np.uint8)
                     )
                 else:
                     frame_chw_np = frame_chw_uint8

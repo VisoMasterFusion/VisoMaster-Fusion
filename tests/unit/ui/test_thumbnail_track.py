@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -12,6 +13,10 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6 import QtGui, QtWidgets
 
 from app.ui.widgets.actions import video_seek_actions
+from app.ui.widgets.actions.video_seek_actions import (
+    ThumbnailTrackWidget,
+    TimelineSeekSlider,
+)
 
 
 @pytest.fixture(scope="module")
@@ -312,12 +317,6 @@ def test_on_thumbnail_ready_ignores_stale_worker_sender(qapp, monkeypatch):
 
 
 # --- Bisect marker insertion & playback thumbnail suppression tests ---
-from types import SimpleNamespace
-from unittest.mock import MagicMock
-from app.ui.widgets.actions.video_seek_actions import (
-    ThumbnailTrackWidget,
-    TimelineSeekSlider,
-)
 
 
 def test_timeline_slider_bisect_and_thumbnail_suppression_during_playback():

@@ -219,21 +219,14 @@ def test_swapper_latent_calculations_and_fallback_paths():
     np.testing.assert_allclose(fs.calc_swapper_latent_ghost(vec), vec.reshape(1, -1))
     np.testing.assert_allclose(fs.calc_swapper_latent_cscs(vec), vec.reshape(1, -1))
 
-    # When emap cannot be loaded: Inswapper returns None, ISS falls back to L2-normalized vector
-    fs._ensure_emap = lambda: False
+    # When emap cannot be loaded: both Inswapper and ISS return None (no raw ArcFace fallback)
+    fs._ensure_emap = lambda **_kw: False
     assert fs.calc_inswapper_latent(vec) is None
-    iss_fallback = fs.calc_swapper_latent_iss(vec, version="A")
-    assert iss_fallback.shape == (1, 4)
-    np.testing.assert_allclose(
-        iss_fallback, np.array([[0.6, 0.8, 0.0, 0.0]], dtype=np.float32), atol=1e-6
-    )
-    # Zero vector stays finite zeros
-    iss_zero = fs.calc_swapper_latent_iss(np.zeros(4, dtype=np.float32), version="A")
-    np.testing.assert_allclose(iss_zero, np.zeros((1, 4), dtype=np.float32))
+    assert fs.calc_swapper_latent_iss(vec, version="A") is None
 
     # When emap is loaded: both Inswapper and ISS project through emap and L2-normalize
     fs.models_processor.emap = np.eye(4, dtype=np.float32)
-    fs._ensure_emap = lambda: True
+    fs._ensure_emap = lambda **_kw: True
     inswapper_lat = fs.calc_inswapper_latent(vec)
     iss_lat = fs.calc_swapper_latent_iss(vec, version="B")
     assert inswapper_lat is not None and inswapper_lat.shape == (1, 4)
@@ -281,3 +274,106 @@ def test_face_swappers_manage_model_lru_eviction_and_dfm_guard():
     fs._active_swapper_models["SimSwap512"] = True
     fs._manage_model("GhostFacev1")
     assert unloaded_models == ["Inswapper128"]
+
+
+def test_recognize_alignment_yaw_only_and_skip_align():
+    from unittest.mock import patch
+
+    mp = MagicMock()
+    mp.device = "cpu"
+    mp.device_type = "cpu"
+    mp.binding_device_id = 0
+    sess = MagicMock()
+    sess.get_inputs.return_value = [SimpleNamespace(name="input")]
+    sess.get_outputs.return_value = [SimpleNamespace(name="output")]
+    mp.models = {"Inswapper128ArcFace": sess}
+    mp.check_and_clear_pending_build.return_value = False
+    fw = MagicMock()
+    fs = FaceSwappers(mp, fw)
+
+    seen_modes: list[str] = []
+
+    def _spy_warp(img, kps, image_size=112, mode="arcface112", **_kw):
+        seen_modes.append(mode)
+        return torch.zeros((3, 112, 112), dtype=torch.uint8), np.eye(
+            2, 3, dtype=np.float32
+        )
+
+    img = torch.zeros((3, 128, 128), dtype=torch.uint8)
+    # High pitch (open mouth / looking down) with 0 yaw must stay on canonical arcface112
+    high_pitch_kps = np.array(
+        [[40, 50], [80, 50], [60, 56], [45, 105], [75, 105]], dtype=np.float32
+    )
+    # Extreme yaw (>45 deg) switches to 5-template arcfacemap
+    extreme_yaw_kps = np.array(
+        [[40, 50], [80, 50], [76, 70], [45, 90], [75, 90]], dtype=np.float32
+    )
+
+    with patch(
+        "app.processors.face_swappers.faceutil.warp_face_by_face_landmark_5",
+        side_effect=_spy_warp,
+    ):
+        fs.recognize("Inswapper128ArcFace", img, high_pitch_kps, similarity_type="Auto")
+        fs.recognize(
+            "Inswapper128ArcFace", img, extreme_yaw_kps, similarity_type="Auto"
+        )
+        fs.recognize(
+            "Inswapper128ArcFace", img, extreme_yaw_kps, similarity_type="Opal"
+        )
+        fs.recognize(
+            "Inswapper128ArcFace", img, high_pitch_kps, similarity_type="Optimal"
+        )
+        # skip_align=True must not call warp_face_by_face_landmark_5 at all
+        fs.recognize(
+            "Inswapper128ArcFace",
+            torch.zeros((3, 112, 112), dtype=torch.uint8),
+            None,
+            skip_align=True,
+        )
+
+    assert seen_modes == ["arcface112", "arcfacemap", "arcface112", "arcfacemap"]
+
+
+def test_dfm_fp16_to_uint8_and_to_ufloat32():
+    dfm = object.__new__(DFMModel)
+    fp16_img = torch.full((4, 4, 3), 0.5, dtype=torch.float16)
+    u8 = dfm.to_uint8(fp16_img)
+    assert u8.dtype == torch.uint8
+    assert int(u8[0, 0, 0].item()) == 128
+
+    fp16_tanh = torch.full((4, 4, 3), 0.0, dtype=torch.float16)
+    f32 = dfm.to_ufloat32(fp16_tanh, from_tanh=True)
+    assert f32.dtype == torch.float32
+    assert abs(float(f32[0, 0, 0].item()) - 0.5) < 1e-4
+
+
+def test_cscs_preprocess_uses_bilinear_and_antialiased_resize():
+    from unittest.mock import patch
+    from torchvision.transforms import v2
+
+    mp = MagicMock()
+    mp.FFHQ_kps = np.array(
+        [
+            [192.98, 239.95],
+            [318.90, 240.19],
+            [256.63, 314.02],
+            [201.26, 371.41],
+            [313.09, 371.15],
+        ],
+        dtype=np.float32,
+    )
+    fs = FaceSwappers(mp, MagicMock())
+    assert fs.resize_112.antialias is True
+
+    captured_interp = []
+    orig_affine = v2.functional.affine
+
+    def _spy_affine(*args, **kwargs):
+        captured_interp.append(kwargs.get("interpolation"))
+        return orig_affine(*args, **kwargs)
+
+    with patch.object(v2.functional, "affine", side_effect=_spy_affine):
+        fs.preprocess_image_cscs(
+            torch.zeros((3, 512, 512), dtype=torch.uint8), mp.FFHQ_kps.copy()
+        )
+    assert captured_interp == [v2.InterpolationMode.BILINEAR]

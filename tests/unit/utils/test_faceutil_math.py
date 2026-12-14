@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import kornia.geometry.transform as kgm
 import numpy as np
 import pytest
+from skimage import transform as trans
 import torch
 from torchvision.transforms import v2
 
@@ -260,16 +262,11 @@ def test_convert_face_landmarks_106_203_478_to_5():
 
 
 # --- Fast GPU warp/blur, Umeyama, and zero-sync color transfer regression tests ---
-import kornia.geometry.transform as kgm
-import numpy as np
-import pytest
-from skimage import transform as trans
-import torch
-from torchvision.transforms import v2
-from app.processors.utils import faceutil
 
 
-def _make_affine_matrix(cx: float, cy: float, scale: float, angle_deg: float, dst_size: int) -> np.ndarray:
+def _make_affine_matrix(
+    cx: float, cy: float, scale: float, angle_deg: float, dst_size: int
+) -> np.ndarray:
     t = (
         trans.SimilarityTransform(translation=(-cx, -cy))
         + trans.SimilarityTransform(rotation=np.deg2rad(angle_deg), scale=scale)
@@ -287,9 +284,13 @@ def _make_affine_matrix(cx: float, cy: float, scale: float, angle_deg: float, ds
         ("bilinear", "zeros", False),
     ],
 )
-def test_warp_affine_fast_matches_kornia(mode: str, padding_mode: str, align_corners: bool):
+def test_warp_affine_fast_matches_kornia(
+    mode: str, padding_mode: str, align_corners: bool
+):
     rng = np.random.default_rng(123)
-    img = torch.from_numpy(rng.uniform(0.0, 255.0, size=(4, 512, 512)).astype(np.float32))
+    img = torch.from_numpy(
+        rng.uniform(0.0, 255.0, size=(4, 512, 512)).astype(np.float32)
+    )
     M = _make_affine_matrix(240.0, 260.0, scale=1.18, angle_deg=-19.5, dst_size=320)
 
     ref = kgm.warp_affine(
@@ -335,7 +336,13 @@ def test_gaussian_blur_fast_matches_torchvision(k: int, sigma: float):
 def test_estimate_norm_matches_skimage_umeyama():
     rng = np.random.default_rng(99)
     base_kps = np.array(
-        [[190.0, 210.0], [310.0, 205.0], [252.0, 268.0], [208.0, 330.0], [298.0, 326.0]],
+        [
+            [190.0, 210.0],
+            [310.0, 205.0],
+            [252.0, 268.0],
+            [208.0, 330.0],
+            [298.0, 326.0],
+        ],
         dtype=np.float32,
     )
     for _ in range(10):
@@ -373,25 +380,33 @@ def test_warp_face_by_bounding_box_and_landmark_variants():
     img = torch.from_numpy(rng.integers(0, 256, size=(3, 720, 1280), dtype=np.uint8))
     bbox = np.array([420.0, 180.0, 660.0, 440.0], dtype=np.float32)
 
-    crop68, M68 = faceutil.warp_face_by_bounding_box_for_landmark_68(img, bbox, (256, 256))
+    crop68, M68 = faceutil.warp_face_by_bounding_box_for_landmark_68(
+        img, bbox, (256, 256)
+    )
     assert crop68.shape == (3, 256, 256)
     assert M68.shape == (2, 3)
 
-    crop98, box98 = faceutil.warp_face_by_bounding_box_for_landmark_98(img, bbox, (256, 256))
+    crop98, box98 = faceutil.warp_face_by_bounding_box_for_landmark_98(
+        img, bbox, (256, 256)
+    )
     assert crop98.shape == (3, 256, 256)
     assert len(box98) == 5
     assert crop98.dtype == torch.uint8
 
     # Also check warp_face_by_bounding_box ROI-sliced vs full warp
     crop_bb, M_bb = faceutil.warp_face_by_bounding_box(img, bbox, image_size=256)
-    ref_bb = kgm.warp_affine(
-        img.unsqueeze(0).float(),
-        torch.from_numpy(M_bb).float().unsqueeze(0),
-        dsize=(256, 256),
-        mode="bilinear",
-        padding_mode="zeros",
-        align_corners=True,
-    ).squeeze(0).to(torch.uint8)
+    ref_bb = (
+        kgm.warp_affine(
+            img.unsqueeze(0).float(),
+            torch.from_numpy(M_bb).float().unsqueeze(0),
+            dsize=(256, 256),
+            mode="bilinear",
+            padding_mode="zeros",
+            align_corners=True,
+        )
+        .squeeze(0)
+        .to(torch.uint8)
+    )
     assert int((crop_bb.int() - ref_bb.int()).abs().max().item()) <= 1
 
 
@@ -399,7 +414,9 @@ def test_paste_back_adv_packed_warp_matches_unpacked():
     rng = np.random.default_rng(31)
     target = torch.from_numpy(rng.integers(0, 256, size=(3, 480, 640), dtype=np.uint8))
     crop = torch.from_numpy(rng.integers(0, 256, size=(3, 256, 256), dtype=np.uint8))
-    yy, xx = torch.meshgrid(torch.linspace(-1, 1, 256), torch.linspace(-1, 1, 256), indexing="ij")
+    yy, xx = torch.meshgrid(
+        torch.linspace(-1, 1, 256), torch.linspace(-1, 1, 256), indexing="ij"
+    )
     mask = ((1.0 - (xx**2 + yy**2)).clamp(0.0, 1.0)).unsqueeze(0)
 
     M = _make_affine_matrix(320.0, 240.0, scale=1.1, angle_deg=14.0, dst_size=256)
@@ -408,12 +425,26 @@ def test_paste_back_adv_packed_warp_matches_unpacked():
 
     IM_t = torch.from_numpy(IM).float().unsqueeze(0)
     w_crop = kgm.warp_affine(
-        crop.float().unsqueeze(0), IM_t, dsize=(480, 640), mode="bilinear", padding_mode="zeros", align_corners=True
+        crop.float().unsqueeze(0),
+        IM_t,
+        dsize=(480, 640),
+        mode="bilinear",
+        padding_mode="zeros",
+        align_corners=True,
     ).squeeze(0)
     w_mask = kgm.warp_affine(
-        mask.float().unsqueeze(0), IM_t, dsize=(480, 640), mode="bilinear", padding_mode="zeros", align_corners=True
+        mask.float().unsqueeze(0),
+        IM_t,
+        dsize=(480, 640),
+        mode="bilinear",
+        padding_mode="zeros",
+        align_corners=True,
     ).squeeze(0)
-    ref = (w_mask * w_crop + (1.0 - w_mask) * target.float()).clamp(0, 255).to(torch.uint8)
+    ref = (
+        (w_mask * w_crop + (1.0 - w_mask) * target.float())
+        .clamp(0, 255)
+        .to(torch.uint8)
+    )
 
     assert int((out.int() - ref.int()).abs().max().item()) <= 1
 
@@ -433,29 +464,24 @@ def test_color_transfer_functions_zero_sync_and_edge_masks():
 
     hm_out = faceutil.histogram_matching_withmask(src, dst, mask_valid, 100)
     assert hm_out.shape == dst.shape and hm_out.dtype == torch.uint8
-    # Verify exact match against reference 1024-bin linear-RGB masked CDF LUT
-    num_bins = 1024
-    scale = float(num_bins - 1)
-    s_lin = faceutil.gamma_decode_srgb_to_linear_rgb(src.float() / 255.0)
-    d_lin = faceutil.gamma_decode_srgb_to_linear_rgb(dst.float() / 255.0)
-    mask_bool = mask_valid[0].numpy() > 0.05
-    s_valid = mask_bool & (s_lin.sum(dim=0).numpy() > 0.01)
-    d_valid = mask_bool & (d_lin.sum(dim=0).numpy() > 0.01)
-    ref_lin_channels = []
-    for c in range(3):
-        s_bins = np.clip((s_lin[c].numpy() * scale).astype(np.int64), 0, num_bins - 1)
-        d_bins = np.clip((d_lin[c].numpy() * scale).astype(np.int64), 0, num_bins - 1)
-        s_hist = np.bincount(s_bins[s_valid], minlength=num_bins).astype(np.float64) + 1e-6
-        d_hist = np.bincount(d_bins[d_valid], minlength=num_bins).astype(np.float64) + 1e-6
-        s_cdf = np.cumsum(s_hist)
-        s_cdf /= s_cdf[-1]
-        d_cdf = np.cumsum(d_hist)
-        d_cdf /= d_cdf[-1]
-        lut = np.searchsorted(s_cdf, d_cdf).clip(0, num_bins - 1).astype(np.float32) / scale
-        ref_lin_channels.append(np.where(d_valid, lut[d_bins], d_lin[c].numpy()))
-    ref_lin = torch.from_numpy(np.stack(ref_lin_channels, axis=0))
-    ref_hm = (faceutil.gamma_encode_linear_rgb_to_srgb(ref_lin) * 255.0).clamp(0, 255).to(torch.uint8)
-    assert int((hm_out.int() - ref_hm.int()).abs().max().item()) <= 1
+    # Verify exact identity when source == target (zero banding / zero darkening)
+    id_out = faceutil.histogram_matching(src, src, 100)
+    assert torch.equal(id_out, src)
+    id_mask_out = faceutil.histogram_matching_withmask(src, src, mask_valid, 100)
+    assert torch.equal(id_mask_out, src)
+    # Verify shadows 0..25 preserve smooth monotonicity with no dark cutoff contour at <= 11
+    dark_ramp = (
+        torch.arange(0, 26, dtype=torch.uint8).view(1, 1, 26).expand(3, 26, 26).clone()
+    )
+    dark_out = faceutil.histogram_matching(dark_ramp, dark_ramp, 100)
+    assert torch.equal(dark_out, dark_ramp)
+    dark_src_lifted = (dark_ramp.int() + 5).clamp(0, 255).to(torch.uint8)
+    dark_mask = torch.ones((1, 26, 26), dtype=torch.float32)
+    dark_matched = faceutil.histogram_matching_withmask(
+        dark_src_lifted, dark_ramp, dark_mask, 100
+    )
+    # Dark gray pixels (e.g. 5..11) must be matched smoothly, not left untouched
+    assert int(dark_matched[0, 0, 8].item()) >= 12
     # Empty mask must be a clean no-op
     hm_empty = faceutil.histogram_matching_withmask(src, dst, mask_empty, 100)
     assert torch.equal(hm_empty, dst)
@@ -469,7 +495,137 @@ def test_color_transfer_functions_zero_sync_and_edge_masks():
     assert torch.isfinite(rm_empty.float()).all()
 
     # AdaIN valid & empty mask
-    a_out = faceutil.apply_adain_color_transfer(dst, src, mask_valid, 80, calc_mask=mask_valid)
+    a_out = faceutil.apply_adain_color_transfer(
+        dst, src, mask_valid, 80, calc_mask=mask_valid
+    )
     assert a_out.shape == dst.shape and torch.isfinite(a_out.float()).all()
-    a_empty = faceutil.apply_adain_color_transfer(dst, src, mask_empty, 80, calc_mask=mask_empty)
+    a_empty = faceutil.apply_adain_color_transfer(
+        dst, src, mask_empty, 80, calc_mask=mask_empty
+    )
     assert torch.equal(a_empty, dst)
+
+
+def test_calc_face_yaw_pitch_is_roll_invariant_and_src_map_has_five_templates():
+    assert faceutil.src_map[112].shape == (5, 5, 2)
+
+    # Upright frontal face
+    kps = np.array(
+        [[40.0, 50.0], [80.0, 50.0], [60.0, 70.0], [45.0, 90.0], [75.0, 90.0]],
+        dtype=np.float32,
+    )
+    yaw0, pitch0 = faceutil.calc_face_yaw_pitch(kps)
+    assert abs(yaw0) < 1e-3
+    assert abs(pitch0) < 1e-3
+
+    # Rotate 90 degrees (lying down): de-rolled yaw/pitch must remain identical
+    center = np.array([60.0, 70.0], dtype=np.float32)
+    for deg in (45.0, 90.0, -75.0):
+        rad = np.radians(deg)
+        rot = np.array([[np.cos(rad), -np.sin(rad)], [np.sin(rad), np.cos(rad)]])
+        kps_rot = (kps - center) @ rot.T + center
+        y_r, p_r = faceutil.calc_face_yaw_pitch(kps_rot)
+        assert abs(y_r - yaw0) < 1e-3
+        assert abs(p_r - pitch0) < 1e-3
+
+
+def test_warp_face_by_landmark_5_honors_bicubic_and_rounds_uint8():
+    from torchvision.transforms import v2
+
+    # Constant 100 image warped with subpixel translation must stay 100 (no -0.5 LSB floor drop)
+    img = torch.full((3, 128, 128), 100, dtype=torch.uint8)
+    kps = faceutil.arcface_src[0].copy() + np.array([0.37, 0.41], dtype=np.float32)
+    warped_bi, _ = faceutil.warp_face_by_face_landmark_5(
+        img,
+        kps,
+        image_size=112,
+        mode="arcface112",
+        interpolation=v2.InterpolationMode.BILINEAR,
+    )
+    warped_bc, _ = faceutil.warp_face_by_face_landmark_5(
+        img,
+        kps,
+        image_size=112,
+        mode="arcface112",
+        interpolation=v2.InterpolationMode.BICUBIC,
+    )
+    assert int(warped_bi[0, 56, 56].item()) == 100
+    assert int(warped_bc[0, 56, 56].item()) == 100
+
+
+def test_estimate_face_roll_and_extreme_profile_yaw_pitch():
+    # Upright frontal face -> ~0 deg roll
+    kps_upright = np.array(
+        [[40.0, 50.0], [80.0, 50.0], [60.0, 70.0], [45.0, 90.0], [75.0, 90.0]],
+        dtype=np.float32,
+    )
+    assert abs(faceutil.estimate_face_roll_angle_deg(kps_upright)) < 1.0
+
+    # 90 deg clockwise rolled extreme-profile face with collapsed eyes:
+    # Eyes at (100, 60), mouth at (50, 60) -> vertical axis (-50, 0) -> +90 deg
+    kps_rolled_profile = np.array(
+        [[100.0, 59.0], [100.0, 61.0], [80.0, 85.0], [50.0, 58.0], [50.0, 62.0]],
+        dtype=np.float32,
+    )
+    assert abs(faceutil.estimate_face_roll_angle_deg(kps_rolled_profile) - 90.0) < 2.0
+
+    # Extreme upright right-facing profile where right eye crossed left eye slightly
+    # Must NOT flip yaw sign or blow up pitch
+    kps_crossed_eyes = np.array(
+        [[51.0, 40.0], [49.0, 40.0], [75.0, 60.0], [48.0, 80.0], [52.0, 80.0]],
+        dtype=np.float32,
+    )
+    yaw, pitch = faceutil.calc_face_yaw_pitch(kps_crossed_eyes)
+    assert yaw > 45.0
+    assert abs(pitch) < 15.0
+
+
+def test_warp_face_by_bounding_box_for_landmark_98_uses_max_side_on_tall_profile():
+    img = torch.zeros((3, 300, 300), dtype=torch.uint8)
+    # Tall narrow side-profile bbox: width=40, height=120
+    bbox = np.array([100.0, 80.0, 140.0, 200.0], dtype=np.float32)
+    crop, meta = faceutil.warp_face_by_bounding_box_for_landmark_98(
+        img, bbox, (256, 256)
+    )
+    assert crop is not None and meta is not None
+    # Square crop side must cover 1.4 * height (~168px), not 1.4 * width (~56px)
+    assert meta[0] >= 160 and meta[1] >= 160
+
+
+def test_validate_refined_kps5_accepts_good_heatmaps_and_blocks_hijack():
+    bbox_a = np.array([10.0, 10.0, 110.0, 110.0], dtype=np.float32)
+    bbox_b = np.array([95.0, 10.0, 195.0, 110.0], dtype=np.float32)
+    orig_a = np.array(
+        [[40.0, 45.0], [80.0, 45.0], [60.0, 65.0], [45.0, 85.0], [75.0, 85.0]],
+        dtype=np.float32,
+    )
+    refined_good_a = orig_a + np.array([2.0, -1.5], dtype=np.float32)
+    # Heatmap score 0.65 (below typical 0.95 detector score) MUST be accepted
+    assert faceutil.validate_refined_kps5(
+        refined_good_a,
+        face_bbox=bbox_a,
+        original_kps5=orig_a,
+        all_face_bboxes=[bbox_a, bbox_b],
+        face_index=0,
+        landmark_scores=np.full(5, 0.65, dtype=np.float32),
+        min_landmark_score=0.25,
+    )
+
+    # Very low noisy heatmap score rejected
+    assert not faceutil.validate_refined_kps5(
+        refined_good_a,
+        face_bbox=bbox_a,
+        original_kps5=orig_a,
+        landmark_scores=np.full(5, 0.10, dtype=np.float32),
+        min_landmark_score=0.25,
+    )
+
+    # Hijacked landmarks jumping into neighbor bbox_b MUST be rejected
+    hijacked_onto_b = orig_a + np.array([85.0, 0.0], dtype=np.float32)
+    assert not faceutil.validate_refined_kps5(
+        hijacked_onto_b,
+        face_bbox=bbox_a,
+        original_kps5=orig_a,
+        all_face_bboxes=[bbox_a, bbox_b],
+        face_index=0,
+        landmark_scores=np.full(5, 0.92, dtype=np.float32),
+    )

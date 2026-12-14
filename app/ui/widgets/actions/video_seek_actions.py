@@ -657,7 +657,9 @@ class ThumbnailTrackWidget(QtWidgets.QWidget):
         if scroll_area:
             scroll_area.horizontalScrollBar().valueChanged.connect(self.on_scroll)
         vp = getattr(main_window, "video_processor", None)
-        stop_sig = getattr(vp, "processing_stopped_signal", None) if vp is not None else None
+        stop_sig = (
+            getattr(vp, "processing_stopped_signal", None) if vp is not None else None
+        )
         if stop_sig is not None and hasattr(stop_sig, "connect"):
             try:
                 stop_sig.connect(self._on_processing_stopped)

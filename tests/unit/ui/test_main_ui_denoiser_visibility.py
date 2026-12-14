@@ -5,6 +5,7 @@ from unittest.mock import MagicMock
 
 from app.ui.main_ui import (
     DENOISER_MODE_FULL_RESTORE,
+    DENOISER_MODE_FULL_RESTORE_DPM2M,
     DENOISER_MODE_SINGLE_STEP,
     MainWindow,
 )
@@ -54,6 +55,27 @@ def test_full_restore_denoiser_mode_collapses_single_step_row_wrapper():
 
     MainWindow.update_denoiser_controls_visibility_for_pass(
         main_window, "After", DENOISER_MODE_FULL_RESTORE
+    )
+
+    single_step_widget.row_widget.setVisible.assert_called_once_with(False)
+    ddim_steps_widget.row_widget.setVisible.assert_called_once_with(True)
+    cfg_scale_widget.row_widget.setVisible.assert_called_once_with(True)
+
+
+def test_full_restore_dpm2m_mode_shows_steps_and_cfg_and_hides_single_step():
+    single_step_widget = _make_parameter_widget()
+    ddim_steps_widget = _make_parameter_widget()
+    cfg_scale_widget = _make_parameter_widget()
+    main_window = SimpleNamespace(
+        parameter_widgets={
+            "DenoiserSingleStepTimestepSliderAfterFirst": single_step_widget,
+            "DenoiserDDIMStepsSliderAfterFirst": ddim_steps_widget,
+            "DenoiserCFGScaleDecimalSliderAfterFirst": cfg_scale_widget,
+        }
+    )
+
+    MainWindow.update_denoiser_controls_visibility_for_pass(
+        main_window, "AfterFirst", DENOISER_MODE_FULL_RESTORE_DPM2M
     )
 
     single_step_widget.row_widget.setVisible.assert_called_once_with(False)

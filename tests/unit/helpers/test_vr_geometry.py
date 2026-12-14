@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import math
 
+import cv2
+import numpy as np
 import pytest
 import torch
 
@@ -33,7 +35,9 @@ from app.helpers.vr_geometry import (
     STEREO_LAYOUT_TB,
     VRGeometry,
     frame_pixel_rays,
+    frame_pixel_rays_roi,
     rays_to_frame_pixels,
+    vr_rotation_matrix_np,
 )
 
 CPU = torch.device("cpu")
@@ -711,17 +715,6 @@ def test_tb_flag_and_adaptive_fisheye_roi_bounds():
 
 
 # --- Analytical VR rotation & GPU-direct ROI rays tests ---
-import math
-import cv2
-import numpy as np
-import pytest
-import torch
-from app.helpers.vr_geometry import (
-    VRGeometry,
-    frame_pixel_rays,
-    frame_pixel_rays_roi,
-    vr_rotation_matrix_np,
-)
 
 
 def _rodrigues_ref(rot_theta_deg: float, phi_deg: float) -> np.ndarray:

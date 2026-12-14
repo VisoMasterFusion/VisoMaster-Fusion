@@ -160,7 +160,10 @@ class FunctionWorker:
         session_id = id(session)
         with self._session_locks_mutex:
             generation = self._ort_shrink_generation
-            if generation == 0 or self._ort_shrunk_generation.get(session_id) == generation:
+            if (
+                generation == 0
+                or self._ort_shrunk_generation.get(session_id) == generation
+            ):
                 return None
 
         if provider_name in {"TensorRT", "TensorRT-Engine"}:
@@ -274,6 +277,7 @@ class FunctionWorker:
         so multi-model workloads legitimately using >97% VRAM do not enter a per-frame
         ``gc.collect()`` + ``cudaFree`` thrashing loop across all workers.
         """
+
         def _measure_actual_free() -> int:
             free_vram_os, _ = torch.cuda.mem_get_info(gpu_id)
             pytorch_cached_free = torch.cuda.memory_reserved(
@@ -338,7 +342,7 @@ class FunctionWorker:
             and torch.cuda.is_available()
         )
 
-        if use_async_stream:
+        if use_async_stream and ort_stream is not None:
             caller_stream = torch.cuda.current_stream(self.mp.gpu_id)
             in_event = torch.cuda.Event()
             in_event.record(caller_stream)
@@ -408,7 +412,7 @@ class FunctionWorker:
             and torch.cuda.is_available()
         )
 
-        if use_async_stream:
+        if use_async_stream and ort_stream is not None:
             caller_stream = torch.cuda.current_stream(self.mp.gpu_id)
             in_event = torch.cuda.Event()
             in_event.record(caller_stream)
@@ -543,6 +547,10 @@ class FunctionWorker:
                 target_face.assigned_kv_map = None
                 if hasattr(target_face, "_assigned_kv_average_mode"):
                     target_face._assigned_kv_average_mode = None
+                if hasattr(target_face, "_kv_state"):
+                    target_face._kv_state = None
+                if hasattr(target_face, "_kv_absent_sig"):
+                    target_face._kv_absent_sig = None
                 if hasattr(target_face, "aged_kv_map"):
                     target_face.aged_kv_map = None
             if hasattr(mw, "current_kv_tensors_map"):
@@ -839,9 +847,10 @@ class FunctionWorker:
         kps: np.ndarray,
         similarity_type: str = "Auto",
         arcface_model: str = "Inswapper128ArcFace",
+        skip_align: bool = False,
     ) -> Any:
         return self.face_swappers.run_recognize_direct(
-            img, kps, similarity_type, arcface_model
+            img, kps, similarity_type, arcface_model, skip_align=skip_align
         )
 
     def findCosineDistance(self, vector1: np.ndarray, vector2: np.ndarray) -> float:
@@ -866,6 +875,10 @@ class FunctionWorker:
     def reset_face_tracker(self) -> None:
         """Thread-safe facade to reset the face tracking state."""
         self.face_detectors.reset_tracker()
+
+    def get_last_track_ids(self) -> list[int | None]:
+        """Return per-face ByteTrack IDs aligned with the latest ``run_detect`` call."""
+        return list(getattr(self.face_detectors, "last_track_ids", []) or [])
 
     # --- Frame Enhancer & Utility Wrappers ---
 
@@ -1141,13 +1154,20 @@ class FunctionWorker:
 
     def process_masks_and_masks(
         self,
-        swap_restorecalc: np.ndarray,
-        original_face_512: np.ndarray,
+        swap_restorecalc: Any,
+        original_face_512: Any,
         parameters: dict,
         control: dict,
+        labels_orig: torch.Tensor | None = None,
+        skip_face_parser_mask: bool = False,
     ) -> Any:
         return self.face_masks.process_masks_and_masks(
-            swap_restorecalc, original_face_512, parameters, control
+            swap_restorecalc,
+            original_face_512,
+            parameters,
+            control,
+            labels_orig=labels_orig,
+            skip_face_parser_mask=skip_face_parser_mask,
         )
 
     def get_mouth_overlay(
@@ -1278,6 +1298,8 @@ class FunctionWorker:
         color_mask: Optional[torch.Tensor] = None,
         coarse_grain_reduction: float = 0.0,
         micro_grain_strength: float = 0.0,
+        limited_cfg_enabled: bool = False,
+        cfg_interval_end: float = 0.6,
     ) -> torch.Tensor:
         return self.face_denoiser.apply_denoiser_unet(
             image_cxhxw_uint8=image_cxhxw_uint8,
@@ -1294,6 +1316,8 @@ class FunctionWorker:
             color_mask=color_mask,
             coarse_grain_reduction=coarse_grain_reduction,
             micro_grain_strength=micro_grain_strength,
+            limited_cfg_enabled=limited_cfg_enabled,
+            cfg_interval_end=cfg_interval_end,
         )
 
     def run_vae_encoder(
@@ -1318,6 +1342,8 @@ class FunctionWorker:
         *,
         prepared_kv_tensors: Optional[Dict[str, torch.Tensor]] = None,
         io_binding: Any = None,
+        prebound_io_binding: Any = None,
+        prebound_session: Any = None,
     ) -> bool:
         return bool(
             self.face_restorers.run_ref_ldm_unet(
@@ -1329,6 +1355,8 @@ class FunctionWorker:
                 output_unet_tensor,
                 prepared_kv_tensors=prepared_kv_tensors,
                 io_binding=io_binding,
+                prebound_io_binding=prebound_io_binding,
+                prebound_session=prebound_session,
             )
         )
 
@@ -1374,6 +1402,7 @@ class FunctionWorker:
         slot_id: int = 1,
         osdface_timestep: int = 399,
         osdface_latent_strength: float = 1.0,
+        redetect_reference: bool = False,
     ) -> torch.Tensor:
         return self.face_restorers.apply_facerestorer(
             swapped_face_upscaled,
@@ -1386,6 +1415,7 @@ class FunctionWorker:
             slot_id=slot_id,
             osdface_timestep=osdface_timestep,
             osdface_latent_strength=osdface_latent_strength,
+            redetect_reference=redetect_reference,
         )
 
     def apply_reaging(
@@ -1414,4 +1444,42 @@ class FunctionWorker:
         """Adjust the swap composite mask around hair via MODNet (see FaceMattings)."""
         return self.face_mattings.apply_hair_matting(
             swap_mask, target_face_crop, parameters, labels_orig=labels_orig
+        )
+
+    def compute_semantic_occlusion_gate(
+        self,
+        original_face_512: torch.Tensor,
+        target_shape: tuple[int, int],
+        parameters: dict[str, Any],
+        control: dict[str, Any] | None = None,
+        labels_orig: torch.Tensor | None = None,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype = torch.float32,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Compute the [1, H, W] semantic visible-face gate from FaceParser labels."""
+        return self.face_masks.compute_semantic_occlusion_gate(
+            original_face_512,
+            target_shape,
+            parameters,
+            control=control,
+            labels_orig=labels_orig,
+            device=device,
+            dtype=dtype,
+        )
+
+    def apply_semantic_occlusion_gate(
+        self,
+        swap_mask: torch.Tensor,
+        original_face_512: torch.Tensor,
+        parameters: dict[str, Any],
+        control: dict[str, Any] | None = None,
+        labels_orig: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Gate ``swap_mask`` with original-frame FaceParser face classes (see FaceMasks)."""
+        return self.face_masks.apply_semantic_occlusion_gate(
+            swap_mask,
+            original_face_512,
+            parameters,
+            control=control,
+            labels_orig=labels_orig,
         )

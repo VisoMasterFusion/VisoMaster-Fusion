@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import math
 import json
@@ -14,6 +15,36 @@ from app.processors.video_utils.nv_video_codec import (
     bt709_vui_bsf_for_codec,
     is_pynv_available,
 )
+
+_FFMPEG_FILTER_CACHE: Dict[str, bool] = {}
+_FFMPEG_FILTER_CACHE_LOCK = threading.Lock()
+
+
+def _ffmpeg_has_filter(filter_name: str) -> bool:
+    """Probes ``ffmpeg -hide_banner -filters`` once and caches whether a filter exists."""
+    key = str(filter_name).strip().lower()
+    with _FFMPEG_FILTER_CACHE_LOCK:
+        cached = _FFMPEG_FILTER_CACHE.get(key)
+        if cached is not None:
+            return cached
+    available = False
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-filters"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            available = bool(
+                re.search(rf"\b{re.escape(key)}\b", proc.stdout, flags=re.IGNORECASE)
+            )
+    except Exception:
+        available = False
+    with _FFMPEG_FILTER_CACHE_LOCK:
+        _FFMPEG_FILTER_CACHE[key] = available
+    return available
 
 
 class FFmpegEncoder:
@@ -612,13 +643,37 @@ class FFmpegEncoder:
                             ]
                         )
 
-        target_matrix = "bt2020nc" if control.get("HDREncodeToggle") else "bt709"
-        scale_params = f"in_range=pc:out_range=tv:out_color_matrix={target_matrix}"
-
-        if control.get("FrameEnhancerDownToggle"):
-            vf_filter = f"scale={frame_width_down}x{frame_height_down}:{scale_params}:flags=lanczos+accurate_rnd+full_chroma_int"
+        is_hdr = bool(control.get("HDREncodeToggle"))
+        if is_hdr and _ffmpeg_has_filter("zscale"):
+            # Proper inverse tone-mapping: full-range SDR BT.709 bgr24 -> limited-range
+            # HDR10 BT.2020 PQ (smpte2084) at standard 203-nit SDR reference white.
+            zscale_core = (
+                "pin=709:tin=709:min=gbr:rin=full:"
+                "p=2020:t=smpte2084:m=2020_ncl:r=limited:npl=203"
+            )
+            if control.get("FrameEnhancerDownToggle"):
+                vf_filter = (
+                    f"zscale=w={frame_width_down}:h={frame_height_down}:f=lanczos:"
+                    f"{zscale_core},format=yuv420p10le"
+                )
+            else:
+                vf_filter = f"zscale={zscale_core},format=yuv420p10le"
         else:
-            vf_filter = f"scale={scale_params}"
+            if is_hdr:
+                print(
+                    "[WARN] FFmpeg build lacks the 'zscale' (libzimg) filter; "
+                    "cannot apply SDR BT.709 -> HDR10 BT.2020 PQ transfer/gamut conversion. "
+                    "Falling back to swscale matrix conversion."
+                )
+            target_matrix = "bt2020nc" if is_hdr else "bt709"
+            scale_params = f"in_range=pc:out_range=tv:out_color_matrix={target_matrix}"
+            if control.get("FrameEnhancerDownToggle"):
+                vf_filter = (
+                    f"scale={frame_width_down}x{frame_height_down}:{scale_params}:"
+                    "flags=lanczos+accurate_rnd+full_chroma_int"
+                )
+            else:
+                vf_filter = f"scale={scale_params}:flags=accurate_rnd+full_chroma_int"
         if out_width % 2 != 0 or out_height % 2 != 0:
             vf_filter = f"{vf_filter},pad=ceil(iw/2)*2:ceil(ih/2)*2"
         args.extend(["-vf", vf_filter])

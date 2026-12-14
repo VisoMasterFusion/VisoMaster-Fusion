@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import torch
+import torch.nn.functional as F
 
 from app.helpers.miscellaneous import ParametersDict
 from app.helpers.vr_geometry import VRGeometry
@@ -1519,13 +1520,6 @@ def test_vr_detection_stereo_dedup_keeps_distinct_nearby_people_when_embeddings_
 
 
 # --- VR 4-channel packed paste-back & AlphaFace shrink 1ch mask warp tests ---
-from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
-import numpy as np
-import torch
-import torch.nn.functional as F
-from app.helpers.miscellaneous import ParametersDict
-from app.processors.workers.frame_worker_vr import VRProcessor
 
 
 def _make_textured_frame(h: int, w: int, seed: int = 42) -> torch.Tensor:
@@ -1572,7 +1566,9 @@ def test_vr_crop_paste_4ch_packed_and_alphaface_shrink():
         [[180, 200], [330, 200], [256, 270], [200, 350], [310, 350]], dtype=np.float32
     )
     target_btn = SimpleNamespace(
-        assigned_input_embedding={"Inswapper128ArcFace": np.ones(512, dtype=np.float32)},
+        assigned_input_embedding={
+            "Inswapper128ArcFace": np.ones(512, dtype=np.float32)
+        },
         assigned_input_faces={},
         get_embedding=lambda _m: np.ones(512, dtype=np.float32),
     )
@@ -1635,3 +1631,34 @@ def test_vr_crop_paste_4ch_packed_and_alphaface_shrink():
         assert spy_grid_sample.call_args_list[1].args[0].shape == (1, 1, 512, 512)
         assert out_shrink.shape == (3, 512, 512)
         assert stitch_mask_shrink is not None
+
+
+def test_project_frame_bbox_to_perspective_crop_produces_tight_centered_bbox():
+    from app.processors.video_utils.vr_detection import (
+        project_frame_bbox_to_perspective_crop,
+    )
+
+    geometry = VRGeometry(frame_height=1080, frame_width=2160)
+    # Face centered in the left eye equirectangular half
+    bbox_eq = np.array([440.0, 440.0, 640.0, 640.0], dtype=np.float32)
+    theta, phi = geometry.bbox_to_theta_phi(bbox_eq)
+    ang_w, ang_h = geometry.bbox_angular_size_deg(bbox_eq, phi)
+    fov = max(ang_w, ang_h) * 1.5
+
+    crop_bbox = project_frame_bbox_to_perspective_crop(
+        bbox_eq,
+        theta=theta,
+        phi=phi,
+        fov=fov,
+        crop_size=512,
+        geometry=geometry,
+        is_left_eye=True,
+    )
+    assert crop_bbox is not None
+    # Projected face box is centered around (256, 256) and strictly tighter than full-crop dummy
+    cx = 0.5 * (crop_bbox[0] + crop_bbox[2])
+    cy = 0.5 * (crop_bbox[1] + crop_bbox[3])
+    assert abs(cx - 256.0) < 25.0
+    assert abs(cy - 256.0) < 25.0
+    assert (crop_bbox[2] - crop_bbox[0]) < 450.0
+    assert (crop_bbox[3] - crop_bbox[1]) < 450.0

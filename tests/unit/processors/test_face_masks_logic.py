@@ -5,6 +5,8 @@ No ML models loaded; tests cover pure tensor/numpy operations.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -973,8 +975,6 @@ def test_seg_guard_weight_thresholds_and_smooth_ramp():
 
 
 # --- Conditional mouth_debug regression test ---
-from types import SimpleNamespace
-import torch
 
 
 def test_face_masks_skips_mouth_debug_when_toggle_off():
@@ -997,3 +997,327 @@ def test_face_masks_skips_mouth_debug_when_toggle_off():
     on_params = dict(base_params, AutoMouthShowDebugOutlineToggle=True)
     res_on = fm.process_masks_and_masks(crop, crop, on_params, {})
     assert "mouth_debug" in res_on
+
+
+def test_faceparser_symmetrically_dilates_and_erodes_orig_mask_m2():
+    from unittest.mock import MagicMock
+    from app.processors.face_masks import FaceMasks
+
+    fm = FaceMasks(SimpleNamespace(device="cpu"), SimpleNamespace())
+    crop = torch.zeros((3, 512, 512), dtype=torch.uint8)
+
+    # Identical swap and orig masks with hair (class 17) in rows 100..200
+    labels = torch.ones((512, 512), dtype=torch.long)
+    labels[100:200, 100:200] = 17
+    fm._faceparser_labels = MagicMock(side_effect=[labels.clone(), labels.clone()])
+
+    # Negative HairParserSlider (-5) must erode BOTH m1 and m2 (row 102 is no longer excluded)
+    res_erode = fm.process_masks_and_masks(
+        crop,
+        crop,
+        {"FaceParserEnableToggle": True, "HairParserSlider": -5},
+        {},
+    )
+    assert float(res_erode["FaceParser_mask"][0, 102, 150].item()) == 1.0
+    assert float(res_erode["FaceParser_mask"][0, 150, 150].item()) == 0.0
+
+    # Positive HairParserSlider (+5) on orig-only hair must dilate m2 outward (row 97 excluded)
+    labels_swap_no_hair = torch.ones((512, 512), dtype=torch.long)
+    fm._faceparser_labels = MagicMock(side_effect=[labels_swap_no_hair, labels.clone()])
+    res_dilate = fm.process_masks_and_masks(
+        crop,
+        crop,
+        {"FaceParserEnableToggle": True, "HairParserSlider": 5},
+        {},
+    )
+    assert float(res_dilate["FaceParser_mask"][0, 97, 150].item()) == 0.0
+
+    # BackgroundParserSlider (+10) when swap == orig must erode bg_m2 too (grow face outward)
+    bg_labels = torch.ones((512, 512), dtype=torch.long)
+    bg_labels[:200, :] = 0
+    fm._faceparser_labels = MagicMock(
+        side_effect=[bg_labels.clone(), bg_labels.clone()]
+    )
+    res_bg = fm.process_masks_and_masks(
+        crop,
+        crop,
+        {"FaceParserEnableToggle": True, "BackgroundParserSlider": 10},
+        {},
+    )
+    assert float(res_bg["FaceParser_mask"][0, 195, 256].item()) == 1.0
+
+
+def test_texture_exclude_mask_blend_and_pass_order():
+    from unittest.mock import MagicMock
+    from app.processors.face_masks import FaceMasks
+
+    fm = FaceMasks(SimpleNamespace(device="cpu"), SimpleNamespace())
+    crop = torch.zeros((3, 512, 512), dtype=torch.uint8)
+    labels = torch.ones((512, 512), dtype=torch.long)
+    labels[100:130, 100:130] = 4  # left eye
+    labels[120:150, 120:150] = 10  # nose (overlapping)
+
+    fm._faceparser_labels = MagicMock(side_effect=[labels.clone(), labels.clone()])
+    res = fm.process_masks_and_masks(
+        crop,
+        crop,
+        {
+            "TransferTextureEnableToggle": True,
+            "ExcludeMaskEnableToggle": True,
+            "FaceParserTextureSlider": 10,
+            "EyeParserTextureSlider": 2,
+            "NoseParserTextureSlider": -2,
+            "FaceParserBlendTextureSlider": 50,  # even out-of-range positive must not pollute bg
+        },
+        {},
+    )
+    tex_mask = res["texture_mask"]
+    # Outside eye/nose (background class 0): never polluted
+    assert (
+        float(tex_mask[0, 10, 10].item()) == 0.0
+    )  # FaceParserTextureSlider=10 -> tex=1 -> comb=0
+    # Subtracted nose region (d < 0 runs after d > 0) must stay re-included (comb == 1.0)
+    assert float(tex_mask[0, 125, 125].item()) == 1.0
+
+
+def test_xseg_confidence_threshold_blocks_low_confidence_bleed_and_preserves_legacy_10():
+    fm = _make_face_masks()
+
+    def _stub_xseg(_img, output):
+        output.zero_()
+        output.view(256, 256)[20:100, 60:196] = 0.90  # real visible forehead/eye
+        output.view(256, 256)[110:150, 60:196] = (
+            0.45  # borderline eyebrow / shoulder edge
+        )
+        output.view(256, 256)[160:220, 60:196] = 0.30  # low-confidence bleed
+
+    fm.run_dfl_xseg = _stub_xseg  # type: ignore[method-assign]
+    img = torch.zeros((3, 256, 256), dtype=torch.uint8)
+
+    # Default threshold (10%): preserves legacy soft probabilities without eroding eyebrows
+    mask_default, _, _, _ = fm.apply_dfl_xseg(img, amount=0, mouth=0, parameters={})
+    assert float(mask_default[0, 60, 128].item()) == pytest.approx(0.10, abs=1e-4)
+    assert float(mask_default[0, 130, 128].item()) == pytest.approx(0.55, abs=1e-4)
+    assert float(mask_default[0, 190, 128].item()) == pytest.approx(0.70, abs=1e-4)
+
+    # Monotonicity check: raising threshold 10% -> 11% -> 35% -> 55% must NEVER
+    # increase face probability (inverted mask must monotonically stay >= previous).
+    probs = torch.linspace(0.0, 1.0, 201)
+    prev_out = fm.apply_xseg_confidence_threshold(probs, 10.0)
+    assert torch.all(prev_out <= probs + 1e-6)
+    for thr in (11.0, 20.0, 35.0, 55.0):
+        cur_out = fm.apply_xseg_confidence_threshold(probs, thr)
+        assert torch.all(cur_out <= prev_out + 1e-6), f"Non-monotonic jump at {thr}%"
+        assert torch.all(cur_out <= probs + 1e-6)
+        prev_out = cur_out
+
+    # Threshold 35%: 0.30 shoulder bleed is 100% blocked (inverted == 1.0), 0.90 stays 0.10
+    mask_35, _, _, _ = fm.apply_dfl_xseg(
+        img, amount=0, mouth=0, parameters={"DFLXSegThresholdSlider": 35}
+    )
+    assert float(mask_35[0, 60, 128].item()) == pytest.approx(0.10, abs=1e-4)
+    assert float(mask_35[0, 190, 128].item()) == pytest.approx(1.0)
+
+    # Raised threshold (55%): 0.45 borderline patch is also blocked (== 1.0)
+    mask_strict, _, _, _ = fm.apply_dfl_xseg(
+        img, amount=0, mouth=0, parameters={"DFLXSegThresholdSlider": 55}
+    )
+    assert float(mask_strict[0, 60, 128].item()) == pytest.approx(0.10, abs=1e-4)
+    assert float(mask_strict[0, 130, 128].item()) == pytest.approx(1.0)
+    assert float(mask_strict[0, 190, 128].item()) == pytest.approx(1.0)
+
+
+def test_faceparser_blend_does_not_defeat_occlusions_and_semantic_gate_precedence():
+    from unittest.mock import MagicMock
+
+    masks, _, _ = _make_full_face_masks()
+    masks.models_processor.device = torch.device("cpu")
+    img = torch.zeros((3, 512, 512), dtype=torch.float32)
+
+    labels_orig = torch.zeros((512, 512), dtype=torch.int64)
+    labels_orig[64:256, 128:384] = 1  # visible face skin
+    labels_orig[100:130, 160:220] = 2  # left eyebrow
+    labels_swap = labels_orig.clone()
+    labels_swap[256:420, 128:384] = 1  # hallucinated skin over occluding shoulder
+
+    # 1. FaceParserBlendSlider=40 lifts excluded eyebrow (0.4), but occluded shoulder stays 0.0
+    masks._faceparser_labels = MagicMock(side_effect=[labels_swap, labels_orig])
+    res = masks.process_masks_and_masks(
+        img,
+        img,
+        {
+            "FaceParserEnableToggle": True,
+            "FaceParserRespectOcclusionsToggle": True,
+            "LeftEyebrowParserSlider": 1,
+            "FaceBlurParserSlider": 0,
+            "BackgroundBlurParserSlider": 0,
+            "FaceParserBlendSlider": 40,
+        },
+        {},
+    )
+    fp_mask = res["FaceParser_mask"]
+    assert float(fp_mask[0, 115, 190].item()) == pytest.approx(0.40, abs=0.05)
+    assert float(fp_mask[0, 320, 256].item()) < 0.05
+
+    # 2. When SemanticOcclusionGateToggle is also active (with XSeg), FaceParser skips its
+    # fixed-2px occlusion gate so SemanticOcclusionGate takes precedence without double-gating.
+    masks._faceparser_labels = MagicMock(side_effect=[labels_swap, labels_orig])
+    res_prec = masks.process_masks_and_masks(
+        img,
+        img,
+        {
+            "FaceParserEnableToggle": True,
+            "FaceParserRespectOcclusionsToggle": True,
+            "DFLXSegEnableToggle": True,
+            "SemanticOcclusionGateToggle": True,
+            "BackgroundParserSlider": 0,
+        },
+        {},
+    )
+    assert float(res_prec["FaceParser_mask"][0, 320, 256].item()) == pytest.approx(1.0)
+
+    # 3. Reusing cached labels_orig avoids a second original-face FaceParser call
+    masks._faceparser_labels = MagicMock(return_value=labels_swap)
+    res_cached = masks.process_masks_and_masks(
+        img,
+        img,
+        {"FaceParserEnableToggle": True, "FaceParserRespectOcclusionsToggle": True},
+        {},
+        labels_orig=labels_orig,
+    )
+    masks._faceparser_labels.assert_called_once()
+    assert float(res_cached["FaceParser_mask"][0, 320, 256].item()) < 0.05
+
+    # 4. BgExcludeEnableToggle applies BGExcludeBlurAmountSlider even when BackgroundParserTextureSlider == 0
+    fm = _make_face_masks()
+    fm.run_dfl_xseg = _xseg_returning(0.50)
+    _, _, calc_dill_blurred, _ = fm.apply_dfl_xseg(
+        torch.zeros((3, 256, 256)),
+        amount=0,
+        mouth=0,
+        parameters={
+            "BgExcludeEnableToggle": True,
+            "BackgroundParserTextureSlider": 0,
+            "BGExcludeBlurAmountSlider": 6,
+        },
+    )
+    # Boundary row 128 should have soft intermediate value (not hard 0/1)
+    assert 0.05 < float(calc_dill_blurred[0, 128, 128].item()) < 0.95
+
+
+def test_faceparser_respect_original_occlusions_blocks_swapped_hallucinations():
+    from unittest.mock import MagicMock
+
+    masks, _, _ = _make_full_face_masks()
+    masks.models_processor.device = torch.device("cpu")
+    img = torch.zeros((3, 512, 512), dtype=torch.float32)
+
+    # Original image: top half visible face skin (1), bottom half occluding shoulder (0 = BG)
+    labels_orig = torch.zeros((512, 512), dtype=torch.int64)
+    labels_orig[64:256, 128:384] = 1
+
+    # Swapped image hallucinates face skin (1) + nose (10) onto the bottom half shoulder
+    labels_swap = labels_orig.clone()
+    labels_swap[256:420, 128:384] = 1
+    labels_swap[290:360, 220:290] = 10
+
+    def _run(params):
+        masks._faceparser_labels = MagicMock(side_effect=[labels_swap, labels_orig])
+        return masks.process_masks_and_masks(img, img, params, {})["FaceParser_mask"]
+
+    # Toggle OFF + BackgroundParserSlider=0 -> legacy no-op (bottom half stays 1.0)
+    m_off = _run(
+        {
+            "FaceParserEnableToggle": True,
+            "FaceParserRespectOcclusionsToggle": False,
+            "BackgroundParserSlider": 0,
+        }
+    )
+    assert float(m_off[0, 320, 256].item()) == pytest.approx(1.0)
+
+    # Toggle ON -> original shoulder/BG in bottom half is blocked (0.0) even with
+    # BackgroundParserSlider == 0 or positive (+10), while visible top face stays 1.0
+    for bg_val in (0, 10):
+        m_on = _run(
+            {
+                "FaceParserEnableToggle": True,
+                "FaceParserRespectOcclusionsToggle": True,
+                "BackgroundParserSlider": bg_val,
+                "BackgroundBlurParserSlider": 0,
+            }
+        )
+        assert float(m_on[0, 160, 256].item()) > 0.95
+        assert float(m_on[0, 320, 256].item()) < 0.05
+
+    # Collapse guard: if labels_orig has < 2% face pixels, gate is safely skipped
+    empty_orig = torch.zeros((512, 512), dtype=torch.int64)
+    masks._faceparser_labels = MagicMock(side_effect=[labels_swap, empty_orig])
+    m_collapsed = masks.process_masks_and_masks(
+        img,
+        img,
+        {
+            "FaceParserEnableToggle": True,
+            "FaceParserRespectOcclusionsToggle": True,
+            "BackgroundParserSlider": 0,
+        },
+        {},
+    )["FaceParser_mask"]
+    assert float(m_collapsed[0, 160, 256].item()) == pytest.approx(1.0)
+
+
+def test_semantic_occlusion_gate_reuses_labels_and_blocks_skin_occluder():
+    from unittest.mock import MagicMock
+
+    masks, _, _ = _make_full_face_masks()
+    masks.models_processor.device = torch.device("cpu")
+
+    # Original labels: top visible face (1), bottom occluding shoulder (0) & neck/hair (14/17)
+    labels_orig = torch.zeros((512, 512), dtype=torch.int64)
+    labels_orig[64:256, 128:384] = 1
+    labels_orig[256:350, 128:384] = 0
+    labels_orig[350:450, 128:384] = 14
+
+    masks._faceparser_labels = MagicMock(return_value=labels_orig)
+    swap_mask = torch.ones((1, 512, 512), dtype=torch.float32)
+    orig_512 = torch.zeros((3, 512, 512), dtype=torch.uint8)
+
+    # Passing precomputed labels_orig reuses them without running FaceParser again
+    gated_mask, returned_labels = masks.apply_semantic_occlusion_gate(
+        swap_mask,
+        orig_512,
+        {"OccluderXSegBlurSlider": 4},
+        control={"DilatationTypeSelection": "conv"},
+        labels_orig=labels_orig,
+    )
+    masks._faceparser_labels.assert_not_called()
+    assert returned_labels is labels_orig
+    assert float(gated_mask[0, 160, 256].item()) > 0.95
+    assert float(gated_mask[0, 310, 256].item()) < 0.05
+    assert float(gated_mask[0, 400, 256].item()) < 0.05
+
+    # When labels_orig is None, computes it once and returns it for downstream reuse
+    gated_mask2, computed_labels = masks.apply_semantic_occlusion_gate(
+        swap_mask, orig_512, {"OccluderXSegBlurSlider": 2}, labels_orig=None
+    )
+    masks._faceparser_labels.assert_called_once()
+    assert computed_labels is labels_orig
+    assert float(gated_mask2[0, 310, 256].item()) < 0.05
+
+    # SemanticOcclusionGateSizeSlider grows (+10) and shrinks (-10) the visible-face gate
+    gated_grow, _ = masks.apply_semantic_occlusion_gate(
+        swap_mask,
+        orig_512,
+        {"OccluderXSegBlurSlider": 0, "SemanticOcclusionGateSizeSlider": 10},
+        labels_orig=labels_orig,
+    )
+    gated_shrink, _ = masks.apply_semantic_occlusion_gate(
+        swap_mask,
+        orig_512,
+        {"OccluderXSegBlurSlider": 0, "SemanticOcclusionGateSizeSlider": -10},
+        labels_orig=labels_orig,
+    )
+    assert float(gated_grow.sum().item()) > float(gated_mask.sum().item())
+    assert float(gated_shrink.sum().item()) < float(gated_mask.sum().item())
+    # Shrunk gate still keeps center of visible face intact while pulling border inward
+    assert float(gated_shrink[0, 160, 256].item()) > 0.95
+    assert float(gated_shrink[0, 250, 256].item()) < 0.05

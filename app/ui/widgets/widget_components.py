@@ -1193,6 +1193,8 @@ class TargetFaceCardButton(CardButton):
         embedding_store: Dict[str, np.ndarray],
         face_id: str,
         *args,
+        source_roi: np.ndarray | None = None,
+        source_kps_5: np.ndarray | None = None,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -1201,8 +1203,12 @@ class TargetFaceCardButton(CardButton):
         # else:
         #     self.face_id = 0
         self.face_id = face_id
+        self.display_name: str = ""
         self.media_path = media_path
         self.cropped_face = cropped_face
+        # Optional loose unaligned BGR ROI + local 5-pt landmarks for lossless lazy embedding extraction
+        self._source_roi: np.ndarray | None = source_roi
+        self._source_kps_5: np.ndarray | None = source_kps_5
 
         self.embedding_store = (
             embedding_store  # Key: embedding_swap_model, Value: embedding
@@ -1219,6 +1225,8 @@ class TargetFaceCardButton(CardButton):
         ] = {}  # Key: embedding_swap_model, Value: np.ndarray
         self.assigned_kv_map: Dict | None = None
         self._assigned_kv_average_mode: bool | None = None
+        self._assigned_kv_merge_sig: tuple[bool, bool, int] | None = None
+        self._kv_state: tuple[Dict | None, bool | None] | None = None
 
         # Face re-aging: aged versions of embedding/KV map (populated by Apply button)
         self.aged_input_embedding: Dict[str, np.ndarray] = {}
@@ -1283,60 +1291,97 @@ class TargetFaceCardButton(CardButton):
                 return np.array([])  # Return empty array on error
 
             try:
-                # Prepare the cropped face image for run_recognize_direct
-                # cropped_face is stored as numpy BGR uint8
-                # run_recognize_direct expects tensor CHW RGB (uint8 or float)
-
-                # 1. Convert BGR numpy to RGB numpy
-                face_img_rgb_np = self.cropped_face[..., ::-1]
-
-                # 2. Convert RGB numpy to RGB tensor CHW
-                face_img_rgb_tensor = torch.from_numpy(
-                    np.ascontiguousarray(face_img_rgb_np)
-                ).to(self.main_window.models_processor.device)
-                face_img_rgb_tensor_chw = face_img_rgb_tensor.permute(2, 0, 1)
-
-                # 3. Need keypoints (kps_5) on the cropped image (112x112 or similar)
-                #    We don't have the original kps_5 relative to the *full* image here.
-                #    We need to re-detect landmarks *on the cropped face* to get kps_5 for run_recognize_direct.
-                #    However, run_recognize_direct itself *also* performs alignment based on kps.
-                #    Let's try passing None for kps initially, as run_recognize_direct might handle it internally
-                #    by detecting on the aligned 112x112 image it creates.
-                #    If that fails, we'd need to run a landmark detector here first.
-
-                # Alternative: Let's use the internal alignment of run_recognize_direct by providing dummy kps
-                # that represent the corners/center, assuming the cropped_face is already roughly aligned.
-                # We can estimate kps based on the standard template relative to the crop size (e.g., 112x112)
-                # For simplicity and given cropped_face might not be exactly 112x112 initially,
-                # let's try calling run_recognize directly. It internally aligns to 112x112.
-                # We need *some* kps to pass, even if approximate. We'll derive them from the image size.
-
-                h, w, _ = self.cropped_face.shape  # Use the actual shape
-                # Approximate 5 keypoints based on typical face proportions within the crop
-                # These are rough estimates assuming centered face in the crop
-                approx_kps_5 = np.array(
-                    [
-                        [w * 0.3, h * 0.4],  # Left eye
-                        [w * 0.7, h * 0.4],  # Right eye
-                        [w * 0.5, h * 0.55],  # Nose
-                        [w * 0.35, h * 0.7],  # Left mouth corner
-                        [w * 0.65, h * 0.7],  # Right mouth corner
-                    ],
-                    dtype=np.float32,
-                )
-
-                # Get the similarity type from global controls
                 similarity_type = str("Auto")
+                src_roi = getattr(self, "_source_roi", None)
+                src_kps = getattr(self, "_source_kps_5", None)
 
-                # Call run_recognize_direct (which expects CHW tensor)
-                new_embedding, _ = (
-                    self.main_window.function_worker.run_recognize_direct(
-                        face_img_rgb_tensor_chw,  # Pass the CHW tensor
-                        approx_kps_5,  # Pass the estimated keypoints on the crop
-                        similarity_type,
-                        embedding_swap_model,  # Use the requested model
+                # Path 1: Loose unaligned ROI + local 5-pt landmarks captured at Find Faces time
+                # (zero double-warp degradation across all recognition models including CSCS).
+                if (
+                    src_roi is not None
+                    and getattr(src_roi, "size", 0) > 0
+                    and src_kps is not None
+                    and len(src_kps) == 5
+                ):
+                    roi_rgb_np = np.ascontiguousarray(src_roi[..., ::-1])
+                    roi_chw = (
+                        torch.from_numpy(roi_rgb_np)
+                        .to(self.main_window.models_processor.device)
+                        .permute(2, 0, 1)
                     )
-                )
+                    new_embedding, _ = (
+                        self.main_window.function_worker.run_recognize_direct(
+                            roi_chw,
+                            src_kps,
+                            similarity_type,
+                            embedding_swap_model,
+                        )
+                    )
+                else:
+                    # Path 2: Fallback for saved workspaces / legacy cards without loose ROI.
+                    # Prepare the cropped face image (BGR uint8 -> RGB CHW tensor).
+                    face_img_rgb_np = self.cropped_face[..., ::-1]
+                    face_img_rgb_tensor = torch.from_numpy(
+                        np.ascontiguousarray(face_img_rgb_np)
+                    ).to(self.main_window.models_processor.device)
+                    face_img_rgb_tensor_chw = face_img_rgb_tensor.permute(2, 0, 1)
+
+                    h, w = self.cropped_face.shape[:2]
+                    # Inswapper128ArcFace / SimSwapArcFace / GhostArcFace all share the exact
+                    # same 112x112 ArcFace alignment — feed directly without double-warping.
+                    if embedding_swap_model != "CSCSArcFace" and (h, w) == (112, 112):
+                        new_embedding, _ = (
+                            self.main_window.function_worker.run_recognize_direct(
+                                face_img_rgb_tensor_chw,
+                                None,
+                                similarity_type,
+                                embedding_swap_model,
+                                skip_align=True,
+                            )
+                        )
+                    else:
+                        # For CSCS (FFHQ alignment) or non-112 crops, detect 5-pt landmarks
+                        # on the crop, falling back to canonical arcface_src coordinates
+                        # (not bogus hardcoded ratios that shrink/shift the face).
+                        crop_kps_5 = None
+                        try:
+                            control = getattr(self.main_window, "control", None)
+                            detector_input_size = (
+                                misc_helpers.resolve_detector_input_size(
+                                    control, "RetinaFace"
+                                )
+                            )
+                            _, det_kpss_5, _ = (
+                                self.main_window.function_worker.run_detect(
+                                    face_img_rgb_tensor_chw,
+                                    detect_mode="RetinaFace",
+                                    max_num=1,
+                                    score=0.3,
+                                    input_size=detector_input_size,
+                                    use_landmark_detection=False,
+                                    bypass_bytetrack=True,
+                                )
+                            )
+                            if det_kpss_5 is not None and len(det_kpss_5) > 0:
+                                crop_kps_5 = det_kpss_5[0]
+                        except Exception:
+                            crop_kps_5 = None
+
+                        if crop_kps_5 is None:
+                            from app.processors.utils import faceutil
+
+                            crop_kps_5 = faceutil.arcface_src[0].copy() * np.array(
+                                [w / 112.0, h / 112.0], dtype=np.float32
+                            )
+
+                        new_embedding, _ = (
+                            self.main_window.function_worker.run_recognize_direct(
+                                face_img_rgb_tensor_chw,
+                                crop_kps_5,
+                                similarity_type,
+                                embedding_swap_model,
+                            )
+                        )
 
                 if new_embedding is not None and new_embedding.size > 0:
                     # Store the newly calculated embedding
@@ -1444,6 +1489,44 @@ class TargetFaceCardButton(CardButton):
             else self.main_window.control.copy()
         )
 
+        # Lazily ensure any active swapper's ArcFace model is computed on assigned
+        # InputFaceCardButtons so switching swappers (SimSwap / GhostFace / CSCS)
+        # never silently yields s_e = None.
+        required_models: set[str] = set()
+        try:
+            from app.processors.models_data import arcface_mapping_model_dict
+
+            face_params = getattr(self.main_window, "parameters", {}).get(
+                self.face_id, {}
+            )
+            primary_swapper = face_params.get("SwapModelSelection")
+            if primary_swapper in arcface_mapping_model_dict:
+                required_models.add(arcface_mapping_model_dict[primary_swapper])
+            if face_params.get("SecondarySwapperEnableToggle", False):
+                sec_swapper = face_params.get("SecondarySwapModelSelection")
+                if sec_swapper in arcface_mapping_model_dict:
+                    required_models.add(arcface_mapping_model_dict[sec_swapper])
+            rec_sel = control.get("RecognitionModelSelection")
+            if isinstance(rec_sel, str) and rec_sel:
+                required_models.add(rec_sel)
+        except Exception:
+            pass
+
+        input_faces_map = getattr(self.main_window, "input_faces", None) or {}
+        if required_models and input_faces_map:
+            for input_face_id, embedding_store in self.assigned_input_faces.items():
+                if not isinstance(embedding_store, dict):
+                    continue
+                input_btn = input_faces_map.get(input_face_id)
+                if input_btn is None or not hasattr(input_btn, "ensure_embedding"):
+                    continue
+                for req_model in required_models:
+                    existing = embedding_store.get(req_model)
+                    if existing is None or getattr(existing, "size", 0) == 0:
+                        emb = input_btn.ensure_embedding(req_model)
+                        if emb is not None and getattr(emb, "size", 0) > 0:
+                            embedding_store[req_model] = emb
+
         all_input_embeddings: list[dict[str, np.ndarray]] = []
         all_embedding_swap_models: set[str] = set()
 
@@ -1479,9 +1562,16 @@ class TargetFaceCardButton(CardButton):
                     )
                     continue
 
-                new_assigned_input_embedding[model] = misc_helpers.merge_embeddings(
-                    embeddings_to_merge, merge_type=merge_method
-                )
+                if model == "CSCSArcFace":
+                    new_assigned_input_embedding[model] = misc_helpers.merge_embeddings(
+                        embeddings_to_merge,
+                        merge_type=merge_method,
+                        preserve_norm=True,
+                    )
+                else:
+                    new_assigned_input_embedding[model] = misc_helpers.merge_embeddings(
+                        embeddings_to_merge, merge_type=merge_method
+                    )
 
         self.assigned_input_embedding = new_assigned_input_embedding
 
@@ -1493,8 +1583,17 @@ class TargetFaceCardButton(CardButton):
             or control.get("DenoiserAfterRestorersToggle", False)
         )
 
-        # 1. READ THE NEW TOGGLE
-        average_kv_maps = control.get("AverageKVToggle", True)
+        # 1. READ K/V MERGE CONTROLS
+        average_kv_maps = bool(control.get("AverageKVToggle", True))
+        kv_token_merge_enabled = bool(control.get("KVTokenMergeToggle", False))
+        kv_token_merge_max_sources = max(
+            1, int(control.get("KVTokenMergeMaxSourcesSlider", 3))
+        )
+        kv_merge_sig = (
+            average_kv_maps,
+            kv_token_merge_enabled,
+            kv_token_merge_max_sources,
+        )
 
         # Build the K/V map completely locally and publish atomically at the end so
         # sibling worker threads never see assigned_kv_map=None mid-recalculation.
@@ -1585,51 +1684,35 @@ class TargetFaceCardButton(CardButton):
             # 3. Merge all collected KV Maps and strictly enforce VRAM localization
             if all_kv_maps:
                 import torch
+                from app.processors.utils.kv_token_merge import build_merged_kv_map
 
                 target_device = main_window.models_processor.device
 
-                if len(all_kv_maps) == 1:
-                    # Make sure even single cached maps are pushed to the GPU
-                    local_kv_map: dict[str, dict[str, torch.Tensor]] = {}
-                    for layer_key, layer_dict in all_kv_maps[0].items():
-                        local_kv_map[layer_key] = {
-                            k: v.to(target_device) for k, v in layer_dict.items()
-                        }
-                    new_kv_map = local_kv_map
-                else:
-                    merge_mode_str = "Averaging" if average_kv_maps else "Concatenating"
-                    print(
-                        f"[INFO] {merge_mode_str} K/V maps across {len(all_kv_maps)} prioritized sources..."
-                    )
-                    merged_kv_map: dict[str, dict[str, torch.Tensor]] = {}
-                    first_map = all_kv_maps[0]
+                if len(all_kv_maps) > 1:
+                    if average_kv_maps:
+                        print(
+                            f"[INFO] Averaging K/V maps across {len(all_kv_maps)} prioritized sources..."
+                        )
+                    elif (
+                        kv_token_merge_enabled
+                        and len(all_kv_maps) > kv_token_merge_max_sources
+                    ):
+                        print(
+                            f"[INFO] Concatenating K/V maps across {len(all_kv_maps)} prioritized sources "
+                            f"(High-Res 32x32 Token Merge budget: {kv_token_merge_max_sources})..."
+                        )
+                    else:
+                        print(
+                            f"[INFO] Concatenating K/V maps across {len(all_kv_maps)} prioritized sources..."
+                        )
 
-                    for layer_key, layer_dict in first_map.items():
-                        merged_kv_map[layer_key] = {}
-                        for kv_key in layer_dict.keys():
-                            tensors_to_merge = []
-                            for m in all_kv_maps:
-                                if layer_key in m and kv_key in m[layer_key]:
-                                    tensors_to_merge.append(m[layer_key][kv_key])
-
-                            if tensors_to_merge:
-                                # Force all tensors onto the target VRAM device before operations
-                                tensors_to_merge = [
-                                    t.to(target_device) for t in tensors_to_merge
-                                ]
-
-                                # 3. DYNAMICALLY MERGE BASED ON THE TOGGLE
-                                if average_kv_maps:
-                                    stacked = torch.stack(tensors_to_merge, dim=0)
-                                    merged_tensor = torch.mean(stacked, dim=0)
-                                else:
-                                    # Concatenate along the sequence dimension (-1)
-                                    # to expand the attention window
-                                    merged_tensor = torch.cat(tensors_to_merge, dim=-1)
-
-                                merged_kv_map[layer_key][kv_key] = merged_tensor
-
-                    new_kv_map = merged_kv_map
+                new_kv_map = build_merged_kv_map(
+                    all_kv_maps,
+                    target_device,
+                    average_kv_maps=average_kv_maps,
+                    token_merge_enabled=kv_token_merge_enabled,
+                    token_merge_max_sources=kv_token_merge_max_sources,
+                )
 
         if (
             new_kv_map is not None
@@ -1644,8 +1727,10 @@ class TargetFaceCardButton(CardButton):
                 pass
 
         new_kv_avg_mode = bool(average_kv_maps) if new_kv_map is not None else None
+        new_kv_sig = kv_merge_sig if new_kv_map is not None else None
         self._kv_absent_sig = None
         self._assigned_kv_average_mode = new_kv_avg_mode
+        self._assigned_kv_merge_sig = new_kv_sig
         # Publish assigned_kv_map BEFORE _kv_state so concurrent workers observing
         # _kv_state immediately see the finished map rather than stale None.
         self.assigned_kv_map = new_kv_map
@@ -1879,6 +1964,10 @@ class TargetFaceCardButton(CardButton):
         # benefit from prompt deallocation. deleteLater() only schedules the C++
         # widget object; Python-side attributes survive until GC runs otherwise.
         self.assigned_kv_map = None
+        self._assigned_kv_average_mode = None
+        self._assigned_kv_merge_sig = None
+        self._kv_state = None
+        self._kv_absent_sig = None
         self.aged_kv_map = None
         self.assigned_input_embedding.clear()
         self.aged_input_embedding.clear()
@@ -1896,6 +1985,7 @@ class TargetFaceCardButton(CardButton):
 
     def refresh_display_label(self):
         display_label = self.get_display_label()
+        self.display_name = display_label
         self.display_label.setText(display_label)
         face_header_action = getattr(self, "face_header_action", None)
         if face_header_action is not None:
@@ -1954,8 +2044,99 @@ class InputFaceCardButton(CardButton):
     def set_embedding(self, embedding_swap_model: str, embedding: np.ndarray):
         self.embedding_store[embedding_swap_model] = embedding
 
-    def get_embedding(self, embedding_swap_model: str) -> np.ndarray:
+    def ensure_embedding(self, embedding_swap_model: str) -> np.ndarray:
+        """
+        Lazily extracts and caches the embedding for `embedding_swap_model` from
+        the full-resolution source image on disk (using stored `kps_5`), falling
+        back to `cropped_face` if the file is unavailable.
+        """
+        stored = self.embedding_store.get(embedding_swap_model)
+        if stored is not None and getattr(stored, "size", 0) > 0:
+            return stored
+
+        fw = getattr(self.main_window, "function_worker", None)
+        mp = getattr(self.main_window, "models_processor", None)
+        if fw is None or mp is None:
+            return np.array([])
+
+        try:
+            # Path 1: Full-resolution source image on disk
+            if self.media_path and os.path.exists(self.media_path):
+                frame_bgr = misc_helpers.read_image_file(self.media_path)
+                if frame_bgr is not None and getattr(frame_bgr, "size", 0) > 0:
+                    frame_rgb = np.ascontiguousarray(frame_bgr[..., ::-1])
+                    img_chw = torch.from_numpy(frame_rgb).to(mp.device).permute(2, 0, 1)
+                    kps_5 = self.embedding_store.get("kps_5")
+                    if kps_5 is None or getattr(kps_5, "size", 0) == 0:
+                        control = getattr(self.main_window, "control", {}) or {}
+                        detect_mode = str(
+                            control.get("DetectorModelSelection", "RetinaFace")
+                        )
+                        detector_input_size = misc_helpers.resolve_detector_input_size(
+                            control, detect_mode
+                        )
+                        _, det_kpss_5, _ = fw.run_detect(
+                            img_chw,
+                            detect_mode,
+                            max_num=1,
+                            score=float(control.get("DetectorScoreSlider", 50)) / 100.0,
+                            input_size=detector_input_size,
+                            use_landmark_detection=False,
+                            rotation_angles=(
+                                [0, 90, 180, 270]
+                                if bool(control.get("AutoRotationToggle", False))
+                                else [0]
+                            ),
+                            bypass_bytetrack=True,
+                        )
+                        if det_kpss_5 is not None and len(det_kpss_5) > 0:
+                            kps_5 = det_kpss_5[0]
+                            self.embedding_store["kps_5"] = kps_5
+                    if kps_5 is not None and getattr(kps_5, "size", 0) > 0:
+                        new_emb, _ = fw.run_recognize_direct(
+                            img_chw, kps_5, "Auto", embedding_swap_model
+                        )
+                        if new_emb is not None and getattr(new_emb, "size", 0) > 0:
+                            self.embedding_store[embedding_swap_model] = new_emb
+                            return new_emb
+
+            # Path 2: Fallback to cropped_face when source file is missing
+            if (
+                self.cropped_face is not None
+                and getattr(self.cropped_face, "size", 0) > 0
+            ):
+                crop_rgb = np.ascontiguousarray(self.cropped_face[..., ::-1])
+                crop_chw = torch.from_numpy(crop_rgb).to(mp.device).permute(2, 0, 1)
+                h, w = self.cropped_face.shape[:2]
+                if embedding_swap_model != "CSCSArcFace" and (h, w) == (112, 112):
+                    new_emb, _ = fw.run_recognize_direct(
+                        crop_chw,
+                        None,
+                        "Auto",
+                        embedding_swap_model,
+                        skip_align=True,
+                    )
+                else:
+                    from app.processors.utils import faceutil
+
+                    crop_kps_5 = faceutil.arcface_src[0].copy() * np.array(
+                        [w / 112.0, h / 112.0], dtype=np.float32
+                    )
+                    new_emb, _ = fw.run_recognize_direct(
+                        crop_chw, crop_kps_5, "Auto", embedding_swap_model
+                    )
+                if new_emb is not None and getattr(new_emb, "size", 0) > 0:
+                    self.embedding_store[embedding_swap_model] = new_emb
+                    return new_emb
+        except Exception as e:
+            print(
+                f"[WARN] InputFaceCardButton {self.face_id}: lazy embedding extraction failed for '{embedding_swap_model}': {e}"
+            )
+
         return self.embedding_store.get(embedding_swap_model, np.array([]))
+
+    def get_embedding(self, embedding_swap_model: str) -> np.ndarray:
+        return self.ensure_embedding(embedding_swap_model)
 
     def load_input_face(self):
         main_window = self.main_window
@@ -2691,9 +2872,14 @@ class CreateEmbeddingDialog(QtWidgets.QDialog):
         # Calculate the merged embedding for each arcface model
         final_embedding_store = {}
         for swap_model, embeddings in merged_embedding_store.items():
-            final_embedding_store[swap_model] = misc_helpers.merge_embeddings(
-                embeddings, merge_type=self.merge_type
-            )
+            if swap_model == "CSCSArcFace":
+                final_embedding_store[swap_model] = misc_helpers.merge_embeddings(
+                    embeddings, merge_type=self.merge_type, preserve_norm=True
+                )
+            else:
+                final_embedding_store[swap_model] = misc_helpers.merge_embeddings(
+                    embeddings, merge_type=self.merge_type
+                )
 
         # Process kps_5 spatial averaging (Always use Mean, never L2 Normalize)
         if kps_5_list:

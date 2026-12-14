@@ -895,7 +895,10 @@ def load_parameters_and_settings(
 
 
 def load_saved_workspace(
-    main_window: "MainWindow", data_filename: Union[str, bool] = False
+    main_window: "MainWindow",
+    data_filename: Union[str, bool] = False,
+    *,
+    is_startup: bool = False,
 ):
     if video_control_actions.block_if_issue_scan_active(
         main_window, "load a workspace"
@@ -998,6 +1001,11 @@ def load_saved_workspace(
                     print(
                         f"[WARN] Failed to apply saved execution provider '{saved_provider}' early: {e}"
                     )
+
+            # On startup, check TensorRT engine compatibility / legacy migration
+            # BEFORE target media or input faces start loading primary models.
+            if is_startup and hasattr(main_window, "_check_trt_engines_on_startup"):
+                main_window._check_trt_engines_on_startup()
 
             # Add target medias (skip saved webcams; load_target_webcams re-opens them)
             target_medias_data = data.get("target_medias_data", [])

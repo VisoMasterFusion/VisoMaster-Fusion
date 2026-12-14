@@ -425,6 +425,20 @@ def test_merge_embeddings_edge_cases():
     assert np.allclose(mixed, np.array([0.6, 0.8, 0, 0, 0, 0, 0, 0], dtype=np.float32))
 
 
+def test_merge_embeddings_preserve_norm_for_cscs():
+    from app.helpers.miscellaneous import merge_embeddings
+
+    # CSCS embeddings are sums of two unit vectors (natural norm ~1.4-2.0)
+    v1 = np.array([1.2, 1.2, 0.0, 0.0], dtype=np.float32)  # norm ~1.697
+    v2 = np.array([1.0, 1.4, 0.0, 0.0], dtype=np.float32)  # norm ~1.720
+    single = merge_embeddings([v1], merge_type="Mean", preserve_norm=True)
+    assert np.allclose(single, v1, atol=1e-6)
+
+    multi = merge_embeddings([v1, v2], merge_type="Mean", preserve_norm=True)
+    expected_norm = 0.5 * (float(np.linalg.norm(v1)) + float(np.linalg.norm(v2)))
+    assert np.isclose(np.linalg.norm(multi), expected_norm, atol=1e-5)
+
+
 # ---------------------------------------------------------------------------
 # Transforms fallback/concurrency, path sanitization, grid cache & downloader
 # ---------------------------------------------------------------------------
@@ -686,3 +700,175 @@ def test_download_models_main_returns_nonzero_on_failure(monkeypatch):
         download_models, "download_multipart_zip_model", lambda *_a, **_k: False
     )
     assert download_models.main() == 1
+
+
+def test_resolve_detector_input_size_defaults_512_and_honors_640():
+    from app.helpers.miscellaneous import resolve_detector_input_size
+
+    assert resolve_detector_input_size({}, "RetinaFace") == (512, 512)
+    assert resolve_detector_input_size(
+        {"DetectorInputSizeSelection": "640"}, "RetinaFace"
+    ) == (640, 640)
+    assert resolve_detector_input_size(
+        {"DetectorInputSizeSelection": "640"}, "SCRFD"
+    ) == (640, 640)
+    assert resolve_detector_input_size(
+        {"DetectorInputSizeSelection": "640"}, "Yolov8"
+    ) == (512, 512)
+
+
+def test_assign_faces_to_targets_hungarian_1to1_continuity_and_targeted_rescue():
+    from app.helpers.miscellaneous import assign_faces_to_targets
+
+    defaults = {"SimilarityThresholdSlider": 60}
+    face_params = {
+        "1": ParametersDict({"SimilarityThresholdSlider": 60}, defaults),
+        "2": ParametersDict({"SimilarityThresholdSlider": 60}, defaults),
+    }
+    t1 = _DummyTargetFace(1, {"arc": np.array([1.0, 0.0], dtype=np.float32)})
+    t2 = _DummyTargetFace(2, {"arc": np.array([0.85, 0.52], dtype=np.float32)})
+    targets = {1: t1, 2: t2}
+
+    # Face 0 is very close to t1 (99 vs 85); Face 1 is moderately close to both (82 vs 78)
+    # Greedy per-face matching would assign BOTH faces to t1 and drop t2;
+    # Hungarian 1-to-1 assigns Face 0 -> t1 and Face 1 -> t2!
+    emb_0 = np.array([0.99, 0.01], dtype=np.float32)
+    emb_1 = np.array([0.82, 0.16], dtype=np.float32)
+    res = assign_faces_to_targets(
+        [emb_0, emb_1],
+        _DummyModelsProcessor(),
+        targets,
+        face_params,
+        defaults,
+        "arc",
+        only_best_match=True,
+    )
+    assert res[0][0] is t1
+    assert res[1][0] is t2
+
+    # Targeted rescue: Face 1 drops below 60% threshold, rescued strictly for target "2"
+    # must NOT leak onto target "1" even if target "1" has slightly higher cosine score.
+    emb_low = np.array([0.30, 0.10], dtype=np.float32)
+    res_rescue = assign_faces_to_targets(
+        [emb_low],
+        _DummyModelsProcessor(),
+        targets,
+        face_params,
+        defaults,
+        "arc",
+        only_best_match=False,
+        rescued_target_ids=["2"],
+    )
+    assert res_rescue[0][0] is t2
+
+
+def test_draw_bounding_boxes_supports_bare_boxes_and_diagnostic_badges():
+    import torch
+    from app.helpers.miscellaneous import draw_bounding_boxes_on_detected_faces
+
+    img_bare = torch.zeros((3, 128, 128), dtype=torch.uint8)
+    out_bare = draw_bounding_boxes_on_detected_faces(
+        img_bare, [{"bbox": np.array([10, 20, 80, 90], dtype=np.float32)}]
+    )
+    assert int(out_bare[1, 20, 40].item()) == 255  # default green box
+
+    img_diag = torch.zeros((3, 160, 160), dtype=torch.uint8)
+    out_diag = draw_bounding_boxes_on_detected_faces(
+        img_diag,
+        [
+            {
+                "bbox": np.array([20, 40, 120, 140], dtype=np.float32),
+                "track_id": 3,
+                "matched_target": _DummyTargetFace(2, {}),
+                "match_status": "rescued",
+                "match_score": 74.0,
+                "landmarks_rejected": False,
+            }
+        ],
+    )
+    # Rescued box uses amber [255, 200, 0] and draws a non-zero label pill above box
+    assert int(out_diag[0, 40, 50].item()) == 255
+    assert int(out_diag[1, 40, 50].item()) == 200
+    assert int(out_diag[:, 10:39, 20:140].sum().item()) > 0
+
+
+def test_draw_bounding_boxes_friendly_names_no_uuid_and_compact_pill():
+    import torch
+    from app.helpers.miscellaneous import (
+        _build_face_bbox_label,
+        build_target_face_display_names,
+        draw_bounding_boxes_on_detected_faces,
+    )
+
+    # 1. Bare legacy bbox dict draws box only with zero label pixels above it
+    img_bare = torch.zeros((3, 128, 128), dtype=torch.uint8)
+    out_bare = draw_bounding_boxes_on_detected_faces(
+        img_bare, [{"bbox": np.array([10, 30, 80, 100], dtype=np.float32)}]
+    )
+    assert int(out_bare[1, 30, 40].item()) == 255
+    assert int(out_bare[:, 0:29, 0:128].sum().item()) == 0
+
+    # 2. Target display name map prefers cached display_name and falls back to Face 1/2
+    uuid_a = "a3a44ffc-f615-11f1-9496-98597a81da48"
+    uuid_b = "7392016f-f615-11f1-b620-98597a81da48"
+    tgt_named = _DummyTargetFace(uuid_a, {})
+    tgt_named.display_name = "Face 1"
+    tgt_unnamed = _DummyTargetFace(uuid_b, {})
+    name_map = build_target_face_display_names({uuid_a: tgt_named, uuid_b: tgt_unnamed})
+    assert name_map == {uuid_a: "Face 1", uuid_b: "Face 2"}
+
+    # 3. UUID face_id is NEVER printed even when display_name is absent
+    label_uuid_fallback, unk_idx = _build_face_bbox_label(
+        {"matched_target": tgt_unnamed, "match_score": 80.0}, 0
+    )
+    assert label_uuid_fallback == "Face 80%"
+    assert uuid_b not in label_uuid_fallback
+    assert unk_idx == 0
+
+    # 4. Friendly names and Unknown 1/2 labels
+    label_named, unk_idx = _build_face_bbox_label(
+        {
+            "matched_target": tgt_named,
+            "display_name": "Face 1",
+            "match_status": "rescued",
+            "match_score": 74.0,
+        },
+        unk_idx,
+    )
+    assert label_named == "Face 1 74% [RESC]"
+    label_unk_1, unk_idx = _build_face_bbox_label({"matched_target": None}, unk_idx)
+    label_unk_2, unk_idx = _build_face_bbox_label({"matched_target": None}, unk_idx)
+    assert label_unk_1 == "Unknown 1"
+    assert label_unk_2 == "Unknown 2"
+    assert unk_idx == 2
+
+    # 5. Compact pill above bbox on 1080p canvas: small height (<= 24px), compact width,
+    #    and right-edge face shifts pill left instead of clipping off-screen.
+    img_1080p = torch.zeros((3, 1080, 1920), dtype=torch.uint8)
+    out_1080p = draw_bounding_boxes_on_detected_faces(
+        img_1080p,
+        [
+            {
+                "bbox": np.array([200, 100, 320, 240], dtype=np.float32),
+                "matched_target": tgt_named,
+                "display_name": "Face 1",
+                "match_status": "rescued",
+                "match_score": 80.0,
+            },
+            {
+                "bbox": np.array([1850, 100, 1915, 220], dtype=np.float32),
+                "matched_target": None,
+                "display_name": "Unknown 1",
+            },
+        ],
+    )
+    assert int(out_1080p[0, 100, 240].item()) == 255
+    assert int(out_1080p[1, 100, 240].item()) == 200
+    assert int(out_1080p[0, 100, 1880].item()) == 90
+    assert int(out_1080p[2, 100, 1880].item()) == 255
+    above_left = out_1080p[:, 60:99, 200:500].sum(dim=0) > 0
+    pill_rows = torch.where(above_left.any(dim=1))[0]
+    pill_cols = torch.where(above_left.any(dim=0))[0]
+    assert len(pill_rows) > 0 and int(pill_rows[-1] - pill_rows[0] + 1) <= 24
+    assert len(pill_cols) > 0 and int(pill_cols[-1] - pill_cols[0] + 1) < 220
+    assert int(out_1080p[:, 70:99, 1780:1850].sum().item()) > 0

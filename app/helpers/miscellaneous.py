@@ -21,6 +21,7 @@ import json
 
 import torch
 from PIL import Image, PngImagePlugin
+from scipy.optimize import linear_sum_assignment
 from skimage import transform as trans
 
 # --- Global Scope ---
@@ -59,6 +60,7 @@ video_extensions = (
     ".m4v",
     ".3gp",
     ".gif",
+    ".ts",
 )
 
 # High-resolution thumbnail bounds (16:9 widescreen master with high-DPI headroom)
@@ -524,6 +526,52 @@ def is_detected_face_eligible_for_matching(
     return shortest_side >= float(min_face_pixels)
 
 
+def resolve_detector_input_size(
+    control: Mapping[str, Any] | None,
+    detect_mode: str,
+) -> tuple[int, int]:
+    """Return the configured square input size for RetinaFace/SCRFD detectors.
+
+    Defaults to (512, 512) to preserve existing TensorRT caches unless the user
+    explicitly selects 640 in ``DetectorInputSizeSelection``.
+    """
+    if detect_mode in ("RetinaFace", "SCRFD"):
+        raw_size = str((control or {}).get("DetectorInputSizeSelection", "512")).strip()
+        if raw_size == "640":
+            return (640, 640)
+    return (512, 512)
+
+
+def _extract_target_embedding_and_id(
+    target_id: object,
+    target_face: Any,
+    recognition_model: str,
+) -> tuple[str, np.ndarray | None]:
+    """Extract string face_id and ArcFace embedding from a TargetFace or snapshot dict."""
+    if isinstance(target_face, Mapping):
+        face_id_str = str(target_face.get("face_id", target_id))
+        embs_by_model = target_face.get("embeddings_by_model") or {}
+        model_embs = (
+            embs_by_model.get(recognition_model)
+            if isinstance(embs_by_model, Mapping)
+            else None
+        )
+        if isinstance(model_embs, Mapping):
+            target_embedding = model_embs.get("Auto")
+            if target_embedding is None and model_embs:
+                target_embedding = next(iter(model_embs.values()))
+        else:
+            target_embedding = model_embs
+    else:
+        face_id_str = str(getattr(target_face, "face_id", target_id))
+        get_emb = getattr(target_face, "get_embedding", None)
+        target_embedding = get_emb(recognition_model) if callable(get_emb) else None
+
+    if not isinstance(target_embedding, np.ndarray) or target_embedding.size == 0:
+        return face_id_str, None
+    return face_id_str, target_embedding
+
+
 def find_best_target_match(
     detected_embedding: np.ndarray,
     function_worker: Any,
@@ -544,26 +592,12 @@ def find_best_target_match(
     default_params_dict = dict(default_params)
 
     for target_id, target_face in target_faces.items():
-        if isinstance(target_face, Mapping):
-            face_id_str = str(target_face.get("face_id", target_id))
-            embs_by_model = target_face.get("embeddings_by_model") or {}
-            model_embs = (
-                embs_by_model.get(recognition_model)
-                if isinstance(embs_by_model, Mapping)
-                else None
-            )
-            if isinstance(model_embs, Mapping):
-                target_embedding = model_embs.get("Auto")
-                if target_embedding is None and model_embs:
-                    target_embedding = next(iter(model_embs.values()))
-            else:
-                target_embedding = model_embs
-        else:
-            face_id_str = str(getattr(target_face, "face_id", target_id))
-            target_embedding = target_face.get_embedding(recognition_model)
+        face_id_str, target_embedding = _extract_target_embedding_and_id(
+            target_id, target_face, recognition_model
+        )
         face_specific_params = copy_mapping_data(face_parameters.get(face_id_str))
         current_params_pd = ParametersDict(face_specific_params, default_params_dict)
-        if not isinstance(target_embedding, np.ndarray) or target_embedding.size == 0:
+        if target_embedding is None:
             continue
 
         sim = function_worker.findCosineDistance(detected_embedding, target_embedding)
@@ -573,6 +607,134 @@ def find_best_target_match(
             best_params_pd = current_params_pd
 
     return best_target, best_params_pd, highest_sim
+
+
+def assign_faces_to_targets(
+    detected_embeddings: Sequence[np.ndarray | None],
+    function_worker: Any,
+    target_faces: Mapping[object, Any],
+    face_parameters: Mapping[str, object],
+    default_params: Mapping[str, Any],
+    recognition_model: str,
+    only_best_match: bool = False,
+    preferred_target_ids: Sequence[str | None] | None = None,
+    track_continuity_bonus: float = 5.0,
+    rescued_target_ids: Sequence[str | None] | None = None,
+) -> list[tuple[Any | None, ParametersDict | None, float]]:
+    """Assign detected faces to target faces using optimal 1-to-1 Hungarian matching.
+
+    Solves maximum-weight bipartite assignment over ``(N_faces x M_targets)`` so
+    two people in an embrace never duplicate one target onto both faces or drop
+    the second target.
+
+    - ``preferred_target_ids``: optional per-face previously locked target_id
+      that receives ``+track_continuity_bonus`` to prevent frame-to-frame flips.
+    - ``rescued_target_ids``: optional per-face rescued target_id. Only that
+      specific target may bypass ``SimilarityThresholdSlider`` for that face;
+      other targets keep their strict thresholds.
+    - When ``only_best_match=False``, after locking optimal 1-to-1 assignments,
+      any remaining unassigned face that still meets a target's threshold gets
+      its highest-scoring eligible target (preserving multi-face single-target).
+    """
+    num_faces = len(detected_embeddings)
+    if num_faces == 0:
+        return []
+
+    default_params_dict = dict(default_params)
+    target_entries: list[tuple[str, Any, ParametersDict, np.ndarray]] = []
+    for target_id, target_face in target_faces.items():
+        face_id_str, target_embedding = _extract_target_embedding_and_id(
+            target_id, target_face, recognition_model
+        )
+        if target_embedding is None:
+            continue
+        face_specific_params = copy_mapping_data(face_parameters.get(face_id_str))
+        params_pd = ParametersDict(face_specific_params, default_params_dict)
+        target_entries.append((face_id_str, target_face, params_pd, target_embedding))
+
+    num_targets = len(target_entries)
+    if num_targets == 0:
+        return [(None, None, -1.0) for _ in range(num_faces)]
+
+    similarity_matrix = np.full((num_faces, num_targets), -1.0, dtype=np.float64)
+    eligible_matrix = np.zeros((num_faces, num_targets), dtype=bool)
+    effective_score_matrix = np.full((num_faces, num_targets), -1.0, dtype=np.float64)
+
+    for face_idx, det_emb in enumerate(detected_embeddings):
+        if not isinstance(det_emb, np.ndarray) or det_emb.size == 0:
+            continue
+        pref_tid = (
+            str(preferred_target_ids[face_idx])
+            if (
+                preferred_target_ids is not None
+                and face_idx < len(preferred_target_ids)
+                and preferred_target_ids[face_idx] is not None
+            )
+            else None
+        )
+        rescued_tid = (
+            str(rescued_target_ids[face_idx])
+            if (
+                rescued_target_ids is not None
+                and face_idx < len(rescued_target_ids)
+                and rescued_target_ids[face_idx] is not None
+            )
+            else None
+        )
+        for tgt_idx, (tgt_id_str, _tgt_face, tgt_params, tgt_emb) in enumerate(
+            target_entries
+        ):
+            sim = float(function_worker.findCosineDistance(det_emb, tgt_emb))
+            similarity_matrix[face_idx, tgt_idx] = sim
+            threshold = float(tgt_params["SimilarityThresholdSlider"])
+            is_rescued_pair = rescued_tid is not None and tgt_id_str == rescued_tid
+            if sim >= threshold or is_rescued_pair:
+                eligible_matrix[face_idx, tgt_idx] = True
+                bonus = (
+                    float(track_continuity_bonus)
+                    if (pref_tid is not None and tgt_id_str == pref_tid)
+                    else 0.0
+                )
+                effective_score_matrix[face_idx, tgt_idx] = sim + bonus
+
+    assignments: list[tuple[Any | None, ParametersDict | None, float]] = [
+        (None, None, -1.0) for _ in range(num_faces)
+    ]
+
+    invalid_cost = 1e6
+    cost_matrix = np.where(eligible_matrix, -effective_score_matrix, invalid_cost)
+    row_ind, col_ind = linear_sum_assignment(cost_matrix)
+    for face_idx, tgt_idx in zip(row_ind, col_ind):
+        if eligible_matrix[face_idx, tgt_idx]:
+            _tid_str, tgt_face, tgt_params, _tgt_emb = target_entries[tgt_idx]
+            assignments[int(face_idx)] = (
+                tgt_face,
+                tgt_params,
+                float(similarity_matrix[face_idx, tgt_idx]),
+            )
+
+    if not only_best_match:
+        for face_idx in range(num_faces):
+            if assignments[face_idx][0] is not None:
+                continue
+            best_tgt_idx = -1
+            best_eff_score = -float("inf")
+            for tgt_idx in range(num_targets):
+                if (
+                    eligible_matrix[face_idx, tgt_idx]
+                    and effective_score_matrix[face_idx, tgt_idx] > best_eff_score
+                ):
+                    best_eff_score = float(effective_score_matrix[face_idx, tgt_idx])
+                    best_tgt_idx = tgt_idx
+            if best_tgt_idx != -1:
+                _tid_str, tgt_face, tgt_params, _tgt_emb = target_entries[best_tgt_idx]
+                assignments[face_idx] = (
+                    tgt_face,
+                    tgt_params,
+                    float(similarity_matrix[face_idx, best_tgt_idx]),
+                )
+
+    return assignments
 
 
 def count_issue_scan_frames(
@@ -1242,74 +1404,13 @@ def is_network_media_path(path: str) -> bool:
     return windll.kernel32.GetDriveTypeW(c_wchar_p(drive + "\\")) == 4  # DRIVE_REMOTE
 
 
-def read_frame_gpu(
-    capture_obj: Any,
-    media_rotation: int = 0,
-    preview_target_height: Optional[int] = None,
-) -> Tuple[bool, Optional[Union[torch.Tensor, np.ndarray]]]:
-    """Reads a frame directly into VRAM when ``capture_obj`` is GPU-backed.
-
-    Returns:
-        - ``(True, torch.Tensor[3, H, W] RGB uint8 on CUDA)`` when using ``NvVideoCapture``.
-        - ``(True, np.ndarray[H, W, 3] BGR uint8 on CPU)`` when falling back to ``cv2.VideoCapture``.
-        - ``(False, None)`` on EOF or read error.
-    """
-    if capture_obj is None:
-        return False, None
-
-    if getattr(capture_obj, "is_gpu_backed", False) and hasattr(
-        capture_obj, "read_gpu"
-    ):
-        capture_lock = _get_capture_lock(capture_obj)
-        with capture_lock:
-            return capture_obj.read_gpu(
-                rotation=media_rotation,
-                target_height=preview_target_height,
-            )
-
-    return read_frame(
-        capture_obj,
-        media_rotation,
-        preview_target_height=preview_target_height,
-    )
-
-
-def read_frame(
-    capture_obj: Any,
+def _finalize_cpu_frame(
+    ret: bool,
+    frame: Optional[np.ndarray],
     media_rotation: int = 0,
     preview_target_height: Optional[int] = None,
 ) -> Tuple[bool, Optional[np.ndarray]]:
-    """
-    Reads a single frame from the video capture object in a thread-safe manner,
-    applies rotation, and dynamically scales the image if necessary.
-
-    The 'lock' is critical as 'capture_obj' is a shared resource.
-    It prevents race conditions between the feeder thread and seek operations.
-    """
-    if capture_obj is None:
-        return False, None
-
-    # Fast path for NvVideoCapture: do rotate/resize in VRAM before downloading BGR to CPU.
-    if getattr(capture_obj, "is_gpu_backed", False) and hasattr(
-        capture_obj, "read_gpu"
-    ):
-        capture_lock = _get_capture_lock(capture_obj)
-        with capture_lock:
-            ret, tensor_chw = capture_obj.read_gpu(
-                rotation=media_rotation,
-                target_height=preview_target_height,
-            )
-        if not ret or tensor_chw is None:
-            return False, None
-        frame_bgr = tensor_chw[[2, 1, 0]].permute(1, 2, 0).contiguous().cpu().numpy()
-        del tensor_chw
-        return True, frame_bgr
-
-    capture_lock = _get_capture_lock(capture_obj)
-
-    with capture_lock:
-        ret, frame = capture_obj.read()
-
+    """Validates, rotates, and optionally resizes a CPU BGR frame decoded by OpenCV."""
     # Safety check: OpenCV can sometimes return ret=True but a None frame at the stream's end
     if not ret or frame is None:
         return False, None
@@ -1359,6 +1460,102 @@ def read_frame(
 
     # Return the (potentially rotated and resized) frame
     return ret, frame
+
+
+def read_frame_gpu(
+    capture_obj: Any,
+    media_rotation: int = 0,
+    preview_target_height: Optional[int] = None,
+) -> Tuple[bool, Optional[Union[torch.Tensor, np.ndarray]]]:
+    """Reads a frame directly into VRAM when ``capture_obj`` is GPU-backed.
+
+    Returns:
+        - ``(True, torch.Tensor[3, H, W] RGB uint8 on CUDA)`` when using ``NvVideoCapture``.
+        - ``(True, np.ndarray[H, W, 3] BGR uint8 on CPU)`` when falling back to ``cv2.VideoCapture``.
+        - ``(False, None)`` on EOF or read error.
+    """
+    if capture_obj is None:
+        return False, None
+
+    if getattr(capture_obj, "is_gpu_backed", False) and hasattr(
+        capture_obj, "read_gpu"
+    ):
+        capture_lock = _get_capture_lock(capture_obj)
+        with capture_lock:
+            if getattr(capture_obj, "is_gpu_backed", False):
+                ret, frame_gpu = capture_obj.read_gpu(
+                    rotation=media_rotation,
+                    target_height=preview_target_height,
+                )
+                if ret and frame_gpu is not None:
+                    return True, frame_gpu
+                if getattr(capture_obj, "is_gpu_backed", False):
+                    return False, None
+            # NvVideoCapture switched to OpenCV fallback mid-call: read CPU frame atomically
+            ret_cpu, frame_cpu = capture_obj.read()
+        return _finalize_cpu_frame(
+            ret_cpu, frame_cpu, media_rotation, preview_target_height
+        )
+
+    return read_frame(
+        capture_obj,
+        media_rotation,
+        preview_target_height=preview_target_height,
+    )
+
+
+def read_frame(
+    capture_obj: Any,
+    media_rotation: int = 0,
+    preview_target_height: Optional[int] = None,
+) -> Tuple[bool, Optional[np.ndarray]]:
+    """
+    Reads a single frame from the video capture object in a thread-safe manner,
+    applies rotation, and dynamically scales the image if necessary.
+
+    The 'lock' is critical as 'capture_obj' is a shared resource.
+    It prevents race conditions between the feeder thread and seek operations.
+    """
+    if capture_obj is None:
+        return False, None
+
+    capture_lock = _get_capture_lock(capture_obj)
+
+    # Fast path for NvVideoCapture: do rotate/resize in VRAM before downloading BGR to CPU.
+    if getattr(capture_obj, "is_gpu_backed", False) and hasattr(
+        capture_obj, "read_gpu"
+    ):
+        tensor_chw: Optional[torch.Tensor] = None
+        ret_cpu = False
+        frame_cpu: Optional[np.ndarray] = None
+        did_cpu_fallback = False
+        with capture_lock:
+            if getattr(capture_obj, "is_gpu_backed", False):
+                ret, tensor_chw = capture_obj.read_gpu(
+                    rotation=media_rotation,
+                    target_height=preview_target_height,
+                )
+                if not ret or not isinstance(tensor_chw, torch.Tensor):
+                    if getattr(capture_obj, "is_gpu_backed", False):
+                        return False, None
+                    did_cpu_fallback = True
+                    ret_cpu, frame_cpu = capture_obj.read()
+            else:
+                did_cpu_fallback = True
+                ret_cpu, frame_cpu = capture_obj.read()
+        if did_cpu_fallback:
+            return _finalize_cpu_frame(
+                ret_cpu, frame_cpu, media_rotation, preview_target_height
+            )
+        assert isinstance(tensor_chw, torch.Tensor)
+        frame_bgr = tensor_chw[[2, 1, 0]].permute(1, 2, 0).contiguous().cpu().numpy()
+        del tensor_chw
+        return True, frame_bgr
+
+    with capture_lock:
+        ret, frame = capture_obj.read()
+
+    return _finalize_cpu_frame(ret, frame, media_rotation, preview_target_height)
 
 
 def seek_frame(capture_obj: cv2.VideoCapture, frame_number: int) -> bool:
@@ -1839,36 +2036,202 @@ def get_grid_for_pasting(
     return target_grid_yx_pixels, source_grid_normalized_xy
 
 
+def build_target_face_display_names(
+    target_faces_snapshot: dict[Any, Any] | None,
+) -> dict[str, str]:
+    """Map each target face_id string to its friendly UI name (e.g. 'Face 1')."""
+    display_names: dict[str, str] = {}
+    if not target_faces_snapshot:
+        return display_names
+    for idx, (key, target_face) in enumerate(target_faces_snapshot.items(), start=1):
+        face_id = getattr(target_face, "face_id", key)
+        if face_id is None:
+            continue
+        friendly_name = str(getattr(target_face, "display_name", "") or "").strip()
+        if not friendly_name:
+            friendly_name = f"Face {idx}"
+        display_names[str(face_id)] = friendly_name
+    return display_names
+
+
+def _is_short_readable_face_id(face_id: Any) -> bool:
+    """Return True only for short non-UUID IDs safe to show if display_name is absent."""
+    if face_id is None:
+        return False
+    token = str(face_id).strip()
+    return bool(token) and len(token) <= 6 and "-" not in token
+
+
+def _build_face_bbox_label(
+    fface: dict[str, Any], unknown_index: int
+) -> tuple[str, int]:
+    """Build a short, readable bbox label such as 'Face 1 80%' or 'Unknown 1'.
+
+    Bare legacy dicts containing only ``{"bbox": ...}`` return an empty label so
+    callers that only pass raw boxes remain backwards-compatible.
+    """
+    has_label_metadata = any(
+        key in fface
+        for key in (
+            "display_name",
+            "matched_target",
+            "match_status",
+            "locked_target_id",
+            "track_id",
+            "match_score",
+            "landmarks_rejected",
+        )
+    )
+    if not has_label_metadata:
+        return "", unknown_index
+
+    matched_target = fface.get("matched_target")
+    match_status = fface.get("match_status")
+    landmarks_rejected = bool(fface.get("landmarks_rejected", False))
+    match_score = fface.get("match_score")
+    is_matched = matched_target is not None or match_status in ("matched", "rescued")
+
+    explicit_name = str(fface.get("display_name") or "").strip()
+    if explicit_name:
+        base_name = explicit_name
+    elif matched_target is not None:
+        target_name = str(getattr(matched_target, "display_name", "") or "").strip()
+        if target_name:
+            base_name = target_name
+        else:
+            fid = getattr(matched_target, "face_id", None)
+            base_name = f"Face {fid}" if _is_short_readable_face_id(fid) else "Face"
+    elif is_matched:
+        locked_id = fface.get("locked_target_id")
+        base_name = (
+            f"Face {locked_id}" if _is_short_readable_face_id(locked_id) else "Face"
+        )
+    else:
+        unknown_index += 1
+        base_name = f"Unknown {unknown_index}"
+
+    label_parts: list[str] = [base_name]
+    if (
+        is_matched
+        and match_score is not None
+        and isinstance(match_score, (int, float))
+        and float(match_score) >= 0.0
+    ):
+        label_parts.append(f"{int(round(float(match_score)))}%")
+    if match_status == "rescued":
+        label_parts.append("[RESC]")
+    if landmarks_rejected:
+        label_parts.append("[DRIFT]")
+
+    return " ".join(label_parts), unknown_index
+
+
 def draw_bounding_boxes_on_detected_faces(
     img: torch.Tensor, det_faces_data: list, color_rgb: list | None = None
 ) -> torch.Tensor:
-    """
-    OPTIMIZED: Removed unnecessary .expand() calls.
-    Relies on PyTorch's native C++ broadcasting for instant assignment.
-    """
-    _color = color_rgb if color_rgb is not None else [0, 255, 0]
-    for i, fface in enumerate(det_faces_data):
-        bbox = fface["bbox"]
-        x_min, y_min, x_max, y_max = map(int, bbox)
+    """Draw face bounding boxes and compact friendly labels onto a (C, H, W) uint8 tensor.
 
-        # Ensure bounding box is within the image dimensions
-        _, h, w = img.shape
+    Backwards-compatible with bare ``[{"bbox": ...}]`` dicts. When ``color_rgb``
+    is None and diagnostic metadata is present, color-codes each box by state:
+    - Red-orange [255, 70, 70]: refined landmarks rejected due to spatial drift/hijack
+    - Amber [255, 200, 0]: temporally rescued track
+    - Green [0, 230, 80]: matched target face
+    - Cyan [90, 180, 255]: unmatched detected face
+    """
+    _, h, w = img.shape
+    max_dimension = max(h, w)
+    thickness = max(4, max_dimension // 400)
+    unknown_index = 0
+
+    for fface in det_faces_data:
+        bbox = fface.get("bbox")
+        if bbox is None or len(bbox) < 4:
+            continue
+        x_min, y_min, x_max, y_max = map(int, bbox[:4])
         x_min, y_min = max(0, x_min), max(0, y_min)
         x_max, y_max = min(w - 1, x_max), min(h - 1, y_max)
+        if x_max <= x_min or y_max <= y_min:
+            continue
 
-        # Dynamically compute thickness based on the image resolution
-        max_dimension = max(img.shape[1], img.shape[2])
-        thickness = max(4, max_dimension // 400)
+        matched_target = fface.get("matched_target")
+        match_status = fface.get("match_status")
+        landmarks_rejected = bool(fface.get("landmarks_rejected", False))
+        track_id = fface.get("track_id")
+        display_name = str(fface.get("display_name") or "").strip()
+
+        if color_rgb is not None:
+            box_color = list(color_rgb)
+        elif landmarks_rejected:
+            box_color = [255, 70, 70]
+        elif match_status == "rescued":
+            box_color = [255, 200, 0]
+        elif matched_target is not None or match_status == "matched":
+            box_color = [0, 230, 80]
+        elif (
+            track_id is not None
+            or match_status is not None
+            or display_name.startswith("Unknown")
+            or "matched_target" in fface
+        ):
+            box_color = [90, 180, 255]
+        else:
+            box_color = [0, 255, 0]
 
         color_tensor_c11 = torch.tensor(
-            _color, dtype=img.dtype, device=img.device
+            box_color, dtype=img.dtype, device=img.device
         ).view(-1, 1, 1)
 
-        # PyTorch handles the broadcasting automatically, no need to expand()
-        img[:, y_min : y_min + thickness, x_min : x_max + 1] = color_tensor_c11
-        img[:, y_max - thickness + 1 : y_max + 1, x_min : x_max + 1] = color_tensor_c11
-        img[:, y_min : y_max + 1, x_min : x_min + thickness] = color_tensor_c11
-        img[:, y_min : y_max + 1, x_max - thickness + 1 : x_max + 1] = color_tensor_c11
+        img[:, y_min : min(h, y_min + thickness), x_min : x_max + 1] = color_tensor_c11
+        img[:, max(0, y_max - thickness + 1) : y_max + 1, x_min : x_max + 1] = (
+            color_tensor_c11
+        )
+        img[:, y_min : y_max + 1, x_min : min(w, x_min + thickness)] = color_tensor_c11
+        img[:, y_min : y_max + 1, max(0, x_max - thickness + 1) : x_max + 1] = (
+            color_tensor_c11
+        )
+
+        label_text, unknown_index = _build_face_bbox_label(fface, unknown_index)
+        if label_text:
+            font_scale = max(0.35, min(0.65, max_dimension / 4200.0))
+            font_thick = 1 if font_scale < 0.60 else 2
+            (text_w, text_h), baseline = cv2.getTextSize(
+                label_text, cv2.FONT_HERSHEY_SIMPLEX, font_scale, font_thick
+            )
+            pad_x, pad_y = 4, 2
+            pill_w = min(w, text_w + 2 * pad_x)
+            pill_h = text_h + baseline + 2 * pad_y
+            pill_x1 = x_min
+            if pill_x1 + pill_w > w:
+                pill_x1 = max(0, w - pill_w)
+            pill_x2 = min(w, pill_x1 + pill_w)
+            pill_y1 = y_min - pill_h - 2
+            if pill_y1 < 0:
+                pill_y1 = min(max(0, h - pill_h), y_min + thickness + 2)
+            pill_y2 = min(h, pill_y1 + pill_h)
+            if pill_x2 > pill_x1 + 4 and pill_y2 > pill_y1 + 4:
+                patch_rgb = np.zeros(
+                    (pill_y2 - pill_y1, pill_x2 - pill_x1, 3), dtype=np.uint8
+                )
+                # Dark tinted background matching box color for legibility
+                patch_rgb[:, :, 0] = int(box_color[0] * 0.25)
+                patch_rgb[:, :, 1] = int(box_color[1] * 0.25)
+                patch_rgb[:, :, 2] = int(box_color[2] * 0.25)
+                cv2.putText(
+                    patch_rgb,
+                    label_text,
+                    (pad_x, min(pill_y2 - pill_y1 - 2, pad_y + text_h)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    font_scale,
+                    (255, 255, 255),
+                    font_thick,
+                    cv2.LINE_AA,
+                )
+                patch_t = (
+                    torch.from_numpy(patch_rgb)
+                    .permute(2, 0, 1)
+                    .to(device=img.device, dtype=img.dtype)
+                )
+                img[:, pill_y1:pill_y2, pill_x1:pill_x2] = patch_t
 
     return img
 
@@ -1990,12 +2353,18 @@ def paint_landmarks_on_image(img: torch.Tensor, landmarks_data: list) -> torch.T
 def merge_embeddings(
     embeddings: Sequence[np.ndarray],
     merge_type: str = "Mean",
+    preserve_norm: bool = False,
 ) -> np.ndarray:
     """Merge facial identity embeddings with per-vector L2 normalization.
 
     Each input embedding is L2-normalized before aggregation so raw ArcFace
     vectors (norms ~15-28) and saved unit embeddings (norm 1.0) contribute on
     an equal footing, then the merged result is L2-normalized again.
+
+    When ``preserve_norm=True`` (used for ``CSCSArcFace``, whose embeddings are
+    the sum of two unit vectors with natural norm ~1.4-2.0), a single valid
+    vector is returned at its original magnitude and multi-vector merges are
+    rescaled to the mean norm of the valid inputs.
 
     - ``"Mean"``: ``np.mean`` across L2-normalized embeddings.
     - ``"Median"``: ``np.median`` across L2-normalized embeddings.
@@ -2012,6 +2381,8 @@ def merge_embeddings(
     out_dtype = np.result_type(*float_dtypes) if float_dtypes else np.float32
 
     unit_vecs: list[np.ndarray] = []
+    orig_vecs: list[np.ndarray] = []
+    orig_norms: list[float] = []
     for arr in arrays:
         vec = arr.astype(np.float64, copy=False).reshape(-1)
         if not np.all(np.isfinite(vec)):
@@ -2019,12 +2390,15 @@ def merge_embeddings(
         norm = float(np.linalg.norm(vec))
         if norm > 1e-12:
             unit_vecs.append(vec / norm)
+            orig_vecs.append(vec)
+            orig_norms.append(norm)
 
     if not unit_vecs:
         return np.zeros(orig_shape, dtype=out_dtype)
 
     if len(unit_vecs) == 1:
-        return unit_vecs[0].reshape(orig_shape).astype(out_dtype, copy=False)
+        res_single = orig_vecs[0] if preserve_norm else unit_vecs[0]
+        return res_single.reshape(orig_shape).astype(out_dtype, copy=False)
 
     stacked = np.stack(unit_vecs, axis=0)
 
@@ -2036,6 +2410,8 @@ def merge_embeddings(
     final_norm = float(np.linalg.norm(merged))
     if np.isfinite(final_norm) and final_norm > 1e-12:
         merged = merged / final_norm
+        if preserve_norm:
+            merged = merged * float(np.mean(orig_norms))
     else:
         merged = np.zeros_like(merged)
 

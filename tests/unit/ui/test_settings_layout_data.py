@@ -7,6 +7,8 @@ These catch schema regressions when settings are added or changed.
 
 from __future__ import annotations
 
+from typing import Any, cast
+
 from app.ui import main_ui  # noqa: F401 -- initialize callbacks through application entrypoint
 from app.ui.widgets.settings_layout_data import SETTINGS_LAYOUT_DATA
 
@@ -435,3 +437,163 @@ def test_denoiser_layout_data_schema_consistency():
             "UseReferenceExclusivePathToggle",
         ):
             assert callable(group_widgets[pass_key].get("exec_function"))
+
+
+def test_detector_input_size_selection_and_bytetrack_match_help():
+    from types import SimpleNamespace
+    from app.ui.widgets.actions.common_actions import _is_widget_layout_visible
+
+    detectors = SETTINGS_LAYOUT_DATA["Detectors"]
+    entry = detectors["DetectorInputSizeSelection"]
+    assert entry["options"] == ["512", "640"]
+    assert entry["default"] == "512"
+    assert entry["parentSelection"] == "DetectorModelSelection"
+    assert entry["requiredSelectionValue"] == ["RetinaFace", "SCRFD"]
+
+    for det_name, expected_visible in (
+        ("RetinaFace", True),
+        ("SCRFD", True),
+        ("Yolov8", False),
+        ("Yunet", False),
+    ):
+        mw = SimpleNamespace(
+            parameter_widgets={
+                "DetectorModelSelection": SimpleNamespace(
+                    currentText=lambda v=det_name: v
+                )
+            }
+        )
+        assert (
+            _is_widget_layout_visible(mw, detectors, "DetectorInputSizeSelection")
+            is expected_visible
+        )
+
+    bt_match = SETTINGS_LAYOUT_DATA["Face Tracking"]["ByteTrackMatchThreshSlider"]
+    assert bt_match["default"] == "80"
+    help_lower = bt_match["help"].lower()
+    assert "lower values require stricter" in help_lower
+    assert "higher values allow looser" in help_lower
+
+
+def test_occlusion_mask_controls_schema_and_faceparser_lifecycle():
+    from types import SimpleNamespace
+    from app.ui.widgets.actions import control_actions
+    from app.ui.widgets.models_toggle_data import MODELS_TOGGLE_MAP
+    from app.ui.widgets.swapper_layout_data import SWAPPER_LAYOUT_DATA
+
+    face_mask_widgets = SWAPPER_LAYOUT_DATA["Masks"]
+    face_parser_widgets = SWAPPER_LAYOUT_DATA["Original Face Parsers"]
+
+    xseg_thresh = face_mask_widgets["DFLXSegThresholdSlider"]
+    assert xseg_thresh["default"] == "10"
+    assert xseg_thresh["min_value"] == "10"
+    assert xseg_thresh["max_value"] == "90"
+    assert xseg_thresh["parentToggle"] == "DFLXSegEnableToggle"
+
+    fp_occ = face_parser_widgets["FaceParserRespectOcclusionsToggle"]
+    assert fp_occ["default"] is False
+    assert fp_occ["parentToggle"] == "FaceParserEnableToggle"
+
+    sem_gate = face_mask_widgets["SemanticOcclusionGateToggle"]
+    assert sem_gate["default"] is False
+    assert sem_gate["parentToggle"] == "OccluderEnableToggle | DFLXSegEnableToggle"
+    assert callable(sem_gate["exec_function"])
+
+    sem_size = face_mask_widgets["SemanticOcclusionGateSizeSlider"]
+    assert sem_size["default"] == "0"
+    assert sem_size["min_value"] == "-20"
+    assert sem_size["max_value"] == "20"
+    assert sem_size["level"] == 2
+    assert sem_size["parentToggle"] == "SemanticOcclusionGateToggle"
+
+    assert face_mask_widgets["XSegMouthEnableToggle"]["level"] == 1
+    for child_key in (
+        "DFLXSeg2SizeSlider",
+        "XSeg2BlurSlider",
+        "XsegMouthParserSlider",
+        "XsegUpperLipParserSlider",
+        "XsegLowerLipParserSlider",
+    ):
+        assert face_mask_widgets[child_key]["level"] == 2
+
+    top_level_mask_toggles = [
+        k
+        for k, spec in face_mask_widgets.items()
+        if isinstance(spec, dict) and "Toggle" in k and spec.get("level") == 1
+    ]
+    assert top_level_mask_toggles == [
+        "BordermaskEnableToggle",
+        "ProfileAngleMaskEnableToggle",
+        "OccluderEnableToggle",
+        "DFLXSegEnableToggle",
+        "SegGuardEnableToggle",
+        "SemanticOcclusionGateToggle",
+        "XSegMouthEnableToggle",
+        "ClipEnableToggle",
+    ]
+
+    fp_toggle_keys = {t.key for t in MODELS_TOGGLE_MAP["FaceParser"]}
+    assert "SemanticOcclusionGateToggle" in fp_toggle_keys
+    assert "OccluderTonguePriorityToggle" in fp_toggle_keys
+    assert "XSegMouthEnableToggle" in fp_toggle_keys
+    assert "XSegExcludeInnerMouthToggle" in fp_toggle_keys
+    assert "DFLXSegEnableToggle" not in fp_toggle_keys
+
+    # Parent-aware FaceParser lifecycle check in ModelsProcessor.is_model_active_in_ui
+    from app.processors.models_processor import ModelsProcessor
+
+    def _is_fp_active(params_dict: dict) -> bool:
+        mp_stub = ModelsProcessor.__new__(ModelsProcessor)
+        mp_stub.main_window = cast(
+            Any,
+            SimpleNamespace(
+                default_parameters=SimpleNamespace(data={}),
+                parameters={"face_1": params_dict},
+                control={},
+                current_widget_parameters=params_dict,
+                markers={},
+            ),
+        )
+        return mp_stub.is_model_active_in_ui("FaceParser")
+
+    # Plain XSeg alone must not pin FaceParser in VRAM
+    assert _is_fp_active({"DFLXSegEnableToggle": True}) is False
+    # Hidden child SemanticOcclusionGateToggle with both parents OFF must not pin FaceParser
+    assert _is_fp_active({"SemanticOcclusionGateToggle": True}) is False
+    # Active parent + child must keep FaceParser loaded
+    assert (
+        _is_fp_active(
+            {"DFLXSegEnableToggle": True, "SemanticOcclusionGateToggle": True}
+        )
+        is True
+    )
+    assert (
+        _is_fp_active(
+            {"OccluderEnableToggle": True, "OccluderTonguePriorityToggle": True}
+        )
+        is True
+    )
+    assert (
+        _is_fp_active(
+            {"TransferTextureEnableToggle": True, "ExcludeMaskEnableToggle": True}
+        )
+        is True
+    )
+
+    loaded: list[str] = []
+    unloaded: list[str] = []
+    mw = SimpleNamespace(
+        models_processor=SimpleNamespace(
+            load_model=lambda m: loaded.append(m),
+            unload_model=lambda m: unloaded.append(m),
+            is_model_active_in_ui=lambda _m: False,
+        )
+    )
+    control_actions.handle_face_mask_state_change(
+        mw, True, "SemanticOcclusionGateToggle"
+    )
+    control_actions.handle_face_mask_state_change(
+        mw, False, "SemanticOcclusionGateToggle"
+    )
+    assert loaded == ["FaceParser"]
+    assert unloaded == ["FaceParser"]

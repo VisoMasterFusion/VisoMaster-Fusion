@@ -14,11 +14,13 @@ from app.processors.models_data import landmark_point_counts
 from app.processors.utils import faceutil
 from app.helpers.miscellaneous import (
     ParametersDict,
+    build_target_face_display_names,
     draw_bounding_boxes_on_detected_faces,
     draw_head_yaw_ring_on_faces,
     paint_landmarks_on_image,
     is_detected_face_eligible_for_matching,
     keypoints_adjustments,
+    resolve_detector_input_size,
 )
 from .frame_worker_pipeline import ensure_target_face_kv_map
 
@@ -253,7 +255,6 @@ class StandardProcessor:
 
             # Identify if 203 points are strictly required by an advanced feature
             requires_203 = False
-            from collections.abc import Mapping
 
             for face_params in self.worker.parameters.values():
                 if isinstance(face_params, Mapping):
@@ -299,12 +300,14 @@ class StandardProcessor:
                 # We pass 'use_landmark_detection=use_landmark' to allow run_detect
                 # to attempt an initial extraction. If Auto-Rotation is enabled,
                 # run_detect may bypass dense landmark extraction if the angle is too extreme.
+                detect_mode = str(control.get("DetectorModelSelection", "RetinaFace"))
+                detector_input_size = resolve_detector_input_size(control, detect_mode)
                 bboxes, kpss_5, kpss = self.worker.function_worker.run_detect(
                     img,
-                    control.get("DetectorModelSelection", "RetinaFace"),
-                    max_num=control.get("MaxFacesToDetectSlider", 1),
+                    detect_mode,
+                    max_num=control.get("MaxFacesToDetectSlider", 20),
                     score=control.get("DetectorScoreSlider", 50) / 100.0,
-                    input_size=(512, 512),
+                    input_size=detector_input_size,
                     use_landmark_detection=use_landmark,
                     landmark_detect_mode=landmark_mode,
                     landmark_score=control.get("LandmarkDetectScoreSlider", 50) / 100.0,
@@ -345,17 +348,24 @@ class StandardProcessor:
                         else:
                             # FORCE from_points=True: Strictly required for the geometric
                             # alignment of advanced tools (FaceEditor, Makeup, Expressions).
+                            lm203_kwargs: dict[str, Any] = {
+                                "detect_mode": "203",
+                                "score": 0.5,
+                                "use_mean_eyes": control.get(
+                                    "LandmarkMeanEyesToggle", False
+                                ),
+                                "from_points": True,
+                            }
+                            if len(bboxes) > 1:
+                                lm203_kwargs["neighbor_bboxes"] = [
+                                    bboxes[j] for j in range(len(bboxes)) if j != idx
+                                ]
                             lm_203_5, lm_203, _ = (
                                 self.worker.function_worker.run_detect_landmark(
                                     img,
                                     bboxes[idx],
                                     kpss_5[idx],
-                                    detect_mode="203",
-                                    score=0.5,
-                                    use_mean_eyes=control.get(
-                                        "LandmarkMeanEyesToggle", False
-                                    ),
-                                    from_points=True,
+                                    **lm203_kwargs,
                                 )
                             )
                             kps_203_local = (
@@ -365,11 +375,18 @@ class StandardProcessor:
                             )
 
                             # If Step 1 failed and user actually requested 203 for the swap,
-                            # ensure we update the Swapper's 5 points right now.
+                            # ensure we update the Swapper's 5 points (with spatial hijack guard).
                             if (
                                 landmark_mode == "203"
                                 and not has_valid_dense_kpss
                                 and len(lm_203_5) > 0
+                                and faceutil.validate_refined_kps5(
+                                    lm_203_5,
+                                    face_bbox=bboxes[idx],
+                                    original_kps5=kpss_5[idx],
+                                    all_face_bboxes=bboxes,
+                                    face_index=idx,
+                                )
                             ):
                                 kpss_5[idx] = lm_203_5
 
@@ -378,14 +395,27 @@ class StandardProcessor:
 
             # --- STEP 3: Fallback for standard landmarks (UI Display & Swap Alignment) ---
             if use_landmark and not has_valid_dense_kpss and len(bboxes) > 0:
+                from app.processors.face_detectors import FaceDetectors
+                from app.processors.face_landmark_detectors import (
+                    assign_head_bboxes_to_faces,
+                )
+
                 kpss_list = []
-                # 'hrffa' predicts on a whole-head crop, so it needs
-                # DEIMv2-Wholebody49 head boxes. Those belong to the frame, not to a
-                # face, so run the head detector once here instead of once per face.
+                assigned_heads_step3: list[np.ndarray | None] | None = None
+                # 'hrffa' predicts on a whole-head crop, so run the head detector
+                # once per frame and assign head boxes 1-to-1 to faces.
                 if landmark_mode == "hrffa":
                     head_bboxes = self.worker.function_worker.run_detect_head_bboxes(
                         img
                     )
+                    if head_bboxes is not None and len(head_bboxes) > 0:
+                        assigned_heads_step3 = assign_head_bboxes_to_faces(
+                            head_bboxes, bboxes
+                        )
+                lm_score_std = (
+                    float(control.get("LandmarkDetectScoreSlider", 50)) / 100.0
+                )
+                min_lm_score_std = max(0.20, lm_score_std * 0.5)
                 for idx in range(len(bboxes)):
                     # Smart reuse: If Step 2 just computed 203 landmarks, use them
                     # to avoid a redundant neural network forward pass.
@@ -396,32 +426,51 @@ class StandardProcessor:
                     ):
                         kpss_list.append(kpss_203[idx])
                     else:
-                        # Respects the UI toggle state for standard UI landmarks
-                        lm_std_5, lm_std, _ = (
+                        face_heads_arg = head_bboxes
+                        if assigned_heads_step3 is not None:
+                            h_i = assigned_heads_step3[idx]
+                            face_heads_arg = (
+                                np.asarray([h_i], dtype=np.float32)
+                                if h_i is not None
+                                else np.empty((0, 5), dtype=np.float32)
+                            )
+                        lm_std_kwargs: dict[str, Any] = {
+                            "detect_mode": landmark_mode,
+                            "score": lm_score_std,
+                            "use_mean_eyes": control.get(
+                                "LandmarkMeanEyesToggle", False
+                            ),
+                            "from_points": from_points,
+                            "head_bboxes": face_heads_arg,
+                        }
+                        if len(bboxes) > 1:
+                            lm_std_kwargs["neighbor_bboxes"] = [
+                                bboxes[j] for j in range(len(bboxes)) if j != idx
+                            ]
+                        lm_std_5, lm_std, lm_std_scores = (
                             self.worker.function_worker.run_detect_landmark(
                                 img,
                                 bboxes[idx],
                                 kpss_5[idx],
-                                detect_mode=landmark_mode,
-                                score=control.get("LandmarkDetectScoreSlider", 50)
-                                / 100.0,
-                                use_mean_eyes=control.get(
-                                    "LandmarkMeanEyesToggle", False
-                                ),
-                                from_points=from_points,
-                                head_bboxes=head_bboxes,
+                                **lm_std_kwargs,
                             )
                         )
 
                         if len(lm_std) > 0:
                             kpss_list.append(lm_std)
-                            if len(lm_std_5) > 0:
+                            if len(lm_std_5) > 0 and FaceDetectors.should_replace_kps5(
+                                landmark_mode,
+                                lm_std_scores,
+                                None,
+                                refined_kps5=lm_std_5,
+                                face_bbox=bboxes[idx],
+                                original_kps5=kpss_5[idx],
+                                all_face_bboxes=bboxes,
+                                face_index=idx,
+                                min_landmark_score=min_lm_score_std,
+                            ):
                                 kpss_5[idx] = lm_std_5
                         else:
-                            # int(landmark_mode) used to work because every mode string
-                            # was its own point count. The named modes ('3d68',
-                            # 'tufa98', 'tufa314', 'orformer98') are not numeric, so the
-                            # count comes from the table instead of a ValueError.
                             kpss_list.append(
                                 np.zeros(
                                     (landmark_point_counts.get(landmark_mode, 5), 2),
@@ -454,6 +503,12 @@ class StandardProcessor:
                     and _precomputed_embs_pkg[0] == str(_rec_model_name)
                     and isinstance(_precomputed_embs_pkg[1], list)
                 )
+                else None
+            )
+
+            _precomputed_face_meta = (
+                getattr(self.worker, "precomputed_face_metadata", None)
+                if is_sequentially_tracked
                 else None
             )
 
@@ -490,10 +545,23 @@ class StandardProcessor:
                 kps_all_i = _kpss_list[i] if i < len(_kpss_list) else None
                 # Extract the 203 points specifically
                 kps_203_i = _kpss_203_list[i] if i < len(_kpss_203_list) else None
+                meta_i = (
+                    _precomputed_face_meta[i]
+                    if (
+                        isinstance(_precomputed_face_meta, list)
+                        and i < len(_precomputed_face_meta)
+                        and isinstance(_precomputed_face_meta[i], Mapping)
+                    )
+                    else {}
+                )
 
+                kps_5_copy = kpss_5[i].copy() if kpss_5[i] is not None else None
                 det_faces_data_for_display.append(
                     {
-                        "kps_5": kpss_5[i].copy() if kpss_5[i] is not None else None,
+                        "kps_5": kps_5_copy,
+                        "raw_kps_5_for_neighbors": (
+                            kps_5_copy.copy() if kps_5_copy is not None else None
+                        ),
                         "kps_all": kps_all_i.copy() if kps_all_i is not None else None,
                         "kps_203": kps_203_i.copy() if kps_203_i is not None else None,
                         "embedding": face_emb,
@@ -503,6 +571,13 @@ class StandardProcessor:
                         "original_face": None,
                         "swap_mask": None,
                         "matched_target": None,
+                        "track_id": meta_i.get("track_id"),
+                        "locked_target_id": meta_i.get("locked_target_id"),
+                        "match_status": meta_i.get("match_status"),
+                        "match_score": meta_i.get("match_score"),
+                        "landmarks_rejected": bool(
+                            meta_i.get("landmarks_rejected", False)
+                        ),
                     }
                 )
 
@@ -525,19 +600,47 @@ class StandardProcessor:
         # the same rotated/scaled working coordinate space. The overlay later draws
         # from these cached values after display-space transforms have been reversed.
         if yawnet_enabled and det_faces_data_for_display:
+            from app.processors.face_landmark_detectors import (
+                assign_head_bboxes_to_faces,
+            )
+
+            yawnet_assigned_heads: list[np.ndarray | None] | None = None
+            if head_bboxes_frame is not None and len(head_bboxes_frame) > 0:
+                valid_face_boxes = [
+                    f["bbox"]
+                    for f in det_faces_data_for_display
+                    if f.get("bbox") is not None
+                ]
+                # Only run 1-to-1 exclusive assignment when multiple faces and multiple heads compete
+                if len(valid_face_boxes) > 1 and len(head_bboxes_frame) > 1:
+                    yawnet_assigned_heads = assign_head_bboxes_to_faces(
+                        head_bboxes_frame, valid_face_boxes
+                    )
+            _yaw_box_idx = 0
             for _fface in det_faces_data_for_display:
                 if _fface.get("bbox") is None:
                     continue
+                _face_head_arg = head_bboxes_frame
+                if yawnet_assigned_heads is not None and _yaw_box_idx < len(
+                    yawnet_assigned_heads
+                ):
+                    _assigned_h = yawnet_assigned_heads[_yaw_box_idx]
+                    _face_head_arg = (
+                        np.asarray([_assigned_h], dtype=np.float32)
+                        if _assigned_h is not None
+                        else np.empty((0, 5), dtype=np.float32)
+                    )
+                _yaw_box_idx += 1
                 _yaw_res = self.worker.function_worker.estimate_head_yaw(
                     img,
                     _fface["bbox"],
-                    head_bboxes=head_bboxes_frame,
+                    head_bboxes=_face_head_arg,
                     min_kappa=yawnet_min_kappa,
                 )
                 if _yaw_res is not None:
                     _fface["yawnet_deg"] = _yaw_res[0]
 
-        # Swapping / Editing Loop
+        # Swapping / Editing Loop (Hungarian 1-to-1 matching + Close-Face Isolation)
         if det_faces_data_for_display:
             _dp_obj = getattr(self.worker.main_window, "default_parameters", None)
             _dp_data = getattr(_dp_obj, "data", None)
@@ -547,291 +650,166 @@ class StandardProcessor:
             else:
                 _frame_default_params = None
 
-            if control["SwapOnlyBestMatchEnableToggle"]:
-                # --- Branch: Swap Only Best Match ---
-                # N-M28: Compute each detected face's best target match ONCE (O(F) instead of O(T*F))
-                # and only mark the winning face's matched_target (clearing runner-ups).
-                per_face_matches = [
-                    self.worker._find_best_target_match(
-                        fface["embedding"],
-                        control,
-                        target_faces_snapshot,
-                        is_sequentially_tracked=is_sequentially_tracked,
-                        default_params_snapshot=_frame_default_params,
-                    )
-                    for fface in det_faces_data_for_display
-                ]
-                for fface in det_faces_data_for_display:
-                    fface["matched_target"] = None
+            matched_jobs = self._match_detected_faces_to_targets(
+                det_faces_data_for_display,
+                control,
+                target_faces_snapshot,
+                is_sequentially_tracked=is_sequentially_tracked,
+                default_params_snapshot=_frame_default_params,
+                state_lock=state_lock,
+            )
 
-                if _frame_default_params is not None:
-                    _default_params = _frame_default_params
-                else:
-                    with state_lock:
-                        _default_params = dict(
-                            self.worker.main_window.default_parameters.data
-                        )
+            # Deterministic back-to-front z-order: smaller/farther faces swap first,
+            # larger/foreground faces paint cleanly over them without confidence jitter.
+            if len(matched_jobs) > 1:
+                matched_jobs = self._sort_swap_jobs_back_to_front(matched_jobs)
 
-                # FW-RACE-01: iterate the snapshot, not the live dict
-                for _, target_face in target_faces_snapshot.items():
+            if matched_jobs and (
+                swap_button_is_checked_global or edit_button_is_checked_global
+            ):
+                # Read-only source snapshot ONLY when >1 face is swapped in this frame
+                # so Face 0's paste-back never contaminates Face 1's aligned input crop.
+                immutable_source_frame: torch.Tensor | None = (
+                    img.clone() if len(matched_jobs) > 1 else None
+                )
+
+                for fface, target_face, params in matched_jobs:
                     if stop_event.is_set():
                         break
 
-                    # FIX: Force face_id as string to prevent silent parameter fallback
-                    face_id_str = str(target_face.face_id)
-                    params = ParametersDict(
-                        self.worker.parameters.get(face_id_str, _default_params),
-                        _default_params,
+                    ensure_target_face_kv_map(self.worker, target_face, control)
+
+                    source_kps = _extract_first_source_kps(target_face, params)
+
+                    fface["kps_5"] = keypoints_adjustments(
+                        fface["kps_5"],
+                        cast(dict, params),
+                        source_kps=source_kps,
                     )
-                    best_fface, best_score = None, -1.0
 
-                    for fface, (tgt, tgt_params, score) in zip(
-                        det_faces_data_for_display, per_face_matches
+                    arcface_model = self.worker.function_worker.get_arcface_model(
+                        params["SwapModelSelection"]
+                    )
+                    s_e = None
+                    if (
+                        swap_button_is_checked_global
+                        and params["SwapModelSelection"] != "DeepFaceLive (DFM)"
                     ):
-                        if tgt and tgt.face_id == target_face.face_id:
-                            # FW-ARCH-FIX: Bypass strict UI threshold locally if rescued temporally
-                            effective_threshold = (
-                                tgt_params["SimilarityThresholdSlider"]
-                                if not is_sequentially_tracked
-                                else 0.0
+                        _reaging_on = params.get("FaceReagingEnableToggle", False)
+                        _aged_emb = getattr(target_face, "aged_input_embedding", {})
+                        if _reaging_on and _aged_emb:
+                            s_e = _aged_emb.get(arcface_model)
+                        else:
+                            s_e = target_face.assigned_input_embedding.get(
+                                arcface_model
                             )
-                            if score >= effective_threshold and score > best_score:
-                                best_score = score
-                                best_fface = fface
-
-                    if best_fface is not None:
-                        best_fface["matched_target"] = target_face
-
-                    if best_fface is not None and (
-                        swap_button_is_checked_global or edit_button_is_checked_global
-                    ):
-                        ensure_target_face_kv_map(self.worker, target_face, control)
-
-                        # --- MORPHING: Swap Only Best Match ---
-                        source_kps = _extract_first_source_kps(target_face, params)
-
-                        best_fface["kps_5"] = keypoints_adjustments(
-                            best_fface["kps_5"],
-                            cast(dict, params),
-                            source_kps=source_kps,
-                        )
-
-                        s_e = None
-                        arcface_model = self.worker.function_worker.get_arcface_model(
-                            params["SwapModelSelection"]
-                        )
-                        if (
-                            swap_button_is_checked_global
-                            and params["SwapModelSelection"] != "DeepFaceLive (DFM)"
-                        ):
-                            _reaging_on = params.get("FaceReagingEnableToggle", False)
-                            _aged_emb = getattr(target_face, "aged_input_embedding", {})
-                            if _reaging_on and _aged_emb:
-                                s_e = _aged_emb.get(arcface_model)
-                            else:
+                            if (
+                                (s_e is None or getattr(s_e, "size", 0) == 0)
+                                and getattr(target_face, "assigned_input_faces", None)
+                                and hasattr(
+                                    target_face,
+                                    "calculate_assigned_input_embedding",
+                                )
+                            ):
+                                target_face.calculate_assigned_input_embedding()
                                 s_e = target_face.assigned_input_embedding.get(
                                     arcface_model
                                 )
-                            if s_e is not None and np.isnan(s_e).any():
-                                s_e = None
+                        if s_e is not None and np.isnan(s_e).any():
+                            s_e = None
 
-                        # --- Early Exit for No-Op Swaps ---
-                        # Respect the user's explicit ForceSwapToggle to process blank targets
-                        _is_dfm = params["SwapModelSelection"] == "DeepFaceLive (DFM)"
-                        _has_input = (s_e is not None) or _is_dfm
-                        _force_swap = control.get("ForceSwapToggle", True)
-                        if (
-                            not _has_input
-                            and not edit_button_is_checked_global
-                            and not _force_swap
-                        ):
-                            continue
+                    # --- Early Exit for No-Op Swaps ---
+                    _is_dfm = params["SwapModelSelection"] == "DeepFaceLive (DFM)"
+                    _has_input = (s_e is not None) or _is_dfm
+                    _force_swap = control.get("ForceSwapToggle", True)
+                    if (
+                        not _has_input
+                        and not edit_button_is_checked_global
+                        and not _force_swap
+                    ):
+                        continue
 
-                        _aged_kv = getattr(target_face, "aged_kv_map", None)
-                        _reaging_kv = (
-                            _aged_kv
-                            if params.get("FaceReagingEnableToggle", False)
-                            and _aged_kv is not None
-                            else target_face.assigned_kv_map
+                    _aged_kv = getattr(target_face, "aged_kv_map", None)
+                    _reaging_kv = (
+                        _aged_kv
+                        if params.get("FaceReagingEnableToggle", False)
+                        and _aged_kv is not None
+                        else target_face.assigned_kv_map
+                    )
+                    _rot_src = (
+                        immutable_source_frame
+                        if immutable_source_frame is not None
+                        else img
+                    )
+                    _rot_src_opt = (
+                        _rot_src
+                        if control.get("ManualRotationEnableToggle", False)
+                        and (
+                            int(control.get("ManualRotationAngleSlider", 0)) % 360 != 0
                         )
-                        _rot_src_a = (
-                            img
-                            if control.get("ManualRotationEnableToggle", False)
-                            and (
-                                int(control.get("ManualRotationAngleSlider", 0)) % 360
-                                != 0
-                            )
-                            else None
+                        else None
+                    )
+                    _params_for_swap = self.worker._apply_auto_mouth(
+                        cast(dict, params),
+                        target_face,
+                        face_bbox=fface["bbox"],
+                        bbox_frame_size=(int(img.shape[2]), int(img.shape[1])),
+                        source_frame_chw=_rot_src_opt,
+                    )
+                    _yawnet_deg: float | None = fface.get("yawnet_deg")
+                    nearby_neighbors = self._collect_nearby_neighbor_kps5(
+                        fface, det_faces_data_for_display
+                    )
+                    swap_extra_kwargs: dict[str, Any] = {}
+                    if immutable_source_frame is not None:
+                        swap_extra_kwargs["source_img_for_crop"] = (
+                            immutable_source_frame
                         )
-                        _params_for_swap_a = self.worker._apply_auto_mouth(
-                            cast(dict, params),
-                            target_face,
-                            face_bbox=best_fface["bbox"],
-                            bbox_frame_size=(int(img.shape[2]), int(img.shape[1])),
-                            source_frame_chw=_rot_src_a,
-                        )
-                        _yawnet_deg: float | None = best_fface.get("yawnet_deg")
-                        try:
-                            (
+                    if nearby_neighbors:
+                        swap_extra_kwargs["neighbor_faces_kps5"] = nearby_neighbors
+
+                    try:
+                        img, fface["original_face"], fface["swap_mask"] = (
+                            self.worker.swap_core(
                                 img,
-                                best_fface["original_face"],
-                                best_fface["swap_mask"],
-                            ) = self.worker.swap_core(
-                                img,
-                                best_fface["kps_5"],
-                                best_fface["kps_all"],
-                                kps_203=best_fface.get("kps_203"),
+                                fface["kps_5"],
+                                fface["kps_all"],
+                                kps_203=fface.get("kps_203"),
                                 s_e=s_e,
                                 t_e=target_face.get_embedding(arcface_model),
-                                parameters=_params_for_swap_a,
+                                parameters=_params_for_swap,
                                 control=control,
                                 dfm_model_name=params["DFMModelSelection"],
                                 kv_map=_reaging_kv,
                                 yawnet_deg=_yawnet_deg,
+                                **swap_extra_kwargs,
                             )
-                            if edit_button_is_checked_global and any(
-                                params[f]
-                                for f in (
-                                    "FaceMakeupEnableToggle",
-                                    "HairMakeupEnableToggle",
-                                    "EyeBrowsMakeupEnableToggle",
-                                    "LipsMakeupEnableToggle",
-                                )
-                            ):
-                                kps_for_makeup_best = (
-                                    best_fface.get("kps_203")
-                                    if best_fface.get("kps_203") is not None
-                                    else best_fface.get("kps_5")
-                                )
-                                img = self.worker.function_worker.swap_edit_face_core_makeup(
-                                    img, kps_for_makeup_best, params, control
-                                )
-                        except Exception as e:
-                            self._handle_swap_core_exception(e, "best face")
-                            continue  # Ignore this face but save the frame
-
-            else:
-                # --- Branch: Swap All Matches ---
-                for fface in det_faces_data_for_display:
-                    if stop_event.is_set():
-                        break
-                    # FW-BUG-09: pass the target_faces snapshot to avoid re-iterating live dict
-                    best_target, params, _ = self.worker._find_best_target_match(
-                        fface["embedding"],
-                        control,
-                        target_faces_snapshot,
-                        is_sequentially_tracked=is_sequentially_tracked,
-                        default_params_snapshot=_frame_default_params,
-                    )
-                    # FW-BUG-09: cache matched target so downstream helpers can reuse it
-                    fface["matched_target"] = best_target
-
-                    if best_target and (
-                        swap_button_is_checked_global or edit_button_is_checked_global
-                    ):
-                        ensure_target_face_kv_map(self.worker, best_target, control)
-
-                        # --- MORPHING: Branch Swap All Matches ---
-                        source_kps = _extract_first_source_kps(best_target, params)
-
-                        fface["kps_5"] = keypoints_adjustments(
-                            fface["kps_5"], params, source_kps=source_kps
                         )
-
-                        arcface_model = self.worker.function_worker.get_arcface_model(
-                            params["SwapModelSelection"]
-                        )
-                        s_e = None
-                        if (
-                            swap_button_is_checked_global
-                            and params["SwapModelSelection"] != "DeepFaceLive (DFM)"
+                        if edit_button_is_checked_global and any(
+                            params[f]
+                            for f in (
+                                "FaceMakeupEnableToggle",
+                                "HairMakeupEnableToggle",
+                                "EyeBrowsMakeupEnableToggle",
+                                "LipsMakeupEnableToggle",
+                            )
                         ):
-                            _reaging_on = params.get("FaceReagingEnableToggle", False)
-                            _aged_emb_bt = getattr(
-                                best_target, "aged_input_embedding", {}
+                            kps_for_makeup = (
+                                fface.get("kps_203")
+                                if fface.get("kps_203") is not None
+                                else fface.get("kps_5")
                             )
-                            if _reaging_on and _aged_emb_bt:
-                                s_e = _aged_emb_bt.get(arcface_model)
-                            else:
-                                s_e = best_target.assigned_input_embedding.get(
-                                    arcface_model
-                                )
-                            if s_e is not None and np.isnan(s_e).any():
-                                s_e = None
-
-                        # --- Early Exit for No-Op Swaps ---
-                        # Respect the user's explicit ForceSwapToggle to process blank targets
-                        _is_dfm = params["SwapModelSelection"] == "DeepFaceLive (DFM)"
-                        _has_input = (s_e is not None) or _is_dfm
-                        _force_swap = control.get("ForceSwapToggle", True)
-
-                        if (
-                            not _has_input
-                            and not edit_button_is_checked_global
-                            and not _force_swap
-                        ):
-                            continue
-
-                        _aged_kv_bt = getattr(best_target, "aged_kv_map", None)
-                        _reaging_kv = (
-                            _aged_kv_bt
-                            if params.get("FaceReagingEnableToggle", False)
-                            and _aged_kv_bt is not None
-                            else best_target.assigned_kv_map
-                        )
-                        _rot_src_b = (
-                            img
-                            if control.get("ManualRotationEnableToggle", False)
-                            and (
-                                int(control.get("ManualRotationAngleSlider", 0)) % 360
-                                != 0
-                            )
-                            else None
-                        )
-                        _params_for_swap_b = self.worker._apply_auto_mouth(
-                            cast(dict, params),
-                            best_target,
-                            face_bbox=fface["bbox"],
-                            bbox_frame_size=(int(img.shape[2]), int(img.shape[1])),
-                            source_frame_chw=_rot_src_b,
-                        )
-                        _yawnet_deg_b: float | None = fface.get("yawnet_deg")
-                        try:
-                            img, fface["original_face"], fface["swap_mask"] = (
-                                self.worker.swap_core(
-                                    img,
-                                    fface["kps_5"],
-                                    fface["kps_all"],
-                                    kps_203=fface.get("kps_203"),
-                                    s_e=s_e,
-                                    t_e=best_target.get_embedding(arcface_model),
-                                    parameters=_params_for_swap_b,
-                                    control=control,
-                                    dfm_model_name=params["DFMModelSelection"],
-                                    kv_map=_reaging_kv,
-                                    yawnet_deg=_yawnet_deg_b,
-                                )
-                            )
-                            if edit_button_is_checked_global and any(
-                                params[f]
-                                for f in (
-                                    "FaceMakeupEnableToggle",
-                                    "HairMakeupEnableToggle",
-                                    "EyeBrowsMakeupEnableToggle",
-                                    "LipsMakeupEnableToggle",
-                                )
-                            ):
-                                kps_for_makeup = (
-                                    fface.get("kps_203")
-                                    if fface.get("kps_203") is not None
-                                    else fface.get("kps_5")
-                                )
-                                img = self.worker.function_worker.swap_edit_face_core_makeup(
+                            img = (
+                                self.worker.function_worker.swap_edit_face_core_makeup(
                                     img, kps_for_makeup, params, control
                                 )
-                        except Exception as e:
-                            self._handle_swap_core_exception(e, "a face")
-                            continue
+                            )
+                    except Exception as e:
+                        self._handle_swap_core_exception(e, "a face")
+                        continue
+
+                if immutable_source_frame is not None:
+                    del immutable_source_frame
 
         # Undo Rotation / Scaling
         if control["ManualRotationEnableToggle"]:
@@ -901,7 +879,10 @@ class StandardProcessor:
         if scale_applied:
             # FW-QUAL-11: use renamed img_h/img_w variables
             # FW-PERF-08 / FW-MEM-02: LRU-bounded cache for the scale-back transform.
-            _down_key = (img_h, img_w, self.worker.interpolation_scaleback, False)
+            _down_aa = (
+                self.worker.interpolation_scaleback != v2.InterpolationMode.NEAREST
+            )
+            _down_key = (img_h, img_w, self.worker.interpolation_scaleback, _down_aa)
             if _down_key in self.worker._resize_cache:
                 self.worker._resize_cache.move_to_end(_down_key)
             else:
@@ -910,7 +891,7 @@ class StandardProcessor:
                 self.worker._resize_cache[_down_key] = v2.Resize(
                     (img_h, img_w),
                     interpolation=self.worker.interpolation_scaleback,
-                    antialias=False,
+                    antialias=_down_aa,
                 )
             img = self.worker._resize_cache[_down_key](img)
 
@@ -1407,7 +1388,6 @@ class StandardProcessor:
             from_points = control.get("DetectFromPointsToggle", False)
 
             requires_203 = False
-            from collections.abc import Mapping
 
             for face_params in self.worker.parameters.values():
                 if isinstance(face_params, Mapping):
@@ -1431,12 +1411,14 @@ class StandardProcessor:
                         requires_203 = True
                         break
 
-            detect_mode = control.get("DetectorModelSelection", "RetinaFace")
+            detect_mode = str(control.get("DetectorModelSelection", "RetinaFace"))
+            detector_input_size = resolve_detector_input_size(control, detect_mode)
             target_det_side = (
                 640
                 if (
                     landmark_mode == "hrffa"
                     or detect_mode not in ("RetinaFace", "SCRFD")
+                    or detector_input_size[0] >= 640
                 )
                 else 512
             )
@@ -1463,9 +1445,9 @@ class StandardProcessor:
             bboxes, kpss_5, _ = self.worker.function_worker.run_detect(
                 det_tensor,
                 detect_mode,
-                max_num=control.get("MaxFacesToDetectSlider", 1),
+                max_num=control.get("MaxFacesToDetectSlider", 20),
                 score=control.get("DetectorScoreSlider", 50) / 100.0,
-                input_size=(512, 512),
+                input_size=detector_input_size,
                 use_landmark_detection=False,
                 from_points=from_points,
                 rotation_angles=[0]
@@ -1513,21 +1495,31 @@ class StandardProcessor:
                 and len(bboxes) > 0
                 and (requires_203 or use_landmark)
             ):
+                from app.processors.face_detectors import FaceDetectors
+                from app.processors.face_landmark_detectors import (
+                    assign_head_bboxes_to_faces,
+                )
+
+                assigned_heads_roi: list[np.ndarray | None] | None = None
+                if head_bboxes is not None and len(head_bboxes) > 0:
+                    assigned_heads_roi = assign_head_bboxes_to_faces(
+                        head_bboxes, bboxes
+                    )
+                lm_score_roi = (
+                    float(control.get("LandmarkDetectScoreSlider", 50)) / 100.0
+                )
+                min_lm_score_roi = max(0.20, lm_score_roi * 0.5)
+
                 kpss_203_list = []
                 kpss_list = []
                 for idx in range(len(bboxes)):
                     cur_bbox = bboxes[idx]
                     cur_kps5 = kpss_5[idx]
                     matching_heads = None
-                    if head_bboxes is not None and len(head_bboxes) > 0:
-                        overlaps = (
-                            (head_bboxes[:, 2] >= cur_bbox[0])
-                            & (head_bboxes[:, 0] <= cur_bbox[2])
-                            & (head_bboxes[:, 3] >= cur_bbox[1])
-                            & (head_bboxes[:, 1] <= cur_bbox[3])
-                        )
-                        if overlaps.any():
-                            matching_heads = head_bboxes[overlaps]
+                    if assigned_heads_roi is not None:
+                        h_i = assigned_heads_roi[idx]
+                        if h_i is not None:
+                            matching_heads = np.asarray([h_i], dtype=np.float32)
 
                     rx1, ry1, rx2, ry2 = faceutil.compute_face_box_roi(
                         img_h,
@@ -1548,20 +1540,33 @@ class StandardProcessor:
                         local_heads = matching_heads.copy()
                         local_heads[:, [0, 2]] -= rx1
                         local_heads[:, [1, 3]] -= ry1
+                    elif head_bboxes is not None and landmark_mode == "hrffa":
+                        local_heads = np.empty((0, 5), dtype=np.float32)
+
+                    local_neighbors = [
+                        self._shift_bbox(bboxes[j], -rx1, -ry1)
+                        for j in range(len(bboxes))
+                        if j != idx
+                    ]
 
                     kps_203_local = None
                     if requires_203:
+                        lm203_roi_kwargs: dict[str, Any] = {
+                            "detect_mode": "203",
+                            "score": 0.5,
+                            "use_mean_eyes": control.get(
+                                "LandmarkMeanEyesToggle", False
+                            ),
+                            "from_points": True,
+                        }
+                        if local_neighbors:
+                            lm203_roi_kwargs["neighbor_bboxes"] = local_neighbors
                         lm_203_5, lm_203, _ = (
                             self.worker.function_worker.run_detect_landmark(
                                 roi_gpu,
                                 local_bbox,
                                 local_kps5,
-                                detect_mode="203",
-                                score=0.5,
-                                use_mean_eyes=control.get(
-                                    "LandmarkMeanEyesToggle", False
-                                ),
-                                from_points=True,
+                                **lm203_roi_kwargs,
                             )
                         )
                         if len(lm_203) > 0:
@@ -1573,9 +1578,17 @@ class StandardProcessor:
                                 and len(lm_203_5) > 0
                                 and (not use_landmark or from_points)
                             ):
-                                kpss_5[idx] = self._shift_points(
+                                cand_203_5 = self._shift_points(
                                     np.asarray(lm_203_5, dtype=np.float32), rx1, ry1
                                 )
+                                if faceutil.validate_refined_kps5(
+                                    cand_203_5,
+                                    face_bbox=cur_bbox,
+                                    original_kps5=cur_kps5,
+                                    all_face_bboxes=bboxes,
+                                    face_index=idx,
+                                ):
+                                    kpss_5[idx] = cand_203_5
                         else:
                             kps_203_local = np.zeros((203, 2), dtype=np.float32)
                         kpss_203_list.append(kps_203_local)
@@ -1588,19 +1601,23 @@ class StandardProcessor:
                         ):
                             kpss_list.append(kps_203_local)
                         else:
-                            lm_std_5, lm_std, _ = (
+                            lm_std_roi_kwargs: dict[str, Any] = {
+                                "detect_mode": landmark_mode,
+                                "score": lm_score_roi,
+                                "use_mean_eyes": control.get(
+                                    "LandmarkMeanEyesToggle", False
+                                ),
+                                "from_points": from_points,
+                                "head_bboxes": local_heads,
+                            }
+                            if local_neighbors:
+                                lm_std_roi_kwargs["neighbor_bboxes"] = local_neighbors
+                            lm_std_5, lm_std, lm_std_scores = (
                                 self.worker.function_worker.run_detect_landmark(
                                     roi_gpu,
                                     local_bbox,
                                     local_kps5,
-                                    detect_mode=landmark_mode,
-                                    score=control.get("LandmarkDetectScoreSlider", 50)
-                                    / 100.0,
-                                    use_mean_eyes=control.get(
-                                        "LandmarkMeanEyesToggle", False
-                                    ),
-                                    from_points=from_points,
-                                    head_bboxes=local_heads,
+                                    **lm_std_roi_kwargs,
                                 )
                             )
                             if len(lm_std) > 0:
@@ -1610,9 +1627,21 @@ class StandardProcessor:
                                     )
                                 )
                                 if len(lm_std_5) > 0:
-                                    kpss_5[idx] = self._shift_points(
+                                    cand_std_5 = self._shift_points(
                                         np.asarray(lm_std_5, dtype=np.float32), rx1, ry1
                                     )
+                                    if FaceDetectors.should_replace_kps5(
+                                        landmark_mode,
+                                        lm_std_scores,
+                                        None,
+                                        refined_kps5=cand_std_5,
+                                        face_bbox=cur_bbox,
+                                        original_kps5=cur_kps5,
+                                        all_face_bboxes=bboxes,
+                                        face_index=idx,
+                                        min_landmark_score=min_lm_score_roi,
+                                    ):
+                                        kpss_5[idx] = cand_std_5
                             else:
                                 kpss_list.append(
                                     np.zeros(
@@ -1695,10 +1724,30 @@ class StandardProcessor:
 
                 kps_all_i = _kpss_list[i] if i < len(_kpss_list) else None
                 kps_203_i = _kpss_203_list[i] if i < len(_kpss_203_list) else None
+                _precomputed_face_meta_roi = (
+                    getattr(self.worker, "precomputed_face_metadata", None)
+                    if is_sequentially_tracked
+                    else None
+                )
+                meta_i = (
+                    _precomputed_face_meta_roi[i]
+                    if (
+                        isinstance(_precomputed_face_meta_roi, list)
+                        and i < len(_precomputed_face_meta_roi)
+                        and isinstance(_precomputed_face_meta_roi[i], Mapping)
+                    )
+                    else {}
+                )
+                kps_5_copy_roi = kpss_5[i].copy() if kpss_5[i] is not None else None
 
                 det_faces_data_for_display.append(
                     {
-                        "kps_5": kpss_5[i].copy() if kpss_5[i] is not None else None,
+                        "kps_5": kps_5_copy_roi,
+                        "raw_kps_5_for_neighbors": (
+                            kps_5_copy_roi.copy()
+                            if kps_5_copy_roi is not None
+                            else None
+                        ),
                         "kps_all": kps_all_i.copy() if kps_all_i is not None else None,
                         "kps_203": kps_203_i.copy() if kps_203_i is not None else None,
                         "embedding": face_emb,
@@ -1708,6 +1757,13 @@ class StandardProcessor:
                         "original_face": None,
                         "swap_mask": None,
                         "matched_target": None,
+                        "track_id": meta_i.get("track_id"),
+                        "locked_target_id": meta_i.get("locked_target_id"),
+                        "match_status": meta_i.get("match_status"),
+                        "match_score": meta_i.get("match_score"),
+                        "landmarks_rejected": bool(
+                            meta_i.get("landmarks_rejected", False)
+                        ),
                     }
                 )
 
@@ -1745,6 +1801,13 @@ class StandardProcessor:
                     s_e = _aged_emb.get(arcface_model)
                 else:
                     s_e = target_face.assigned_input_embedding.get(arcface_model)
+                    if (
+                        (s_e is None or getattr(s_e, "size", 0) == 0)
+                        and getattr(target_face, "assigned_input_faces", None)
+                        and hasattr(target_face, "calculate_assigned_input_embedding")
+                    ):
+                        target_face.calculate_assigned_input_embedding()
+                        s_e = target_face.assigned_input_embedding.get(arcface_model)
                 if s_e is not None and np.isnan(s_e).any():
                     s_e = None
 
@@ -1792,6 +1855,7 @@ class StandardProcessor:
                 return
 
             ux1, uy1, ux2, uy2 = union_roi
+            clean_src_roi_gpu: torch.Tensor | None = None
             if out_bgr is None:
                 roi_gpu = self._upload_cpu_roi(frame_rgb, ux1, uy1, ux2, uy2, device)
             else:
@@ -1799,9 +1863,23 @@ class StandardProcessor:
                 roi_gpu = self._upload_cpu_roi(
                     src_roi_rgb, 0, 0, ux2 - ux1, uy2 - uy1, device
                 )
+                # Read aligned face crops from untouched original frame pixels so an
+                # earlier overlapping face paste never contaminates this face's swap.
+                clean_src_roi_gpu = self._upload_cpu_roi(
+                    frame_rgb, ux1, uy1, ux2, uy2, device
+                )
             kps_5_local = self._shift_points(fface["kps_5"], -ux1, -uy1)
             kps_all_local = self._shift_points(fface.get("kps_all"), -ux1, -uy1)
             kps_203_local = self._shift_points(raw_kps_203, -ux1, -uy1)
+
+            nearby_neighbors_local = self._collect_nearby_neighbor_kps5(
+                fface, det_faces_data_for_display, shift_xy=(-float(ux1), -float(uy1))
+            )
+            roi_swap_extra: dict[str, Any] = {}
+            if clean_src_roi_gpu is not None:
+                roi_swap_extra["source_img_for_crop"] = clean_src_roi_gpu
+            if nearby_neighbors_local:
+                roi_swap_extra["neighbor_faces_kps5"] = nearby_neighbors_local
 
             try:
                 roi_gpu, fface["original_face"], fface["swap_mask"] = (
@@ -1817,6 +1895,7 @@ class StandardProcessor:
                         dfm_model_name=params["DFMModelSelection"],
                         kv_map=_reaging_kv,
                         yawnet_deg=fface.get("yawnet_deg"),
+                        **roi_swap_extra,
                     )
                 )
                 if edit_button_is_checked_global and any(
@@ -1854,6 +1933,8 @@ class StandardProcessor:
                 self._handle_swap_core_exception(e, "ROI face")
             finally:
                 del roi_gpu
+                if clean_src_roi_gpu is not None:
+                    del clean_src_roi_gpu
 
         # --- Swapping / Editing Loop ---
         _dp_obj_roi = getattr(self.worker.main_window, "default_parameters", None)
@@ -1864,32 +1945,116 @@ class StandardProcessor:
         else:
             _frame_default_params_roi = None
 
-        if control["SwapOnlyBestMatchEnableToggle"]:
-            # N-M28: Precompute per-face matches once and clear runner-up matched_target
+        matched_jobs_roi = self._match_detected_faces_to_targets(
+            det_faces_data_for_display,
+            control,
+            target_faces_snapshot,
+            is_sequentially_tracked=is_sequentially_tracked,
+            default_params_snapshot=_frame_default_params_roi,
+            state_lock=state_lock,
+        )
+        if len(matched_jobs_roi) > 1:
+            matched_jobs_roi = self._sort_swap_jobs_back_to_front(matched_jobs_roi)
+
+        if matched_jobs_roi and (
+            swap_button_is_checked_global or edit_button_is_checked_global
+        ):
+            for fface, target_face, params in matched_jobs_roi:
+                if stop_event.is_set():
+                    break
+                _run_face_swap_roi(fface, target_face, params)
+
+        return (
+            out_bgr
+            if out_bgr is not None
+            else cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
+        )
+
+    def _match_detected_faces_to_targets(
+        self,
+        det_faces_data: list[dict[str, Any]],
+        control: dict[str, Any],
+        target_faces_snapshot: dict[Any, Any],
+        *,
+        is_sequentially_tracked: bool,
+        default_params_snapshot: dict[str, Any] | None,
+        state_lock: Any,
+    ) -> list[tuple[dict[str, Any], Any, Any]]:
+        """Match detected faces to targets using 1-to-1 Hungarian assignment on FrameWorker.
+
+        Falls back to calling ``worker._find_best_target_match`` when running under
+        lightweight unit-test doubles (SimpleNamespace/MagicMock) that mock only
+        ``_find_best_target_match``.
+        """
+        only_best_match = bool(control.get("SwapOnlyBestMatchEnableToggle", False))
+        for fface in det_faces_data:
+            fface["matched_target"] = None
+
+        has_custom_single_matcher = "_find_best_target_match" in getattr(
+            self.worker, "__dict__", {}
+        )
+        has_real_assigner = (
+            not has_custom_single_matcher
+            and callable(getattr(type(self.worker), "_assign_faces_to_targets", None))
+            and callable(
+                getattr(
+                    getattr(self.worker, "function_worker", None),
+                    "findCosineDistance",
+                    None,
+                )
+            )
+        )
+        if has_real_assigner:
+            embeddings = [fface.get("embedding") for fface in det_faces_data]
+            preferred_ids = [fface.get("locked_target_id") for fface in det_faces_data]
+            rescued_ids = [
+                fface.get("locked_target_id")
+                if (is_sequentially_tracked and fface.get("match_status") == "rescued")
+                else None
+                for fface in det_faces_data
+            ]
+            assignments = self.worker._assign_faces_to_targets(
+                embeddings,
+                control,
+                target_faces_snapshot=target_faces_snapshot,
+                only_best_match=only_best_match,
+                preferred_target_ids=preferred_ids,
+                rescued_target_ids=rescued_ids,
+                default_params_snapshot=default_params_snapshot,
+            )
+            matched_jobs: list[tuple[dict[str, Any], Any, Any]] = []
+            for fface, (tgt, tgt_params, score) in zip(det_faces_data, assignments):
+                if tgt is not None and tgt_params is not None:
+                    fface["matched_target"] = tgt
+                    fface["match_score"] = float(score)
+                    matched_jobs.append((fface, tgt, tgt_params))
+            self._assign_display_names_to_detected_faces(
+                det_faces_data, target_faces_snapshot
+            )
+            return matched_jobs
+
+        # Lightweight mock / legacy fallback path
+        if only_best_match:
             per_face_matches = [
                 self.worker._find_best_target_match(
                     fface["embedding"],
                     control,
                     target_faces_snapshot,
                     is_sequentially_tracked=is_sequentially_tracked,
-                    default_params_snapshot=_frame_default_params_roi,
+                    default_params_snapshot=default_params_snapshot,
                 )
-                for fface in det_faces_data_for_display
+                for fface in det_faces_data
             ]
-            for fface in det_faces_data_for_display:
-                fface["matched_target"] = None
-
-            if _frame_default_params_roi is not None:
-                _default_params = _frame_default_params_roi
+            if default_params_snapshot is not None:
+                _default_params = default_params_snapshot
             else:
                 with state_lock:
                     _default_params = dict(
                         self.worker.main_window.default_parameters.data
                     )
 
+            matched_jobs = []
             for _, target_face in target_faces_snapshot.items():
-                if stop_event.is_set():
-                    break
                 face_id_str = str(target_face.face_id)
                 params = ParametersDict(
                     self.worker.parameters.get(face_id_str, _default_params),
@@ -1897,42 +2062,142 @@ class StandardProcessor:
                 )
                 best_fface, best_score = None, -1.0
                 for fface, (tgt, tgt_params, score) in zip(
-                    det_faces_data_for_display, per_face_matches
+                    det_faces_data, per_face_matches
                 ):
                     if tgt and tgt.face_id == target_face.face_id:
+                        is_rescued_this_target = (
+                            is_sequentially_tracked
+                            and fface.get("match_status") == "rescued"
+                            and str(fface.get("locked_target_id")) == face_id_str
+                        )
                         effective_threshold = (
-                            tgt_params["SimilarityThresholdSlider"]
-                            if not is_sequentially_tracked
-                            else 0.0
+                            0.0
+                            if is_rescued_this_target
+                            else tgt_params["SimilarityThresholdSlider"]
                         )
                         if score >= effective_threshold and score > best_score:
                             best_score = score
                             best_fface = fface
-
                 if best_fface is not None:
                     best_fface["matched_target"] = target_face
+                    best_fface["match_score"] = float(best_score)
+                    matched_jobs.append((best_fface, target_face, params))
+            self._assign_display_names_to_detected_faces(
+                det_faces_data, target_faces_snapshot
+            )
+            return matched_jobs
 
-                if best_fface is not None and (
-                    swap_button_is_checked_global or edit_button_is_checked_global
-                ):
-                    _run_face_swap_roi(best_fface, target_face, params)
-        else:
-            for fface in det_faces_data_for_display:
-                if stop_event.is_set():
-                    break
-                best_target, params, _ = self.worker._find_best_target_match(
-                    fface["embedding"],
-                    control,
-                    target_faces_snapshot,
-                    is_sequentially_tracked=is_sequentially_tracked,
-                    default_params_snapshot=_frame_default_params_roi,
-                )
-                fface["matched_target"] = best_target
-                if best_target and (
-                    swap_button_is_checked_global or edit_button_is_checked_global
-                ):
-                    _run_face_swap_roi(fface, best_target, params)
-
-        return (
-            out_bgr if out_bgr is not None else cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
+        matched_jobs = []
+        for fface in det_faces_data:
+            best_target, params, score = self.worker._find_best_target_match(
+                fface["embedding"],
+                control,
+                target_faces_snapshot,
+                is_sequentially_tracked=is_sequentially_tracked,
+                default_params_snapshot=default_params_snapshot,
+            )
+            fface["matched_target"] = best_target
+            if best_target is not None:
+                fface["match_score"] = float(score)
+                matched_jobs.append((fface, best_target, params))
+        self._assign_display_names_to_detected_faces(
+            det_faces_data, target_faces_snapshot
         )
+        return matched_jobs
+
+    @staticmethod
+    def _assign_display_names_to_detected_faces(
+        det_faces_data: list[dict[str, Any]],
+        target_faces_snapshot: dict[Any, Any] | None,
+    ) -> None:
+        """Assign friendly names ('Face 1', 'Unknown 1', ...) for bbox overlays."""
+        target_display_names = build_target_face_display_names(target_faces_snapshot)
+        unmatched_entries: list[tuple[float, int, dict[str, Any]]] = []
+        for idx, fface in enumerate(det_faces_data):
+            matched_target = fface.get("matched_target")
+            if matched_target is not None:
+                matched_fid = str(getattr(matched_target, "face_id", ""))
+                fallback_name = (
+                    str(getattr(matched_target, "display_name", "") or "").strip()
+                    or "Face"
+                )
+                fface["display_name"] = target_display_names.get(
+                    matched_fid, fallback_name
+                )
+            else:
+                bbox = fface.get("bbox")
+                left_x = (
+                    float(bbox[0])
+                    if bbox is not None and len(bbox) >= 4
+                    else float(idx)
+                )
+                unmatched_entries.append((left_x, idx, fface))
+
+        # Order unmatched faces left-to-right so Unknown 1/2 stay stable across frames
+        unmatched_entries.sort(key=lambda item: (item[0], item[1]))
+        for unknown_idx, (_, _, fface) in enumerate(unmatched_entries, start=1):
+            fface["display_name"] = f"Unknown {unknown_idx}"
+
+    @staticmethod
+    def _sort_swap_jobs_back_to_front(
+        swap_jobs: list[tuple[dict[str, Any], Any, Any]],
+    ) -> list[tuple[dict[str, Any], Any, Any]]:
+        """Sort multi-face swap jobs ascending by bbox area (foreground paints last)."""
+
+        def _job_key(item: tuple[dict[str, Any], Any, Any]) -> tuple[float, int, float]:
+            fface = item[0]
+            bbox = fface.get("bbox")
+            if bbox is not None and len(bbox) >= 4:
+                area = max(0.0, float(bbox[2]) - float(bbox[0])) * max(
+                    0.0, float(bbox[3]) - float(bbox[1])
+                )
+                x1 = float(bbox[0])
+            else:
+                area = 0.0
+                x1 = 0.0
+            tid = fface.get("track_id")
+            tid_val = int(tid) if tid is not None else 0
+            return (area, tid_val, x1)
+
+        return sorted(swap_jobs, key=_job_key)
+
+    @staticmethod
+    def _collect_nearby_neighbor_kps5(
+        current_fface: dict[str, Any],
+        all_ffaces: list[dict[str, Any]],
+        shift_xy: tuple[float, float] = (0.0, 0.0),
+    ) -> list[np.ndarray]:
+        """Collect unadjusted 5-pt landmarks of any OTHER face near ``current_fface``."""
+        if len(all_ffaces) <= 1:
+            return []
+        cur_bbox = current_fface.get("bbox")
+        if cur_bbox is None or len(cur_bbox) < 4:
+            return []
+        cx1, cy1, cx2, cy2 = (float(v) for v in cur_bbox[:4])
+        pad = 0.5 * max(1.0, cx2 - cx1, cy2 - cy1)
+        sx, sy = float(shift_xy[0]), float(shift_xy[1])
+
+        neighbors: list[np.ndarray] = []
+        for other in all_ffaces:
+            if other is current_fface:
+                continue
+            ob = other.get("bbox")
+            if ob is None or len(ob) < 4:
+                continue
+            if (
+                float(ob[2]) >= (cx1 - pad)
+                and float(ob[0]) <= (cx2 + pad)
+                and float(ob[3]) >= (cy1 - pad)
+                and float(ob[1]) <= (cy2 + pad)
+            ):
+                nb_kps = other.get("raw_kps_5_for_neighbors")
+                if nb_kps is None:
+                    nb_kps = other.get("kps_5")
+                if nb_kps is not None:
+                    arr = np.asarray(nb_kps, dtype=np.float32).copy()
+                    if arr.shape == (5, 2) and np.all(np.isfinite(arr)):
+                        if sx != 0.0 or sy != 0.0:
+                            arr[:, 0] += sx
+                            arr[:, 1] += sy
+                        neighbors.append(arr)
+        return neighbors

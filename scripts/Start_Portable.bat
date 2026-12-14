@@ -12,7 +12,7 @@ set "APP_PYTHON=%BASE_DIR%portable-files\python\python.exe"
 set "GIT_DIR_PRESENT=%BASE_DIR%VisoMaster-Fusion\.git"
 set "PORTABLE_CFG=%BASE_DIR%portable.cfg"
 set "FFMPEG_EXTRACT_DIR=%BASE_DIR%portable-files"
-set "FFMPEG_DIR_NAME=ffmpeg-7.1.1-essentials_build"
+set "FFMPEG_DIR_NAME=ffmpeg-9.1-essentials_build"
 set "FFMPEG_BIN_PATH=%FFMPEG_EXTRACT_DIR%\%FFMPEG_DIR_NAME%\bin"
 
 set "LAUNCHER_ENABLED="
@@ -25,13 +25,15 @@ if exist "%PORTABLE_CFG%" (
 if "%LAUNCHER_ENABLED%"=="1" (
   if exist "%APP_PYTHON%" (
     if exist "%GIT_DIR_PRESENT%" (
-      echo Existing installation detected. Launching VisoMaster Fusion Launcher...
-      pushd "%BASE_DIR%VisoMaster-Fusion"
-      ::set "PYTHONPATH=%BASE_DIR%VisoMaster-Fusion"
-      set "PATH=%FFMPEG_BIN_PATH%;%PATH%"
-      "%APP_PYTHON%" -X utf8 -m app.ui.launcher
-      popd
-      exit /b !ERRORLEVEL!
+      if exist "%FFMPEG_BIN_PATH%\ffmpeg.exe" (
+        echo Existing installation detected. Launching VisoMaster Fusion Launcher...
+        pushd "%BASE_DIR%VisoMaster-Fusion"
+        ::set "PYTHONPATH=%BASE_DIR%VisoMaster-Fusion"
+        set "PATH=%FFMPEG_BIN_PATH%;%PATH%"
+        "%APP_PYTHON%" -X utf8 -m app.ui.launcher
+        popd
+        exit /b !ERRORLEVEL!
+      )
     )
   )
 )
@@ -60,7 +62,7 @@ set "PYTHON_EMBED_URL=https://www.python.org/ftp/python/3.12.10/python-3.12.10-a
 set "PYTHON_NUGET_URL=https://www.nuget.org/api/v2/package/python/3.12.10"
 set "UV_URL=https://github.com/astral-sh/uv/releases/download/0.8.22/uv-x86_64-pc-windows-msvc.zip"
 set "GIT_URL=https://github.com/git-for-windows/git/releases/download/v2.51.0.windows.1/PortableGit-2.51.0-64-bit.7z.exe"
-set "FFMPEG_URL=https://github.com/GyanD/codexffmpeg/releases/download/7.1.1/ffmpeg-7.1.1-essentials_build.zip"
+set "FFMPEG_URL=https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip"
 set "PYTHON_ZIP=%PORTABLE_DIR%\python-embed.zip"
 set "PYTHON_NUGET_ZIP=%PORTABLE_DIR%\python-nuget.zip"
 set "UV_ZIP=%PORTABLE_DIR%\uv.zip"

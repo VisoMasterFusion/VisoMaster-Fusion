@@ -3,7 +3,6 @@ import threading
 import queue
 import copy
 import contextlib
-import time
 import gc
 from collections import OrderedDict
 from collections.abc import Mapping
@@ -22,6 +21,8 @@ from app.processors.utils import faceutil
 from app.processors.utils import platform_support
 
 from app.helpers.miscellaneous import (
+    ParametersDict,
+    assign_faces_to_targets,
     find_best_target_match,
     get_scaling_transforms,
 )
@@ -175,6 +176,7 @@ class FrameWorker(threading.Thread):
         # FW-ROBUST-05: initialize feeder state dict so worker-thread reads never see NameError
         self.local_control_state_from_feeder: dict[str, Any] = {}
         self.precomputed_embeddings = None
+        self.precomputed_face_metadata = None
         self._single_frame_ui_snapshot: dict[str, bool] = {}
         if not self.is_pool_worker:
             try:
@@ -309,7 +311,20 @@ class FrameWorker(threading.Thread):
                         break  # 'finally' will call task_done()
 
                     # Unpack the task which includes frame, specific parameters AND precomputed detections
-                    if len(task) >= 9:
+                    if len(task) >= 10:
+                        (
+                            self.frame_number,
+                            self.frame,
+                            local_params_from_feeder,
+                            local_control_from_feeder,
+                            self.precomputed_bboxes,
+                            self.precomputed_kpss_5,
+                            self.precomputed_kpss,
+                            self.precomputed_kpss_203,
+                            self.precomputed_embeddings,
+                            self.precomputed_face_metadata,
+                        ) = task[:10]
+                    elif len(task) >= 9:
                         (
                             self.frame_number,
                             self.frame,
@@ -321,6 +336,7 @@ class FrameWorker(threading.Thread):
                             self.precomputed_kpss_203,
                             self.precomputed_embeddings,
                         ) = task[:9]
+                        self.precomputed_face_metadata = None
                     else:
                         (
                             self.frame_number,
@@ -333,6 +349,7 @@ class FrameWorker(threading.Thread):
                             self.precomputed_kpss_203,
                         ) = task
                         self.precomputed_embeddings = None
+                        self.precomputed_face_metadata = None
 
                     # Store them locally in the worker
                     self.parameters = local_params_from_feeder
@@ -430,6 +447,7 @@ class FrameWorker(threading.Thread):
                     self.precomputed_kpss = None
                     self.precomputed_kpss_203 = None
                     self.precomputed_embeddings = None
+                    self.precomputed_face_metadata = None
                     self.parameters = {}
                     self.local_control_state_from_feeder = {}
                     task = None
@@ -497,6 +515,7 @@ class FrameWorker(threading.Thread):
         self._d2h_pinned_buf = None
         self.frame = None
         self.precomputed_embeddings = None
+        self.precomputed_face_metadata = None
         self.parameters = {}
         self.local_control_state_from_feeder = {}
 
@@ -831,6 +850,7 @@ class FrameWorker(threading.Thread):
         target_faces_snapshot: dict | None = None,
         is_sequentially_tracked: bool = False,
         default_params_snapshot: Mapping[str, Any] | None = None,
+        rescued_target_id: str | None = None,
     ):
         """Finds the best matching source face for a detected target face.
 
@@ -842,6 +862,9 @@ class FrameWorker(threading.Thread):
                 (single-frame / legacy callers).
             default_params_snapshot: Optional pre-snapshotted copy of default_parameters.data
                 taken once per frame to avoid per-face vp_state_lock acquisition.
+            rescued_target_id: When a face was temporally rescued by SequentialDetector,
+                only THIS specific target face may bypass SimilarityThresholdSlider
+                so other targets never steal a rescued face.
         """
         vp = getattr(self, "video_processor", None)
         vp_state_lock = getattr(vp, "state_lock", None) or self.lock
@@ -860,20 +883,24 @@ class FrameWorker(threading.Thread):
             with vp_state_lock:
                 default_params_dict = dict(self.main_window.default_parameters.data)
 
-        # FW-ARCH-FIX / N-M28: Trust the Sequential Detector without full deepcopy
+        # Targeted rescue isolation: only lower SimilarityThresholdSlider for the
+        # single rescued_target_id (never wiping thresholds across all targets).
         current_params: Mapping[str, Any]
-        if is_sequentially_tracked:
+        if is_sequentially_tracked and rescued_target_id is not None:
+            rescued_id_str = str(rescued_target_id)
             tracked_params: dict[str, Any] = {}
             for face_id, p in self.parameters.items():
-                if isinstance(p, Mapping):
+                if str(face_id) == rescued_id_str and isinstance(p, Mapping):
                     p_copy = p.copy() if hasattr(p, "copy") else dict(p)
                     p_copy["SimilarityThresholdSlider"] = 0.0
                     tracked_params[face_id] = p_copy
                 else:
                     tracked_params[face_id] = p
+            if rescued_id_str not in {str(k) for k in tracked_params}:
+                rescued_copy = dict(default_params_dict)
+                rescued_copy["SimilarityThresholdSlider"] = 0.0
+                tracked_params[rescued_id_str] = rescued_copy
             current_params = tracked_params
-            if "SimilarityThresholdSlider" in default_params_dict:
-                default_params_dict["SimilarityThresholdSlider"] = 0.0
         else:
             current_params = self.parameters
 
@@ -884,6 +911,44 @@ class FrameWorker(threading.Thread):
             current_params,
             cast(dict, default_params_dict),
             str(control_global["RecognitionModelSelection"]),
+        )
+
+    def _assign_faces_to_targets(
+        self,
+        detected_embeddings: list[np.ndarray | None],
+        control_global: dict,
+        target_faces_snapshot: dict | None = None,
+        only_best_match: bool = False,
+        preferred_target_ids: list[str | None] | None = None,
+        rescued_target_ids: list[str | None] | None = None,
+        default_params_snapshot: Mapping[str, Any] | None = None,
+    ) -> list[tuple[Any | None, ParametersDict | None, float]]:
+        """Assign all detected faces in a frame to target faces via 1-to-1 Hungarian matching."""
+        vp = getattr(self, "video_processor", None)
+        vp_state_lock = getattr(vp, "state_lock", None) or self.lock
+
+        if target_faces_snapshot is not None:
+            faces_to_iterate = dict(target_faces_snapshot)
+        else:
+            with vp_state_lock:
+                faces_to_iterate = dict(self.main_window.target_faces)
+
+        if default_params_snapshot is not None:
+            default_params_dict = dict(default_params_snapshot)
+        else:
+            with vp_state_lock:
+                default_params_dict = dict(self.main_window.default_parameters.data)
+
+        return assign_faces_to_targets(
+            detected_embeddings,
+            self.function_worker,
+            faces_to_iterate,
+            self.parameters,
+            cast(dict, default_params_dict),
+            str(control_global["RecognitionModelSelection"]),
+            only_best_match=only_best_match,
+            preferred_target_ids=preferred_target_ids,
+            rescued_target_ids=rescued_target_ids,
         )
 
     def process_frame(
@@ -1160,9 +1225,10 @@ class FrameWorker(threading.Thread):
         ).squeeze(0)
 
         # Convert back to original dtype (uint8) before passing to torchvision resizers.
-        # Clamp first so bicubic overshoot/undershoot never wraps around modulo 256.
+        # Round and clamp first so bicubic overshoot never wraps modulo 256 and
+        # floor-truncation never introduces a systematic -0.5 LSB darkening bias.
         if img.dtype == torch.uint8:
-            original_face_512 = original_face_512.clamp_(0.0, 255.0)
+            original_face_512 = original_face_512.round_().clamp_(0.0, 255.0)
         original_face_512 = original_face_512.to(img.dtype)
 
         assert self.t256 is not None, (

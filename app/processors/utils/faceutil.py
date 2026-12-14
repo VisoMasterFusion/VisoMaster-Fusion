@@ -1,6 +1,6 @@
 import math
 from math import sin, cos, acos, degrees
-from typing import Any
+from typing import Any, Sequence
 import threading
 from collections import OrderedDict
 
@@ -102,7 +102,9 @@ src7 = np.array(
     dtype=np.float32,
 )
 
-src = np.array([src1, src2, src3, src4, src5, src6, src7])
+# Canonical 5-template yaw set (src1..src5). Custom pitch templates src6/src7
+# caused near-profile crop-scale popping across frames and are excluded.
+src = np.array([src1, src2, src3, src4, src5])
 src_map = {112: src, 224: src * 2}
 
 arcface_src = np.array(
@@ -164,6 +166,7 @@ _XYZ_TO_RGB = torch.tensor(
     ],
     dtype=torch.float32,
 )
+
 
 # --- Thread-safe caches for deterministic geometric masks & kernels ---
 def _cache_record_ready(tensor: torch.Tensor) -> tuple[torch.Tensor, int | None, Any]:
@@ -404,7 +407,13 @@ def gaussian_blur_fast(
         return tensor.clone()
     if (kx > 1 and kx % 2 == 0) or (ky > 1 and ky % 2 == 0):
         return v2.functional.gaussian_blur(
-            tensor, [kx, ky], None if sigma is None else [float(sigma[0]), float(sigma[-1])] if isinstance(sigma, (tuple, list)) else [float(sigma), float(sigma)]
+            tensor,
+            [kx, ky],
+            None
+            if sigma is None
+            else [float(sigma[0]), float(sigma[-1])]
+            if isinstance(sigma, (tuple, list))
+            else [float(sigma), float(sigma)],
         )
 
     if sigma is None:
@@ -505,6 +514,15 @@ def pad_image_by_size(img, image_size):
     return img
 
 
+def _cast_warped_to_dtype(
+    tensor: torch.Tensor, target_dtype: torch.dtype
+) -> torch.Tensor:
+    """Rounds and clamps float warp results before uint8 casts to avoid -0.5 LSB bias."""
+    if target_dtype == torch.uint8:
+        return tensor.round_().clamp_(0.0, 255.0).to(torch.uint8)
+    return tensor.to(target_dtype)
+
+
 def transform(img, center, output_size, scale, rotation):
     """
     OPTIMIZED: ROI-sliced GPU Warping via warp_affine_fast (avoids full-frame float32 cast/pad).
@@ -521,7 +539,9 @@ def transform(img, center, output_size, scale, rotation):
     M = t.params[0:2]
 
     src_h, src_w = int(img.shape[-2]), int(img.shape[-1])
-    roi_info = compute_forward_warp_roi(M, src_h, src_w, output_size, output_size, pad=4)
+    roi_info = compute_forward_warp_roi(
+        M, src_h, src_w, output_size, output_size, pad=4
+    )
     if roi_info is not None:
         rx1, ry1, rx2, ry2, M_roi = roi_info
         img_roi = img[..., ry1:ry2, rx1:rx2]
@@ -546,7 +566,7 @@ def transform(img, center, output_size, scale, rotation):
             align_corners=True,
         ).squeeze(0)
 
-    return cropped.to(img.dtype), M
+    return _cast_warped_to_dtype(cropped, img.dtype), M
 
 
 def trans_points2d(pts, M):
@@ -987,7 +1007,7 @@ def warp_face_by_bounding_box(img, bboxes, image_size=112):
             align_corners=True,
         ).squeeze(0)
 
-    return img_warped.to(img.dtype), M
+    return _cast_warped_to_dtype(img_warped, img.dtype), M
 
 
 def warp_face_by_face_landmark_5(
@@ -1005,9 +1025,12 @@ def warp_face_by_face_landmark_5(
 
     M, pose_index = estimate_norm(kpss, image_size, mode=mode, strict=True)
 
-    mode_kgm = (
-        "nearest" if interpolation == v2.InterpolationMode.NEAREST else "bilinear"
-    )
+    if interpolation == v2.InterpolationMode.NEAREST:
+        mode_kgm = "nearest"
+    elif interpolation == v2.InterpolationMode.BICUBIC:
+        mode_kgm = "bicubic"
+    else:
+        mode_kgm = "bilinear"
 
     roi_info = compute_forward_warp_roi(
         M, int(img.shape[-2]), int(img.shape[-1]), image_size, image_size, pad=4
@@ -1031,7 +1054,7 @@ def warp_face_by_face_landmark_5(
         align_corners=True,
     ).squeeze(0)
 
-    return img_warped.to(img.dtype), M
+    return _cast_warped_to_dtype(img_warped, img.dtype), M
 
 
 def getRotationMatrix2D(center, output_size, scale, rotation, is_clockwise=True):
@@ -1232,12 +1255,14 @@ def warp_face_by_bounding_box_for_landmark_68(img, bbox, input_size):
 
     src_h, src_w = int(img.shape[-2]), int(img.shape[-1])
     dst_h, dst_w = int(input_size[1]), int(input_size[0])
-    roi_info = compute_forward_warp_roi(affine_matrix, src_h, src_w, dst_h, dst_w, pad=4)
+    roi_info = compute_forward_warp_roi(
+        affine_matrix, src_h, src_w, dst_h, dst_w, pad=4
+    )
     if roi_info is not None:
         rx1, ry1, rx2, ry2, M_roi = roi_info
         img_roi = img[..., ry1:ry2, rx1:rx2]
         img_b = img_roi.unsqueeze(0) if img_roi.dim() == 3 else img_roi
-        crop_image = (
+        crop_image = _cast_warped_to_dtype(
             warp_affine_fast(
                 img_b.float(),
                 M_roi,
@@ -1245,14 +1270,13 @@ def warp_face_by_bounding_box_for_landmark_68(img, bbox, input_size):
                 mode="bilinear",
                 padding_mode="zeros",
                 align_corners=True,
-            )
-            .squeeze(0)
-            .to(img.dtype)
+            ).squeeze(0),
+            img.dtype,
         )
     else:
         img_p = pad_image_by_size(img, input_size[0])
         img_b = img_p.unsqueeze(0) if img_p.dim() == 3 else img_p
-        crop_image = (
+        crop_image = _cast_warped_to_dtype(
             warp_affine_fast(
                 img_b.float(),
                 affine_matrix,
@@ -1260,9 +1284,8 @@ def warp_face_by_bounding_box_for_landmark_68(img, bbox, input_size):
                 mode="bilinear",
                 padding_mode="zeros",
                 align_corners=True,
-            )
-            .squeeze(0)
-            .to(img.dtype)
+            ).squeeze(0),
+            img.dtype,
         )
 
     # Post-processing (CLAHE on CPU if too dark, kept as original as it's a rare fallback)
@@ -1315,7 +1338,8 @@ def warp_face_by_bounding_box_for_landmark_98(img, bbox_org, input_size):
 
     bbox += add
 
-    face_width = (1 + 2 * base_extend_range[0]) * bbox_width
+    # Use the longer bbox side so narrow side-profile faces are not clipped vertically
+    face_width = (1 + 2 * base_extend_range[0]) * max(bbox_width, bbox_height)
     center = [(bbox[0] + bbox[2]) // 2, (bbox[1] + bbox[3]) // 2]
 
     # make the box square
@@ -2522,9 +2546,7 @@ def warp_face_by_face_landmark_x(
             img.float(), M_o2c, dsize=dsize, mode=kgm_mode, padding_mode=padding_mode
         )
 
-    if img.dtype == torch.uint8:
-        warped_img = warped_img.clamp(0.0, 255.0)
-    return warped_img.to(img.dtype), M_o2c, M_c2o
+    return _cast_warped_to_dtype(warped_img, img.dtype), M_o2c, M_c2o
 
 
 @torch.no_grad()
@@ -2689,8 +2711,6 @@ def paste_back_adv(
     transformed face, warps locally via Kornia, and blends in-place.
     Saves massive VRAM and compute time on high-resolution (HD/4K) footage.
     """
-    device = img.device
-
     if M_c2o is None or not np.all(np.isfinite(M_c2o)):
         return img
 
@@ -2721,8 +2741,6 @@ def paste_back_adv(
     M_local = M_c2o.copy()
     M_local[0, 2] -= left
     M_local[1, 2] -= top
-
-    M_tensor = torch.from_numpy(M_local).float().to(device)
 
     # 3. Ensure input crops are float32 [0, 1] for precise Kornia warping
     _crop_range = input_range if crop_range is None else crop_range
@@ -2792,7 +2810,11 @@ def paste_back_adv(
             .squeeze(0)
             .clamp_(0.0, 1.0)
         )
-        mask_in = mask_crop_f.unsqueeze(0) if mask_crop_f.ndim == 3 else mask_crop_f.unsqueeze(0).unsqueeze(0)
+        mask_in = (
+            mask_crop_f.unsqueeze(0)
+            if mask_crop_f.ndim == 3
+            else mask_crop_f.unsqueeze(0).unsqueeze(0)
+        )
         mask_warped = (
             warp_affine_fast(
                 mask_in,
@@ -3527,33 +3549,30 @@ def histogram_matching(
 ) -> torch.Tensor:
     """
     Exact Histogram Matching using a zero-sync vectorized 3-channel GPU LUT.
-    Operates in Linear RGB space with 1024 bins to preserve shadow details.
+    Operates in perceptual sRGB space with 1024 bins and linear CDF interpolation
+    to avoid shadow posterization and hard dark-pixel cutoffs.
     """
     device = source_image.device
     dtype = target_image.dtype
     NUM_BINS = 1024
 
-    # 1. Normalize [0, 1] and decode to Linear RGB for physically accurate matching
-    s_img_linear = gamma_decode_srgb_to_linear_rgb(
-        source_image.to(device, dtype=torch.float32) / 255.0
-    )
-    t_img_linear = gamma_decode_srgb_to_linear_rgb(
-        target_image.to(device, dtype=torch.float32) / 255.0
-    )
+    # 1. Normalize [0, 1] in perceptual sRGB space
+    s_img = source_image.to(device, dtype=torch.float32) / 255.0
+    t_img = target_image.to(device, dtype=torch.float32) / 255.0
 
-    # 2. Validity masks to exclude pure black padding independently (zero host sync)
-    s_valid = s_img_linear.sum(dim=0) > 0.01
-    t_valid = t_img_linear.sum(dim=0) > 0.01
+    # 2. Exclude only pure black [0, 0, 0] warp padding in sRGB (zero host sync)
+    s_pad = s_img.sum(dim=0) > 1e-4
+    t_pad = t_img.sum(dim=0) > 1e-4
 
-    s_flat = s_img_linear.reshape(3, -1)
-    t_flat = t_img_linear.reshape(3, -1)
+    s_flat = s_img.reshape(3, -1)
+    t_flat = t_img.reshape(3, -1)
 
     scale = float(NUM_BINS - 1)
-    s_bins = (s_flat * scale).clamp_(0.0, scale).to(torch.int64)
-    t_bins = (t_flat * scale).clamp_(0.0, scale).to(torch.int64)
+    s_bins = (s_flat * scale).round().clamp_(0.0, scale).to(torch.int64)
+    t_bins = (t_flat * scale).round().clamp_(0.0, scale).to(torch.int64)
 
-    s_w = s_valid.reshape(1, -1).float().expand(3, -1)
-    t_w = t_valid.reshape(1, -1).float().expand(3, -1)
+    s_w = s_pad.reshape(1, -1).float().expand(3, -1)
+    t_w = t_pad.reshape(1, -1).float().expand(3, -1)
 
     src_hist = torch.full((3, NUM_BINS), 1e-6, device=device, dtype=torch.float32)
     tgt_hist = torch.full((3, NUM_BINS), 1e-6, device=device, dtype=torch.float32)
@@ -3561,27 +3580,46 @@ def histogram_matching(
     tgt_hist.scatter_add_(1, t_bins, t_w)
 
     # Branchless all-black failsafe (adds +1 to bin 0 when mask has 0 valid pixels)
-    src_hist[:, 0:1] = src_hist[:, 0:1] + (s_valid.float().sum() == 0).float()
-    tgt_hist[:, 0:1] = tgt_hist[:, 0:1] + (t_valid.float().sum() == 0).float()
+    src_hist[:, 0:1] = src_hist[:, 0:1] + (s_pad.float().sum() == 0).float()
+    tgt_hist[:, 0:1] = tgt_hist[:, 0:1] + (t_pad.float().sum() == 0).float()
 
     src_cdf = torch.cumsum(src_hist, dim=1)
     src_cdf = src_cdf / src_cdf[:, -1:]
     tgt_cdf = torch.cumsum(tgt_hist, dim=1)
     tgt_cdf = tgt_cdf / tgt_cdf[:, -1:]
 
-    indices = torch.searchsorted(src_cdf, tgt_cdf, right=False).clamp_(0, NUM_BINS - 1)
-    lut = indices.float() / scale  # (3, NUM_BINS)
+    # Linearly interpolated inverse-CDF LUT
+    hi = torch.searchsorted(src_cdf, tgt_cdf, right=False).clamp_(0, NUM_BINS - 1)
+    lo = (hi - 1).clamp_(0, NUM_BINS - 1)
+    cdf_hi = torch.gather(src_cdf, 1, hi)
+    cdf_lo = torch.gather(src_cdf, 1, lo)
+    cdf_diff = cdf_hi - cdf_lo
+    frac = torch.where(
+        (hi > lo) & (cdf_diff > 1e-12),
+        ((tgt_cdf - cdf_lo) / cdf_diff.clamp_min(1e-12)).clamp_(0.0, 1.0),
+        torch.zeros_like(tgt_cdf),
+    )
+    lut = (lo.float() + frac * (hi - lo).float()) / scale  # (3, NUM_BINS)
 
-    mapped = torch.gather(lut, 1, t_bins).view_as(t_img_linear)
-    matched_target_linear = torch.where(t_valid.unsqueeze(0), mapped, t_img_linear)
+    # Smoothly interpolate target values through the LUT
+    t_pos = (t_flat * scale).clamp_(0.0, scale)
+    idx0 = t_pos.floor().to(torch.int64)
+    idx1 = (idx0 + 1).clamp_max(NUM_BINS - 1)
+    w = t_pos - idx0.float()
+    mapped = (
+        torch.gather(lut, 1, idx0) * (1.0 - w) + torch.gather(lut, 1, idx1) * w
+    ).view_as(t_img)
+    matched_target = torch.where(t_pad.unsqueeze(0), mapped, t_img)
 
-    # 3. Blend result in Linear space based on the diffslider [0, 100]
+    # 3. Blend result in sRGB space based on the diffslider [0, 100]
     alpha = diffslider / 100.0
-    final_image_linear = (1.0 - alpha) * t_img_linear + alpha * matched_target_linear
+    final_image = (1.0 - alpha) * t_img + alpha * matched_target
 
-    # 4. Re-encode to sRGB, scale back to [0, 255], clamp, and match original dtype
-    final_image_srgb = gamma_encode_linear_rgb_to_srgb(final_image_linear)
-    final_image_out = torch.clamp(final_image_srgb * 255.0, 0.0, 255.0)
+    # 4. Scale back to [0, 255], round for uint8, clamp, and match original dtype
+    final_scaled = final_image * 255.0
+    if dtype == torch.uint8:
+        final_scaled = final_scaled.round()
+    final_image_out = torch.clamp(final_scaled, 0.0, 255.0)
 
     return final_image_out.to(dtype=dtype)
 
@@ -3595,7 +3633,8 @@ def histogram_matching_withmask(
 ) -> torch.Tensor:
     """
     Exact Histogram Matching using a zero-sync vectorized 3-channel GPU LUT,
-    restricted to a mask in Linear RGB space with 1024 bins.
+    restricted to a mask in perceptual sRGB space with 1024 bins and linear
+    CDF interpolation.
     """
     device = source_image.device
     dtype = target_image.dtype
@@ -3609,24 +3648,20 @@ def histogram_matching_withmask(
     if base_mask.dim() == 3 and base_mask.size(0) == 1:
         base_mask = base_mask.squeeze(0)
 
-    # 2. Normalize [0, 1] and decode to Linear RGB
-    s_img_linear = gamma_decode_srgb_to_linear_rgb(
-        source_image.to(device, dtype=torch.float32) / 255.0
-    )
-    t_img_linear = gamma_decode_srgb_to_linear_rgb(
-        target_image.to(device, dtype=torch.float32) / 255.0
-    )
+    # 2. Normalize [0, 1] in perceptual sRGB space
+    s_img = source_image.to(device, dtype=torch.float32) / 255.0
+    t_img = target_image.to(device, dtype=torch.float32) / 255.0
 
-    # 3. Exclude pure black padding pixels independently (zero host sync)
-    s_mask_valid = base_mask & (s_img_linear.sum(dim=0) > 0.01)
-    t_mask_valid = base_mask & (t_img_linear.sum(dim=0) > 0.01)
+    # 3. Exclude pure black [0, 0, 0] warp padding from histogram stats only
+    s_mask_valid = base_mask & (s_img.sum(dim=0) > 1e-4)
+    t_mask_valid = base_mask & (t_img.sum(dim=0) > 1e-4)
 
-    s_flat = s_img_linear.reshape(3, -1)
-    t_flat = t_img_linear.reshape(3, -1)
+    s_flat = s_img.reshape(3, -1)
+    t_flat = t_img.reshape(3, -1)
 
     scale = float(NUM_BINS - 1)
-    s_bins = (s_flat * scale).clamp_(0.0, scale).to(torch.int64)
-    t_bins = (t_flat * scale).clamp_(0.0, scale).to(torch.int64)
+    s_bins = (s_flat * scale).round().clamp_(0.0, scale).to(torch.int64)
+    t_bins = (t_flat * scale).round().clamp_(0.0, scale).to(torch.int64)
 
     s_w = s_mask_valid.reshape(1, -1).float().expand(3, -1)
     t_w = t_mask_valid.reshape(1, -1).float().expand(3, -1)
@@ -3641,22 +3676,43 @@ def histogram_matching_withmask(
     tgt_cdf = torch.cumsum(tgt_hist, dim=1)
     tgt_cdf = tgt_cdf / tgt_cdf[:, -1:]
 
-    indices = torch.searchsorted(src_cdf, tgt_cdf, right=False).clamp_(0, NUM_BINS - 1)
-    lut = indices.float() / scale
+    # Linearly interpolated inverse-CDF LUT
+    hi = torch.searchsorted(src_cdf, tgt_cdf, right=False).clamp_(0, NUM_BINS - 1)
+    lo = (hi - 1).clamp_(0, NUM_BINS - 1)
+    cdf_hi = torch.gather(src_cdf, 1, hi)
+    cdf_lo = torch.gather(src_cdf, 1, lo)
+    cdf_diff = cdf_hi - cdf_lo
+    frac = torch.where(
+        (hi > lo) & (cdf_diff > 1e-12),
+        ((tgt_cdf - cdf_lo) / cdf_diff.clamp_min(1e-12)).clamp_(0.0, 1.0),
+        torch.zeros_like(tgt_cdf),
+    )
+    lut = (lo.float() + frac * (hi - lo).float()) / scale
 
-    mapped = torch.gather(lut, 1, t_bins).view_as(t_img_linear)
-    matched_target_linear = torch.where(t_mask_valid.unsqueeze(0), mapped, t_img_linear)
+    # Smoothly map all pixels inside base_mask (including dark pupils/nostrils)
+    t_pos = (t_flat * scale).clamp_(0.0, scale)
+    idx0 = t_pos.floor().to(torch.int64)
+    idx1 = (idx0 + 1).clamp_max(NUM_BINS - 1)
+    w = t_pos - idx0.float()
+    mapped = (
+        torch.gather(lut, 1, idx0) * (1.0 - w) + torch.gather(lut, 1, idx1) * w
+    ).view_as(t_img)
+    matched_target = torch.where(base_mask.unsqueeze(0), mapped, t_img)
 
-    # 4. Blend result in Linear space based on the diffslider [0, 100]
+    # 4. Blend result in sRGB space based on the diffslider [0, 100]
     alpha = diffslider / 100.0
-    final_image_linear = (1.0 - alpha) * t_img_linear + alpha * matched_target_linear
+    final_image = (1.0 - alpha) * t_img + alpha * matched_target
 
-    # 5. Re-encode to sRGB, scale back to [0, 255], clamp, and apply branchless empty-mask guard
-    final_image_srgb = gamma_encode_linear_rgb_to_srgb(final_image_linear)
-    final_image_out = torch.clamp(final_image_srgb * 255.0, 0.0, 255.0).to(dtype=dtype)
+    # 5. Scale back to [0, 255], round for uint8, clamp, and apply empty-mask guard
+    final_scaled = final_image * 255.0
+    if dtype == torch.uint8:
+        final_scaled = final_scaled.round()
+    final_image_out = torch.clamp(final_scaled, 0.0, 255.0).to(dtype=dtype)
 
     both_valid = (s_mask_valid.float().sum() > 0) & (t_mask_valid.float().sum() > 0)
-    return torch.where(both_valid, final_image_out, target_image.to(device=device, dtype=dtype))
+    return torch.where(
+        both_valid, final_image_out, target_image.to(device=device, dtype=dtype)
+    )
 
 
 @torch.no_grad()
@@ -3853,6 +3909,92 @@ def apply_adain_color_transfer(
     return torch.where(valid_adain, out, source.to(device=source.device, dtype=dtype))
 
 
+@torch.no_grad()
+def apply_local_lab_color_correction(
+    source_image: torch.Tensor,
+    target_image: torch.Tensor,
+    blend_amount: float = 100.0,
+    chroma_sigma: float = 6.0,
+    luma_sigma: float = 16.0,
+) -> torch.Tensor:
+    """
+    Spatial low-frequency LAB color anchor for pixel-aligned image restoration/denoising.
+
+    Preserves high-frequency detail from ``target_image`` while anchoring local low-frequency
+    chrominance (a*, b*) and broad luminance (L*) to ``source_image`` via normalized
+    Gaussian convolution (zero-sync GPU, padding-safe, strictly idempotent across passes).
+    """
+    device = source_image.device
+    target_dtype = target_image.dtype
+
+    s_img = (source_image.to(device=device, dtype=torch.float32) / 255.0).clamp_(
+        0.0, 1.0
+    )
+    t_img = (target_image.to(device=device, dtype=torch.float32) / 255.0).clamp_(
+        0.0, 1.0
+    )
+
+    if s_img.shape != t_img.shape:
+        s_img = v2.functional.resize(
+            s_img,
+            [t_img.shape[-2], t_img.shape[-1]],
+            interpolation=v2.InterpolationMode.BILINEAR,
+            antialias=True,
+        ).clamp_(0.0, 1.0)
+
+    h, w = int(t_img.shape[-2]), int(t_img.shape[-1])
+    min_dim = min(h, w)
+    max_odd_k = max(1, (min_dim - 1) if (min_dim - 1) % 2 == 1 else (min_dim - 2))
+
+    def _safe_odd_kernel(sigma: float) -> int:
+        if sigma <= 0.0 or max_odd_k <= 1:
+            return 1
+        k = int(round(sigma * 4.0)) | 1
+        return max(3, min(k, max_odd_k))
+
+    chroma_k = _safe_odd_kernel(chroma_sigma)
+    luma_k = _safe_odd_kernel(luma_sigma)
+
+    # Single fused RGB -> LAB conversion for source and target
+    st_lab = rgb_to_lab(torch.stack([s_img, t_img], dim=0), normalize=False)
+    s_lab, t_lab = st_lab[0], st_lab[1]  # [3, H, W] each
+    diff_lab = s_lab - t_lab
+
+    # Exclude pure-black warp padding from normalized convolution so padded corners
+    # never bleed into valid face borders (branchless, zero host sync).
+    valid = (s_img.sum(dim=0, keepdim=True) > 1e-3).float()  # [1, H, W]
+
+    if chroma_k > 1:
+        ab_pack = torch.cat([diff_lab[1:3] * valid, valid], dim=0)  # [3, H, W]
+        ab_blur = gaussian_blur_fast(ab_pack, chroma_k, chroma_sigma)
+        diff_ab_lf = ab_blur[0:2] / ab_blur[2:3].clamp_min(1e-4)
+    else:
+        diff_ab_lf = diff_lab[1:3]
+
+    if luma_k > 1:
+        l_pack = torch.cat([diff_lab[0:1] * valid, valid], dim=0)  # [2, H, W]
+        l_blur = gaussian_blur_fast(l_pack, luma_k, luma_sigma)
+        diff_l_lf = l_blur[0:1] / l_blur[1:2].clamp_min(1e-4)
+    else:
+        diff_l_lf = diff_lab[0:1]
+
+    out_l = (t_lab[0:1] + diff_l_lf).clamp_(0.0, 100.0)
+    out_ab = (t_lab[1:3] + diff_ab_lf).clamp_(-127.0, 127.0)
+    out_lab = torch.cat([out_l, out_ab], dim=0)
+
+    matched_rgb = lab_to_rgb(out_lab, normalize=False).clamp_(0.0, 1.0)
+    # Preserve target untouched in pure-black padded regions
+    matched_rgb = torch.where(valid > 0.5, matched_rgb, t_img)
+
+    alpha = max(0.0, min(1.0, float(blend_amount) / 100.0))
+    final_rgb = (1.0 - alpha) * t_img + alpha * matched_rgb
+
+    final_255 = final_rgb * 255.0
+    if target_dtype == torch.uint8:
+        final_255 = final_255.round_()
+    return torch.clamp(final_255, 0.0, 255.0).to(dtype=target_dtype)
+
+
 def transform_t(img, center, output_size, scale, rotation):
     device = img.device
     dtype = img.dtype
@@ -4039,49 +4181,206 @@ def get_matrix_lmk_rotation_translation(R, t):
     return M
 
 
+def estimate_face_roll_angle_deg(kps_5: np.ndarray | None) -> float:
+    """Estimate in-plane head roll in degrees ([-180, 180], 0 = upright).
+
+    Uses the vertical eye-center -> mouth-center axis as the primary orientation
+    cue because it remains reliable even at 80+ degree side profiles where the
+    two eyes overlap or collapse horizontally.
+    """
+    if kps_5 is None:
+        return 0.0
+    pts = np.asarray(kps_5, dtype=np.float64)
+    if pts.shape != (5, 2) or not np.all(np.isfinite(pts)):
+        return 0.0
+
+    eye_center = 0.5 * (pts[0] + pts[1])
+    mouth_center = 0.5 * (pts[3] + pts[4])
+    vertical_axis = mouth_center - eye_center
+    vertical_len = float(np.hypot(vertical_axis[0], vertical_axis[1]))
+    if vertical_len > 1e-3:
+        # Image +Y points down: upright face has vertical_axis = (0, +d) -> 0 deg.
+        # Clockwise tilt moves mouth left (-dx) relative to eyes -> positive roll.
+        return float(math.degrees(math.atan2(-vertical_axis[0], vertical_axis[1])))
+
+    eye_axis = pts[1] - pts[0]
+    eye_len = float(np.hypot(eye_axis[0], eye_axis[1]))
+    if eye_len > 1e-3:
+        return float(math.degrees(math.atan2(eye_axis[1], eye_axis[0])))
+    return 0.0
+
+
+def validate_refined_kps5(
+    refined_kps5: np.ndarray | None,
+    face_bbox: np.ndarray | None,
+    original_kps5: np.ndarray | None = None,
+    all_face_bboxes: Sequence[np.ndarray] | None = None,
+    face_index: int = -1,
+    landmark_scores: np.ndarray | None = None,
+    min_landmark_score: float = 0.25,
+) -> bool:
+    """Validate refined 5-point landmarks before overwriting detector keypoints.
+
+    Guards against three failure modes without comparing incompatible heatmap
+    peak scores against face-detector confidence scores:
+    1. Very low landmark confidence / non-finite / collapsed coordinates.
+    2. Spatial drift outside the owning face bounding box or far from original kps.
+    3. Neighbor hijacking where landmarks snap onto an adjacent/embracing face.
+    """
+    if refined_kps5 is None:
+        return False
+    refined = np.asarray(refined_kps5, dtype=np.float32)
+    if refined.shape != (5, 2) or not np.all(np.isfinite(refined)):
+        return False
+    if not np.any(refined != 0.0):
+        return False
+
+    if landmark_scores is not None:
+        scores_arr = np.asarray(landmark_scores, dtype=np.float32).reshape(-1)
+        valid_scores = scores_arr[np.isfinite(scores_arr)]
+        if valid_scores.size > 0 and float(np.mean(valid_scores)) < float(
+            min_landmark_score
+        ):
+            return False
+
+    if face_bbox is None:
+        return True
+    bbox = np.asarray(face_bbox, dtype=np.float32).reshape(-1)
+    if bbox.size < 4 or not np.all(np.isfinite(bbox[:4])):
+        return True
+
+    bx1, by1, bx2, by2 = float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
+    bbox_w = max(1.0, bx2 - bx1)
+    bbox_h = max(1.0, by2 - by1)
+    max_side = max(bbox_w, bbox_h)
+    own_center = np.array([0.5 * (bx1 + bx2), 0.5 * (by1 + by2)], dtype=np.float32)
+
+    refined_center = np.mean(refined, axis=0)
+    margin_x = max(0.25 * bbox_w, 8.0)
+    margin_y = max(0.25 * bbox_h, 8.0)
+    if not (
+        (bx1 - margin_x) <= refined_center[0] <= (bx2 + margin_x)
+        and (by1 - margin_y) <= refined_center[1] <= (by2 + margin_y)
+    ):
+        return False
+
+    points_inside = (
+        (refined[:, 0] >= (bx1 - margin_x))
+        & (refined[:, 0] <= (bx2 + margin_x))
+        & (refined[:, 1] >= (by1 - margin_y))
+        & (refined[:, 1] <= (by2 + margin_y))
+    )
+    if int(np.sum(points_inside)) < 3:
+        return False
+
+    original_center: np.ndarray | None = None
+    if original_kps5 is not None:
+        orig = np.asarray(original_kps5, dtype=np.float32)
+        if (
+            orig.shape == (5, 2)
+            and np.all(np.isfinite(orig))
+            and float(np.max(np.ptp(orig, axis=0))) >= 1e-2
+        ):
+            original_center = np.mean(orig, axis=0)
+            center_shift = float(np.linalg.norm(refined_center - original_center))
+            if center_shift > 0.45 * max_side:
+                return False
+
+    if all_face_bboxes is not None and len(all_face_bboxes) > 1:
+        dist_refined_to_own = float(np.linalg.norm(refined_center - own_center))
+        for other_idx, other_raw in enumerate(all_face_bboxes):
+            if other_idx == face_index or other_raw is None:
+                continue
+            other_box = np.asarray(other_raw, dtype=np.float32).reshape(-1)
+            if other_box.size < 4 or not np.all(np.isfinite(other_box[:4])):
+                continue
+            ox1, oy1, ox2, oy2 = (
+                float(other_box[0]),
+                float(other_box[1]),
+                float(other_box[2]),
+                float(other_box[3]),
+            )
+            in_neighbor_box = (
+                ox1 <= refined_center[0] <= ox2 and oy1 <= refined_center[1] <= oy2
+            )
+            if not in_neighbor_box:
+                continue
+            neighbor_center = np.array(
+                [0.5 * (ox1 + ox2), 0.5 * (oy1 + oy2)], dtype=np.float32
+            )
+            dist_refined_to_neighbor = float(
+                np.linalg.norm(refined_center - neighbor_center)
+            )
+            if dist_refined_to_neighbor < dist_refined_to_own:
+                if original_center is None:
+                    return False
+                dist_orig_to_own = float(np.linalg.norm(original_center - own_center))
+                dist_orig_to_neighbor = float(
+                    np.linalg.norm(original_center - neighbor_center)
+                )
+                if dist_orig_to_own <= dist_orig_to_neighbor:
+                    return False
+
+    return True
+
+
 def calc_face_yaw_pitch(kps):
     """
     Estimates the Yaw (Left/Right) and Pitch (Up/Down) angles based on 5 landmarks.
-    Returns values roughly in degrees.
+    De-rolls landmarks by the eye-line vector first so tilted/lying heads do not
+    corrupt yaw or pitch, while preserving the exact pseudo-degree scale for
+    upright faces. Falls back to the eye-to-mouth vertical axis in extreme
+    profiles where the two eyes overlap or cross horizontally.
     """
     # kps order: 0:Left Eye, 1:Right Eye, 2:Nose, 3:Left Mouth, 4:Right Mouth
-    le = kps[0]
-    re = kps[1]
-    n = kps[2]
-    lm = kps[3]
-    rm = kps[4]
+    le = np.asarray(kps[0], dtype=np.float64)
+    re = np.asarray(kps[1], dtype=np.float64)
+    n = np.asarray(kps[2], dtype=np.float64)
+    lm = np.asarray(kps[3], dtype=np.float64)
+    rm = np.asarray(kps[4], dtype=np.float64)
 
-    # --- YAW CALCULATION (Left - Right) ---
-    # Compare distance from Nose to Left Eye vs Nose to Right Eye
-    # We use horizontal distances (x-coordinates)
-    dist_n_le = n[0] - le[0]
-    dist_re_n = re[0] - n[0]
+    eye_center = 0.5 * (le + re)
+    mouth_center = 0.5 * (lm + rm)
+    vertical_vec = mouth_center - eye_center
+    vertical_len = float(np.hypot(vertical_vec[0], vertical_vec[1]))
 
-    # Avoid division by zero
-    diff = dist_n_le - dist_re_n
-    sum_dist = dist_n_le + dist_re_n + 1e-6
+    eye_vec = re - le
+    eye_dist = float(np.hypot(eye_vec[0], eye_vec[1]))
 
-    # Ratio roughly between -1 and 1. Scaled to approx degrees.
-    # Positive = Looking Right (User's Right, Image Left)
-    # Negative = Looking Left
-    yaw = (diff / sum_dist) * 90.0
+    use_vertical_basis = (
+        np.isfinite(vertical_len)
+        and vertical_len > 1e-6
+        and (not np.isfinite(eye_dist) or eye_dist < 0.25 * vertical_len)
+    )
 
-    # --- PITCH CALCULATION (Up - Down) ---
-    # Compare center of eyes to nose vs nose to center of mouth
-    eye_center_y = (le[1] + re[1]) / 2
-    mouth_center_y = (lm[1] + rm[1]) / 2
+    if use_vertical_basis:
+        # Extreme side profile: derive orthonormal head frame from eye->mouth axis
+        # so collapsed/crossed eyes cannot flip the basis by 90-180 degrees.
+        v = vertical_vec / vertical_len
+        u = np.array([v[1], -v[0]], dtype=np.float64)
+        nose_offset_x = float(np.dot(n - eye_center, u))
+        yaw_scale = max(eye_dist, 0.35 * vertical_len) + 1e-6
+        yaw = float(np.clip((nose_offset_x / yaw_scale) * 90.0, -90.0, 90.0))
+    else:
+        if not np.isfinite(eye_dist) or eye_dist < 1e-6:
+            return 0.0, 0.0
+        # Local head-aligned orthonormal basis: u = local right, v = local down
+        u = eye_vec / eye_dist
+        v = np.array([-u[1], u[0]], dtype=np.float64)
 
-    dist_eye_nose = n[1] - eye_center_y
-    dist_nose_mouth = mouth_center_y - n[1]
+        # --- YAW CALCULATION (Left - Right) in de-rolled head frame ---
+        dist_n_le = float(np.dot(n - le, u))
+        dist_re_n = eye_dist - dist_n_le
+        diff = dist_n_le - dist_re_n
+        sum_dist = eye_dist + 1e-6
+        yaw = float(np.clip((diff / sum_dist) * 90.0, -90.0, 90.0))
 
-    # Typical ratio is around 0.8 to 1.0 for frontal
-    # If eye-nose distance decreases -> Looking Up
-    # If eye-nose distance increases -> Looking Down
+    # --- PITCH CALCULATION (Up - Down) in de-rolled head frame ---
+    dist_eye_nose = float(np.dot(n - eye_center, v))
+    dist_nose_mouth = float(np.dot(mouth_center - n, v))
 
-    ratio = dist_eye_nose / (dist_nose_mouth + 1e-6)
-
-    # Heuristic adjustment to center around 0 degrees
-    # This is a rough approximation suitable for masking triggers
-    pitch = (1.0 - ratio) * 90.0
+    denom = dist_nose_mouth + 1e-6 if dist_nose_mouth >= 0.0 else dist_nose_mouth - 1e-6
+    ratio = dist_eye_nose / denom
+    pitch = float(np.clip((1.0 - ratio) * 90.0, -90.0, 90.0))
 
     return yaw, pitch

@@ -708,6 +708,24 @@ SETTINGS_LAYOUT_DATA: Any = {
             "default": "RetinaFace",
             "help": "Select the face detection model to use for detecting faces in the input image or video. 'Yolov11 VR180' and 'Yolov12 VR180' is trained for VR180 content.",
         },
+        "DetectorInputSizeSelection": {
+            "level": 2,
+            "label": "Detector Input Size",
+            "options": [
+                "512",
+                "640",
+            ],
+            "default": "512",
+            "parentSelection": "DetectorModelSelection",
+            "requiredSelectionValue": ["RetinaFace", "SCRFD"],
+            "help": (
+                "Input resolution for RetinaFace and SCRFD face detectors. "
+                "512 is faster; 640 improves detection of small, extreme-profile, "
+                "and closely embracing faces. Newly built TensorRT engines cover both "
+                "512 and 640 in one cache so switching between them requires no rebuild "
+                "(older single-resolution caches expand once on first switch)."
+            ),
+        },
         "DetectorScoreSlider": {
             "level": 1,
             "label": "Detect Score",
@@ -947,7 +965,7 @@ SETTINGS_LAYOUT_DATA: Any = {
             "step": 5,
             "parentToggle": "FaceTrackingEnableToggle",
             "requiredToggleValue": True,
-            "help": "IoU overlap threshold for matching detections to existing tracks (value ÷ 100). Lower values allow looser matching across frames. Changing this resets the tracker.",
+            "help": "Maximum matching distance (1 - IoU * score) for associating detections to existing tracks (value ÷ 100). Lower values require stricter overlap; higher values allow looser matching across frames. Default: 80. Changing this resets the tracker.",
             "exec_function": control_actions.handle_face_detector_tracking_reset,
             "exec_function_args": [],
         },

@@ -1863,6 +1863,16 @@ def test_hdr_x265_params_sanitized(monkeypatch, tmp_path):
     x265_val = captured_args[captured_args.index("-x265-params") + 1]
     assert "'" not in x265_val
     assert "t-aq=" not in x265_val
+    vf_val = captured_args[captured_args.index("-vf") + 1]
+    from app.processors.video_utils.video_encoding import _ffmpeg_has_filter
+
+    if _ffmpeg_has_filter("zscale"):
+        assert "zscale=" in vf_val
+        assert "min=gbr" in vf_val
+        assert "t=smpte2084" in vf_val
+        assert "npl=203" in vf_val
+    else:
+        assert "out_color_matrix=bt2020nc" in vf_val
 
 
 def test_probe_source_video_metrics_cache_lru_and_mtime_invalidation(

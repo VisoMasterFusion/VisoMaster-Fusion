@@ -1548,3 +1548,289 @@ def test_clear_target_faces_and_reaging_guards(qapp, monkeypatch):
     mw.cur_selected_target_face_button = False
     control_actions.apply_face_reaging(mw)
     control_actions.handle_face_reaging_toggle_change(mw, False)
+
+
+def test_find_target_faces_bypasses_bytetrack_and_uses_valid_fallback_defaults(
+    monkeypatch,
+):
+    from app.ui.widgets.actions import card_actions, video_control_actions
+
+    monkeypatch.setattr(
+        video_control_actions, "block_if_issue_scan_active", lambda *_a, **_k: False
+    )
+    monkeypatch.setattr(
+        card_actions.misc_helpers,
+        "read_image_file",
+        lambda _p: np.zeros((64, 64, 3), dtype=np.uint8),
+    )
+    captured_calls: list[tuple[tuple, dict]] = []
+
+    def _fake_run_detect(*args, **kwargs):
+        captured_calls.append((args, kwargs))
+        return (
+            np.empty((0, 4), dtype=np.float32),
+            np.empty((0, 5, 2), dtype=np.float32),
+            [],
+        )
+
+    mw = SimpleNamespace(
+        loading_new_media=False,
+        video_processor=SimpleNamespace(
+            media_path="sample.png",
+            file_type="image",
+            media_capture=None,
+            processing=False,
+            current_frame=np.zeros((64, 64, 3), dtype=np.uint8),
+            process_current_frame=lambda **_k: None,
+        ),
+        models_processor=SimpleNamespace(device="cpu"),
+        function_worker=SimpleNamespace(run_detect=_fake_run_detect),
+        control={
+            "RecognitionModelSelection": "Inswapper128ArcFace",
+            "DetectorInputSizeSelection": "640",
+        },
+        target_faces={},
+        parameters={},
+        _removed_target_face_embeddings=[],
+    )
+    card_actions.find_target_faces(mw)
+
+    assert len(captured_calls) == 1
+    args, kwargs = captured_calls[0]
+    assert args[1] == "RetinaFace"
+    assert kwargs["max_num"] == 20
+    assert kwargs["landmark_detect_mode"] == "203"
+    assert kwargs["bypass_bytetrack"] is True
+    assert kwargs["input_size"] == (640, 640)
+
+
+def test_target_face_card_button_caches_thread_safe_display_name(qapp):
+    list_widget = QtWidgets.QListWidget()
+    mw = SimpleNamespace(
+        targetFacesList=list_widget,
+        target_faces={},
+        parameters={"uuid-1234": {"initialized": True}},
+        selected_target_face_id=None,
+        control={},
+        default_parameters=SimpleNamespace(data={}),
+        current_widget_parameters=SimpleNamespace(data={}),
+    )
+    item = QtWidgets.QListWidgetItem()
+    list_widget.addItem(item)
+    btn = widget_components.TargetFaceCardButton(
+        media_path="",
+        cropped_face=np.zeros((16, 16, 3), dtype=np.uint8),
+        embedding_store={},
+        face_id="uuid-1234",
+        main_window=mw,
+        parent=list_widget,
+    )
+    btn.list_item = item
+    btn.list_widget = list_widget
+    list_widget.setItemWidget(item, btn)
+
+    assert btn.display_name == ""
+    btn.refresh_display_label()
+    assert btn.display_name == "Face 1"
+    assert btn.display_label.text() == "Face 1"
+
+
+def _make_similar_two_face_find_env():
+    import torch
+
+    # Two distinct people in the same frame whose ArcFace similarity is ~64.35% (>= 60%)
+    emb_left = np.array([1.0, 0.0], dtype=np.float32)
+    emb_right = np.array([0.287, 0.958], dtype=np.float32)
+    kps_2 = np.array(
+        [
+            [[20, 20], [40, 20], [30, 30], [22, 42], [38, 42]],
+            [[120, 20], [140, 20], [130, 30], [122, 42], [138, 42]],
+        ],
+        dtype=np.float32,
+    )
+    thumb = torch.full((32, 32, 3), 100, dtype=torch.uint8)
+
+    def _cosine_pct(v1, v2):
+        a = np.asarray(v1, dtype=np.float64).ravel()
+        b = np.asarray(v2, dtype=np.float64).ravel()
+        cos = float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))
+        return float(100.0 - (1.0 - cos) * 50.0)
+
+    def _add_card(mw, _img, emb_store, _q, face_id):
+        btn = SimpleNamespace(
+            face_id=face_id,
+            embedding_store=dict(emb_store),
+            get_embedding=lambda m, _s=dict(emb_store): _s[m],
+            click=lambda: None,
+        )
+        mw.target_faces[face_id] = btn
+        mw.parameters[face_id] = {"SimilarityThresholdSlider": 60.0}
+
+    return emb_left, emb_right, kps_2, thumb, _cosine_pct, _add_card
+
+
+def test_find_target_faces_adds_both_similar_faces_in_same_frame(qapp):
+    from unittest.mock import patch
+    from app.ui.widgets.actions import card_actions
+
+    emb_left, emb_right, kps_2, thumb, _cosine_pct, _add_card = (
+        _make_similar_two_face_find_env()
+    )
+    assert _cosine_pct(emb_left, emb_right) > 64.0
+
+    rec_embs = iter([emb_left, emb_right])
+    main_window = SimpleNamespace(
+        control={
+            "VR180ModeEnableToggle": False,
+            "DetectorModelSelection": "RetinaFace",
+            "MaxFacesToDetectSlider": 20,
+            "DetectorScoreSlider": 50,
+            "LandmarkDetectToggle": False,
+            "LandmarkDetectModelSelection": "203",
+            "LandmarkDetectScoreSlider": 50,
+            "LandmarkMeanEyesToggle": False,
+            "DetectFromPointsToggle": False,
+            "AutoRotationToggle": False,
+            "RecognitionModelSelection": "Inswapper128ArcFace",
+        },
+        video_processor=SimpleNamespace(
+            media_path="two_people.png",
+            file_type="image",
+            media_capture=None,
+            processing=False,
+        ),
+        models_processor=SimpleNamespace(device="cpu"),
+        function_worker=SimpleNamespace(
+            run_detect=lambda *_a, **_k: (
+                np.array([[10, 10, 50, 50], [110, 10, 150, 50]], dtype=np.float32),
+                kps_2,
+                kps_2,
+            ),
+            run_recognize_direct=lambda *_a, **_k: (next(rec_embs), thumb),
+            findCosineDistance=_cosine_pct,
+        ),
+        target_faces={},
+        parameters={},
+        default_parameters={"SimilarityThresholdSlider": 60.0},
+        selected_target_face_id=None,
+        _removed_target_face_embeddings=[],
+    )
+
+    with (
+        patch(
+            "app.ui.widgets.actions.video_control_actions.block_if_issue_scan_active",
+            return_value=False,
+        ),
+        patch(
+            "app.ui.widgets.actions.card_actions.misc_helpers.read_image_file",
+            return_value=np.zeros((128, 200, 3), dtype=np.uint8),
+        ),
+        patch(
+            "app.ui.widgets.actions.card_actions.list_view_actions.add_media_thumbnail_to_target_faces_list",
+            side_effect=_add_card,
+        ),
+        patch(
+            "app.ui.widgets.actions.card_actions.common_widget_actions.refresh_frame"
+        ),
+        patch(
+            "app.ui.widgets.actions.card_actions.common_widget_actions.update_gpu_memory_progressbar"
+        ),
+        patch(
+            "app.ui.widgets.actions.video_control_actions.update_scan_review_button_states"
+        ),
+    ):
+        card_actions.find_target_faces(main_window, clear_removed_faces=True)
+
+    assert len(main_window.target_faces) == 2
+
+
+def test_find_target_faces_adds_second_similar_face_when_first_already_exists(qapp):
+    from unittest.mock import patch
+    from app.ui.widgets.actions import card_actions
+
+    emb_left, emb_right, kps_2, thumb, _cosine_pct, _add_card = (
+        _make_similar_two_face_find_env()
+    )
+    existing_f1 = SimpleNamespace(
+        face_id="existing-f1",
+        embedding_store={"Inswapper128ArcFace": emb_left},
+        get_embedding=lambda m: {"Inswapper128ArcFace": emb_left}[m],
+        click=lambda: None,
+    )
+    main_window = SimpleNamespace(
+        control={
+            "VR180ModeEnableToggle": False,
+            "DetectorModelSelection": "RetinaFace",
+            "MaxFacesToDetectSlider": 20,
+            "DetectorScoreSlider": 50,
+            "LandmarkDetectToggle": False,
+            "LandmarkDetectModelSelection": "203",
+            "LandmarkDetectScoreSlider": 50,
+            "LandmarkMeanEyesToggle": False,
+            "DetectFromPointsToggle": False,
+            "AutoRotationToggle": False,
+            "RecognitionModelSelection": "Inswapper128ArcFace",
+        },
+        video_processor=SimpleNamespace(
+            media_path="two_people.png",
+            file_type="image",
+            media_capture=None,
+            processing=False,
+        ),
+        models_processor=SimpleNamespace(device="cpu"),
+        function_worker=SimpleNamespace(
+            run_detect=lambda *_a, **_k: (
+                np.array([[10, 10, 50, 50], [110, 10, 150, 50]], dtype=np.float32),
+                kps_2,
+                kps_2,
+            ),
+            run_recognize_direct=None,
+            findCosineDistance=_cosine_pct,
+        ),
+        target_faces={"existing-f1": existing_f1},
+        parameters={"existing-f1": {"SimilarityThresholdSlider": 60.0}},
+        default_parameters={"SimilarityThresholdSlider": 60.0},
+        selected_target_face_id="existing-f1",
+        _removed_target_face_embeddings=[],
+    )
+
+    with (
+        patch(
+            "app.ui.widgets.actions.video_control_actions.block_if_issue_scan_active",
+            return_value=False,
+        ),
+        patch(
+            "app.ui.widgets.actions.card_actions.misc_helpers.read_image_file",
+            return_value=np.zeros((128, 200, 3), dtype=np.uint8),
+        ),
+        patch(
+            "app.ui.widgets.actions.card_actions.list_view_actions.add_media_thumbnail_to_target_faces_list",
+            side_effect=_add_card,
+        ),
+        patch(
+            "app.ui.widgets.actions.card_actions.common_widget_actions.refresh_frame"
+        ),
+        patch(
+            "app.ui.widgets.actions.card_actions.common_widget_actions.update_gpu_memory_progressbar"
+        ),
+        patch(
+            "app.ui.widgets.actions.video_control_actions.update_scan_review_button_states"
+        ),
+    ):
+        # Pass 1: existing Face 1 claims emb_left (100%); emb_right (64.35%) is added as Face 2
+        rec_pass_1 = iter([emb_left, emb_right])
+        main_window.function_worker.run_recognize_direct = lambda *_a, **_k: (
+            next(rec_pass_1),
+            thumb,
+        )
+        card_actions.find_target_faces(main_window, clear_removed_faces=True)
+        assert len(main_window.target_faces) == 2
+
+        # Pass 2: clicking Find Faces again on the same frame adds 0 duplicates
+        rec_pass_2 = iter([emb_left, emb_right])
+        main_window.function_worker.run_recognize_direct = lambda *_a, **_k: (
+            next(rec_pass_2),
+            thumb,
+        )
+        card_actions.find_target_faces(main_window, clear_removed_faces=True)
+        assert len(main_window.target_faces) == 2

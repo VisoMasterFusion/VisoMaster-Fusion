@@ -35,6 +35,7 @@ import torch
 import torch.nn.functional as nnF
 import torchvision.transforms.v2.functional as F
 
+from app.helpers.miscellaneous import resolve_detector_input_size
 from app.processors.models_data import FFHQ_KPS
 
 if TYPE_CHECKING:
@@ -125,6 +126,7 @@ class FaceDetailer:
         )
 
         # --- Detect faces on the finished frame ---
+        detector_input_size = resolve_detector_input_size(control, detect_mode)
         try:
             bboxes, kpss_5, _kpss_all = self.function_worker.run_detect(
                 img_chw_uint8,
@@ -133,7 +135,7 @@ class FaceDetailer:
                 # large faces, which can otherwise hide every eligible small face.
                 max_num=0,
                 score=detect_score,
-                input_size=(512, 512),
+                input_size=detector_input_size,
                 use_landmark_detection=False,
                 rotation_angles=[0],
                 bypass_bytetrack=True,

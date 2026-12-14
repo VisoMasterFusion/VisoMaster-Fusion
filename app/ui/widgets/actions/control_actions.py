@@ -14,6 +14,7 @@ import qdarktheme
 if TYPE_CHECKING:
     from app.ui.main_ui import MainWindow
     from app.ui.widgets.widget_components import TargetFaceCardButton
+from app.helpers.miscellaneous import resolve_detector_input_size
 from app.processors.utils import platform_support
 from app.ui.widgets.actions import common_actions as common_widget_actions
 
@@ -519,6 +520,10 @@ def handle_denoiser_state_change(
                     target_face.assigned_kv_map = None
                 if hasattr(target_face, "_assigned_kv_average_mode"):
                     target_face._assigned_kv_average_mode = None
+                if hasattr(target_face, "_assigned_kv_merge_sig"):
+                    target_face._assigned_kv_merge_sig = None
+                if hasattr(target_face, "_kv_state"):
+                    target_face._kv_state = None
                 if hasattr(target_face, "aged_kv_map"):
                     target_face.aged_kv_map = None
             if hasattr(main_window, "current_kv_tensors_map"):
@@ -548,14 +553,15 @@ def handle_denoiser_state_change(
 
 
 def handle_average_kv_toggle_change(
-    main_window: "MainWindow", new_value: bool, control_name: str
+    main_window: "MainWindow", new_value: Any, control_name: str
 ) -> None:
     """
-    Dynamically handles the Average K/V toggle state change.
+    Dynamically handles K/V merge mode state changes (``AverageKVToggle``,
+    ``KVTokenMergeToggle``, and ``KVTokenMergeMaxSourcesSlider``).
 
     Why: Synchronizes the main UI control dictionary before triggering VRAM tensor recalculations.
     If we do not explicitly set the control value here, the downstream `calculate_assigned_input_embedding`
-    will read the out-of-sync previous state, causing inverted logic (ON triggers Concatenation, OFF triggers Averaging).
+    will read the out-of-sync previous state.
     """
     # 1. FORCE UI STATE SYNCHRONIZATION
     # Ensure the control dictionary knows the new value before calculation methods read it.
@@ -573,6 +579,10 @@ def handle_average_kv_toggle_change(
                 target_face.assigned_kv_map = None
             if hasattr(target_face, "_assigned_kv_average_mode"):
                 target_face._assigned_kv_average_mode = None
+            if hasattr(target_face, "_assigned_kv_merge_sig"):
+                target_face._assigned_kv_merge_sig = None
+            if hasattr(target_face, "_kv_state"):
+                target_face._kv_state = None
             if hasattr(target_face, "aged_kv_map"):
                 target_face.aged_kv_map = None
 
@@ -667,6 +677,7 @@ def handle_face_mask_state_change(
         "OccluderEnableToggle": "Occluder",
         "DFLXSegEnableToggle": "XSeg",
         "FaceParserEnableToggle": "FaceParser",
+        "SemanticOcclusionGateToggle": "FaceParser",
     }
     model_to_change = model_map.get(control_name)
     if not model_to_change:
@@ -1252,18 +1263,35 @@ def apply_face_reaging(main_window: "MainWindow", *_args) -> None:
         # Move to the device for recognition
         aged_chw_dev = aged_chw.to(models_processor.device)
 
-        # Approximate 5-point keypoints for the 512 × 512 face crop
+        # Detect 5-point landmarks directly on the 512x512 aged face (fall back
+        # to canonical arcface_src scaled to 512 if detection fails) rather than
+        # using bogus hardcoded approx_kps_5 proportions that shrink/shift the crop.
         h, w = aged_chw.shape[1], aged_chw.shape[2]
-        approx_kps_5 = np.array(
-            [
-                [w * 0.3, h * 0.40],  # left eye
-                [w * 0.7, h * 0.40],  # right eye
-                [w * 0.5, h * 0.55],  # nose
-                [w * 0.35, h * 0.70],  # left mouth corner
-                [w * 0.65, h * 0.70],  # right mouth corner
-            ],
-            dtype=np.float32,
-        )
+        aged_kps_5 = None
+        try:
+            detector_input_size = resolve_detector_input_size(
+                getattr(main_window, "control", None), "RetinaFace"
+            )
+            _, det_kpss_5, _ = function_worker.run_detect(
+                aged_chw_dev,
+                detect_mode="RetinaFace",
+                max_num=1,
+                score=0.3,
+                input_size=detector_input_size,
+                use_landmark_detection=False,
+                bypass_bytetrack=True,
+            )
+            if det_kpss_5 is not None and len(det_kpss_5) > 0:
+                aged_kps_5 = det_kpss_5[0]
+        except Exception:
+            aged_kps_5 = None
+
+        if aged_kps_5 is None:
+            from app.processors.utils import faceutil
+
+            aged_kps_5 = faceutil.arcface_src[0].copy() * np.array(
+                [w / 112.0, h / 112.0], dtype=np.float32
+            )
 
         similarity_type = str("Auto")
 
@@ -1287,7 +1315,7 @@ def apply_face_reaging(main_window: "MainWindow", *_args) -> None:
         for arcface_model in models_to_compute:
             try:
                 embedding, _ = function_worker.run_recognize_direct(
-                    aged_chw_dev, approx_kps_5, similarity_type, arcface_model
+                    aged_chw_dev, aged_kps_5, similarity_type, arcface_model
                 )
                 if embedding is not None and embedding.size > 0:
                     aged_embeddings[arcface_model] = embedding

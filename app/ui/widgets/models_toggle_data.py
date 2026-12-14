@@ -119,12 +119,12 @@ MODELS_TOGGLE_MAP: Dict[str, List[ToggleDef]] = {
     "FaceParser": [
         ToggleDef("HairMattingEnableToggle", ToggleScope.PER_FACE),
         ToggleDef("FaceParserEnableToggle", ToggleScope.PER_FACE),
-        ToggleDef("RestoreEyesEnableToggle", ToggleScope.PER_FACE),
-        ToggleDef("RestoreMouthEnableToggle", ToggleScope.PER_FACE),
+        ToggleDef("SemanticOcclusionGateToggle", ToggleScope.PER_FACE),
+        ToggleDef("OccluderTonguePriorityToggle", ToggleScope.PER_FACE),
+        ToggleDef("XSegMouthEnableToggle", ToggleScope.PER_FACE),
+        ToggleDef("XSegExcludeInnerMouthToggle", ToggleScope.PER_FACE),
         ToggleDef("MouthParserStretchToggle", ToggleScope.PER_FACE),
-        ToggleDef("TransferTextureEnableToggle", ToggleScope.PER_FACE),
-        ToggleDef("DifferencingEnableToggle", ToggleScope.PER_FACE),
-        ToggleDef("DFLXSegEnableToggle", ToggleScope.PER_FACE),  # Pour le XSegMouth
+        ToggleDef("ExcludeMaskEnableToggle", ToggleScope.PER_FACE),
         ToggleDef("AutoMouthExpressionEnableToggle", ToggleScope.PER_FACE),
         ToggleDef("FaceMakeupEnableToggle", ToggleScope.PER_FACE),
         ToggleDef("HairMakeupEnableToggle", ToggleScope.PER_FACE),
