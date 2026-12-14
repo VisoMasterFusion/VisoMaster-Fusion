@@ -37,7 +37,10 @@ pytorch-lightning
 pyvirtualcam
 
 # --- UI ---
-pyside6
+# Keep PySide6 6.11.x (FFmpeg 7.x / avformat-61): PySide6 6.12.x bundles FFmpeg 9.0.x
+# (avformat-63 / avutil-61), which collides on Windows with PyNvVideoCodec 3.0.0's
+# stripped FFmpeg 9.1 DLLs of the same names and breaks QMediaPlayer audio playback.
+pyside6<6.12
 pyqtdarktheme-fork
 pyqt-toast-notification
 
