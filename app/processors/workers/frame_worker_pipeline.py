@@ -2004,6 +2004,10 @@ class PipelineProcessor:
 
         Returns *params* unchanged (same object) when disabled or not triggered.
         """
+        from app.processors import iris_color
+
+        params = iris_color.prepare_parameters(params, target_fb, self.worker)
+
         if not params.get("AutoMouthExpressionEnableToggle", False):
             return params
 
@@ -4604,6 +4608,14 @@ class PipelineProcessor:
                 * parameters["ColorNoiseDecimalSlider"]
             )
             swap = torch.clamp(swap + noise, 0.0, 255.0)
+
+        if parameters.get("IrisColorEnableToggle", False) and (
+            valid_s_e is not None
+            or (swapper_model == "DeepFaceLive (DFM)" and dfm_model_name)
+        ):
+            from app.processors import iris_color
+
+            swap = iris_color.apply(swap, parameters, self.worker)
 
         if is_perspective_crop:
             # VR-F3e: draw AutoMouth debug contours directly on the 512x512 swap

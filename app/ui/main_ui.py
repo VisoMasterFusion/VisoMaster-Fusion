@@ -610,6 +610,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             self, "MaskShowSelection", MASK_SHOW_DEFAULT
         )
         self._connect_mask_show_selection_sync()
+        self._setup_iris_color_widget_decorations()
         layout_actions.add_widgets_to_tab_layout(
             self,
             LAYOUT_DATA=SETTINGS_LAYOUT_DATA,
@@ -3003,6 +3004,63 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             widget.set_value(current_value)
             widget.blockSignals(False)
             self._mask_show_selection_sync_installed = True
+
+    def _setup_iris_color_widget_decorations(self):
+        """Attach color swatch icons and hue gradient styling to Iris Color widgets."""
+        try:
+            from app.processors import iris_color
+
+            widgets = getattr(self, "parameter_widgets", None) or {}
+            combo = widgets.get("IrisColorSelection")
+            hue = widgets.get("IrisColorHueSlider")
+            sat = widgets.get("IrisColorSaturationSlider")
+            if combo is None or hue is None or sat is None:
+                return
+            if not all(k in widgets for k in iris_color.CHANNELS):
+                return
+
+            combo.setIconSize(QtCore.QSize(22, 14))
+
+            def _set_swatch(name: str, color: tuple[float, float, float] | None) -> None:
+                if color is None:
+                    return
+                row = combo.findText(name)
+                if row >= 0:
+                    tile = QtGui.QPixmap(22, 14)
+                    tile.fill(QtGui.QColor(*(int(round(v)) for v in color)))
+                    combo.setItemIcon(row, QtGui.QIcon(tile))
+
+            for preset_name, preset_rgb in iris_color.PALETTE.items():
+                _set_swatch(preset_name, preset_rgb)
+
+            hue.setStyleSheet(
+                "ParameterSlider::groove:horizontal { height: 7px; border-radius: 3px;"
+                "background: qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 #ef5350,stop:0.167 #ffdb33,"
+                "stop:0.333 #57ea4e,stop:0.5 #3ee1e7,stop:0.667 #3d55ff,stop:0.833 #e43ee4,stop:1 #ef5350); }"
+                "ParameterSlider::sub-page:horizontal,ParameterSlider::add-page:horizontal {background:transparent;}"
+            )
+
+            def _redraw_custom_swatches(*_args) -> None:
+                data = {
+                    k: widgets[k].value()
+                    for k in (
+                        *iris_color.CHANNELS,
+                        "IrisColorHueSlider",
+                        "IrisColorSaturationSlider",
+                    )
+                }
+                for mode in (iris_color.HUE, iris_color.RGB):
+                    data["IrisColorSelection"] = mode
+                    _set_swatch(mode, iris_color.selected_color(data))
+
+            for slider_widget in (hue, sat, *(widgets[k] for k in iris_color.CHANNELS)):
+                slider_widget.valueChanged.connect(_redraw_custom_swatches)
+            combo.currentIndexChanged.connect(_redraw_custom_swatches)
+            _redraw_custom_swatches()
+        except Exception as exc:
+            print(
+                f"[WARN] Iris Color swatch decorations unavailable ({type(exc).__name__}): {exc}"
+            )
 
     def _sync_viewer_menu_actions(self):
         fullscreen_action = getattr(self, "actionView_Fullscreen_F11", None)
