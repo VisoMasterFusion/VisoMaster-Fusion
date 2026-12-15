@@ -17,6 +17,7 @@
 # ---------------------------------------------------------------------------
 
 import importlib
+import os
 import subprocess
 import sys
 import threading
@@ -25,7 +26,13 @@ import shiboken6
 from PySide6 import QtWidgets, QtGui, QtCore
 from PySide6.QtWidgets import QMessageBox
 
-from .core import PATHS, run_python, uv_pip_install
+from .core import (
+    PATHS,
+    get_locked_packages_requiring_restart,
+    launch_detached_deps_updater,
+    run_python,
+    uv_pip_install,
+)
 from app.processors.models_data import models_list
 from .gittools import (
     run_git,
@@ -712,7 +719,46 @@ class LauncherWindow(QtWidgets.QWidget):
                     self, "Repair Failed", f"Failed to repair installation:\n{e}"
                 )
 
+    def _run_detached_deps_update(self, reason: str) -> None:
+        """Close the launcher and delegate ``uv pip install`` to the stdlib updater."""
+        print(f"[Launcher] Launching detached dependency updater ({reason})...")
+        try:
+            launch_detached_deps_updater(relaunch=True)
+        except Exception as e:
+            print(f"[Launcher] Failed to start detached dependency updater: {e}")
+            QtWidgets.QMessageBox.critical(
+                self,
+                "Dependency Update Failed",
+                f"Could not launch the standalone dependency updater:\n{e}",
+            )
+            return
+
+        app = QtWidgets.QApplication.instance()
+        if app is not None:
+            app.quit()
+        else:
+            self.close()
+
     def on_update_deps(self):
+        if os.name == "nt":
+            locked = get_locked_packages_requiring_restart()
+            if locked:
+                pkg_list = ", ".join(locked)
+                reply = QtWidgets.QMessageBox.question(
+                    self,
+                    "Restart Required for Dependency Update",
+                    "This update modifies packages currently loaded by the launcher:\n"
+                    f"  {pkg_list}\n\n"
+                    "Windows locks these DLLs (such as Qt6Core.dll) while the launcher is open.\n\n"
+                    "Close the launcher now to install the updates in a console window and "
+                    "reopen automatically?",
+                    QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+                    QtWidgets.QMessageBox.Yes,
+                )
+                if reply == QtWidgets.QMessageBox.Yes:
+                    self._run_detached_deps_update(f"locked packages: {pkg_list}")
+                return
+
         print("[Launcher] Updating/checking dependencies via uv...")
         with with_busy_state(self, busy=True, text="Updating dependencies..."):
             try:
@@ -721,12 +767,25 @@ class LauncherWindow(QtWidgets.QWidget):
                 print(
                     f"[Launcher] Dependency update failed (exit code {e.returncode})."
                 )
-                QtWidgets.QMessageBox.critical(
-                    self,
-                    "Dependency Update Failed",
-                    "Dependency update failed.\n\n"
-                    "Check the console for details, then try again.",
-                )
+                if os.name == "nt":
+                    reply = QtWidgets.QMessageBox.question(
+                        self,
+                        "Dependency Update Failed",
+                        "Dependency update failed (a file may be locked by the running launcher).\n\n"
+                        "Would you like to close the launcher, retry the update in a standalone "
+                        "console window, and reopen automatically?",
+                        QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+                        QtWidgets.QMessageBox.Yes,
+                    )
+                    if reply == QtWidgets.QMessageBox.Yes:
+                        self._run_detached_deps_update("retry after in-process failure")
+                else:
+                    QtWidgets.QMessageBox.critical(
+                        self,
+                        "Dependency Update Failed",
+                        "Dependency update failed.\n\n"
+                        "Check the console for details, then try again.",
+                    )
                 return
             write_checksum_state(deps_sha=compute_file_sha256(PATHS["REQ_FILE"]))
             self._load_checksum_status()
