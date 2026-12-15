@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Tuple, Optional, List
 import time
 import math
 import subprocess
+import sys
 from pathlib import Path
 import os
 import gc
@@ -1520,13 +1521,24 @@ class VideoProcessor(QObject):
         self.stop_processing(refresh_current_frame=False, _from_fatal_error=True)
 
     def _export_checkpoint(self, checkpoint, output, fps: float, *, allow_partial=False) -> int:
-        return VideoProcessor._run_blocking_off_gui(
-            lambda: checkpoint.finalize(
-                Path(output), fps, allow_partial=allow_partial,
-                progress=self.processing_heartbeat_signal.emit,
-            ),
-            owner=self,
-        )
+        try:
+            return VideoProcessor._run_blocking_off_gui(
+                lambda: checkpoint.finalize(
+                    Path(output), fps, allow_partial=allow_partial,
+                    progress=self.processing_heartbeat_signal.emit,
+                ),
+                owner=self,
+            )
+        except Exception:
+            script = Path(__file__).resolve().parents[2] / "tools" / "export_recording_checkpoint.py"
+            command = subprocess.list2cmdline(
+                [sys.executable, str(script), str(checkpoint.manifest), str(Path(output).parent)]
+            )
+            print(
+                f"[INFO] Retry checkpoint export in Command Prompt: {command}",
+                flush=True,
+            )
+            raise
 
     def _finalize_recovered_checkpoint(self, checkpoint) -> None:
         self.last_processing_error = None

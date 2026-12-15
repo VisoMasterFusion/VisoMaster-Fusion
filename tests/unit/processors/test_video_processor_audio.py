@@ -18,6 +18,24 @@ from app.processors.video_utils.media_pipeline import MediaPipeline
 from app.processors.video_utils.video_encoding import FFmpegPostProcessor
 
 
+def test_failed_checkpoint_export_prints_retry_command(monkeypatch, tmp_path, capsys):
+    manifest = tmp_path / "recording checkpoint.json"
+    output_dir = tmp_path / "output videos"
+    failure = RuntimeError("mux failed")
+    checkpoint = SimpleNamespace(manifest=manifest, finalize=MagicMock(side_effect=failure))
+    processor = SimpleNamespace(processing_heartbeat_signal=MagicMock())
+    monkeypatch.setattr(VideoProcessor, "_run_blocking_off_gui", lambda operation, **_: operation())
+
+    with pytest.raises(RuntimeError) as error:
+        VideoProcessor._export_checkpoint(processor, checkpoint, output_dir / "output.mp4", 30)
+
+    assert error.value is failure
+    hint = capsys.readouterr().out
+    assert "export_recording_checkpoint.py" in hint
+    assert f'"{manifest}" "{output_dir}"' in hint
+    assert "output.mp4" not in hint
+
+
 @pytest.mark.parametrize(
     ("seek_ok", "reported_frame", "expected"),
     [(True, 347, True), (True, 346, False), (False, 347, False)],
