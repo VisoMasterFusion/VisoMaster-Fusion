@@ -107,3 +107,39 @@ def test_create_thumbnail_handles_unicode_paths(tmp_path):
     frame = np.zeros((32, 32, 3), dtype=np.uint8)
     out = tm.create_thumbnail(frame, str(img_path))
     assert os.path.isfile(out)
+
+
+def test_jpeg_thumbnail_reduces_decode_and_preserves_original_metadata(tmp_path):
+    from app.helpers.miscellaneous import probe_media_metadata, read_image_thumbnail
+
+    path = tmp_path / "large.jpg"
+    ok, encoded = cv2.imencode(".jpg", np.zeros((1600, 2400, 3), dtype=np.uint8))
+    assert ok
+    path.write_bytes(encoded.tobytes())
+    metadata = probe_media_metadata(path, "image")
+
+    frame = read_image_thumbnail(path, metadata, (320, 180))
+
+    assert (metadata.width, metadata.height) == (2400, 1600)
+    assert frame.shape == (200, 300, 3)
+
+
+def test_media_file_version_preserves_path_spelling_for_stat(tmp_path, monkeypatch):
+    from app.helpers import miscellaneous
+
+    source = tmp_path / "MixedCase.JPG"
+    source.write_bytes(b"image")
+    real_stat = os.stat
+    observed = []
+
+    def stat(path, *args, **kwargs):
+        if isinstance(path, str) and path.lower() == str(source).lower():
+            observed.append(path)
+        return real_stat(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(miscellaneous.os, "stat", stat)
+        version = miscellaneous.media_file_version(source)
+
+    assert observed == [str(source)]
+    assert version[0] == os.path.normcase(str(source))

@@ -613,7 +613,7 @@ def add_scan_review_controls(main_window: "MainWindow"):
     if hasattr(main_window, "scanToolsToggleButton"):
         return
 
-    def create_divider(parent, height: int = 16, margin: int = 12):
+    def create_divider(parent, height: int = 16, margin: int = 3):
         divider_container = QtWidgets.QWidget(parent)
         divider_layout = QtWidgets.QHBoxLayout(divider_container)
         divider_layout.setContentsMargins(margin, 0, margin, 0)
@@ -646,39 +646,14 @@ def add_scan_review_controls(main_window: "MainWindow"):
     if hasattr(main_window, "_sync_media_controls_balance"):
         main_window._sync_media_controls_balance()
 
-    section = QtWidgets.QWidget(main_window)
-    section_layout = QtWidgets.QVBoxLayout(section)
-    section_layout.setContentsMargins(0, 0, 0, 0)
-    section_layout.setSpacing(4)
+    section, center, row = layout_actions.create_centered_toolbar(main_window)
+    main_window.scanControlsLayout = row
+    main_window.scanControlsContainer = section
+    main_window.scanToolsSection = section
+    if hasattr(main_window, "_queue_media_controls_balance"):
+        section.installEventFilter(main_window)
 
-    container = QtWidgets.QWidget(section)
-    container_layout = QtWidgets.QHBoxLayout(container)
-    container_layout.setContentsMargins(0, 0, 0, 0)
-    container_layout.setSpacing(6)
-    main_window.scanControlsLayout = container_layout
-    main_window.scanControlsContainer = container
-    left_group = QtWidgets.QWidget(container)
-    left_layout = QtWidgets.QHBoxLayout(left_group)
-    left_layout.setContentsMargins(0, 0, 0, 0)
-    left_layout.setSpacing(6)
-    navigation_group = QtWidgets.QWidget(container)
-    navigation_layout = QtWidgets.QHBoxLayout(navigation_group)
-    navigation_layout.setContentsMargins(0, 0, 0, 0)
-    navigation_layout.setSpacing(6)
-    frame_group = QtWidgets.QWidget(container)
-    frame_layout = QtWidgets.QHBoxLayout(frame_group)
-    frame_layout.setContentsMargins(0, 0, 0, 0)
-    frame_layout.setSpacing(6)
-    cleanup_group = QtWidgets.QWidget(container)
-    cleanup_layout = QtWidgets.QHBoxLayout(cleanup_group)
-    cleanup_layout.setContentsMargins(0, 0, 0, 0)
-    cleanup_layout.setSpacing(6)
-    main_window.scanControlsLeftGroup = left_group
-    main_window.scanControlsNavigationGroup = navigation_group
-    main_window.scanControlsFrameGroup = frame_group
-    main_window.scanControlsCleanupGroup = cleanup_group
-
-    run_scan_button = QtWidgets.QPushButton("Scan for Issues")
+    run_scan_button = widget_components.ElidedPushButton("Scan for Issues")
     run_scan_button.setToolTip(
         "Predicts detect/match misses using your current render-time settings.\n"
         "If record start/end markers exist, only those ranges are scanned.\n"
@@ -688,7 +663,7 @@ def add_scan_review_controls(main_window: "MainWindow"):
         "Single-frame preview may differ from playback on borderline frames."
     )
     run_scan_button.setSizePolicy(
-        QtWidgets.QSizePolicy.Policy.Fixed, QtWidgets.QSizePolicy.Policy.Fixed
+        QtWidgets.QSizePolicy.Policy.Preferred, QtWidgets.QSizePolicy.Policy.Fixed
     )
     run_scan_button.setFlat(True)
     run_scan_button.clicked.connect(lambda: toggle_issue_scan(main_window))
@@ -740,37 +715,23 @@ def add_scan_review_controls(main_window: "MainWindow"):
         ),
     ]
 
-    left_layout.addWidget(run_scan_button)
+    row.addWidget(run_scan_button)
+    previous_group = "scan"
 
     for attr_name, text, tooltip, handler, group_name in button_specs:
-        button = QtWidgets.QPushButton(text)
+        button = widget_components.ElidedPushButton(text)
         button.setToolTip(tooltip)
         button.setFlat(True)
         button.setSizePolicy(
-            QtWidgets.QSizePolicy.Policy.Fixed, QtWidgets.QSizePolicy.Policy.Fixed
+            QtWidgets.QSizePolicy.Policy.Preferred, QtWidgets.QSizePolicy.Policy.Fixed
         )
         button.clicked.connect(handler)
         setattr(main_window, attr_name, button)
-        if group_name == "left":
-            target_layout = left_layout
-        elif group_name == "navigation":
-            target_layout = navigation_layout
-        elif group_name == "frame":
-            target_layout = frame_layout
-        else:
-            target_layout = cleanup_layout
-        target_layout.addWidget(button)
+        if group_name != previous_group:
+            row.addWidget(create_divider(center))
+            previous_group = group_name
+        row.addWidget(button)
 
-    container_layout.addWidget(left_group, 0, QtCore.Qt.AlignmentFlag.AlignLeft)
-    container_layout.addWidget(create_divider(container))
-    container_layout.addWidget(navigation_group, 0, QtCore.Qt.AlignmentFlag.AlignLeft)
-    container_layout.addWidget(create_divider(container))
-    container_layout.addWidget(frame_group, 0, QtCore.Qt.AlignmentFlag.AlignLeft)
-    container_layout.addWidget(create_divider(container))
-    container_layout.addWidget(cleanup_group, 0, QtCore.Qt.AlignmentFlag.AlignLeft)
-    container_layout.addStretch(1)
-    section_layout.addWidget(container)
-    main_window.scanToolsSection = section
     main_window.verticalLayoutMediaControls.addWidget(section)
     set_scan_tools_expanded(
         main_window, getattr(main_window, "scan_tools_expanded", False)
@@ -792,6 +753,8 @@ def set_scan_tools_expanded(main_window: "MainWindow", expanded: bool):
         toggle_button.blockSignals(False)
     if container is not None:
         container.setVisible(expanded)
+        if expanded and hasattr(main_window, "_queue_media_controls_balance"):
+            main_window._queue_media_controls_balance()
 
 
 def update_drop_frame_button_label(main_window: "MainWindow"):
@@ -806,6 +769,8 @@ def update_drop_frame_button_label(main_window: "MainWindow"):
     else:
         button.setText("Drop Frame")
         button.setToolTip("Drop this frame from render output.")
+    if hasattr(main_window, "_queue_media_controls_balance"):
+        main_window._queue_media_controls_balance()
 
 
 def update_scan_review_button_states(main_window: "MainWindow"):
@@ -2701,7 +2666,6 @@ APPLICATION_CONTROL_KEYS = frozenset({
     "ToastDurationText", "ShowSeekBarThumbnailsToggle", "VideoSeekMaxFrameSlider",
     "TheatreModeUsesFullscreenToggle", "TargetMediaFolderRecursiveToggle",
     "InputFacesFolderRecursiveToggle", "AutoLoadTargetFolderToggle",
-    "AutoLoadTargetFolderRecursiveToggle",
 })
 
 PROTECTED_MARKER_CONTROL_KEYS = APPLICATION_CONTROL_KEYS | {
@@ -3223,6 +3187,7 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
                 # Set the video_processor state to the new media
                 main_window.video_processor.media_path = media_path
                 main_window.video_processor.file_type = file_type
+                main_window.video_processor._clear_single_frame_preview_caches()
 
                 # --- Minimal Media Load ---
                 # Release previous capture if it exists
@@ -3234,7 +3199,7 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
 
                 frame_bgr = None
                 if file_type == "image":
-                    frame_bgr = misc_helpers.read_image_file(media_path)
+                    frame_bgr = main_window.video_processor.read_target_image(media_path)
                     main_window.video_processor.max_frame_number = 0
                     main_window.video_processor.fps = 0
                     # Update the slider for images
@@ -3263,7 +3228,8 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
                     if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
                         media_capture.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
                     if not media_capture.isOpened():
-                        raise Exception(f"Could not open video file: {media_path}")
+                        misc_helpers.release_capture(media_capture)
+                        raise RuntimeError(f"Could not open video file: {media_path}")
 
                     main_window.video_processor.media_capture = media_capture
                     max_frames = int(media_capture.get(cv2.CAP_PROP_FRAME_COUNT)) - 1
@@ -3277,21 +3243,16 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
                     main_window.videoSeekSlider.setMaximum(max_frames)
                     main_window.videoSeekSlider.blockSignals(False)
 
-                    ret, frame_bgr = misc_helpers.read_frame(
-                        media_capture, rotation_angle
-                    )
-                    if ret:
-                        # Reset capture to frame 0 for processing
-                        misc_helpers.seek_frame(media_capture, 0)
+                    ret, frame_bgr = misc_helpers.read_frame(media_capture, rotation_angle)
+                    if not ret or frame_bgr is None:
+                        raise RuntimeError(f"Could not read first frame from: {media_path}")
+                    misc_helpers.seek_frame(media_capture, 0)
 
                 if frame_bgr is None:
-                    raise Exception(f"Could not read first frame from: {media_path}")
-
-                # Set current_frame for processor use (e.g., FFmpeg dimensions)
-                main_window.video_processor.current_frame = frame_bgr[
-                    ..., ::-1
-                ]  # BGR to RGB
+                    raise RuntimeError(f"Could not read image: {media_path}")
+                main_window.video_processor.current_frame = frame_bgr[..., ::-1]
                 main_window.video_processor.current_frame_number = 0
+                main_window.video_processor.next_frame_to_display = 0
                 # --- End Minimal Media Load ---
 
                 if file_type == "image":
@@ -3330,7 +3291,7 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
                     # --- Get and save the processed image ---
                     frame = main_window.video_processor.current_frame
                     if not isinstance(frame, numpy.ndarray) or frame.size == 0:
-                        frame_bgr_fallback = misc_helpers.read_image_file(media_path)
+                        frame_bgr_fallback = frame_bgr
                         if frame_bgr_fallback is not None:
                             print(
                                 f"[WARN] Processing returned an empty frame for {media_path}. Saving original image instead."

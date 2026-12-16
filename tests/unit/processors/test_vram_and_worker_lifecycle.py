@@ -1297,6 +1297,11 @@ def test_worker_pool_single_frame_handoff_retiring_join_and_debounced_cleanup(
     assert launched[0][0] == 12
     assert launched[0][2] == pool.single_frame_request_generation
 
+    pool.start_single_frame_worker(frame_number=13, frame=frame_arr, debounce=False)
+    assert launched[-1][0] == 13
+    assert pool.pending_single_frame_request is None
+    assert not pool.single_frame_handoff_timer.isActive()
+
     # 2. _join_retiring_workers prunes exited threads and keeps stuck threads
     joined_flags: list[str] = []
 

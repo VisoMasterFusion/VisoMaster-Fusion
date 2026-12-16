@@ -302,7 +302,7 @@ def test_clear_single_frame_preview_caches_resets_all_preview_state():
         _cached_raw_frame_number=12,
         _cached_raw_frame_target_height=720,
         _cached_raw_frame_bgr=np.zeros((2, 2, 3), dtype=np.uint8),
-        _cached_raw_image_path="image_a.png",
+        _cached_raw_image_version=("image_a.png", 1, 1, 1),
         _cached_raw_image_target_height=1080,
         _cached_raw_image_bgr=np.ones((2, 2, 3), dtype=np.uint8),
         _seek_cached_frame=(12, np.ones((2, 2, 3), dtype=np.uint8)),
@@ -315,7 +315,7 @@ def test_clear_single_frame_preview_caches_resets_all_preview_state():
     assert dummy._cached_raw_frame_number is None
     assert dummy._cached_raw_frame_target_height is None
     assert dummy._cached_raw_frame_bgr is None
-    assert dummy._cached_raw_image_path is None
+    assert dummy._cached_raw_image_version is None
     assert dummy._cached_raw_image_target_height is None
     assert dummy._cached_raw_image_bgr is None
     assert dummy._seek_cached_frame is None
@@ -2545,3 +2545,24 @@ def test_ffmpeg_postprocessor_concatenate_segments_video_only(monkeypatch):
         FFmpegPostProcessor.concatenate_segments_video_only("list.txt", "out.mp4")
         is False
     )
+
+def test_target_still_reuses_decode_across_sizes_and_refreshes_on_replacement(tmp_path, monkeypatch):
+    from app.helpers import miscellaneous
+
+    path = tmp_path / "target.png"
+    path.write_bytes(b"first")
+    frame = np.zeros((64, 96, 3), dtype=np.uint8)
+    decode = MagicMock(return_value=frame)
+    monkeypatch.setattr(miscellaneous, "read_image_file", decode)
+    processor = SimpleNamespace(_cached_raw_image_version=None)
+
+    assert VideoProcessor.read_target_image(processor, path) is frame
+    preview = VideoProcessor.read_target_image(processor, path, 32)
+    assert preview.shape == (32, 48, 3)
+    assert VideoProcessor.read_target_image(processor, path, 32) is preview
+    assert VideoProcessor.read_target_image(processor, path, 16).shape == (16, 24, 3)
+    decode.assert_called_once_with(path)
+
+    path.write_bytes(b"replacement")
+    VideoProcessor.read_target_image(processor, path)
+    assert decode.call_count == 2

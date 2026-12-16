@@ -141,42 +141,15 @@ def update_input_faces_folder_button_tooltip(main_window: "MainWindow") -> None:
     btn.setToolTip("\n".join(lines) if lines else "Choose Input Faces Folder")
 
 
-def on_input_faces_subfolders_toggled(
-    main_window: "MainWindow",
-    checked: bool,
-    *,
-    from_settings: bool = False,
-) -> None:
-    """Bidirectionally sync the inline Subfolders checkbox with Settings -> Misc."""
+def on_input_faces_subfolders_toggled(main_window: "MainWindow", checked: bool) -> None:
+    """Apply the Input Faces panel's recursion choice and reload its folders."""
     from app.ui.widgets.actions import list_view_actions, video_control_actions
 
-    checked = bool(checked)
-    if getattr(main_window, "_syncing_input_faces_subfolders", False):
-        return
-    main_window._syncing_input_faces_subfolders = True
-    try:
-        if hasattr(main_window, "control") and isinstance(main_window.control, dict):
-            main_window.control["InputFacesFolderRecursiveToggle"] = checked
-
-        inline_cb = getattr(main_window, "inputFacesSubfoldersCheckBox", None)
-        if inline_cb is not None and inline_cb.isChecked() != checked:
-            with QtCore.QSignalBlocker(inline_cb):
-                inline_cb.setChecked(checked)
-
-        if not from_settings:
-            param_widgets = getattr(main_window, "parameter_widgets", None) or {}
-            settings_toggle = param_widgets.get("InputFacesFolderRecursiveToggle")
-            if settings_toggle is not None and hasattr(settings_toggle, "isChecked"):
-                if settings_toggle.isChecked() != checked:
-                    with QtCore.QSignalBlocker(settings_toggle):
-                        settings_toggle.setChecked(checked)
-    finally:
-        main_window._syncing_input_faces_subfolders = False
-
-    loaded_folders = list(
-        getattr(main_window, "_loaded_input_face_folder_paths", None) or []
-    )
-    if loaded_folders and not video_control_actions.is_issue_scan_active(main_window):
+    main_window.control["InputFacesFolderRecursiveToggle"] = bool(checked)
+    if (
+        getattr(main_window, "_loaded_input_face_folder_paths", None)
+        and not video_control_actions.is_issue_scan_active(main_window)
+    ):
         list_view_actions.reload_loaded_input_face_folders(main_window)
 
 

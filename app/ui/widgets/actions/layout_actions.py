@@ -17,6 +17,39 @@ from app.ui.widgets import widget_components
 from app.helpers.typing_helper import LayoutDictTypes
 
 
+def create_centered_toolbar(parent):
+    """Build a toolbar row with equal flexible space on either side."""
+    viewport = QtWidgets.QWidget(parent)
+    viewport.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+    outer_layout = QtWidgets.QGridLayout(viewport)
+    outer_layout.setContentsMargins(0, 0, 0, 0)
+    outer_layout.setSpacing(0)
+
+    center = QtWidgets.QWidget(viewport)
+    center.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Fixed)
+    row = QtWidgets.QHBoxLayout(center)
+    row.setContentsMargins(0, 0, 0, 0)
+    row.setSpacing(2)
+    row.setAlignment(QtCore.Qt.AlignmentFlag.AlignHCenter)
+
+    outer_layout.addWidget(center, 0, 1)
+    outer_layout.setColumnStretch(0, 1)
+    outer_layout.setColumnStretch(2, 1)
+    return viewport, center, row
+
+
+def balance_centered_toolbar(viewport, row):
+    """Use smaller gaps when the available width is close to the content width."""
+    items = [row.itemAt(index) for index in range(row.count())]
+    visible_items = [item for item in items if not item.isEmpty()]
+    content_width = sum(item.sizeHint().width() for item in visible_items)
+    free_width = viewport.contentsRect().width() - content_width
+    spacing = max(2, min(8, free_width // max(1, len(visible_items) - 1)))
+    if spacing != row.spacing():
+        row.setSpacing(spacing)
+        row.parentWidget().updateGeometry()
+
+
 def add_widgets_to_tab_layout(
     main_window: "MainWindow",
     LAYOUT_DATA: LayoutDictTypes,

@@ -297,7 +297,7 @@ def find_target_faces(main_window: "MainWindow", clear_removed_faces: bool = Fal
         media_capture = video_processor.media_capture
 
         if video_processor.file_type == "image":
-            frame = misc_helpers.read_image_file(video_processor.media_path)
+            frame = video_processor.read_target_image(video_processor.media_path)
         elif video_processor.file_type == "video" and media_capture:
             # Stop active playback before reading from media_capture to avoid
             # racing the background decode loop on the same VideoCapture handle.

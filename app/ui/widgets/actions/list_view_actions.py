@@ -281,6 +281,12 @@ def _finalize_target_media_loading(main_window: "MainWindow") -> None:
     sig = getattr(main_window, "placeholder_update_signal", None)
     if list_widget is not None and sig is not None:
         sig.emit(list_widget, False)
+    worker = getattr(main_window, "video_loader_worker", None)
+    started = getattr(worker, "media_timing_started_at", None)
+    if isinstance(started, float):
+        worker.media_timing_started_at = None
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        print(f"[TIMING] media_list.ui_done ms={elapsed_ms:.1f}")
 
 
 def _finalize_input_faces_loading(main_window: "MainWindow") -> None:
@@ -309,6 +315,10 @@ def _flush_target_media_thumbnail_batch(main_window: "MainWindow") -> None:
 
     list_widget = main_window.targetVideosList
     pending_before = len(pending_items)
+    worker = getattr(main_window, "video_loader_worker", None)
+    started = getattr(worker, "media_timing_started_at", None)
+    first_batch = isinstance(started, float) and not worker.media_timing_first_batch_logged
+    cards_before = len(main_window.target_videos) if first_batch else 0
     adaptive_batch_size = _get_target_media_batch_size(pending_before)
     batch_size = min(adaptive_batch_size, pending_before)
     use_virtualized = (
@@ -356,6 +366,11 @@ def _flush_target_media_thumbnail_batch(main_window: "MainWindow") -> None:
             list_widget.setUpdatesEnabled(True)
             list_widget.viewport().update()
             _advance_target_media_progress(main_window, batch_size)
+
+    if first_batch and len(main_window.target_videos) > cards_before:
+        worker.media_timing_first_batch_logged = True
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        print(f"[TIMING] media_list.first_cards ms={elapsed_ms:.1f}")
 
     if pending_items:
         _ensure_target_media_batch_timer(main_window).start(
@@ -1103,6 +1118,8 @@ def _on_target_placeholder_update(
     generation: int | None = None,
 ) -> None:
     if not _is_current_target_worker_gen(main_window, generation):
+        return
+    if not active and _has_pending_target_media_thumbnail_work(main_window):
         return
     sig = getattr(main_window, "placeholder_update_signal", None)
     if sig is not None:
@@ -3039,7 +3056,7 @@ def scan_and_append_new_target_media(main_window: "MainWindow"):
         return
 
     recursive = bool(
-        main_window.control.get("AutoLoadTargetFolderRecursiveToggle", False)
+        main_window.control.get("TargetMediaFolderRecursiveToggle", False)
     )
 
     norm_to_orig: dict[str, str] = {}
@@ -3354,7 +3371,7 @@ def set_target_folder_auto_watch(main_window: "MainWindow", enabled: bool, *, sc
 
     folder = _get_target_folder_path(main_window)
     recursive = bool(
-        main_window.control.get("AutoLoadTargetFolderRecursiveToggle", False)
+        main_window.control.get("TargetMediaFolderRecursiveToggle", False)
     )
     watch_sig = (True, os.path.abspath(folder) if folder else "", recursive)
     if (

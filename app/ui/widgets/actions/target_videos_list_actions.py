@@ -213,43 +213,20 @@ def update_target_folder_button_tooltip(main_window: "MainWindow") -> None:
     btn.setToolTip("\n".join(lines) if lines else "Choose Target Media Folder")
 
 
-def on_target_subfolders_toggled(
-    main_window: "MainWindow",
-    checked: bool,
-    *,
-    from_settings: bool = False,
-) -> None:
-    """Bidirectionally sync the inline Subfolders checkbox with Settings -> Misc."""
+def on_target_subfolders_toggled(main_window: "MainWindow", checked: bool) -> None:
+    """Apply the Target Media panel's recursion choice to loading and watching."""
     from app.ui.widgets.actions import list_view_actions, video_control_actions
 
-    checked = bool(checked)
-    if getattr(main_window, "_syncing_target_subfolders", False):
+    main_window.control["TargetMediaFolderRecursiveToggle"] = bool(checked)
+    if video_control_actions.is_issue_scan_active(main_window):
         return
-    main_window._syncing_target_subfolders = True
-    try:
-        if hasattr(main_window, "control") and isinstance(main_window.control, dict):
-            main_window.control["TargetMediaFolderRecursiveToggle"] = checked
 
-        inline_cb = getattr(main_window, "targetVideosSubfoldersCheckBox", None)
-        if inline_cb is not None and inline_cb.isChecked() != checked:
-            with QtCore.QSignalBlocker(inline_cb):
-                inline_cb.setChecked(checked)
-
-        if not from_settings:
-            param_widgets = getattr(main_window, "parameter_widgets", None) or {}
-            settings_toggle = param_widgets.get("TargetMediaFolderRecursiveToggle")
-            if settings_toggle is not None and hasattr(settings_toggle, "isChecked"):
-                if settings_toggle.isChecked() != checked:
-                    with QtCore.QSignalBlocker(settings_toggle):
-                        settings_toggle.setChecked(checked)
-    finally:
-        main_window._syncing_target_subfolders = False
-
-    # Rescan loaded folders if any are loaded and no issue scan is blocking
-    loaded_folders = list(
-        getattr(main_window, "_loaded_target_folder_paths", None) or []
-    )
-    if loaded_folders and not video_control_actions.is_issue_scan_active(main_window):
+    loaded_folders = getattr(main_window, "_loaded_target_folder_paths", None)
+    if main_window.control.get("AutoLoadTargetFolderToggle", False):
+        list_view_actions.set_target_folder_auto_watch(
+            main_window, True, scan_on_bind=not loaded_folders,
+        )
+    if loaded_folders:
         list_view_actions.reload_loaded_target_folders(main_window)
 
 

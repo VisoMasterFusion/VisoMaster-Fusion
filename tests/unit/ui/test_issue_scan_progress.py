@@ -1735,8 +1735,8 @@ def test_scan_guard_restores_target_media_card_checked_state(monkeypatch):
 
 
 @pytest.mark.parametrize("keep_faces", [False, True])
-@pytest.mark.parametrize("network_media", [False, True])
-def test_target_media_load_resets_media_state(monkeypatch, keep_faces, network_media):
+@pytest.mark.parametrize("file_type,network_media", [("video", False), ("video", True), ("image", False)])
+def test_target_media_load_resets_media_state(monkeypatch, keep_faces, file_type, network_media):
     class _Capture:
         def __init__(self):
             self.released = False
@@ -1782,14 +1782,15 @@ def test_target_media_load_resets_media_state(monkeypatch, keep_faces, network_m
             stop_processing=lambda *_a, **_k: False,
             _clear_single_frame_preview_caches=lambda: clear_calls.append(True),
             current_frame_number=99,
-            media_path="old.mp4",
+            media_path="old.png" if file_type == "video" else "old.mp4",
+            read_target_image=lambda _path: "frame0",
             current_frame=[],
             media_capture=None,
             media_rotation=0,
             fps=0,
             max_frame_number=0,
             next_frame_to_display=99,
-            file_type=None,
+            file_type="image" if file_type == "video" else "video",
         ),
         scene=SimpleNamespace(clear=lambda: None),
         graphicsViewFrame=SimpleNamespace(update=lambda: None),
@@ -1804,8 +1805,8 @@ def test_target_media_load_resets_media_state(monkeypatch, keep_faces, network_m
 
     card = SimpleNamespace(
         main_window=main_window,
-        file_type="video",
-        media_path="new.mp4",
+        file_type=file_type,
+        media_path="new.png" if file_type == "image" else "new.mp4",
         media_capture=None,
         _restore_pre_click_checked_state=lambda: None,
         _toggle_timeline_visibility=lambda *_args, **_kwargs: None,
@@ -1817,7 +1818,12 @@ def test_target_media_load_resets_media_state(monkeypatch, keep_faces, network_m
     video_actions = widget_components.video_control_actions
     monkeypatch.setattr(video_actions, "set_up_video_seek_line_edit", lambda _: None)
     monkeypatch.setattr(video_actions, "reset_media_buttons", lambda _: None)
-    monkeypatch.setattr(video_actions, "remove_all_markers", marker_resets.append)
+    def remove_all_markers(window):
+        assert window.video_processor.media_path == card.media_path
+        assert window.video_processor.file_type == card.file_type
+        marker_resets.append(window)
+
+    monkeypatch.setattr(video_actions, "remove_all_markers", remove_all_markers)
     monkeypatch.setattr(card_actions, "uncheck_all_input_faces", input_resets.append)
     monkeypatch.setattr(card_actions, "uncheck_all_merged_embeddings", lambda _: None)
     monkeypatch.setattr(
@@ -1860,14 +1866,18 @@ def test_target_media_load_resets_media_state(monkeypatch, keep_faces, network_m
 
     widget_components.TargetMediaCardButton.load_media(card)
 
-    assert events == (["open", "read", "vfr"] if network_media else ["vfr", "open", "read"])
-    assert open_capture.call_args.kwargs["opencv_open_timeout_ms"] == (15000 if network_media else None)
-    assert capture.set_calls.count((widget_components.cv2.CAP_PROP_POS_FRAMES, 0)) == (1 if network_media else 2)
+    if file_type == "video":
+        assert events == (["open", "read", "vfr"] if network_media else ["vfr", "open", "read"])
+        assert open_capture.call_args.kwargs["opencv_open_timeout_ms"] == (15000 if network_media else None)
+        assert capture.set_calls.count((widget_components.cv2.CAP_PROP_POS_FRAMES, 0)) == (1 if network_media else 2)
+    else:
+        open_capture.assert_not_called()
+        assert not main_window.loading_new_media
     assert toggled == [True]
     assert clear_calls == [True]
-    assert refresh_calls == [{"synchronous": True}]
+    assert refresh_calls == ([{"debounce": False}] if file_type == "image" else [{"synchronous": True}])
     assert main_window.video_processor.current_frame == "frame0"
-    assert main_window.video_processor.media_capture is capture
+    assert main_window.video_processor.media_capture is (capture if file_type == "video" else None)
     assert main_window.selected_video_button is card
     assert marker_resets == [main_window]
     assert input_resets == ([] if keep_faces else [main_window])

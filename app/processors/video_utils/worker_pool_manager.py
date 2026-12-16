@@ -470,6 +470,10 @@ class WorkerPoolManager(QObject):
         # Smart VRAM Management: Replace heavy synchronous GC with debounced idle cleanup
         self._trigger_smart_single_frame_gc()
 
+        started = request.get("image_queued_at")
+        if started is not None:
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            print(f"[TIMING] target_image.preview_queue ms={elapsed_ms:.1f}")
         self._launch_async_single_frame_worker(
             request["frame_number"],
             request["frame"],
@@ -524,6 +528,8 @@ class WorkerPoolManager(QObject):
         is_single_frame: bool = False,
         synchronous: bool = False,
         fit_on_complete: bool = False,
+        *,
+        debounce: bool = True,
     ) -> Optional[FrameWorker]:
         """
         Manages the execution of a single frame outside the main video pool.
@@ -586,7 +592,17 @@ class WorkerPoolManager(QObject):
             if prev is not None and prev.is_alive():
                 prev.stop_event.set()
 
+            if getattr(getattr(self.main_window, "video_processor", None),
+                       "_target_image_timing_started_at", None) is not None:
+                request["image_queued_at"] = time.perf_counter()
             self.pending_single_frame_request = request
+
+            if not debounce:
+                # A new source image should start as soon as the previous worker exits.
+                self._try_start_pending_single_frame_worker()
+                if self.pending_single_frame_request is not None:
+                    self.single_frame_handoff_timer.start(15)
+                return prev
 
             # Dynamically fetch user-defined delay
             frameworker_delay = max(

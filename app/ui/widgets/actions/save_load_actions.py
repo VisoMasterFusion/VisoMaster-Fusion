@@ -1582,28 +1582,6 @@ def load_saved_workspace(
                 main_window, apply_filter=False
             )
 
-            # Sync inline Subfolders checkboxes from restored control dict
-            target_sub_cb = getattr(main_window, "targetVideosSubfoldersCheckBox", None)
-            if target_sub_cb is not None:
-                restore_checkbox_without_emitting_signals(
-                    target_sub_cb,
-                    bool(
-                        main_window.control.get(
-                            "TargetMediaFolderRecursiveToggle", False
-                        )
-                    ),
-                )
-            faces_sub_cb = getattr(main_window, "inputFacesSubfoldersCheckBox", None)
-            if faces_sub_cb is not None:
-                restore_checkbox_without_emitting_signals(
-                    faces_sub_cb,
-                    bool(
-                        main_window.control.get(
-                            "InputFacesFolderRecursiveToggle", False
-                        )
-                    ),
-                )
-
             def _run_with_blocked_signals(widgets, fn):
                 saved = []
                 for w in widgets:
