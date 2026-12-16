@@ -1382,8 +1382,8 @@ def test_extract_frame_as_image_detaches_same_size_thumbnail(tmp_path):
 
     mw = SimpleNamespace(
         thumbnail_manager=SimpleNamespace(
-            find_existing_thumbnail=lambda _p: str(img_path),
-            create_thumbnail=lambda _a, _p: None,
+            find_existing_thumbnail=lambda _p, **_kw: str(img_path),
+            create_thumbnail=lambda _a, _p, **_kw: None,
         )
     )
     qimg = common_actions.extract_frame_as_image(

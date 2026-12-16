@@ -2086,8 +2086,10 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         media_viewport = getattr(self, "mediaControlsViewportWidget", None)
         scan_viewport = getattr(self, "scanControlsContainer", None)
         if (
-            watched is media_viewport or watched is scan_viewport
-        ) and event.type() == QtCore.QEvent.Type.Resize:
+            watched is not None
+            and (watched is media_viewport or watched is scan_viewport)
+            and event.type() == QtCore.QEvent.Type.Resize
+        ):
             self._queue_media_controls_balance()
         return super().eventFilter(watched, event)
 

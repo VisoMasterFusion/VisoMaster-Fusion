@@ -540,7 +540,7 @@ def test_set_target_folder_auto_watch_false_after_active_clears_media(
     main_window = SimpleNamespace(
         control={
             "AutoLoadTargetFolderToggle": True,
-            "AutoLoadTargetFolderRecursiveToggle": False,
+            "TargetMediaFolderRecursiveToggle": False,
         },
         target_videos={"m1": btn},
         target_faces={},
