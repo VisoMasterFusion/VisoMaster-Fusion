@@ -2846,11 +2846,15 @@ class ModelsProcessor(QtCore.QObject):
                                 )
                                 return None
                             while not self._trt_build_gate.acquire(blocking=False):
-                                # Keep repaint/timer events responsive without allowing
-                                # re-entrant user input clicks while waiting on the build gate.
-                                QtCore.QCoreApplication.processEvents(
-                                    QtCore.QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents
-                                )
+                                # Allow Cancel clicks when the build progress dialog is
+                                # visible; otherwise keep repaints alive without re-entrant input.
+                                dlg = getattr(self, "_trt_build_dialog", None)
+                                if dlg is not None and dlg.isVisible():
+                                    QtCore.QCoreApplication.processEvents()
+                                else:
+                                    QtCore.QCoreApplication.processEvents(
+                                        QtCore.QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents
+                                    )
                                 time.sleep(0.05)
                             build_gate_acquired = True
                             self._gui_trt_build_active = True
@@ -3426,11 +3430,11 @@ class ModelsProcessor(QtCore.QObject):
                             )
                         raise
 
-                # Deserializing a TensorRT engine cache can take several seconds
-                # for large models. When loading on the GUI thread, run the session
+                # Deserializing a TensorRT engine or loading a large ONNX model can
+                # take several seconds. When loading on the GUI thread, run session
                 # creation in a worker thread and pump the event loop so Windows
                 # never marks the window "Not Responding".
-                if (build_was_triggered or is_tensorrt_load) and on_gui_thread:
+                if on_gui_thread:
                     load_outcome: Dict[str, Any] = {}
 
                     def _load_session_worker() -> None:
@@ -3846,7 +3850,18 @@ class ModelsProcessor(QtCore.QObject):
                     )
                     break
             if wait_event is not None:
-                wait_event.wait()
+                _qapp_dfm = QtCore.QCoreApplication.instance()
+                _on_gui_dfm = (
+                    _qapp_dfm is not None
+                    and QtCore.QThread.currentThread() == _qapp_dfm.thread()
+                )
+                if _on_gui_dfm:
+                    while not wait_event.wait(timeout=0.05):
+                        QtCore.QCoreApplication.processEvents(
+                            QtCore.QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents
+                        )
+                else:
+                    wait_event.wait()
 
         fw = getattr(self.main_window, "function_worker", None)
         gate_fn = getattr(fw, "_ort_inference_gate", None) if fw is not None else None
@@ -3921,13 +3936,45 @@ class ModelsProcessor(QtCore.QObject):
                 dfm_providers[0] = ("TensorrtExecutionProvider", trt_options)
 
             model_path = self.main_window.dfm_model_manager.get_models_data()[dfm_model]
-            new_dfm = DFMModel(
-                model_path,
-                dfm_providers,
-                device_snapshot,
-                gpu_id_snapshot,
-                function_worker=fw,
+            _qapp_dfm_load = QtCore.QCoreApplication.instance()
+            _on_gui_dfm_load = (
+                _qapp_dfm_load is not None
+                and QtCore.QThread.currentThread() == _qapp_dfm_load.thread()
             )
+            if _on_gui_dfm_load:
+                dfm_outcome: Dict[str, Any] = {}
+
+                def _load_dfm_worker() -> None:
+                    try:
+                        dfm_outcome["instance"] = DFMModel(
+                            model_path,
+                            dfm_providers,
+                            device_snapshot,
+                            gpu_id_snapshot,
+                            function_worker=fw,
+                        )
+                    except BaseException as dfm_err:
+                        dfm_outcome["error"] = dfm_err
+
+                dfm_thread = threading.Thread(target=_load_dfm_worker, daemon=True)
+                dfm_thread.start()
+                while dfm_thread.is_alive():
+                    QtCore.QCoreApplication.processEvents(
+                        QtCore.QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents
+                    )
+                    time.sleep(0.05)
+                dfm_thread.join()
+                if "error" in dfm_outcome:
+                    raise dfm_outcome["error"]
+                new_dfm = dfm_outcome.get("instance")
+            else:
+                new_dfm = DFMModel(
+                    model_path,
+                    dfm_providers,
+                    device_snapshot,
+                    gpu_id_snapshot,
+                    function_worker=fw,
+                )
 
             with self.model_lock:
                 stale = (

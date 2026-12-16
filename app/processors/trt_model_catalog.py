@@ -68,38 +68,6 @@ AUDIT_ENVIRONMENT_NOTE: Final[str] = (
     "precisions remain optional and are never auto-defaulted."
 )
 
-# Compound group definitions used for sibling auto-selection.
-_OSDFACE_GROUP: Final[tuple[str, ...]] = (
-    "OSDFacePromptEncoder",
-    "OSDFaceVAEEncoder",
-    "OSDFaceUNet",
-    "OSDFaceVAEDecoder",
-)
-_LIVEPORTRAIT_GROUP: Final[tuple[str, ...]] = (
-    "LivePortraitMotionExtractor",
-    "LivePortraitAppearanceFeatureExtractor",
-    "LivePortraitStitching",
-    "LivePortraitStitchingEye",
-    "LivePortraitStitchingLip",
-    "LivePortraitWarpingSpade",
-)
-_PERFORMRECAST_GROUP: Final[tuple[str, ...]] = (
-    "PerformRecastAppearanceFeatureExtractor",
-    "PerformRecastMotionExtractor",
-    "PerformRecastWarpingModule",
-    "PerformRecastSpadeGenerator",
-)
-_REFLDM_GROUP: Final[tuple[str, ...]] = (
-    "RefLDMVAEEncoder",
-    "RefLDMVAEDecoder",
-    "RefLDM_UNET_EXTERNAL_KV",
-)
-
-
-def _siblings_except(group: tuple[str, ...], member: str) -> tuple[str, ...]:
-    """Return every member of ``group`` other than ``member``."""
-    return tuple(name for name in group if name != member)
-
 
 @dataclass(frozen=True)
 class ModelAuditMetrics:

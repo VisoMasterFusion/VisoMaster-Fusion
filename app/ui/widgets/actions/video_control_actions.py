@@ -2843,11 +2843,12 @@ def run_post_seek_actions(main_window: "MainWindow", new_position: int):
     track_markers_enabled = main_window.control.get("TrackMarkersToggle", False)
 
     if track_markers_enabled:
-        # 1. Update parameters if the slider lands on a marker
-        # Acquire lock to safely modify parameters read by worker threads
+        # 1. Update parameters if the slider lands on a marker.
+        # Acquire model_lock only around parameter/control mutation; release it
+        # BEFORE updating Qt widgets so widget signals cannot deadlock on model_lock.
         with main_window.models_processor.model_lock:
             update_parameters_and_control_from_marker(main_window, new_position)
-            update_widget_values_from_markers(main_window, new_position)
+        update_widget_values_from_markers(main_window, new_position)
     # If tracking is disabled, we do nothing, preserving the user's manual changes.
 
     # 2. If AutoSwap is enabled, run face detection/matching NOW.

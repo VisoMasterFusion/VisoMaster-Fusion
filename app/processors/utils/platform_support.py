@@ -305,12 +305,6 @@ def clear_all_vram_caches(device_type: str = "") -> None:
         except Exception:
             pass
     try:
-        from app.helpers.vr_utils import clear_feathered_mask_cache
-
-        clear_feathered_mask_cache()
-    except Exception:
-        pass
-    try:
         from app.processors.external.Equirec2Perspec_vr import clear_persp_cache
 
         clear_persp_cache()

@@ -13,16 +13,26 @@ import numpy as np
 from functools import wraps
 from datetime import datetime
 from pathlib import Path
-from torchvision.transforms import v2
-from typing import Dict, Mapping, Tuple, Optional, Any, Collection, Sequence, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Collection,
+    Dict,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 import threading
 import subprocess
 import json
 
 import torch
 from PIL import Image, PngImagePlugin
-from scipy.optimize import linear_sum_assignment
-from skimage import transform as trans
+
+if TYPE_CHECKING:
+    from skimage import transform as trans
 
 # --- Global Scope ---
 
@@ -701,6 +711,8 @@ def assign_faces_to_targets(
         (None, None, -1.0) for _ in range(num_faces)
     ]
 
+    from scipy.optimize import linear_sum_assignment
+
     invalid_cost = 1e6
     cost_matrix = np.where(eligible_matrix, -effective_score_matrix, invalid_cost)
     row_ind, col_ind = linear_sum_assignment(cost_matrix)
@@ -836,6 +848,7 @@ def get_scaling_transforms(control_params: dict) -> tuple:
             return _transform_cache[config_key]
 
     # --- If not cached, create the new set of transforms ---
+    from torchvision.transforms import v2
 
     # Map user-friendly string names to the actual PyTorch interpolation objects.
     interpolation_map = {
@@ -1991,7 +2004,7 @@ def clear_static_grid_cache() -> None:
 
 @torch.no_grad()
 def get_grid_for_pasting(
-    tform_target_to_source: trans.SimilarityTransform,
+    tform_target_to_source: "trans.SimilarityTransform",
     target_h: int,
     target_w: int,
     source_h: int,

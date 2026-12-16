@@ -31,7 +31,6 @@ _TARGET_BUTTON_MAX = 256
 _SMALL_FACE_BUTTON_SIZE = (70, 70)
 _LARGE_FACE_BUTTON_SIZE = (96, 96)
 _FACE_BUTTON_SIZE = _SMALL_FACE_BUTTON_SIZE
-_EMBED_BUTTON_SIZE = (120, 25)
 _EMBED_LIST_HEIGHT = 140
 _TARGET_MEDIA_BATCH_SIZE = 24
 _TARGET_MEDIA_BATCH_INTERVAL_MS = 1
@@ -853,51 +852,6 @@ def refresh_target_face_display_labels(main_window: "MainWindow"):
 
 def _get_target_button_size(main_window: "MainWindow") -> tuple[int, int]:
     return getattr(main_window, "target_thumbnail_button_size", _TARGET_BUTTON_SIZE)
-
-
-def apply_target_thumbnail_size(
-    main_window: "MainWindow", button_size_tuple: tuple[int, int]
-) -> None:
-    """Resize every target media card (and the list grid) to `button_size_tuple`.
-
-    New cards are created at this size too (see add_media_thumbnail_button).
-    """
-    card_mgr = getattr(main_window, "target_media_card_manager", None)
-    if card_mgr is not None:
-        side = max(
-            card_mgr.WIDESCREEN_MIN_WIDTH,
-            min(card_mgr.WIDESCREEN_MAX_WIDTH, int(button_size_tuple[0])),
-        )
-        main_window.target_thumbnail_button_size = (side, side)
-        card_mgr.apply_custom_width(side)
-        return
-
-    side = max(_TARGET_BUTTON_MIN, min(_TARGET_BUTTON_MAX, int(button_size_tuple[0])))
-    main_window.target_thumbnail_button_size = (side, side)
-
-    button_size = QtCore.QSize(side, side)
-    listWidget = main_window.targetVideosList
-    listWidget.setUpdatesEnabled(False)
-    try:
-        listWidget.setGridSize(button_size + QtCore.QSize(4, 4))
-        for i in range(listWidget.count()):
-            list_item = listWidget.item(i)
-            button = listWidget.itemWidget(list_item)
-            if button is None:
-                continue
-            button.setFixedSize(button_size)
-            list_item.setSizeHint(button_size)
-    finally:
-        listWidget.setUpdatesEnabled(True)
-    listWidget.doItemsLayout()
-    listWidget.viewport().update()
-
-    selected = getattr(main_window, "selected_video_button", None)
-    selected_item = getattr(selected, "list_item", None) if selected else None
-    if selected_item is not None:
-        listWidget.scrollToItem(
-            selected_item, QtWidgets.QAbstractItemView.ScrollHint.EnsureVisible
-        )
 
 
 def _get_face_button_size(main_window: "MainWindow") -> tuple[int, int]:
@@ -2596,9 +2550,9 @@ def _open_folder_in_file_manager(main_window: "MainWindow", folder_name: str) ->
         except FileNotFoundError:
             subprocess.Popen([r"C:\Windows\explorer.exe", normalized_path])
     elif sys.platform == "darwin":
-        subprocess.run(["open", normalized_path])
+        subprocess.Popen(["open", normalized_path])
     else:
-        subprocess.run(["xdg-open", normalized_path])
+        subprocess.Popen(["xdg-open", normalized_path])
 
 
 def open_output_media_folder(main_window: "MainWindow", folder_name: str | None = None):

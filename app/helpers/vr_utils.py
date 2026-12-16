@@ -1,4 +1,3 @@
-import threading
 from collections import OrderedDict
 
 import numpy as np
@@ -13,52 +12,6 @@ from app.processors.external.Equirec2Perspec_vr import (
     Equirectangular as E2P_Equirectangular,
 )
 from app.processors.external.Perspec2Equirec_vr import Perspective as P2E_Perspective
-
-# P2E-CACHE-02: module-level feathered-mask cache — persists across worker instances so
-# both pool workers (recording) and single-frame workers (scrubbing) benefit.
-# Cache hit skips _apply_feathering (max_pool2d + GaussianBlur on the full H×W equirect).
-# Key: (theta, phi, fov, is_left_eye, orig_height, orig_width) — purely geometric.
-# CPU RAM cost: (1, H, W) float32 ≈ 8 MB at 1080p, 30 MB at 4K.  Max 8 entries.
-# Kept at 8 (not 16) to limit CPU RAM pressure: 8×30 MB = 240 MB vs 16×30 MB = 480 MB at 4K.
-# Thread-safe: _FEATHERED_MASK_CACHE_LOCK guards all read-modify-write sequences so
-# concurrent pool workers cannot race on eviction (KeyError on move_to_end).
-# NOTE: .cpu() transfer happens OUTSIDE the lock to avoid holding the lock during the
-# slow GPU→CPU copy (~30 MB per entry) which would block all 8 pool workers.
-_FEATHERED_MASK_CACHE: OrderedDict = OrderedDict()
-_FEATHERED_MASK_CACHE_MAX = 8
-_FEATHERED_MASK_CACHE_MAX_BYTES = 384 * 1024 * 1024  # 384 MiB soft VRAM budget (MEM-03)
-_FEATHERED_MASK_CACHE_LOCK = threading.Lock()
-
-
-def _feathered_entry_nbytes(entry) -> int:
-    tensor = entry[0] if entry else None
-    if isinstance(tensor, torch.Tensor):
-        return tensor.element_size() * tensor.nelement()
-    return 0
-
-
-def clear_feathered_mask_cache() -> None:
-    """Release all cached feathered VR stitch masks.
-
-    Called by VideoProcessor.join_and_clear_threads() between jobs to prevent
-    CPU RAM accumulation from large equirect-resolution float tensors.
-    """
-    with _FEATHERED_MASK_CACHE_LOCK:
-        _FEATHERED_MASK_CACHE.clear()
-
-
-# Define Sobel kernels once at the module level
-_SOBEL_X_KERNEL = torch.tensor(
-    [[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]], dtype=torch.float32
-).reshape(1, 1, 3, 3)
-_SOBEL_Y_KERNEL = torch.tensor(
-    [[-1.0, -2.0, -1.0], [0.0, 0.0, 0.0], [1.0, 2.0, 1.0]], dtype=torch.float32
-).reshape(1, 1, 3, 3)
-
-
-def _get_sobel_kernels(device):
-    """Moves the pre-defined Sobel kernels to the specified device."""
-    return _SOBEL_X_KERNEL.to(device), _SOBEL_Y_KERNEL.to(device)
 
 
 class EquirectangularConverter:

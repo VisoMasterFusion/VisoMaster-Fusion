@@ -120,7 +120,7 @@ def _run_supervised() -> int:
             environment["VISOMASTER_RECOVERY_DIR"] = str(directory)
             result = supervise(
                 command, environment, directory,
-                lambda: has_active_recovery(directory), resume_on_start=True,
+                lambda _d=directory: has_active_recovery(_d), resume_on_start=True,
             )
             if result != RECOVERY_DEFERRED_EXIT_CODE:
                 return result
@@ -134,7 +134,7 @@ def _run_supervised() -> int:
             environment["VISOMASTER_RECOVERY_DIR"] = str(directory)
             try:
                 result = supervise(
-                    command, environment, directory, lambda: has_active_recovery(directory)
+                    command, environment, directory, lambda _d=directory: has_active_recovery(_d)
                 )
                 if result != RECOVERY_DEFERRED_EXIT_CODE:
                     return result

@@ -1089,19 +1089,24 @@ class IssueScanner:
                         prepared_targets_for_vr = match_context["prepared_targets"]
                         required_target_ids = {t[0] for t in prepared_targets_for_vr}
 
-                        def _all_targets_matched(vr_dets: list[Any]) -> bool:
-                            if not required_target_ids:
+                        def _all_targets_matched(
+                            vr_dets: list[Any],
+                            _required_ids=required_target_ids,
+                            _rec_model=recognition_model,
+                            _prepared_targets=prepared_targets_for_vr,
+                        ) -> bool:
+                            if not _required_ids:
                                 return False
                             found_ids: set[str] = set()
                             for det in vr_dets:
-                                emb = det.embeddings.get(recognition_model)
+                                emb = det.embeddings.get(_rec_model)
                                 if isinstance(emb, numpy.ndarray) and emb.size > 0:
                                     matched_id = self._find_best_target_match_for_scan(
-                                        emb, prepared_targets_for_vr
+                                        emb, _prepared_targets
                                     )
                                     if matched_id is not None:
                                         found_ids.add(matched_id)
-                                        if len(found_ids) >= len(required_target_ids):
+                                        if len(found_ids) >= len(_required_ids):
                                             return True
                             return False
 

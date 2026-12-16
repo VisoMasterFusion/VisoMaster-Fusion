@@ -33,7 +33,7 @@ def test_watchdog_restarts_from_interrupted_fragmented_video(
         check=True, capture_output=True,
     )
     directory = tmp_path / "recovery"
-    checkpoint = RecordingCheckpoint.create(
+    RecordingCheckpoint.create(
         directory / "recording.json", media, workspace, [(0, 7)],
         work_directory=directory / "segments",
     )

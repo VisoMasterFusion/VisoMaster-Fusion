@@ -1172,11 +1172,11 @@ class TargetMediaCardButton(CardButton):
                     )
             elif sys.platform == "darwin":
                 # macOS
-                subprocess.run(["open", "-R", self.media_path])
+                subprocess.Popen(["open", "-R", self.media_path])
             else:
                 # Linux
                 directory = os.path.dirname(os.path.abspath(self.media_path))
-                subprocess.run(["xdg-open", directory])
+                subprocess.Popen(["xdg-open", directory])
 
     def create_context_menu(self):
         from app.ui.widgets.actions import list_view_actions
@@ -1549,8 +1549,11 @@ class TargetFaceCardButton(CardButton):
         try:
             from app.processors.models_data import arcface_mapping_model_dict
 
-            face_params = getattr(self.main_window, "parameters", {}).get(
-                self.face_id, {}
+            face_id = getattr(self, "face_id", None)
+            face_params = (
+                getattr(self.main_window, "parameters", {}).get(face_id, {})
+                if face_id is not None
+                else {}
             )
             primary_swapper = face_params.get("SwapModelSelection")
             if primary_swapper in arcface_mapping_model_dict:
@@ -1562,8 +1565,10 @@ class TargetFaceCardButton(CardButton):
             rec_sel = control.get("RecognitionModelSelection")
             if isinstance(rec_sel, str) and rec_sel:
                 required_models.add(rec_sel)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(
+                f"[WARN] Failed to resolve required embedding models for face {getattr(self, 'face_id', None)}: {exc}"
+            )
 
         input_faces_map = getattr(self.main_window, "input_faces", None) or {}
         if required_models and input_faces_map:
@@ -2497,11 +2502,11 @@ class InputFaceCardButton(CardButton):
                     )
             elif sys.platform == "darwin":
                 # macOS
-                subprocess.run(["open", "-R", self.media_path])
+                subprocess.Popen(["open", "-R", self.media_path])
             else:
                 # Linux
                 directory = os.path.dirname(os.path.abspath(self.media_path))
-                subprocess.run(["xdg-open", directory])
+                subprocess.Popen(["xdg-open", directory])
 
     def create_context_menu(self):
         # create context menu
@@ -4161,21 +4166,6 @@ class ParameterResetDefaultButton(QtWidgets.QPushButton):
         self.setToolTip("Reset to default value")
 
         self.clicked.connect(related_widget.reset_to_default_value)
-
-
-class FormGroupBox(QtWidgets.QGroupBox):
-    def __init__(
-        self,
-        main_window: "MainWindow",
-        title="Form Group",
-        parent=None,
-    ):
-        super().__init__(title, parent)
-        self.main_window = main_window
-        self.setSizePolicy(
-            QtWidgets.QSizePolicy.Minimum, QtWidgets.QSizePolicy.Preferred
-        )
-        self.setFlat(True)
 
 
 class SectionHeaderButton(QtWidgets.QPushButton):

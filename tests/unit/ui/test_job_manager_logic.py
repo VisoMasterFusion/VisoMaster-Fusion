@@ -21,8 +21,6 @@ import subprocess
 import textwrap
 from unittest.mock import MagicMock
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import pytest
 

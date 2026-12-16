@@ -5,22 +5,6 @@ import cv2
 from app.processors.utils import platform_support
 from app.ui.widgets.actions import control_actions
 
-EXPERIMENTAL_SETTINGS_CONTROL_KEYS = frozenset(
-    {
-        "ActivateexperimentalsettingsEnableToggle",
-        "AnalyseImageEnableToggle",
-        "get_cropped_face_kpsTypeSelection",
-        "original_face_128_384TypeSelection",
-        "original_face_512TypeSelection",
-        "UntransformTypeSelection",
-        "ScalebackFrameTypeSelection",
-        "expression_faceeditor_t256TypeSelection",
-        "expression_faceeditor_backTypeSelection",
-        "block_shiftTypeSelection",
-        "AntialiasTypeSelection",
-    }
-)
-
 SETTINGS_LAYOUT_DATA: Any = {
     "Face Detailer": {
         "FaceDetailerEnableToggle": {

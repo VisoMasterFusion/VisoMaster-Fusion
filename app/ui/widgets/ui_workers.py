@@ -1022,4 +1022,4 @@ class FilterWorker(qtc.QThread):
     def stop_thread(self):
         self._generation += 1
         self.quit()
-        self.wait()
+        self.wait(2000)
