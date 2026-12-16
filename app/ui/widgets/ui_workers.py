@@ -125,6 +125,9 @@ class TargetMediaLoaderWorker(qtc.QThread):
         )
 
     def run(self):
+        started = time.perf_counter() if os.getenv("VMF_MEDIA_TIMING") == "1" else None
+        self.media_timing_started_at = started
+        self.media_timing_first_batch_logged = False
         try:
             folders_to_load: List[str] = []
             if self.folders_list:
@@ -140,6 +143,9 @@ class TargetMediaLoaderWorker(qtc.QThread):
             print(f"[ERROR] Error in TargetMediaLoaderWorker: {exc}")
             traceback.print_exc()
         finally:
+            if started is not None:
+                elapsed_ms = (time.perf_counter() - started) * 1000
+                print(f"[TIMING] media_list.worker_done ms={elapsed_ms:.1f} cancelled={not self._running}")
             self.load_finished.emit()
 
     def _iter_sorted_recursive_media_files(self, folder_name: str):
@@ -263,6 +269,11 @@ class TargetMediaLoaderWorker(qtc.QThread):
         if self._running and folder_counts:
             self.folders_discovered.emit(list(folder_counts.items()))
 
+        started = getattr(self, "media_timing_started_at", None)
+        if started is not None:
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            print(f"[TIMING] media_list.scan_done ms={elapsed_ms:.1f} files={len(paired_entries)}")
+
         if self._running and paired_entries:
             self._process_media_concurrently(paired_entries)
 
@@ -274,8 +285,10 @@ class TargetMediaLoaderWorker(qtc.QThread):
     ) -> None:
         """
         Executes media extraction concurrently to maximize I/O throughput.
-        Maintains order by using executor.map.
+        Preserves input order while bounding queued work.
         """
+
+        samples = [] if os.getenv("VMF_MEDIA_TIMING") == "1" else None
 
         def _make_error_result(
             media_file_path: str, media_id: str, folder_key: str
@@ -288,20 +301,33 @@ class TargetMediaLoaderWorker(qtc.QThread):
             if not self._running:
                 return None
             # Guarantee a return tuple even on failure to maintain 1:1 progress counts
-            if not os.path.exists(media_file_path):
+            stat_started = time.perf_counter() if samples is not None else None
+            try:
+                source_stat = os.stat(media_file_path)
+            except OSError:
                 return _make_error_result(media_file_path, media_id, folder_key)
 
             file_type = misc_helpers.get_file_type(media_file_path)
             if not file_type:
                 return _make_error_result(media_file_path, media_id, folder_key)
 
+            stat_finished = time.perf_counter() if stat_started is not None else None
+            timing = {} if samples is not None else None
             thumbnail_result = common_widget_actions.extract_frame_as_image(
                 self.main_window,
                 media_file_path,
                 file_type,
                 cache_thumbnail=True,
                 return_metadata=self.metadata_enabled,
+                source_stat=source_stat,
+                timing=timing,
             )
+            if samples is not None:
+                samples.append((
+                    timing.get("cache_hit", False),
+                    (stat_finished - stat_started) * 1000,
+                    (time.perf_counter() - stat_finished) * 1000,
+                ))
 
             if self.metadata_enabled:
                 q_image, metadata = thumbnail_result
@@ -358,6 +384,16 @@ class TargetMediaLoaderWorker(qtc.QThread):
                 executor.shutdown(wait=True, cancel_futures=not self._running)
             except TypeError:
                 executor.shutdown(wait=True)
+
+        if samples:
+            hits = sum(hit for hit, _, _ in samples)
+            stat_ms = sum(stat for _, stat, _ in samples)
+            thumbnail_ms = sum(thumbnail for _, _, thumbnail in samples)
+            print(
+                f"[TIMING] media_list.thumbnail_work files={len(samples)} "
+                f"hits={hits} misses={len(samples) - hits} "
+                f"stat_sum_ms={stat_ms:.1f} thumbnail_sum_ms={thumbnail_ms:.1f}"
+            )
 
     def load_webcams(self):
         from app.ui.widgets.settings_layout_data import CAMERA_BACKENDS

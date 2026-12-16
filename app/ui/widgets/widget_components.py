@@ -30,6 +30,25 @@ if TYPE_CHECKING:
     from app.ui.main_ui import MainWindow
 
 
+class ElidedPushButton(QPushButton):
+    """Keep the full label for accessibility and elide it only when painting."""
+
+    def minimumSizeHint(self):
+        return QtCore.QSize(28, self.sizeHint().height())
+
+    def paintEvent(self, event):
+        option = QtWidgets.QStyleOptionButton()
+        self.initStyleOption(option)
+        contents = self.style().subElementRect(
+            QtWidgets.QStyle.SubElement.SE_PushButtonContents, option, self
+        )
+        option.text = option.fontMetrics.elidedText(
+            option.text, QtCore.Qt.TextElideMode.ElideRight, max(0, contents.width())
+        )
+        painter = QtWidgets.QStylePainter(self)
+        painter.drawControl(QtWidgets.QStyle.ControlElement.CE_PushButton, option)
+
+
 class TwoLineElidedLabel(QtWidgets.QLabel):
     def __init__(self, text: str = "", parent=None):
         super().__init__(parent)
@@ -590,6 +609,12 @@ class TargetMediaCardButton(CardButton):
             self._restore_pre_click_checked_state()
             return
 
+        image_started = (
+            time.perf_counter()
+            if self.file_type == "image" and os.getenv("VMF_MEDIA_TIMING") == "1"
+            else None
+        )
+
         # Deselect the currently selected video
         if main_window.selected_video_button:
             prev_btn = main_window.selected_video_button
@@ -632,7 +657,6 @@ class TargetMediaCardButton(CardButton):
 
         # Reset the frame counter
         main_window.video_processor.current_frame_number = 0
-        main_window.video_processor.media_path = self.media_path
         if not keep_target_faces:
             main_window.parameters = {}
             main_window.selected_target_face_id = None
@@ -642,6 +666,10 @@ class TargetMediaCardButton(CardButton):
         if main_window.video_processor.media_capture:
             misc_helpers.release_capture(main_window.video_processor.media_capture)
             main_window.video_processor.media_capture = None
+
+        # Publish the new path and type together before display or widget callbacks.
+        main_window.video_processor.media_path = self.media_path
+        main_window.video_processor.file_type = self.file_type
 
         frame = None
         max_frames_number = 0  # Initialize max_frames_number for either video or image
@@ -657,7 +685,7 @@ class TargetMediaCardButton(CardButton):
                 vfr_start = time.perf_counter()
                 misc_helpers.check_and_warn_vfr(self.media_path)
                 print(
-                    f"[INFO] Media Load [1/3]: Variable Frame Rate (VFR) validation completed in "
+                    f"[INFO] Media Load [1/3]: Background VFR probe scheduled in "
                     f"{time.perf_counter() - vfr_start:.3f}s for '{self.media_path}'."
                 )
             main_window.video_processor.media_rotation = rotation_angle
@@ -686,6 +714,7 @@ class TargetMediaCardButton(CardButton):
                 print(f"[ERROR] Error opening video {self.media_path}")
                 misc_helpers.release_capture(media_capture)
                 main_window.video_processor.media_path = None
+                main_window.video_processor.file_type = None
                 main_window.video_processor.media_capture = None
                 main_window.selected_video_button = None
                 main_window.scene.clear()
@@ -708,6 +737,7 @@ class TargetMediaCardButton(CardButton):
                 )
                 misc_helpers.release_capture(media_capture)
                 main_window.video_processor.media_path = None
+                main_window.video_processor.file_type = None
                 main_window.video_processor.media_capture = None
                 main_window.selected_video_button = None
                 main_window.scene.clear()
@@ -732,10 +762,15 @@ class TargetMediaCardButton(CardButton):
             main_window.video_processor.next_frame_to_display = 0
 
         elif self.file_type == "image":
-            frame = misc_helpers.read_image_file(self.media_path)
+            decode_started = time.perf_counter() if image_started is not None else None
+            frame = main_window.video_processor.read_target_image(self.media_path)
+            if decode_started is not None:
+                elapsed_ms = (time.perf_counter() - decode_started) * 1000
+                print(f"[TIMING] target_image.read ms={elapsed_ms:.1f} ok={frame is not None}")
             if frame is None:
                 print(f"[ERROR] Error opening image {self.media_path}")
                 main_window.video_processor.media_path = None
+                main_window.video_processor.file_type = None
                 main_window.video_processor.media_capture = None
                 main_window.selected_video_button = None
                 main_window.scene.clear()
@@ -761,6 +796,7 @@ class TargetMediaCardButton(CardButton):
                 print(f"[ERROR] Error opening webcam {self.webcam_index}")
                 misc_helpers.release_capture(media_capture)
                 main_window.video_processor.media_path = None
+                main_window.video_processor.file_type = None
                 main_window.video_processor.media_capture = None
                 main_window.selected_video_button = None
                 main_window.scene.clear()
@@ -788,6 +824,7 @@ class TargetMediaCardButton(CardButton):
                 )
                 misc_helpers.release_capture(media_capture)
                 main_window.video_processor.media_path = None
+                main_window.video_processor.file_type = None
                 main_window.video_processor.media_capture = None
                 main_window.selected_video_button = None
                 main_window.scene.clear()
@@ -815,9 +852,12 @@ class TargetMediaCardButton(CardButton):
                 main_window, pixmap, 0, reset_fit=True
             )
 
+        if image_started is not None:
+            elapsed_ms = (time.perf_counter() - image_started) * 1000
+            print(f"[TIMING] target_image.source_ready ms={elapsed_ms:.1f}")
+
         self.reset_related_widgets_and_values(keep_target_faces=keep_target_faces)
 
-        main_window.video_processor.file_type = self.file_type
         main_window.videoSeekSlider.blockSignals(
             True
         )  # Block signals to prevent unnecessary updates
@@ -847,22 +887,35 @@ class TargetMediaCardButton(CardButton):
 
         if not keep_target_faces:
             common_widget_actions.set_widgets_values_using_face_id_parameters(
-                main_window=main_window, face_id=None
+                main_window=main_window, face_id=None, refresh=False
             )
 
-        main_window.loading_new_media = True
-        common_widget_actions.refresh_frame(main_window, synchronous=True)
+        if self.file_type == "image":
+            # The source frame was already fitted above. Let it paint while the
+            # single-frame worker applies the current preview settings.
+            main_window.loading_new_media = False
+            if image_started is not None:
+                main_window.video_processor._target_image_timing_started_at = image_started
+            if not main_window.control.get("AutoSwapToggle"):
+                common_widget_actions.refresh_frame(main_window, debounce=False, fit_on_complete=True)
+            else:
+                main_window.graphicsViewFrame.viewport().repaint()
+        else:
+            main_window.loading_new_media = True
+            common_widget_actions.refresh_frame(main_window, synchronous=True)
 
         if main_window.control.get("AutoSwapToggle"):
             # Run detect on 0 frame or image
             card_actions.find_target_faces(main_window)
             if main_window.target_faces and not main_window.selected_target_face_id:
                 list(main_window.target_faces.values())[0].click()
-            common_widget_actions.refresh_frame(main_window)
+            if self.file_type == "image":
+                common_widget_actions.refresh_frame(main_window, debounce=False, fit_on_complete=True)
+            else:
+                common_widget_actions.refresh_frame(main_window)
+                from app.ui.widgets.actions import layout_actions
 
-            from app.ui.widgets.actions import layout_actions
-
-            layout_actions.fit_image_to_view_onchange(main_window)
+                layout_actions.fit_image_to_view_onchange(main_window)
 
         if (
             main_window.control["SendVirtCamFramesEnableToggle"]

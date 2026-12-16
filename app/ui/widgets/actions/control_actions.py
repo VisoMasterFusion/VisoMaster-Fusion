@@ -287,28 +287,6 @@ def change_theme(main_window: "MainWindow", new_theme):
             pass
 
 
-def handle_target_media_recursive_toggle(
-    main_window: "MainWindow", enabled: bool
-) -> None:
-    """Sync Settings -> Target Media Include Subfolders with the panel checkbox."""
-    from app.ui.widgets.actions import target_videos_list_actions
-
-    target_videos_list_actions.on_target_subfolders_toggled(
-        main_window, bool(enabled), from_settings=True
-    )
-
-
-def handle_input_faces_recursive_toggle(
-    main_window: "MainWindow", enabled: bool
-) -> None:
-    """Sync Settings -> Input Faces Include Subfolders with the panel checkbox."""
-    from app.ui.widgets.actions import input_faces_list_actions
-
-    input_faces_list_actions.on_input_faces_subfolders_toggled(
-        main_window, bool(enabled), from_settings=True
-    )
-
-
 def set_video_playback_fps(main_window: "MainWindow", set_video_fps=False):
     # print("Called set_video_playback_fps()")
     if getattr(main_window, "_batch_update_in_progress", False):
@@ -1741,28 +1719,12 @@ def handle_auto_load_target_folder_toggle(
 
     # Widgets already hold the new UI value; control is updated after this handler.
     main_widget = main_window.parameter_widgets.get("AutoLoadTargetFolderToggle")
-    recursive_widget = main_window.parameter_widgets.get(
-        "AutoLoadTargetFolderRecursiveToggle"
-    )
     if main_widget is not None:
         main_window.control["AutoLoadTargetFolderToggle"] = bool(
             main_widget.isChecked()
         )
-    if recursive_widget is not None:
-        main_window.control["AutoLoadTargetFolderRecursiveToggle"] = bool(
-            recursive_widget.isChecked()
-        )
 
     watch_enabled = bool(main_window.control.get("AutoLoadTargetFolderToggle", False))
-
-    # Main OFF → force subfolders OFF
-    if not watch_enabled:
-        if recursive_widget is not None and recursive_widget.isChecked():
-            recursive_widget.blockSignals(True)
-            recursive_widget.setChecked(False)
-            recursive_widget.blockSignals(False)
-        main_window.control["AutoLoadTargetFolderRecursiveToggle"] = False
-
     if watch_enabled:
         line = getattr(main_window, "targetVideosPathLineEdit", None)
         current = (line.text() or "").strip() if line is not None else ""

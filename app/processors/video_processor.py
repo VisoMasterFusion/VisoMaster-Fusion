@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Tuple, Optional, List
 import time
 import math
 import subprocess
+import sys
 from pathlib import Path
 import os
 import gc
@@ -234,9 +235,10 @@ class VideoProcessor(QObject):
         self._cached_raw_frame_number: int | None = None
         self._cached_raw_frame_target_height: int | None = None
         self._cached_raw_frame_bgr: numpy.ndarray | None = None
-        self._cached_raw_image_path: str | None = None
+        self._cached_raw_image_version = None
         self._cached_raw_image_target_height: int | None = None
         self._cached_raw_image_bgr: numpy.ndarray | None = None
+        self._cached_resized_image_bgr = None
 
         # --- Signal Connections ---
         self.frame_processed_signal.connect(self.store_frame_to_display)
@@ -430,6 +432,11 @@ class VideoProcessor(QObject):
             )
 
         self.current_frame = frame
+        started = getattr(self, "_target_image_timing_started_at", None)
+        if generation != 0 and self.file_type == "image" and started is not None:
+            self._target_image_timing_started_at = None
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            print(f"[TIMING] target_image.preview_ready ms={elapsed_ms:.1f}")
         common_widget_actions.update_gpu_memory_progressbar(self.main_window)
 
         # Check if auto-fit was requested for this generation in the WorkerPoolManager
@@ -1261,14 +1268,16 @@ class VideoProcessor(QObject):
         )
 
     def _clear_single_frame_preview_caches(self):
+        self._target_image_timing_started_at = None
         self._last_requested_frame_num = None
         self._cached_raw_frame_media_path = None
         self._cached_raw_frame_number = None
         self._cached_raw_frame_target_height = None
         self._cached_raw_frame_bgr = None
-        self._cached_raw_image_path = None
+        self._cached_raw_image_version = None
         self._cached_raw_image_target_height = None
         self._cached_raw_image_bgr = None
+        self._cached_resized_image_bgr = None
         self._seek_cached_frame = None
 
     def start_frame_worker(
@@ -1278,17 +1287,55 @@ class VideoProcessor(QObject):
         is_single_frame=False,
         synchronous=False,
         fit_on_complete: bool = False,
+        *,
+        debounce: bool = True,
     ):
         """Facade: Forwards single-frame UI processing to the WorkerPoolManager."""
         return self.worker_pool_manager.start_single_frame_worker(
-            frame_number, frame, is_single_frame, synchronous, fit_on_complete
+            frame_number, frame, is_single_frame, synchronous, fit_on_complete,
+            debounce=debounce,
         )
+
+    def read_target_image(self, path, target_height=None):
+        """Reuse the selected source image and its most recent processing size."""
+        timing = os.getenv("VMF_MEDIA_TIMING") == "1"
+        started = time.perf_counter() if timing else None
+        version = misc_helpers.media_file_version(path)
+        checked = time.perf_counter() if timing else None
+        if (
+            version is None or version != self._cached_raw_image_version
+            or self._cached_raw_image_bgr is None
+        ):
+            frame = misc_helpers.read_image_file(path)
+            self._cached_raw_image_version = version
+            self._cached_raw_image_bgr = frame
+            self._cached_raw_image_target_height = None
+            self._cached_resized_image_bgr = None
+            if timing:
+                stat_ms = (checked - started) * 1000
+                read_decode_ms = (time.perf_counter() - checked) * 1000
+                print(f"[TIMING] target_image.cache_miss stat_ms={stat_ms:.1f} read_decode_ms={read_decode_ms:.1f}")
+        elif timing:
+            print(f"[TIMING] target_image.cache_hit stat_ms={(checked - started) * 1000:.1f}")
+        frame = self._cached_raw_image_bgr
+        if frame is None or target_height is None or frame.shape[0] <= target_height:
+            return frame
+        if self._cached_raw_image_target_height != target_height:
+            height, width = frame.shape[:2]
+            self._cached_resized_image_bgr = cv2.resize(
+                frame, (max(1, int(width * (target_height / height))), target_height),
+                interpolation=cv2.INTER_AREA,
+            )
+            self._cached_raw_image_target_height = target_height
+        return self._cached_resized_image_bgr
 
     def process_current_frame(
         self,
         synchronous: bool = False,
         fit_on_complete: bool = False,
         suppress_raw_preview: bool = False,
+        *,
+        debounce: bool = True,
     ) -> "FrameWorker | None":
         """
         Process the single, currently selected frame (e.g., after seek or for image).
@@ -1423,30 +1470,8 @@ class VideoProcessor(QObject):
                     self.main_window.last_seek_read_failed = True
 
         elif self.file_type == "image":
-            is_cached = (
-                self._cached_raw_image_path == self.media_path
-                and self._cached_raw_image_target_height == target_height
-                and self._cached_raw_image_bgr is not None
-            )
-
-            if is_cached:
-                frame_bgr = self._cached_raw_image_bgr
-            else:
-                frame_bgr = misc_helpers.read_image_file(self.media_path)
-                if frame_bgr is not None:
-                    self._cached_raw_image_path = self.media_path
-                    self._cached_raw_image_target_height = target_height
-                    self._cached_raw_image_bgr = frame_bgr.copy()
-
+            frame_bgr = self.read_target_image(self.media_path, target_height)
             if frame_bgr is not None:
-                if target_height is not None and frame_bgr.shape[0] > target_height:
-                    h, w = frame_bgr.shape[:2]
-                    scale = target_height / h
-                    new_w = int(w * scale)
-                    frame_bgr = cv2.resize(
-                        frame_bgr, (new_w, target_height), interpolation=cv2.INTER_AREA
-                    )
-
                 frame_to_process = numpy.ascontiguousarray(
                     frame_bgr[..., ::-1]
                 )  # BGR to RGB
@@ -1500,6 +1525,7 @@ class VideoProcessor(QObject):
                 is_single_frame=True,
                 synchronous=synchronous,
                 fit_on_complete=fit_on_complete,
+                debounce=debounce,
             )
 
         return None
@@ -1520,13 +1546,24 @@ class VideoProcessor(QObject):
         self.stop_processing(refresh_current_frame=False, _from_fatal_error=True)
 
     def _export_checkpoint(self, checkpoint, output, fps: float, *, allow_partial=False) -> int:
-        return VideoProcessor._run_blocking_off_gui(
-            lambda: checkpoint.finalize(
-                Path(output), fps, allow_partial=allow_partial,
-                progress=self.processing_heartbeat_signal.emit,
-            ),
-            owner=self,
-        )
+        try:
+            return VideoProcessor._run_blocking_off_gui(
+                lambda: checkpoint.finalize(
+                    Path(output), fps, allow_partial=allow_partial,
+                    progress=self.processing_heartbeat_signal.emit,
+                ),
+                owner=self,
+            )
+        except Exception:
+            script = Path(__file__).resolve().parents[2] / "tools" / "export_recording_checkpoint.py"
+            command = subprocess.list2cmdline(
+                [sys.executable, str(script), str(checkpoint.manifest), str(Path(output).parent)]
+            )
+            print(
+                f"[INFO] Retry checkpoint export in Command Prompt: {command}",
+                flush=True,
+            )
+            raise
 
     def _finalize_recovered_checkpoint(self, checkpoint) -> None:
         self.last_processing_error = None

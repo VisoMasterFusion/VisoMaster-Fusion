@@ -1401,6 +1401,8 @@ def _make_batch_main_window(*widgets):
         processing=False,
         is_processing_segments=False,
         process_current_frame=MagicMock(side_effect=lambda synchronous=True: None),
+        read_target_image=MagicMock(return_value=frame),
+        _clear_single_frame_preview_caches=MagicMock(),
         stop_processing=MagicMock(side_effect=lambda *_args, **_kwargs: None),
     )
     return SimpleNamespace(
@@ -1454,11 +1456,6 @@ def test_process_batch_images_all_faces_uses_non_confirming_close(
     )
     monkeypatch.setattr(
         video_actions_env.module.misc_helpers,
-        "read_image_file",
-        lambda *_args, **_kwargs: _FakeBatchFrame(),
-    )
-    monkeypatch.setattr(
-        video_actions_env.module.misc_helpers,
         "get_output_file_path",
         lambda *_args, **_kwargs: "E:/output/image_1.png",
     )
@@ -1487,8 +1484,9 @@ def test_process_batch_images_all_faces_uses_non_confirming_close(
     assert "Successfully processed: 1" in message
 
 
-def test_process_batch_images_mixed_batch_uses_non_confirming_close(
-    monkeypatch, video_actions_env
+@pytest.mark.parametrize("first_frame_ok", [True, False])
+def test_process_batch_images_mixed_batch_checks_video_first_frame(
+    monkeypatch, video_actions_env, first_frame_ok,
 ):
     _FakeProgressDialog.instances = []
     _FakeProgressDialog.confirmed_sequence = [False]
@@ -1515,11 +1513,6 @@ def test_process_batch_images_mixed_batch_uses_non_confirming_close(
     )
     monkeypatch.setattr(
         video_actions_env.module.os, "makedirs", lambda *_args, **_kwargs: None
-    )
-    monkeypatch.setattr(
-        video_actions_env.module.misc_helpers,
-        "read_image_file",
-        lambda *_args, **_kwargs: _FakeBatchFrame(),
     )
     monkeypatch.setattr(
         video_actions_env.module.misc_helpers,
@@ -1555,7 +1548,7 @@ def test_process_batch_images_mixed_batch_uses_non_confirming_close(
     monkeypatch.setattr(
         video_actions_env.module.misc_helpers,
         "read_frame",
-        lambda *_args, **_kwargs: (True, _FakeBatchFrame()),
+        lambda *_args, **_kwargs: (first_frame_ok, _FakeBatchFrame() if first_frame_ok else None),
     )
     monkeypatch.setattr(
         video_actions_env.module.misc_helpers,
@@ -1567,11 +1560,8 @@ def test_process_batch_images_mixed_batch_uses_non_confirming_close(
         "release_capture",
         lambda *_args, **_kwargs: None,
     )
-    monkeypatch.setattr(
-        video_actions_env.module,
-        "record_video",
-        lambda mw, _checked: setattr(mw.video_processor, "processing", False),
-    )
+    record_video = MagicMock()
+    monkeypatch.setattr(video_actions_env.module, "record_video", record_video)
     monkeypatch.setattr(
         video_actions_env.module.QtCore.QThread, "msleep", lambda *_args: None
     )
@@ -1585,7 +1575,13 @@ def test_process_batch_images_mixed_batch_uses_non_confirming_close(
             2
         ]
     )
-    assert "Successfully processed: 2" in message
+    if first_frame_ok:
+        record_video.assert_called_once_with(main_window, True)
+        assert "Successfully processed: 2" in message
+    else:
+        record_video.assert_not_called()
+        assert "Successfully processed: 1" in message
+        assert "Failed to process: 1" in message
 
 
 def test_process_batch_images_cancelled_video_is_not_counted_completed(

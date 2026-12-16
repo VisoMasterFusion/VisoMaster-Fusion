@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
+import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -39,16 +40,32 @@ from app.ui.widgets.sortable_widgets import (
 )
 
 
-def test_network_video_thumbnail_reads_first_frame(qapp, monkeypatch):
+@pytest.mark.parametrize(
+    "network_media, black_frames, frame_count, expected_reads",
+    [
+        (False, 0, 1, 1),
+        (False, 12, 24, 1),
+        (True, 0, 1, 1),
+        (True, 1, 24, 12),
+        (True, 12, 24, 12),
+        (True, 1, 4, 5),
+    ],
+)
+def test_video_thumbnail_seeks_to_middle_locally_and_limits_network_reads(
+    qapp, monkeypatch, network_media, black_frames, frame_count, expected_reads,
+):
     from app.processors.video_utils import nv_video_codec
 
     capture = MagicMock()
     capture.is_gpu_backed = False
     capture.get.return_value = 20
-    capture.read.return_value = (True, np.zeros((16, 32, 3), dtype=np.uint8))
+    values = [0] * black_frames + list(range(61, 61 + frame_count - black_frames))
+    capture.read.side_effect = [
+        (True, np.full((16, 32, 3), value, dtype=np.uint8)) for value in values
+    ] + [(False, None)]
     open_capture = MagicMock(return_value=capture)
     monkeypatch.setattr(nv_video_codec, "open_opencv_video_capture", open_capture)
-    monkeypatch.setattr(common_actions.misc_helpers, "is_network_media_path", lambda _path: True)
+    monkeypatch.setattr(common_actions.misc_helpers, "is_network_media_path", lambda _path: network_media)
     monkeypatch.setattr(common_actions, "get_video_rotation", lambda _path: 0)
     manager = MagicMock()
     manager.find_existing_thumbnail.return_value = None
@@ -58,9 +75,16 @@ def test_network_video_thumbnail_reads_first_frame(qapp, monkeypatch):
         SimpleNamespace(thumbnail_manager=manager), path, "video", return_metadata=True,
     )
 
-    open_capture.assert_called_once_with(path, open_timeout_ms=5000, thumbnail=True)
-    capture.read.assert_called_once_with()
-    assert all(args[0] != common_actions.cv2.CAP_PROP_POS_FRAMES for args, _ in capture.set.call_args_list)
+    open_capture.assert_called_once_with(
+        path, open_timeout_ms=5000 if network_media else None, thumbnail=network_media,
+    )
+    assert capture.read.call_count == expected_reads
+    assert image.pixelColor(0, 0).red() == values[min(expected_reads, frame_count) - 1]
+    seek_positions = [
+        args[1] for args, _ in capture.set.call_args_list
+        if args[0] == common_actions.cv2.CAP_PROP_POS_FRAMES
+    ]
+    assert seek_positions == ([] if network_media else [10])
     assert not image.isNull() and metadata.total_frames == 20
 
 
@@ -115,6 +139,51 @@ def test_media_toolbar_stays_centered_and_fits_scan_tools(qapp):
         assert abs(left + right - viewport.width()) <= 2
         assert last.width() >= last.sizeHint().width()
         assert last.height() >= last.sizeHint().height()
+    host.close()
+
+
+
+def test_expanded_scan_toolbar_centers_and_shrinks_gaps(qapp):
+    from app.ui.main_ui import MainWindow
+    from app.ui.widgets.actions import video_control_actions
+
+    host = QtWidgets.QWidget()
+    host.verticalLayoutMediaControls = QtWidgets.QVBoxLayout(host)
+    host.horizontalLayoutMediaButtons = QtWidgets.QHBoxLayout()
+    host.verticalLayoutMediaControls.addLayout(host.horizontalLayoutMediaButtons)
+    host.videoSeekSlider = QtWidgets.QSlider(host)
+    host.dropped_frames = set()
+    host._queue_media_controls_balance = lambda: MainWindow._sync_media_controls_balance(host)
+
+    video_control_actions.add_scan_review_controls(host)
+    host.resize(1080, 100)
+    host.show()
+    qapp.processEvents()
+    assert host.scanToolsSection.isHidden()
+    host.scanToolsToggleButton.click()
+    qapp.processEvents()
+    assert host.scanToolsSection.isVisible()
+
+    spacings = []
+    wide = host.scanControlsLayout.sizeHint().width() + 140
+    for width in (wide, 620, wide):
+        host.resize(width, 100)
+        qapp.processEvents()
+        host._queue_media_controls_balance()
+        qapp.processEvents()
+        viewport = host.scanControlsContainer
+        first, last = host.runScanButton, host.clearDroppedFramesButton
+        left = first.mapTo(viewport, QtCore.QPoint()).x()
+        right = last.mapTo(viewport, QtCore.QPoint(last.width(), 0)).x()
+        assert host.width() == width
+        assert 0 <= left < right <= viewport.width()
+        assert abs(left + right - viewport.width()) <= 2
+        assert (last.width() < last.sizeHint().width()) == (width < wide)
+        spacings.append(host.scanControlsLayout.spacing())
+
+    assert spacings[0] == spacings[2] > spacings[1]
+    host.scanToolsToggleButton.click()
+    assert host.scanToolsSection.isHidden()
     host.close()
 
 
@@ -452,59 +521,51 @@ def test_input_face_shift_selection_spans_folder_headers(qapp, tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 6. Subfolders bidirectional sync & Filter actions
+# 6. Panel subfolder controls & Filter actions
 # ---------------------------------------------------------------------------
 
 
-def test_subfolders_bidirectional_sync(qapp):
-    t_inline = QtWidgets.QCheckBox("Subfolders")
-    t_settings = QtWidgets.QCheckBox("Target Media Include Subfolders")
-    f_inline = QtWidgets.QCheckBox("Subfolders")
-    f_settings = QtWidgets.QCheckBox("Input Faces Include Subfolders")
-
-    mw = SimpleNamespace(
-        control={
-            "TargetMediaFolderRecursiveToggle": False,
-            "InputFacesFolderRecursiveToggle": False,
-        },
-        parameter_widgets={
-            "TargetMediaFolderRecursiveToggle": t_settings,
-            "InputFacesFolderRecursiveToggle": f_settings,
-        },
-        targetVideosSubfoldersCheckBox=t_inline,
-        inputFacesSubfoldersCheckBox=f_inline,
-        _loaded_target_folder_paths=[],
-        _loaded_input_face_folder_paths=[],
+def test_panel_subfolders_controls_loading_and_watch(qapp, monkeypatch):
+    target_checkbox = QtWidgets.QCheckBox("Subfolders")
+    faces_checkbox = QtWidgets.QCheckBox("Subfolders")
+    window = SimpleNamespace(
+        control={"AutoLoadTargetFolderToggle": True},
+        parameter_widgets={},
+        targetVideosSubfoldersCheckBox=target_checkbox,
+        inputFacesSubfoldersCheckBox=faces_checkbox,
+        video_processor=SimpleNamespace(processing=True),
+        _loaded_target_folder_paths=["target"],
+        _loaded_input_face_folder_paths=["faces"],
         scan_issue_worker=None,
     )
-
-    # Toggle from inline -> updates control + settings widget
-    target_videos_list_actions.on_target_subfolders_toggled(
-        mw, True, from_settings=False
+    watch = MagicMock()
+    reload_target = MagicMock()
+    reload_faces = MagicMock()
+    monkeypatch.setattr(list_view_actions, "set_target_folder_auto_watch", watch)
+    monkeypatch.setattr(list_view_actions, "reload_loaded_target_folders", reload_target)
+    monkeypatch.setattr(list_view_actions, "reload_loaded_input_face_folders", reload_faces)
+    target_checkbox.toggled.connect(
+        lambda checked: target_videos_list_actions.on_target_subfolders_toggled(window, checked)
     )
-    assert mw.control["TargetMediaFolderRecursiveToggle"] is True
-    assert t_settings.isChecked() is True
-    assert t_inline.isChecked() is True
-
-    # Toggle from settings -> updates control + inline widget
-    target_videos_list_actions.on_target_subfolders_toggled(
-        mw, False, from_settings=True
+    faces_checkbox.toggled.connect(
+        lambda checked: input_faces_list_actions.on_input_faces_subfolders_toggled(window, checked)
     )
-    assert mw.control["TargetMediaFolderRecursiveToggle"] is False
-    assert t_inline.isChecked() is False
 
-    # Same for Input Faces
-    input_faces_list_actions.on_input_faces_subfolders_toggled(
-        mw, True, from_settings=False
-    )
-    assert mw.control["InputFacesFolderRecursiveToggle"] is True
-    assert f_settings.isChecked() is True
+    target_checkbox.setChecked(True)
+    faces_checkbox.setChecked(True)
+    assert window.control["TargetMediaFolderRecursiveToggle"] is True
+    assert window.control["InputFacesFolderRecursiveToggle"] is True
+    watch.assert_called_once_with(window, True, scan_on_bind=False)
+    reload_target.assert_called_once_with(window)
+    reload_faces.assert_called_once_with(window)
 
-    input_faces_list_actions.on_input_faces_subfolders_toggled(
-        mw, False, from_settings=True
-    )
-    assert mw.control["InputFacesFolderRecursiveToggle"] is False
-    assert f_inline.isChecked() is False
+    window.control["TargetMediaFolderRecursiveToggle"] = False
+    window.control["InputFacesFolderRecursiveToggle"] = False
+    common_actions.set_control_widgets_values(window)
+    assert not target_checkbox.isChecked()
+    assert not faces_checkbox.isChecked()
+    reload_target.assert_called_once_with(window)
+    reload_faces.assert_called_once_with(window)
 
 
 def test_synchronous_filter_actions_on_sortable_lists(qapp, tmp_path):
@@ -1379,8 +1440,8 @@ def test_find_target_faces_uses_vr_detection_when_vr_mode_enabled(qapp):
             "app.ui.widgets.actions.video_control_actions.block_if_issue_scan_active",
             return_value=False,
         ),
-        patch(
-            "app.ui.widgets.actions.card_actions.misc_helpers.read_image_file",
+        patch.object(
+            main_window.video_processor, "read_target_image", create=True,
             return_value=np.zeros((160, 320, 3), dtype=np.uint8),
         ),
         patch(
@@ -1477,8 +1538,8 @@ def test_find_target_faces_removed_face_threshold_uses_60_on_0_100_scale(qapp):
             "app.ui.widgets.actions.video_control_actions.block_if_issue_scan_active",
             return_value=False,
         ),
-        patch(
-            "app.ui.widgets.actions.card_actions.misc_helpers.read_image_file",
+        patch.object(
+            main_window.video_processor, "read_target_image", create=True,
             return_value=np.zeros((128, 128, 3), dtype=np.uint8),
         ),
         patch(
@@ -1558,11 +1619,6 @@ def test_find_target_faces_bypasses_bytetrack_and_uses_valid_fallback_defaults(
     monkeypatch.setattr(
         video_control_actions, "block_if_issue_scan_active", lambda *_a, **_k: False
     )
-    monkeypatch.setattr(
-        card_actions.misc_helpers,
-        "read_image_file",
-        lambda _p: np.zeros((64, 64, 3), dtype=np.uint8),
-    )
     captured_calls: list[tuple[tuple, dict]] = []
 
     def _fake_run_detect(*args, **kwargs):
@@ -1577,6 +1633,7 @@ def test_find_target_faces_bypasses_bytetrack_and_uses_valid_fallback_defaults(
         loading_new_media=False,
         video_processor=SimpleNamespace(
             media_path="sample.png",
+            read_target_image=lambda _p: np.zeros((64, 64, 3), dtype=np.uint8),
             file_type="image",
             media_capture=None,
             processing=False,
@@ -1721,8 +1778,8 @@ def test_find_target_faces_adds_both_similar_faces_in_same_frame(qapp):
             "app.ui.widgets.actions.video_control_actions.block_if_issue_scan_active",
             return_value=False,
         ),
-        patch(
-            "app.ui.widgets.actions.card_actions.misc_helpers.read_image_file",
+        patch.object(
+            main_window.video_processor, "read_target_image", create=True,
             return_value=np.zeros((128, 200, 3), dtype=np.uint8),
         ),
         patch(
@@ -1799,8 +1856,8 @@ def test_find_target_faces_adds_second_similar_face_when_first_already_exists(qa
             "app.ui.widgets.actions.video_control_actions.block_if_issue_scan_active",
             return_value=False,
         ),
-        patch(
-            "app.ui.widgets.actions.card_actions.misc_helpers.read_image_file",
+        patch.object(
+            main_window.video_processor, "read_target_image", create=True,
             return_value=np.zeros((128, 200, 3), dtype=np.uint8),
         ),
         patch(
@@ -1834,3 +1891,31 @@ def test_find_target_faces_adds_second_similar_face_when_first_already_exists(qa
         )
         card_actions.find_target_faces(main_window, clear_removed_faces=True)
         assert len(main_window.target_faces) == 2
+
+
+def test_target_list_warm_thumbnail_queries_source_once(qapp, tmp_path, monkeypatch):
+    from app.ui.widgets.ui_workers import TargetMediaLoaderWorker
+
+    path = tmp_path / "warm.png"
+    path.write_bytes(b"fixture")
+    manager = ThumbnailManager(thumbnail_dir=tmp_path / "thumbs")
+    frame = np.zeros((32, 48, 3), dtype=np.uint8)
+    manager.create_thumbnail(frame, path, metadata=MediaMetadata(48, 32, 1))
+    window = SimpleNamespace(control={}, thumbnail_manager=manager)
+    worker = TargetMediaLoaderWorker(window)
+    ready = MagicMock()
+    worker.thumbnail_ready.connect(ready)
+
+    real_stat = os.stat
+    source_calls = []
+
+    def stat(source, *args, **kwargs):
+        if isinstance(source, (str, os.PathLike)) and os.fspath(source) == str(path):
+            source_calls.append(source)
+        return real_stat(source, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", stat)
+    worker._process_media_concurrently([(str(path), "id", str(tmp_path))])
+
+    ready.assert_called_once()
+    assert source_calls == [str(path)]

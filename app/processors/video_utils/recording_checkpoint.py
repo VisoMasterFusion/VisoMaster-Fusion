@@ -230,6 +230,13 @@ def _probe_segment(path: Path, *, finalized: bool = False) -> tuple[int, list[di
         raise CheckpointError(f"Cannot validate segment {path}: {exc}") from exc
 
 
+def _source_input_options(path: Path) -> list[str]:
+    # Chapters are outside the audio and video streams used by recovery.
+    if path.suffix.lower() in {".mp4", ".mov", ".m4v", ".m4a", ".3gp", ".3g2", ".mj2"}:
+        return ["-ignore_chapters", "1"]
+    return []
+
+
 def _source_audio_timing(path: Path) -> tuple[bool, float]:
     """Check for source audio and read the video origin in FFmpeg input time."""
     try:
@@ -242,6 +249,7 @@ def _source_audio_timing(path: Path) -> tuple[bool, float]:
                 "stream=codec_type,start_time:format=start_time",
                 "-of",
                 "json",
+                *_source_input_options(path),
                 str(path),
             ],
             check=True,
@@ -922,7 +930,7 @@ class RecordingCheckpoint:
                         str(frame_count / fps),
                     ]
                 ),
-                *(["-vn", "-i", str(media)] if source_has_audio else []),
+                *(["-vn", *_source_input_options(media), "-i", str(media)] if source_has_audio else []),
                 *(["-filter_complex_script", str(audio_graph)] if filter_audio else []),
                 "-map",
                 "0:v:0",

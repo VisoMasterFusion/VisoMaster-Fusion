@@ -113,7 +113,7 @@ class ThumbnailManager:
         """
         os.makedirs(self.thumbnail_dir, exist_ok=True)
 
-    def _get_file_hash(self, file_path: str) -> str:
+    def _get_file_hash(self, file_path: str, source_stat=None) -> str:
         """
         Generates a unique hash for a file based on its name and size.
 
@@ -124,11 +124,11 @@ class ThumbnailManager:
             str: A unique MD5 hash string for the file.
         """
         name = os.path.basename(file_path)
-        file_size = os.path.getsize(file_path)
+        file_size = source_stat.st_size if source_stat is not None else os.path.getsize(file_path)
         hash_input = f"{name}_{file_size}"
         return hashlib.md5(hash_input.encode("utf-8")).hexdigest()
 
-    def get_thumbnail_path(self, file_path: str) -> Tuple[str, str]:
+    def get_thumbnail_path(self, file_path: str, *, source_stat=None) -> Tuple[str, str]:
         """
         Generates the potential paths for a thumbnail (PNG and JPG).
 
@@ -138,12 +138,12 @@ class ThumbnailManager:
         Returns:
             tuple[str, str]: A tuple containing the ideal PNG path and the fallback JPG path.
         """
-        file_hash = self._get_file_hash(file_path)
+        file_hash = self._get_file_hash(file_path, source_stat)
         png_path = os.path.join(self.thumbnail_dir, f"{file_hash}.png")
         jpg_path = os.path.join(self.thumbnail_dir, f"{file_hash}.jpg")
         return png_path, jpg_path
 
-    def find_existing_thumbnail(self, file_path: str) -> str | None:
+    def find_existing_thumbnail(self, file_path: str, *, source_stat=None) -> str | None:
         """
         Checks for an existing thumbnail file (PNG or JPG) and returns its path.
 
@@ -153,7 +153,7 @@ class ThumbnailManager:
         Returns:
             str | None: The path to the existing thumbnail, or None if it doesn't exist.
         """
-        png_path, jpg_path = self.get_thumbnail_path(file_path)
+        png_path, jpg_path = self.get_thumbnail_path(file_path, source_stat=source_stat)
         with self._lock:
             if os.path.exists(png_path):
                 return png_path
@@ -161,12 +161,12 @@ class ThumbnailManager:
                 return jpg_path
         return None
 
-    def _build_metadata_payload(self, file_path: str, metadata) -> str | None:
+    def _build_metadata_payload(self, file_path: str, metadata, source_stat=None) -> str | None:
         if metadata is None:
             return None
 
         try:
-            stat = os.stat(file_path)
+            stat = source_stat if source_stat is not None else os.stat(file_path)
         except OSError:
             return None
 
@@ -184,9 +184,9 @@ class ThumbnailManager:
         }
         return json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
 
-    def _metadata_payload_is_current(self, payload: dict, file_path: str) -> bool:
+    def _metadata_payload_is_current(self, payload: dict, file_path: str, source_stat=None) -> bool:
         try:
-            stat = os.stat(file_path)
+            stat = source_stat if source_stat is not None else os.stat(file_path)
         except OSError:
             return False
 
@@ -196,8 +196,8 @@ class ThumbnailManager:
             and int(payload.get("source_mtime_ns", -1)) == int(stat.st_mtime_ns)
         )
 
-    def _metadata_from_payload(self, payload: dict, file_path: str):
-        if not self._metadata_payload_is_current(payload, file_path):
+    def _metadata_from_payload(self, payload: dict, file_path: str, source_stat=None):
+        if not self._metadata_payload_is_current(payload, file_path, source_stat):
             return None
 
         media = payload.get("media", {})
@@ -212,7 +212,7 @@ class ThumbnailManager:
         except (TypeError, ValueError):
             return None
 
-    def get_thumbnail_metadata(self, thumbnail_path: str, file_path: str):
+    def get_thumbnail_metadata(self, thumbnail_path: str, file_path: str, *, source_stat=None):
         """Read cached media metadata embedded in a thumbnail image."""
         try:
             with self._lock:
@@ -240,10 +240,10 @@ class ThumbnailManager:
             payload = json.loads(raw_payload)
         except json.JSONDecodeError:
             return None
-        return self._metadata_from_payload(payload, file_path)
+        return self._metadata_from_payload(payload, file_path, source_stat)
 
     def create_thumbnail(
-        self, frame: np.ndarray, file_path: str | Path, metadata=None
+        self, frame: np.ndarray, file_path: str | Path, metadata=None, *, source_stat=None
     ) -> Optional[str]:
         """
         Saves a given frame as an optimized thumbnail image.
@@ -259,7 +259,7 @@ class ThumbnailManager:
             Optional[str]: The written thumbnail file path.
         """
         file_str = str(file_path)
-        png_path, jpg_path = self.get_thumbnail_path(file_str)
+        png_path, jpg_path = self.get_thumbnail_path(file_str, source_stat=source_stat)
 
         # Color format conversion to avoid errors
         if len(frame.shape) == 2:
@@ -280,7 +280,7 @@ class ThumbnailManager:
             frame, (width, height), interpolation=cv2.INTER_LANCZOS4
         )
 
-        metadata_payload = self._build_metadata_payload(file_str, metadata)
+        metadata_payload = self._build_metadata_payload(file_str, metadata, source_stat)
         max_png_bytes = 80 * 1024
 
         if not metadata_payload:
@@ -1023,6 +1023,8 @@ def probe_media_metadata(media_file_path, file_type) -> Optional[MediaMetadata]:
         try:
             with Image.open(media_file_path) as img:
                 width, height = img.size
+                if img.getexif().get(274) in (5, 6, 7, 8):
+                    width, height = height, width
         except Exception as e:
             print(f"[WARN] Could not read image metadata for {media_file_path}: {e}")
             return None
@@ -1597,10 +1599,22 @@ def release_capture(capture_obj: cv2.VideoCapture):
             _capture_locks.pop(obj_id, None)
 
 
-def read_image_file(image_path):
+def media_file_version(path):
+    """Return the identity and revision of an on-disk media file."""
+    path = os.path.abspath(path)
+    try:
+        # Preserve the spelling used for I/O; Windows cloud providers can
+        # resolve case-folded paths differently even on case-insensitive volumes.
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return os.path.normcase(path), stat.st_mtime_ns, stat.st_size, stat.st_ino
+
+
+def read_image_file(image_path, flags=cv2.IMREAD_COLOR):
     try:
         img_array = np.fromfile(image_path, np.uint8)
-        img = cv2.imdecode(img_array, cv2.IMREAD_COLOR)  # Always load as BGR
+        img = cv2.imdecode(img_array, flags)
     except Exception as e:
         print(f"[ERROR] Failed to load {image_path}: {e}")
         return None
@@ -1610,6 +1624,26 @@ def read_image_file(image_path):
         return None
 
     return img  # Return BGR format
+
+
+def read_image_thumbnail(image_path, metadata, bounds):
+    """Use JPEG's native decode scaling when it can satisfy the thumbnail size."""
+    flags = cv2.IMREAD_COLOR
+    if metadata is not None and Path(image_path).suffix.lower() in (".jpg", ".jpeg"):
+        width, height = metadata.width, metadata.height
+        if width > 0 and height > 0:
+            for divisor, reduced in (
+                (8, cv2.IMREAD_REDUCED_COLOR_8),
+                (4, cv2.IMREAD_REDUCED_COLOR_4),
+                (2, cv2.IMREAD_REDUCED_COLOR_2),
+            ):
+                if width >= divisor * bounds[0] or height >= divisor * bounds[1]:
+                    flags = reduced
+                    break
+    if flags == cv2.IMREAD_COLOR:
+        return read_image_file(image_path)
+    frame = read_image_file(image_path, flags)
+    return frame if frame is not None else read_image_file(image_path)
 
 
 def get_output_file_path(

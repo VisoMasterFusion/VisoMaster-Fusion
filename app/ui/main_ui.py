@@ -179,7 +179,10 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.scan_tools_expanded = False
         self.scan_issue_worker = None
         self.parameters_list = {}
-        self.control: ControlTypes = {}
+        self.control: ControlTypes = {
+            "TargetMediaFolderRecursiveToggle": False,
+            "InputFacesFolderRecursiveToggle": False,
+        }
         self.parameter_widgets: ParametersWidgetTypes = {}
         # First-run defaults only: a saved workspace's own section states
         # (loaded later) always take priority over these. Keeps the two
@@ -618,17 +621,6 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             data_type="control",
             section_namespace="settings",
         )
-        # Sync initial inline Subfolders checkboxes from Settings control defaults
-        if hasattr(self, "targetVideosSubfoldersCheckBox"):
-            with QtCore.QSignalBlocker(self.targetVideosSubfoldersCheckBox):
-                self.targetVideosSubfoldersCheckBox.setChecked(
-                    bool(self.control.get("TargetMediaFolderRecursiveToggle", False))
-                )
-        if hasattr(self, "inputFacesSubfoldersCheckBox"):
-            with QtCore.QSignalBlocker(self.inputFacesSubfoldersCheckBox):
-                self.inputFacesSubfoldersCheckBox.setChecked(
-                    bool(self.control.get("InputFacesFolderRecursiveToggle", False))
-                )
         layout_actions.add_widgets_to_tab_layout(
             self,
             LAYOUT_DATA=FACE_EDITOR_LAYOUT_DATA,
@@ -2092,10 +2084,11 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             self._was_normal_geometry = self.geometry()
 
     def eventFilter(self, watched, event):
-        viewport_widget = getattr(self, "mediaControlsViewportWidget", None)
+        media_viewport = getattr(self, "mediaControlsViewportWidget", None)
+        scan_viewport = getattr(self, "scanControlsContainer", None)
         if (
-            viewport_widget is not None
-            and watched is viewport_widget
+            watched is not None
+            and (watched is media_viewport or watched is scan_viewport)
             and event.type() == QtCore.QEvent.Type.Resize
         ):
             self._queue_media_controls_balance()
@@ -2542,54 +2535,15 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         top_layout.setContentsMargins(0, 0, 0, 0)
         top_layout.setSpacing(0)
 
-        self.mediaControlsViewportWidget = QtWidgets.QWidget(self.mediaLayout)
+        (
+            self.mediaControlsViewportWidget,
+            self.mediaControlsCenterWidget,
+            self.mediaControlsCenterLayout,
+        ) = layout_actions.create_centered_toolbar(self.mediaLayout)
         self.mediaControlsViewportWidget.setObjectName("mediaControlsViewportWidget")
-        self.mediaControlsViewportWidget.setSizePolicy(
-            QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed
-        )
-        self.mediaControlsViewportWidget.installEventFilter(self)
-        self.mediaControlsViewportLayout = QtWidgets.QGridLayout(
-            self.mediaControlsViewportWidget
-        )
-        self.mediaControlsViewportLayout.setContentsMargins(0, 0, 0, 0)
-        self.mediaControlsViewportLayout.setSpacing(0)
-
-        self.mediaControlsCenterWidget = QtWidgets.QWidget(
-            self.mediaControlsViewportWidget
-        )
         self.mediaControlsCenterWidget.setObjectName("mediaControlsCenterWidget")
-        self.mediaControlsCenterWidget.setSizePolicy(
-            QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Fixed
-        )
-        self.mediaControlsCenterLayout = QtWidgets.QHBoxLayout(
-            self.mediaControlsCenterWidget
-        )
-        self.mediaControlsCenterLayout.setContentsMargins(0, 0, 0, 0)
-        self.mediaControlsCenterLayout.setSpacing(2)
-        self.mediaControlsCenterLayout.setAlignment(QtCore.Qt.AlignmentFlag.AlignHCenter)
-        self.mediaControlsViewportLayout.addItem(
-            QtWidgets.QSpacerItem(
-                0,
-                0,
-                QtWidgets.QSizePolicy.Policy.Expanding,
-                QtWidgets.QSizePolicy.Policy.Minimum,
-            ),
-            0,
-            0,
-        )
-        self.mediaControlsViewportLayout.addWidget(self.mediaControlsCenterWidget, 0, 1)
-        self.mediaControlsViewportLayout.addItem(
-            QtWidgets.QSpacerItem(
-                0,
-                0,
-                QtWidgets.QSizePolicy.Policy.Expanding,
-                QtWidgets.QSizePolicy.Policy.Minimum,
-            ),
-            0,
-            2,
-        )
-        self.mediaControlsViewportLayout.setColumnStretch(0, 1)
-        self.mediaControlsViewportLayout.setColumnStretch(2, 1)
+        self.mediaControlsViewportLayout = self.mediaControlsViewportWidget.layout()
+        self.mediaControlsViewportWidget.installEventFilter(self)
 
         top_layout.addWidget(self.mediaControlsViewportWidget, 1)
 
@@ -3140,26 +3094,16 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self._sync_media_controls_balance()
 
     def _sync_media_controls_balance(self):
-        """Keep the centered media controls minimum width in sync with their content."""
-        center_widget = getattr(self, "mediaControlsCenterWidget", None)
-        if center_widget is None:
-            return
+        """Update the spacing in the media and scan toolbar rows."""
+        for viewport_name, row_name in (
+            ("mediaControlsViewportWidget", "mediaControlsMainLayout"),
+            ("scanControlsContainer", "scanControlsLayout"),
+        ):
+            viewport = getattr(self, viewport_name, None)
+            row = getattr(self, row_name, None)
+            if viewport is not None and row is not None:
+                layout_actions.balance_centered_toolbar(viewport, row)
 
-        main_layout = getattr(self, "mediaControlsMainLayout", None)
-        if main_layout is None:
-            return
-
-        visible_items = [
-            main_layout.itemAt(index) for index in range(main_layout.count())
-            if not main_layout.itemAt(index).isEmpty()
-        ]
-        content_width = sum(item.sizeHint().width() for item in visible_items)
-        gaps = max(1, len(visible_items) - 1)
-        free_width = self.mediaControlsViewportWidget.contentsRect().width() - content_width
-        main_spacing = max(2, min(8, free_width // gaps))
-        separator_margin = 3
-
-        main_layout.setSpacing(main_spacing)
         for separator_name in (
             "_media_controls_separator",
             "_media_controls_view_separator",
@@ -3169,10 +3113,8 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             if separator_container is None or separator_container.layout() is None:
                 continue
             separator_container.layout().setContentsMargins(
-                separator_margin, 0, separator_margin, 0
+                3, 0, 3, 0
             )
-
-        center_widget.updateGeometry()
 
     def _configure_faces_panel_button_column(self):
         """Keep the left-side face buttons matched to the visible target-faces box height."""

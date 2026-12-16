@@ -31,16 +31,19 @@ def find_checkpoint(value: str) -> Path:
     return Path(value).resolve(strict=True)
 
 
-def export_checkpoint(manifest: Path, output: Path) -> None:
+def export_checkpoint(manifest: Path, output_directory: Path) -> None:
+    from app.helpers.miscellaneous import get_output_file_path
+
+    if not output_directory.is_dir():
+        raise CheckpointError(f"Output directory does not exist: {output_directory}")
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    output = Path(get_output_file_path(data["media"]["path"], str(output_directory)))
     if output.exists() or output.is_symlink():
         raise CheckpointError(f"Output already exists: {output}")
-    if output.suffix.lower() != ".mp4" or not output.parent.is_dir():
-        raise CheckpointError("Choose an MP4 output path in an existing directory.")
     for executable in ("ffmpeg", "ffprobe"):
         if shutil.which(executable) is None:
             raise CheckpointError(f"{executable} was not found on PATH.")
 
-    data = json.loads(manifest.read_text(encoding="utf-8"))
     work_directory = Path(data["work_directory"])
     # Loading a checkpoint can truncate the unfinished fragment and update the JSON.
     with TemporaryDirectory(dir=work_directory, prefix=".export-") as scratch:
@@ -77,11 +80,11 @@ def export_checkpoint(manifest: Path, output: Path) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", help="path to the checkpoint JSON, or its 32-character ID")
-    parser.add_argument("output", type=Path, help="path for the new MP4")
+    parser.add_argument("output_directory", type=Path, help="existing directory for the VM-named MP4")
     args = parser.parse_args()
     try:
         manifest = find_checkpoint(args.checkpoint)
-        export_checkpoint(manifest, args.output.parent.resolve() / args.output.name)
+        export_checkpoint(manifest, args.output_directory.resolve())
     except (CheckpointError, OSError, ValueError, TypeError, KeyError, IndexError) as error:
         parser.exit(1, f"Export failed: {error}\n")
     return 0

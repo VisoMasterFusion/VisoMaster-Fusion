@@ -18,6 +18,24 @@ from app.processors.video_utils.media_pipeline import MediaPipeline
 from app.processors.video_utils.video_encoding import FFmpegPostProcessor
 
 
+def test_failed_checkpoint_export_prints_retry_command(monkeypatch, tmp_path, capsys):
+    manifest = tmp_path / "recording checkpoint.json"
+    output_dir = tmp_path / "output videos"
+    failure = RuntimeError("mux failed")
+    checkpoint = SimpleNamespace(manifest=manifest, finalize=MagicMock(side_effect=failure))
+    processor = SimpleNamespace(processing_heartbeat_signal=MagicMock())
+    monkeypatch.setattr(VideoProcessor, "_run_blocking_off_gui", lambda operation, **_: operation())
+
+    with pytest.raises(RuntimeError) as error:
+        VideoProcessor._export_checkpoint(processor, checkpoint, output_dir / "output.mp4", 30)
+
+    assert error.value is failure
+    hint = capsys.readouterr().out
+    assert "export_recording_checkpoint.py" in hint
+    assert f'"{manifest}" "{output_dir}"' in hint
+    assert "output.mp4" not in hint
+
+
 @pytest.mark.parametrize(
     ("seek_ok", "reported_frame", "expected"),
     [(True, 347, True), (True, 346, False), (False, 347, False)],
@@ -284,7 +302,7 @@ def test_clear_single_frame_preview_caches_resets_all_preview_state():
         _cached_raw_frame_number=12,
         _cached_raw_frame_target_height=720,
         _cached_raw_frame_bgr=np.zeros((2, 2, 3), dtype=np.uint8),
-        _cached_raw_image_path="image_a.png",
+        _cached_raw_image_version=("image_a.png", 1, 1, 1),
         _cached_raw_image_target_height=1080,
         _cached_raw_image_bgr=np.ones((2, 2, 3), dtype=np.uint8),
         _seek_cached_frame=(12, np.ones((2, 2, 3), dtype=np.uint8)),
@@ -297,7 +315,7 @@ def test_clear_single_frame_preview_caches_resets_all_preview_state():
     assert dummy._cached_raw_frame_number is None
     assert dummy._cached_raw_frame_target_height is None
     assert dummy._cached_raw_frame_bgr is None
-    assert dummy._cached_raw_image_path is None
+    assert dummy._cached_raw_image_version is None
     assert dummy._cached_raw_image_target_height is None
     assert dummy._cached_raw_image_bgr is None
     assert dummy._seek_cached_frame is None
@@ -332,7 +350,7 @@ def test_process_current_frame_ignores_cached_video_frame_from_other_media(monke
         _seek_cached_frame=None,
         _get_target_input_height=lambda: None,
         display_current_frame=lambda **kwargs: displayed_frames.append(kwargs),
-        start_frame_worker=lambda frame_number, frame, is_single_frame, synchronous, fit_on_complete: (
+        start_frame_worker=lambda frame_number, frame, is_single_frame, synchronous, fit_on_complete, debounce=True: (
             started_workers.append(
                 (
                     frame_number,
@@ -2527,3 +2545,24 @@ def test_ffmpeg_postprocessor_concatenate_segments_video_only(monkeypatch):
         FFmpegPostProcessor.concatenate_segments_video_only("list.txt", "out.mp4")
         is False
     )
+
+def test_target_still_reuses_decode_across_sizes_and_refreshes_on_replacement(tmp_path, monkeypatch):
+    from app.helpers import miscellaneous
+
+    path = tmp_path / "target.png"
+    path.write_bytes(b"first")
+    frame = np.zeros((64, 96, 3), dtype=np.uint8)
+    decode = MagicMock(return_value=frame)
+    monkeypatch.setattr(miscellaneous, "read_image_file", decode)
+    processor = SimpleNamespace(_cached_raw_image_version=None)
+
+    assert VideoProcessor.read_target_image(processor, path) is frame
+    preview = VideoProcessor.read_target_image(processor, path, 32)
+    assert preview.shape == (32, 48, 3)
+    assert VideoProcessor.read_target_image(processor, path, 32) is preview
+    assert VideoProcessor.read_target_image(processor, path, 16).shape == (16, 24, 3)
+    decode.assert_called_once_with(path)
+
+    path.write_bytes(b"replacement")
+    VideoProcessor.read_target_image(processor, path)
+    assert decode.call_count == 2

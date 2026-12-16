@@ -1,3 +1,5 @@
+import os
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional, cast
 
 import cv2
@@ -285,7 +287,10 @@ def update_parameter(
         exec_function(*final_exec_args)
 
 
-def refresh_frame(main_window: "MainWindow", synchronous: bool = False):
+def refresh_frame(
+    main_window: "MainWindow", synchronous: bool = False, *,
+    debounce: bool = True, fit_on_complete: bool = False,
+):
     # PERF-05: Skip frame refresh if a batch update or marker widget sync is in progress
     if getattr(main_window, "_batch_update_in_progress", False) or getattr(
         main_window, "_syncing_marker_widgets", False
@@ -293,7 +298,12 @@ def refresh_frame(main_window: "MainWindow", synchronous: bool = False):
         return
     video_processor = main_window.video_processor
     if not video_processor.processing:
-        video_processor.process_current_frame(synchronous=synchronous)
+        if debounce and not fit_on_complete:
+            video_processor.process_current_frame(synchronous=synchronous)
+        else:
+            video_processor.process_current_frame(
+                synchronous=synchronous, debounce=debounce, fit_on_complete=fit_on_complete,
+            )
 
 
 def _resolve_target_face_id(
@@ -745,6 +755,27 @@ def set_gpu_memory_progressbar_value(
     main_window.vramProgressBar.update()
 
 
+def _is_near_black_thumbnail(frame):
+    sample = cv2.resize(frame, (64, 36), interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(sample, cv2.COLOR_BGR2GRAY)
+    return np.mean(gray < 24) >= 0.98 and np.mean(gray >= 48) < 0.005
+
+
+def _read_network_video_thumbnail_frame(capture, rotation_angle):
+    ret, frame = misc_helpers.read_frame(capture, rotation_angle)
+    if not ret or frame is None:
+        return False, None
+    if not _is_near_black_thumbnail(frame):
+        return True, frame
+
+    for _ in range(11):
+        ok, next_frame = misc_helpers.read_frame(capture, rotation_angle)
+        if not ok or next_frame is None:
+            break
+        frame = next_frame
+    return True, frame
+
+
 def extract_frame_as_image(
     main_window: "MainWindow",
     media_file_path,
@@ -757,6 +788,9 @@ def extract_frame_as_image(
         misc_helpers.DEFAULT_THUMB_MAX_HEIGHT,
     ),
     return_metadata=False,
+    *,
+    source_stat=None,
+    timing=None,
 ):
     """
     Extracts a frame from a media file and converts it to a QImage for thumbnails.
@@ -787,51 +821,59 @@ def extract_frame_as_image(
         # image already matches target size (e.g. cached thumbnails); always detach!
         return scaled_img.copy() if scaled_img.size() == q_img.size() else scaled_img
 
+    if timing is not None:
+        timing["cache_hit"] = False
+
     # For images and videos, first check for a cached thumbnail.
     if file_type in ["image", "video"]:
         # We use the thumbnail_manager instance from the main_window.
         thumbnail_path = main_window.thumbnail_manager.find_existing_thumbnail(
-            media_file_path
+            media_file_path, source_stat=source_stat
         )
-
-        # Freshness check: if the source file has been modified more recently
-        # than the cached thumbnail (e.g., the user re-recorded over the same
-        # filename), force regeneration. Without this guard a stale thumbnail
-        # is served indefinitely.
-        if thumbnail_path:
-            try:
-                import os as _os
-
-                if _os.path.getmtime(thumbnail_path) < _os.path.getmtime(
-                    media_file_path
-                ):
-                    thumbnail_path = None
-            except OSError:
-                pass  # source file missing — fall through to regeneration
 
         if thumbnail_path:
             if return_metadata:
+                # Embedded metadata already validates the source size and mtime.
                 metadata = main_window.thumbnail_manager.get_thumbnail_metadata(
-                    thumbnail_path, media_file_path
+                    thumbnail_path, media_file_path, source_stat=source_stat
                 )
                 if metadata is not None:
                     frame = misc_helpers.read_image_file(thumbnail_path)
                     if frame is not None:
+                        if timing is not None:
+                            timing["cache_hit"] = True
                         return convert_frame_to_image(frame), metadata
-                # Schema mismatch (e.g. legacy 140px v1 cache) or stale metadata:
-                # fall through to regenerate a crisp 320x180 v3 thumbnail + metadata.
-                thumbnail_path = None
             else:
-                frame = misc_helpers.read_image_file(thumbnail_path)
-                if frame is not None:
-                    return convert_frame_to_image(frame)
+                # Series without metadata use the thumbnail file's timestamp.
+                try:
+                    source_mtime = (
+                        source_stat.st_mtime if source_stat is not None
+                        else os.path.getmtime(media_file_path)
+                    )
+                    fresh = os.path.getmtime(thumbnail_path) >= source_mtime
+                except OSError:
+                    fresh = True
+                if fresh:
+                    frame = misc_helpers.read_image_file(thumbnail_path)
+                    if frame is not None:
+                        if timing is not None:
+                            timing["cache_hit"] = True
+                        return convert_frame_to_image(frame)
 
     # If no cache is found, or for webcams, generate the frame from source.
     frame = None
     metadata = None
     if file_type == "image":
-        frame = misc_helpers.read_image_file(media_file_path)
-        if isinstance(frame, np.ndarray):
+        if scale is not None and Path(media_file_path).suffix.lower() in (".jpg", ".jpeg"):
+            metadata = misc_helpers.probe_media_metadata(media_file_path, file_type)
+            decode_bounds = (
+                max(scale[0], misc_helpers.DEFAULT_THUMB_MAX_WIDTH),
+                max(scale[1], misc_helpers.DEFAULT_THUMB_MAX_HEIGHT),
+            )
+            frame = misc_helpers.read_image_thumbnail(media_file_path, metadata, decode_bounds)
+        else:
+            frame = misc_helpers.read_image_file(media_file_path)
+        if metadata is None and isinstance(frame, np.ndarray):
             height, width = frame.shape[:2]
             metadata = misc_helpers.MediaMetadata(
                 width=int(width), height=int(height), total_frames=1
@@ -844,8 +886,7 @@ def extract_frame_as_image(
 
         # Retry up to 3 times with a 500 ms backoff.  Freshly recorded output files
         # may still be held open by ffmpeg or the OS write cache when the media panel
-        # first tries to generate a thumbnail, causing cap.isOpened() to fail or
-        # CAP_PROP_FRAME_COUNT to return 0.  This is especially common on Windows 10.
+        # first tries to open the video or read its first frame.
         import time as _time
 
         attempts = 1 if network_media else 3
@@ -874,9 +915,10 @@ def extract_frame_as_image(
                         frame_rate=max(0.0, frame_rate),
                         bitrate_kbits=max(0.0, bitrate_kbits),
                     )
-                    if network_media or total_frames > 0:
-                        if not network_media:
-                            cap.set(cv2.CAP_PROP_POS_FRAMES, total_frames // 2)
+                    if network_media:
+                        ret, frame = _read_network_video_thumbnail_frame(cap, rotation_angle)
+                    elif total_frames > 0:
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, total_frames // 2)
                         ret, frame = misc_helpers.read_frame(cap, rotation_angle)
             finally:
                 misc_helpers.release_capture(cap)
@@ -899,7 +941,7 @@ def extract_frame_as_image(
         # Create a new thumbnail in the cache for next time.
         if file_type != "webcam" and cache_thumbnail:
             main_window.thumbnail_manager.create_thumbnail(
-                frame, media_file_path, metadata=metadata
+                frame, media_file_path, metadata=metadata, source_stat=source_stat
             )
 
         q_image = convert_frame_to_image(frame)
@@ -948,7 +990,7 @@ def _set_single_widget_value(widget, value):
 
 # QUAL-06: Changed face_id default from False to None; changed (face_id is False) to (not face_id)
 def set_widgets_values_using_face_id_parameters(
-    main_window: "MainWindow", face_id=None
+    main_window: "MainWindow", face_id=None, *, refresh=True
 ):
     if not face_id or (not main_window.parameters.get(face_id)):
         # print("Set widgets values using default parameters")
@@ -979,7 +1021,7 @@ def set_widgets_values_using_face_id_parameters(
     finally:
         main_window._batch_update_in_progress = previous_batch_flag
         # Trigger a single refresh only if this function owns the outermost batch scope.
-        if not previous_batch_flag:
+        if refresh and not previous_batch_flag:
             refresh_frame(main_window)
 
 
@@ -995,6 +1037,15 @@ def set_control_widgets_values(
     """
     # Get control values and parameter widgets from the main window
     control = main_window.control.copy()
+    for checkbox_name, control_name in (
+        ("targetVideosSubfoldersCheckBox", "TargetMediaFolderRecursiveToggle"),
+        ("inputFacesSubfoldersCheckBox", "InputFacesFolderRecursiveToggle"),
+    ):
+        checkbox = getattr(main_window, checkbox_name, None)
+        if isinstance(checkbox, QtWidgets.QCheckBox) and control_name not in skip_keys:
+            with QtCore.QSignalBlocker(checkbox):
+                checkbox.setChecked(bool(control.get(control_name, False)))
+
     parameter_widgets = main_window.parameter_widgets
 
     # PERF-01: Use the module-level pre-built constant instead of rebuilding the dict on every call
