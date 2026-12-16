@@ -10,7 +10,9 @@
 # ---------------------------------------------------------------------------
 
 from pathlib import Path
+import importlib.metadata
 import os
+import re
 import sys
 import subprocess
 from PySide6 import QtWidgets
@@ -28,12 +30,16 @@ def resolve_paths():
     base_dir = repo_dir.parent  # .../VisoMaster
     portable_dir = base_dir / "portable-files"
 
+    uv_exe = portable_dir / "uv" / "uv.exe"
+    if not uv_exe.exists() and (portable_dir / "uv.exe").exists():
+        uv_exe = portable_dir / "uv.exe"
+
     return {
         "BASE_DIR": base_dir,
         "PORTABLE_DIR": portable_dir,
         "APP_DIR": repo_dir,
         "PYTHON_EXE": portable_dir / "python" / "python.exe",
-        "UV_EXE": portable_dir / "uv" / "uv.exe",
+        "UV_EXE": uv_exe,
         "GIT_EXE": portable_dir / "git" / "bin" / "git.exe",
         "STYLES_DIR": app_dir / "ui" / "styles",
         "LOGO_PNG": app_dir / "ui" / "core" / "media" / "visomaster_logo.png",
@@ -42,6 +48,7 @@ def resolve_paths():
         "MAIN_PY": repo_dir / "main.py",
         "DOWNLOAD_PY": repo_dir / "download_models.py",
         "OPTIMIZE_PY": app_dir / "tools" / "optimize_models.py",
+        "DEPS_UPDATER_PY": script_path.parent / "deps_updater.py",
         "PORTABLE_CFG": base_dir / "portable.cfg",
     }
 
@@ -98,6 +105,110 @@ def run_python(script_path: Path, args: list | None = None):
 _UV_HTTP_TIMEOUT = "120"
 _UV_HTTP_RETRIES = "5"
 _UV_CONCURRENT_DOWNLOADS = "4"
+
+# Packages whose DLLs/binaries are loaded into the running GUI launcher process
+# on Windows and therefore cannot be replaced in-place by ``uv pip install``.
+_LAUNCHER_LOCKED_PACKAGES: tuple[str, ...] = (
+    "pyside6",
+    "pyside6-addons",
+    "pyside6-essentials",
+    "pyside6-pdf",
+    "pyside6-webengine",
+    "shiboken6",
+    "pyqtdarktheme-fork",
+    "pyqt-toast-notification",
+    "psutil",
+)
+_PINNED_REQ_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*==\s*([^\s;#]+)")
+
+
+def _normalize_pkg_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _parse_pinned_requirements(req_file: Path) -> dict[str, str]:
+    """Return ``{normalized_name: version}`` for pinned ``==`` entries in ``req_file``."""
+    pinned: dict[str, str] = {}
+    if not req_file.is_file():
+        return pinned
+    for raw_line in req_file.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", "-")):
+            continue
+        match = _PINNED_REQ_RE.match(line)
+        if match:
+            pinned[_normalize_pkg_name(match.group(1))] = match.group(2).strip()
+    return pinned
+
+
+def get_locked_packages_requiring_restart(req_file: Path | None = None) -> list[str]:
+    """Return launcher-loaded packages whose pinned version differs from installed.
+
+    On Windows, upgrading or downgrading any of these packages while the PySide6
+    launcher is running causes ``Access is denied (os error 5)`` on locked DLLs
+    such as ``Qt6Core.dll``.
+    """
+    target_req = Path(req_file) if req_file is not None else PATHS["REQ_FILE"]
+    pinned = _parse_pinned_requirements(target_req)
+    if not pinned:
+        return []
+
+    changing: list[str] = []
+    for pkg in _LAUNCHER_LOCKED_PACKAGES:
+        req_ver = pinned.get(pkg)
+        if req_ver is None:
+            continue
+        try:
+            installed_ver = importlib.metadata.version(pkg)
+        except importlib.metadata.PackageNotFoundError:
+            installed_ver = None
+        if installed_ver != req_ver:
+            changing.append(pkg)
+    return changing
+
+
+def launch_detached_deps_updater(relaunch: bool = True) -> subprocess.Popen:
+    """Spawn the stdlib-only ``deps_updater.py`` helper and return its process.
+
+    The caller should exit the GUI launcher immediately afterward so Windows
+    releases all DLL locks before ``uv pip install`` runs.
+    """
+    env = os.environ.copy()
+    env.setdefault("UV_HTTP_TIMEOUT", _UV_HTTP_TIMEOUT)
+    env.setdefault("UV_HTTP_RETRIES", _UV_HTTP_RETRIES)
+    env.setdefault("UV_CONCURRENT_DOWNLOADS", _UV_CONCURRENT_DOWNLOADS)
+
+    cmd = [
+        str(PATHS["PYTHON_EXE"]),
+        "-X",
+        "utf8",
+        str(PATHS["DEPS_UPDATER_PY"]),
+        "--wait-pid",
+        str(os.getpid()),
+        "--uv",
+        str(PATHS["UV_EXE"]),
+        "--python",
+        str(PATHS["PYTHON_EXE"]),
+        "--req",
+        str(PATHS["REQ_FILE"]),
+        "--cfg",
+        str(PATHS["PORTABLE_CFG"]),
+        "--app-dir",
+        str(PATHS["APP_DIR"]),
+        "--pause-on-error",
+    ]
+    if relaunch:
+        cmd.append("--relaunch")
+
+    popen_kwargs: dict = {
+        "cwd": str(PATHS["APP_DIR"]),
+        "env": env,
+        "shell": False,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE
+
+    return subprocess.Popen(cmd, **popen_kwargs)
 
 
 def uv_pip_install():

@@ -54,6 +54,10 @@ def test_uv_pip_install_uses_uv_environment_variables(monkeypatch):
 def test_update_deps_failure_skips_checksum_update(monkeypatch):
     from app.ui.launcher import launcher_window
 
+    monkeypatch.setattr(
+        launcher_window, "get_locked_packages_requiring_restart", lambda: []
+    )
+
     checksum_writes = []
     dialogs = []
 
@@ -80,6 +84,15 @@ def test_update_deps_failure_skips_checksum_update(monkeypatch):
         lambda *args: dialogs.append(args),
     )
 
+    # Windows offers a detached retry. Decline it to exercise the failure path.
+    def decline_retry(*args):
+        dialogs.append(args)
+        return launcher_window.QtWidgets.QMessageBox.No
+
+    monkeypatch.setattr(
+        launcher_window.QtWidgets.QMessageBox, "question", decline_retry
+    )
+
     launcher_window.LauncherWindow.on_update_deps(object())
 
     assert checksum_writes == []
@@ -88,6 +101,10 @@ def test_update_deps_failure_skips_checksum_update(monkeypatch):
 
 def test_update_deps_success_updates_checksum_and_refreshes(monkeypatch):
     from app.ui.launcher import launcher_window
+
+    monkeypatch.setattr(
+        launcher_window, "get_locked_packages_requiring_restart", lambda: []
+    )
 
     events = []
 

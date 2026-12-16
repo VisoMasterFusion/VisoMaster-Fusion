@@ -1303,6 +1303,42 @@ class FaceLandmarkDetectors:
             return landmark_5, landmark, []
         return [], [], []
 
+    def detect_face_landmark_478_aligned(
+        self, rgb_256_nchw: torch.Tensor
+    ) -> Optional[np.ndarray]:
+        """Run ``FaceLandmark478`` on an already-aligned ``[1, 3, 256, 256]`` float32 RGB tensor in ``[0, 1]``.
+
+        Returns a ``(478, 2)`` float32 array scaled to ``512x512`` coordinates if
+        a valid face is detected, or ``None`` otherwise.
+        """
+        target_device = self.models_processor.device
+        aimg = rgb_256_nchw
+        if aimg.device != target_device or aimg.dtype != torch.float32:
+            aimg = aimg.to(device=target_device, dtype=torch.float32)
+        aimg = aimg.contiguous()
+
+        net_outs = self._run_onnx_binding(
+            "FaceLandmark478",
+            {"input_12": aimg},
+            ["Identity", "Identity_1"],
+        )
+        if not net_outs or len(net_outs) < 2:
+            return None
+
+        score = float(np.asarray(net_outs[1]).reshape(-1)[0])
+        if not np.isfinite(score) or score < 1.5:
+            return None
+
+        points = np.asarray(net_outs[0], dtype=np.float32).reshape(478, 3)[:, :2] * 2.0
+        if not np.isfinite(points).all():
+            return None
+
+        span = float(np.linalg.norm(points[468] - points[473]))
+        if not 50.0 <= span <= 300.0:
+            return None
+
+        return points
+
     def _prepare_upright_square_crop(
         self,
         img: torch.Tensor,

@@ -4700,6 +4700,11 @@ class ModelsProcessor(QtCore.QObject):
                         _is_truthy(m.get(t, False)) for t in lp_203_toggles
                     ):
                         return True
+                elif model_name == "FaceLandmark478":
+                    if (lm_enabled and lm_sel == "478") or _is_truthy(
+                        m.get("IrisColorEnableToggle", False)
+                    ):
+                        return True
                 else:
                     if lm_enabled and landmark_model_mapping.get(lm_sel) == model_name:
                         return True
