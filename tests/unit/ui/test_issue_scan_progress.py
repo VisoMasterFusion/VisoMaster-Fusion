@@ -1735,8 +1735,11 @@ def test_scan_guard_restores_target_media_card_checked_state(monkeypatch):
 
 
 @pytest.mark.parametrize("keep_faces", [False, True])
-@pytest.mark.parametrize("file_type,network_media", [("video", False), ("video", True), ("image", False)])
-def test_target_media_load_resets_media_state(monkeypatch, keep_faces, file_type, network_media):
+@pytest.mark.parametrize(
+    "file_type,network_media,auto_swap",
+    [("video", False, False), ("video", True, False), ("image", False, False), ("image", False, True)],
+)
+def test_target_media_load_resets_media_state(monkeypatch, keep_faces, file_type, network_media, auto_swap):
     class _Capture:
         def __init__(self):
             self.released = False
@@ -1774,7 +1777,7 @@ def test_target_media_load_resets_media_state(monkeypatch, keep_faces, file_type
         current_widget_parameters={},
         parameters={"face": {"setting": 10}},
         control={
-            "AutoSwapToggle": False,
+            "AutoSwapToggle": auto_swap,
             "KeepFoundFacesToggle": keep_faces,
             "SendVirtCamFramesEnableToggle": False,
         },
@@ -1793,7 +1796,9 @@ def test_target_media_load_resets_media_state(monkeypatch, keep_faces, file_type
             file_type="image" if file_type == "video" else "video",
         ),
         scene=SimpleNamespace(clear=lambda: None),
-        graphicsViewFrame=SimpleNamespace(update=lambda: None),
+        graphicsViewFrame=SimpleNamespace(
+            update=lambda: None, viewport=lambda: SimpleNamespace(repaint=lambda: None)
+        ),
         videoSeekSlider=SimpleNamespace(
             blockSignals=lambda *_args, **_kwargs: None,
             setMaximum=lambda *_args, **_kwargs: None,
@@ -1815,6 +1820,7 @@ def test_target_media_load_resets_media_state(monkeypatch, keep_faces, file_type
         widget_components.TargetMediaCardButton.reset_related_widgets_and_values.__get__(card)
     )
 
+    monkeypatch.setattr(card_actions, "find_target_faces", lambda _: None)
     video_actions = widget_components.video_control_actions
     monkeypatch.setattr(video_actions, "set_up_video_seek_line_edit", lambda _: None)
     monkeypatch.setattr(video_actions, "reset_media_buttons", lambda _: None)
@@ -1875,12 +1881,12 @@ def test_target_media_load_resets_media_state(monkeypatch, keep_faces, file_type
         assert not main_window.loading_new_media
     assert toggled == [True]
     assert clear_calls == [True]
-    assert refresh_calls == ([{"debounce": False}] if file_type == "image" else [{"synchronous": True}])
+    assert refresh_calls == ([{"debounce": False, "fit_on_complete": True}] if file_type == "image" else [{"synchronous": True}])
     assert main_window.video_processor.current_frame == "frame0"
     assert main_window.video_processor.media_capture is (capture if file_type == "video" else None)
     assert main_window.selected_video_button is card
     assert marker_resets == [main_window]
-    assert input_resets == ([] if keep_faces else [main_window])
+    assert input_resets == ([] if keep_faces or auto_swap else [main_window])
     if keep_faces:
         assert main_window.target_faces == {"face": face}
         assert main_window.parameters == {"face": {"setting": 10}}

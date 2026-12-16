@@ -897,7 +897,7 @@ class TargetMediaCardButton(CardButton):
             if image_started is not None:
                 main_window.video_processor._target_image_timing_started_at = image_started
             if not main_window.control.get("AutoSwapToggle"):
-                common_widget_actions.refresh_frame(main_window, debounce=False)
+                common_widget_actions.refresh_frame(main_window, debounce=False, fit_on_complete=True)
             else:
                 main_window.graphicsViewFrame.viewport().repaint()
         else:
@@ -909,11 +909,13 @@ class TargetMediaCardButton(CardButton):
             card_actions.find_target_faces(main_window)
             if main_window.target_faces and not main_window.selected_target_face_id:
                 list(main_window.target_faces.values())[0].click()
-            common_widget_actions.refresh_frame(main_window, debounce=self.file_type != "image")
+            if self.file_type == "image":
+                common_widget_actions.refresh_frame(main_window, debounce=False, fit_on_complete=True)
+            else:
+                common_widget_actions.refresh_frame(main_window)
+                from app.ui.widgets.actions import layout_actions
 
-            from app.ui.widgets.actions import layout_actions
-
-            layout_actions.fit_image_to_view_onchange(main_window)
+                layout_actions.fit_image_to_view_onchange(main_window)
 
         if (
             main_window.control["SendVirtCamFramesEnableToggle"]

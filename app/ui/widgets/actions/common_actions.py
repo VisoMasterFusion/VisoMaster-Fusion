@@ -288,7 +288,8 @@ def update_parameter(
 
 
 def refresh_frame(
-    main_window: "MainWindow", synchronous: bool = False, *, debounce: bool = True
+    main_window: "MainWindow", synchronous: bool = False, *,
+    debounce: bool = True, fit_on_complete: bool = False,
 ):
     # PERF-05: Skip frame refresh if a batch update or marker widget sync is in progress
     if getattr(main_window, "_batch_update_in_progress", False) or getattr(
@@ -297,10 +298,12 @@ def refresh_frame(
         return
     video_processor = main_window.video_processor
     if not video_processor.processing:
-        if debounce:
+        if debounce and not fit_on_complete:
             video_processor.process_current_frame(synchronous=synchronous)
         else:
-            video_processor.process_current_frame(synchronous=synchronous, debounce=False)
+            video_processor.process_current_frame(
+                synchronous=synchronous, debounce=debounce, fit_on_complete=fit_on_complete,
+            )
 
 
 def _resolve_target_face_id(
