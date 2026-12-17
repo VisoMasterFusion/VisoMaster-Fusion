@@ -536,6 +536,36 @@ def is_detected_face_eligible_for_matching(
     return shortest_side >= float(min_face_pixels)
 
 
+BBOX_ONLY_DETECTOR_MODES: frozenset[str] = frozenset({"Yolov11 VR180", "Yolov12 VR180"})
+
+
+def resolve_kps5_detector_mode(
+    control: Mapping[str, Any] | None,
+    *,
+    bbox_only_fallback: str | None = "RetinaFace",
+) -> str | None:
+    """Return a 5-point landmark detector mode matching the active detector.
+
+    Reuses ``DetectorModelSelection`` for native 5-point detectors (RetinaFace,
+    SCRFD, Yolov8, Yunet) so auxiliary landmark re-detection does not evict and
+    reload the active frame detector on every frame. Bbox-only VR180 detectors
+    do not emit real 5-point keypoints when ``use_landmark_detection=False``, so
+    they return ``bbox_only_fallback`` (or ``None`` when callers prefer keeping
+    existing landmarks).
+    """
+    if not isinstance(control, Mapping):
+        return "RetinaFace"
+    raw_mode = control.get("DetectorModelSelection", "RetinaFace")
+    if not isinstance(raw_mode, str):
+        return "RetinaFace"
+    detect_mode = raw_mode.strip()
+    if not detect_mode:
+        return "RetinaFace"
+    if detect_mode in BBOX_ONLY_DETECTOR_MODES:
+        return bbox_only_fallback
+    return detect_mode
+
+
 def resolve_detector_input_size(
     control: Mapping[str, Any] | None,
     detect_mode: str,

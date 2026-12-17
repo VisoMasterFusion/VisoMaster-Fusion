@@ -1399,15 +1399,19 @@ class TargetFaceCardButton(CardButton):
                         crop_kps_5 = None
                         try:
                             control = getattr(self.main_window, "control", None)
+                            detect_mode = (
+                                misc_helpers.resolve_kps5_detector_mode(control)
+                                or "RetinaFace"
+                            )
                             detector_input_size = (
                                 misc_helpers.resolve_detector_input_size(
-                                    control, "RetinaFace"
+                                    control, detect_mode
                                 )
                             )
                             _, det_kpss_5, _ = (
                                 self.main_window.function_worker.run_detect(
                                     face_img_rgb_tensor_chw,
-                                    detect_mode="RetinaFace",
+                                    detect_mode=detect_mode,
                                     max_num=1,
                                     score=0.3,
                                     input_size=detector_input_size,

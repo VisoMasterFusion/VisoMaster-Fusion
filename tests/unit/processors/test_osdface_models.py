@@ -761,5 +761,107 @@ def test_facerestorer_gpen256_antialias_and_hybrid_reference_alignment():
         )
         assert fw.run_detect.call_count == 1
         assert fw.run_detect.call_args.kwargs["score"] == pytest.approx(0.5)
+        assert fw.run_detect.call_args.kwargs["detect_mode"] == "RetinaFace"
 
     assert aa_flags == [True, True]
+
+
+def test_reference_redetect_reuses_selected_detector_and_skips_vr180_ping_pong():
+    """Reference redetection must reuse the active 5-pt detector and avoid VR180 ping-pong."""
+    from unittest.mock import MagicMock
+
+    import numpy as np
+    import torch
+
+    from app.processors.face_restorers import FaceRestorers
+
+    mp = MagicMock()
+    mp.device = torch.device("cpu")
+    mp.FFHQ_kps = np.array(
+        [
+            [192.98, 239.95],
+            [318.90, 240.19],
+            [256.63, 314.02],
+            [201.26, 371.41],
+            [313.09, 371.15],
+        ],
+        dtype=np.float32,
+    )
+    mp.arcface_dst = mp.FFHQ_kps / 4.0
+    mp.main_window.control = {
+        "DetectorModelSelection": "Yolov8",
+        "DetectorInputSizeSelection": "640",
+    }
+
+    fw = MagicMock()
+    fw.run_detect.return_value = (
+        np.array([[10, 10, 500, 500]], dtype=np.float32),
+        np.array([mp.FFHQ_kps], dtype=np.float32),
+        None,
+    )
+    fr = FaceRestorers(mp, fw)
+    fr.run_GPEN_256 = lambda _inp, out: (out.zero_(), True)[1]  # type: ignore[method-assign]
+    fr._set_active_model = lambda *_a, **_kw: None  # type: ignore[method-assign]
+
+    face = torch.full((3, 512, 512), 128, dtype=torch.uint8)
+
+    # Active 5-pt detector (Yolov8) is reused directly instead of switching to RetinaFace
+    fr.apply_facerestorer(
+        face,
+        "Reference",
+        "GPEN-256",
+        100.0,
+        0.5,
+        50.0,
+        target_kps=mp.FFHQ_kps,
+        redetect_reference=True,
+    )
+    assert fw.run_detect.call_count == 1
+    assert fw.run_detect.call_args.kwargs["detect_mode"] == "Yolov8"
+    assert fw.run_detect.call_args.kwargs["input_size"] == (512, 512)
+
+    # SCRFD respects DetectorInputSizeSelection (640)
+    fw.run_detect.reset_mock()
+    mp.main_window.control["DetectorModelSelection"] = "SCRFD"
+    fr.apply_facerestorer(
+        face,
+        "Reference",
+        "GPEN-256",
+        100.0,
+        0.5,
+        50.0,
+        target_kps=mp.FFHQ_kps,
+        redetect_reference=True,
+    )
+    assert fw.run_detect.call_count == 1
+    assert fw.run_detect.call_args.kwargs["detect_mode"] == "SCRFD"
+    assert fw.run_detect.call_args.kwargs["input_size"] == (640, 640)
+
+    # Bbox-only VR180 detector keeps target_kps instead of ping-ponging to RetinaFace
+    fw.run_detect.reset_mock()
+    mp.main_window.control["DetectorModelSelection"] = "Yolov12 VR180"
+    fr.apply_facerestorer(
+        face,
+        "Reference",
+        "GPEN-256",
+        100.0,
+        0.5,
+        50.0,
+        target_kps=mp.FFHQ_kps,
+        redetect_reference=True,
+    )
+    assert fw.run_detect.call_count == 0
+
+    # If target_kps is missing even under VR180 detector, fall back to RetinaFace
+    fr.apply_facerestorer(
+        face,
+        "Reference",
+        "GPEN-256",
+        100.0,
+        0.5,
+        50.0,
+        target_kps=None,
+        redetect_reference=True,
+    )
+    assert fw.run_detect.call_count == 1
+    assert fw.run_detect.call_args.kwargs["detect_mode"] == "RetinaFace"

@@ -13,7 +13,10 @@ import qdarktheme
 if TYPE_CHECKING:
     from app.ui.main_ui import MainWindow
     from app.ui.widgets.widget_components import TargetFaceCardButton
-from app.helpers.miscellaneous import resolve_detector_input_size
+from app.helpers.miscellaneous import (
+    resolve_detector_input_size,
+    resolve_kps5_detector_mode,
+)
 from app.processors.utils import platform_support
 from app.ui.widgets.actions import common_actions as common_widget_actions
 
@@ -1242,12 +1245,12 @@ def apply_face_reaging(main_window: "MainWindow", *_args) -> None:
         h, w = aged_chw.shape[1], aged_chw.shape[2]
         aged_kps_5 = None
         try:
-            detector_input_size = resolve_detector_input_size(
-                getattr(main_window, "control", None), "RetinaFace"
-            )
+            control = getattr(main_window, "control", None)
+            detect_mode = resolve_kps5_detector_mode(control) or "RetinaFace"
+            detector_input_size = resolve_detector_input_size(control, detect_mode)
             _, det_kpss_5, _ = function_worker.run_detect(
                 aged_chw_dev,
-                detect_mode="RetinaFace",
+                detect_mode=detect_mode,
                 max_num=1,
                 score=0.3,
                 input_size=detector_input_size,

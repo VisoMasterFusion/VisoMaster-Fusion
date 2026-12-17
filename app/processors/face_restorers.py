@@ -11,7 +11,10 @@ from torchvision.transforms import v2
 from skimage import transform as trans
 import kornia.geometry.transform as kgm
 
-from app.helpers.miscellaneous import resolve_detector_input_size
+from app.helpers.miscellaneous import (
+    resolve_detector_input_size,
+    resolve_kps5_detector_mode,
+)
 
 if TYPE_CHECKING:
     from app.processors.models_processor import ModelsProcessor
@@ -255,33 +258,40 @@ class FaceRestorers:
                 # (Expression Restorer, Face Editor, Face Shaping) shifted features.
                 dst = None
                 if redetect_reference or target_kps is None or len(target_kps) == 0:
-                    try:
-                        score_01 = (
-                            float(detect_score) / 100.0
-                            if float(detect_score) > 1.0
-                            else float(detect_score)
-                        )
-                        detector_input_size = resolve_detector_input_size(
-                            getattr(
-                                getattr(self.models_processor, "main_window", None),
-                                "control",
-                                None,
-                            ),
-                            "RetinaFace",
-                        )
-                        _, kpss_5_det, _ = self.function_worker.run_detect(
-                            swapped_face_upscaled,
-                            detect_mode="RetinaFace",
-                            max_num=1,
-                            score=score_01,
-                            input_size=detector_input_size,
-                            use_landmark_detection=False,
-                            bypass_bytetrack=True,
-                        )
-                        if kpss_5_det is not None and len(kpss_5_det) > 0:
-                            dst = kpss_5_det[0]
-                    except Exception:
-                        dst = None
+                    control = getattr(
+                        getattr(self.models_processor, "main_window", None),
+                        "control",
+                        None,
+                    )
+                    has_target_kps = target_kps is not None and len(target_kps) > 0
+                    detect_mode = resolve_kps5_detector_mode(
+                        control,
+                        bbox_only_fallback=None if has_target_kps else "RetinaFace",
+                    )
+                    if detect_mode is not None:
+                        try:
+                            score_01 = (
+                                float(detect_score) / 100.0
+                                if float(detect_score) > 1.0
+                                else float(detect_score)
+                            )
+                            detector_input_size = resolve_detector_input_size(
+                                control,
+                                detect_mode,
+                            )
+                            _, kpss_5_det, _ = self.function_worker.run_detect(
+                                swapped_face_upscaled,
+                                detect_mode=detect_mode,
+                                max_num=1,
+                                score=score_01,
+                                input_size=detector_input_size,
+                                use_landmark_detection=False,
+                                bypass_bytetrack=True,
+                            )
+                            if kpss_5_det is not None and len(kpss_5_det) > 0:
+                                dst = kpss_5_det[0]
+                        except Exception:
+                            dst = None
                 if dst is None:
                     if target_kps is None or len(target_kps) == 0:
                         print(
