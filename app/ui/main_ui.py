@@ -2941,9 +2941,6 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         else:
             self._sync_viewer_menu_actions()
 
-    def _sync_face_mask_button_presentation(self):
-        return
-
     def _connect_mask_show_selection_sync(self):
         if getattr(self, "_mask_show_selection_sync_installed", False):
             return

@@ -127,11 +127,6 @@ def update_graphics_view(
         fit_image_to_view(main_window, display_item, scene_rect)
 
 
-def zoom_andfit_image_to_view_onchange(main_window: "MainWindow", new_transform):
-    """Restore the previous transform (zoom and pan state) and update the view."""
-    main_window.graphicsViewFrame.setTransform(new_transform, combine=False)
-
-
 def fit_image_to_view(
     main_window: "MainWindow", pixmap_item: QtWidgets.QGraphicsPixmapItem, scene_rect
 ):

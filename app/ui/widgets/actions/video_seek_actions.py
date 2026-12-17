@@ -247,8 +247,10 @@ class TimelineSeekSlider(QtWidgets.QSlider):
                     elif isinstance(widget, QtWidgets.QLineEdit):
                         widget.textChanged.connect(self.trigger_check)
                     self._connected_widgets.add(name)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(
+                        f"[WARN] Could not bind seek-bar provisional signal for widget '{name}': {exc}"
+                    )
 
     # --- Paint Event ---
     def paintEvent(self, event: QtGui.QPaintEvent):

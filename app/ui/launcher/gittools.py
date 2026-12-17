@@ -69,7 +69,15 @@ def _get_release_bat(force: bool = False) -> Path | None:
 # ---------- Git Command Wrapper ----------
 
 
-def run_git(args: list[str], capture: bool = False, check: bool = False):
+_GIT_NETWORK_SUBCOMMANDS = frozenset({"fetch", "pull", "push", "clone", "ls-remote"})
+
+
+def run_git(
+    args: list[str],
+    capture: bool = False,
+    check: bool = False,
+    timeout: float | None = None,
+):
     """Run a Git command in the app repo context using the portable git.exe."""
     exe = str(PATHS["GIT_EXE"])
     repo = str(PATHS["APP_DIR"])
@@ -78,6 +86,10 @@ def run_git(args: list[str], capture: bool = False, check: bool = False):
     if not Path(exe).exists():
         print(f"[Launcher] ERROR: git.exe not found at {exe}")
         return None
+
+    if timeout is None:
+        subcmd = next((a for a in args if not a.startswith("-")), "")
+        timeout = 30.0 if subcmd in _GIT_NETWORK_SUBCOMMANDS else 15.0
 
     env = os.environ.copy()
     env["PATH"] = f"{Path(exe).parent}{os.pathsep}{env['PATH']}"
@@ -91,6 +103,7 @@ def run_git(args: list[str], capture: bool = False, check: bool = False):
             text=True,
             capture_output=capture,
             check=check,
+            timeout=timeout,
             shell=False,
         )
     except FileNotFoundError:

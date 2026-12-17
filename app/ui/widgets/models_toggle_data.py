@@ -185,10 +185,3 @@ MODELS_TOGGLE_MAP: Dict[str, List[ToggleDef]] = {
         ToggleDef("FaceExpressionEnableBothToggle", ToggleScope.PER_FACE)
     ],
 }
-
-
-def get_toggles_for_model(model_name: str) -> List[ToggleDef]:
-    """
-    Returns the list of UI toggle definitions associated with a specific model.
-    """
-    return MODELS_TOGGLE_MAP.get(model_name, [])

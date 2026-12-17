@@ -79,18 +79,6 @@ def toggle_target_video_filters_sorting(
             content.setMinimumWidth(0)
 
 
-def current_sort_needs_metadata(main_window: "MainWindow") -> bool:
-    combo = getattr(main_window, "targetVideosSortComboBox", None)
-    if combo is None:
-        return False
-    sort_mode = combo.currentData()
-    return sort_mode in {
-        sortable_widgets.SortingMode.ImageDimension,
-        sortable_widgets.SortingMode.ImagePixels,
-        sortable_widgets.SortingMode.VideoLength,
-    }
-
-
 def sort_target_videos(
     main_window: "MainWindow", *args, apply_filter: bool = True, **kwargs
 ) -> None:

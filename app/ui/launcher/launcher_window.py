@@ -134,6 +134,7 @@ class LauncherWindow(QtWidgets.QWidget):
     """Small, portable maintenance/launch UI for VisoMaster Fusion."""
 
     _launcher_update_checked = QtCore.Signal(bool)
+    _repo_update_checked = QtCore.Signal(str)
 
     def __init__(self):
         super().__init__()
@@ -146,10 +147,12 @@ class LauncherWindow(QtWidgets.QWidget):
         self._user_moved = False
         self.last_checked_utc: datetime | None = None
 
-        # Check for launcher script update asynchronously so __init__ never blocks on HTTP
+        # Check for launcher script & git repo updates asynchronously so __init__
+        # never blocks on network I/O before the window appears.
         self.launcher_update_available = False
+        self.update_status = "unknown"
         self._launcher_update_checked.connect(self._on_launcher_update_checked)
-        self.update_status = self._check_and_log_update_status()
+        self._repo_update_checked.connect(self._on_repo_update_checked)
 
         update_current_commit_in_cfg()
         self.commits = fetch_commit_list(ROLLBACK_COMMIT_LIMIT)
@@ -172,6 +175,13 @@ class LauncherWindow(QtWidgets.QWidget):
                 available = False
             self._launcher_update_checked.emit(available)
 
+            try:
+                repo_status = str(self._check_and_log_update_status() or "unknown")
+            except Exception as e:
+                print(f"[Launcher] Background git update check failed: {e}")
+                repo_status = "error"
+            self._repo_update_checked.emit(repo_status)
+
         threading.Thread(target=_worker, daemon=True).start()
 
     @QtCore.Slot(bool)
@@ -181,6 +191,12 @@ class LauncherWindow(QtWidgets.QWidget):
             self._rebuild_page("page_home", self._build_home_page)
             if self.stack.currentWidget() is getattr(self, "page_maint", None):
                 self._rebuild_page("page_maint", self._build_maint_page)
+
+    @QtCore.Slot(str)
+    def _on_repo_update_checked(self, status: str) -> None:
+        if status != self.update_status:
+            self.update_status = status
+            self._refresh_update_indicators()
 
     @staticmethod
     def _run_git_checked(args: list[str]):

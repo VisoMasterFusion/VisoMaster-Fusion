@@ -2915,8 +2915,11 @@ class VideoProcessor(QObject):
     ) -> bool:
         """Try segment video-only concat fallback and show UI error if it fails."""
         print("[WARN] Attempting segment video-only fallback concatenation...")
-        if FFmpegPostProcessor.concatenate_segments_video_only(
-            list_file_path, final_file_path
+        if VideoProcessor._run_blocking_off_gui(
+            lambda: FFmpegPostProcessor.concatenate_segments_video_only(
+                list_file_path, final_file_path
+            ),
+            owner=self,
         ):
             return True
 
@@ -3729,11 +3732,14 @@ class VideoProcessor(QObject):
                                 == "hevc"
                             )
                         )
-                        if FFmpegPostProcessor.write_video_only_output(
-                            source_video=self.temp_file,
-                            output_video=final_file_path,
-                            nv_codec=fallback_nv_codec,
-                            hvc1_tag=fallback_hvc1,
+                        if VideoProcessor._run_blocking_off_gui(
+                            lambda: FFmpegPostProcessor.write_video_only_output(
+                                source_video=self.temp_file,
+                                output_video=final_file_path,
+                                nv_codec=fallback_nv_codec,
+                                hvc1_tag=fallback_hvc1,
+                            ),
+                            owner=self,
                         ):
                             output_committed = True
                             print(

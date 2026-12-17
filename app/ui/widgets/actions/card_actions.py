@@ -6,8 +6,6 @@ import numpy
 import cv2
 import torch
 import gc
-from scipy.optimize import linear_sum_assignment
-from torchvision.transforms import v2
 from PySide6 import QtGui
 
 import app.ui.widgets.actions.common_actions as common_widget_actions
@@ -267,6 +265,8 @@ def select_new_faces_for_target_list(
                     eligible_matrix[row_i, col_j] = True
                     cost_matrix[row_i, col_j] = -sim
 
+        from scipy.optimize import linear_sum_assignment
+
         row_ind, col_ind = linear_sum_assignment(cost_matrix)
         suppressed_rows = {
             int(r) for r, c in zip(row_ind, col_ind) if eligible_matrix[r, c]
@@ -351,6 +351,8 @@ def find_target_faces(main_window: "MainWindow", clear_removed_faces: bool = Fal
             if not control.get("VR180ModeEnableToggle", False) and control.get(
                 "ManualRotationEnableToggle", False
             ):
+                from torchvision.transforms import v2
+
                 img = v2.functional.rotate(
                     img,
                     angle=control.get("ManualRotationAngleSlider", 0),

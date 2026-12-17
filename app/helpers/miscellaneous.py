@@ -13,16 +13,26 @@ import numpy as np
 from functools import wraps
 from datetime import datetime
 from pathlib import Path
-from torchvision.transforms import v2
-from typing import Dict, Mapping, Tuple, Optional, Any, Collection, Sequence, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Collection,
+    Dict,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 import threading
 import subprocess
 import json
 
 import torch
 from PIL import Image, PngImagePlugin
-from scipy.optimize import linear_sum_assignment
-from skimage import transform as trans
+
+if TYPE_CHECKING:
+    from skimage import transform as trans
 
 # --- Global Scope ---
 
@@ -526,6 +536,36 @@ def is_detected_face_eligible_for_matching(
     return shortest_side >= float(min_face_pixels)
 
 
+BBOX_ONLY_DETECTOR_MODES: frozenset[str] = frozenset({"Yolov11 VR180", "Yolov12 VR180"})
+
+
+def resolve_kps5_detector_mode(
+    control: Mapping[str, Any] | None,
+    *,
+    bbox_only_fallback: str | None = "RetinaFace",
+) -> str | None:
+    """Return a 5-point landmark detector mode matching the active detector.
+
+    Reuses ``DetectorModelSelection`` for native 5-point detectors (RetinaFace,
+    SCRFD, Yolov8, Yunet) so auxiliary landmark re-detection does not evict and
+    reload the active frame detector on every frame. Bbox-only VR180 detectors
+    do not emit real 5-point keypoints when ``use_landmark_detection=False``, so
+    they return ``bbox_only_fallback`` (or ``None`` when callers prefer keeping
+    existing landmarks).
+    """
+    if not isinstance(control, Mapping):
+        return "RetinaFace"
+    raw_mode = control.get("DetectorModelSelection", "RetinaFace")
+    if not isinstance(raw_mode, str):
+        return "RetinaFace"
+    detect_mode = raw_mode.strip()
+    if not detect_mode:
+        return "RetinaFace"
+    if detect_mode in BBOX_ONLY_DETECTOR_MODES:
+        return bbox_only_fallback
+    return detect_mode
+
+
 def resolve_detector_input_size(
     control: Mapping[str, Any] | None,
     detect_mode: str,
@@ -701,6 +741,8 @@ def assign_faces_to_targets(
         (None, None, -1.0) for _ in range(num_faces)
     ]
 
+    from scipy.optimize import linear_sum_assignment
+
     invalid_cost = 1e6
     cost_matrix = np.where(eligible_matrix, -effective_score_matrix, invalid_cost)
     row_ind, col_ind = linear_sum_assignment(cost_matrix)
@@ -836,6 +878,7 @@ def get_scaling_transforms(control_params: dict) -> tuple:
             return _transform_cache[config_key]
 
     # --- If not cached, create the new set of transforms ---
+    from torchvision.transforms import v2
 
     # Map user-friendly string names to the actual PyTorch interpolation objects.
     interpolation_map = {
@@ -1991,7 +2034,7 @@ def clear_static_grid_cache() -> None:
 
 @torch.no_grad()
 def get_grid_for_pasting(
-    tform_target_to_source: trans.SimilarityTransform,
+    tform_target_to_source: "trans.SimilarityTransform",
     target_h: int,
     target_w: int,
     source_h: int,

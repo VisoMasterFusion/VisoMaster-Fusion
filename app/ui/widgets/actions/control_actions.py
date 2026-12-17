@@ -5,7 +5,6 @@ import traceback
 
 import numpy as np
 import torch
-from torchvision.transforms import v2
 from PIL import Image
 
 from PySide6 import QtWidgets
@@ -14,7 +13,10 @@ import qdarktheme
 if TYPE_CHECKING:
     from app.ui.main_ui import MainWindow
     from app.ui.widgets.widget_components import TargetFaceCardButton
-from app.helpers.miscellaneous import resolve_detector_input_size
+from app.helpers.miscellaneous import (
+    resolve_detector_input_size,
+    resolve_kps5_detector_mode,
+)
 from app.processors.utils import platform_support
 from app.ui.widgets.actions import common_actions as common_widget_actions
 
@@ -68,12 +70,6 @@ def handle_vr_mode_toggle_change(main_window: "MainWindow", enabled: bool) -> No
             from app.processors.external.Perspec2Equirec_vr import clear_p2e_caches
 
             clear_p2e_caches()
-        except Exception:
-            pass
-        try:
-            from app.helpers.vr_utils import clear_feathered_mask_cache
-
-            clear_feathered_mask_cache()
         except Exception:
             pass
         try:
@@ -1231,6 +1227,8 @@ def apply_face_reaging(main_window: "MainWindow", *_args) -> None:
 
         # Ensure 512 × 512
         if face_chw.shape[1] != 512 or face_chw.shape[2] != 512:
+            from torchvision.transforms import v2
+
             face_chw = v2.Resize((512, 512), antialias=False)(face_chw)
 
         # Run re-aging
@@ -1247,12 +1245,12 @@ def apply_face_reaging(main_window: "MainWindow", *_args) -> None:
         h, w = aged_chw.shape[1], aged_chw.shape[2]
         aged_kps_5 = None
         try:
-            detector_input_size = resolve_detector_input_size(
-                getattr(main_window, "control", None), "RetinaFace"
-            )
+            control = getattr(main_window, "control", None)
+            detect_mode = resolve_kps5_detector_mode(control) or "RetinaFace"
+            detector_input_size = resolve_detector_input_size(control, detect_mode)
             _, det_kpss_5, _ = function_worker.run_detect(
                 aged_chw_dev,
-                detect_mode="RetinaFace",
+                detect_mode=detect_mode,
                 max_num=1,
                 score=0.3,
                 input_size=detector_input_size,
@@ -1518,7 +1516,7 @@ def handle_seek_bar_thumbnails_toggle(main_window: "MainWindow", enabled: bool):
             thumb.stop_workers()
         elif getattr(thumb, "worker", None) and thumb.worker.isRunning():
             thumb.worker.cancel()
-            thumb.worker.wait()
+            thumb.worker.wait(3000)
         if hasattr(thumb, "_clear_thumbnail_cache"):
             thumb._clear_thumbnail_cache()
         else:
@@ -1735,11 +1733,3 @@ def handle_auto_load_target_folder_toggle(
                 line.setToolTip(last)
 
     list_view_actions.set_target_folder_auto_watch(main_window, watch_enabled)
-
-
-def on_target_folder_path_changed(main_window: "MainWindow"):
-    """Re-bind watcher when the target folder path changes."""
-    from app.ui.widgets.actions import list_view_actions
-
-    enabled = bool(main_window.control.get("AutoLoadTargetFolderToggle", False))
-    list_view_actions.set_target_folder_auto_watch(main_window, enabled)

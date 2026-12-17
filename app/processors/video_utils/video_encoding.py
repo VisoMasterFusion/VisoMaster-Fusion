@@ -834,7 +834,7 @@ class FFmpegEncoder:
                         "[ERROR] FFmpeg ignored terminate signal and is hanging. Forcing kill (SIGKILL)."
                     )
                     self.recording_sp.kill()
-                    self.recording_sp.wait()
+                    self.recording_sp.wait(timeout=5)
             except Exception as e:
                 print(f"[ERROR] Error waiting for FFmpeg subprocess: {e}")
 

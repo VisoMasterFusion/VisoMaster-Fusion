@@ -44,9 +44,9 @@ repos:
         exclude: ^model_assets/mouth_action_detector/model\.onnx$
 
 -   repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: 'v0.15.4'
+    rev: 'v0.17.7'
     hooks:
-    -   id: ruff
+    -   id: ruff-check
         args: [--fix, --exit-non-zero-on-fix]
         exclude: &exclude_files |
             (?x)^(
@@ -58,6 +58,7 @@ repos:
         exclude: *exclude_files
 
 -   repo: https://github.com/pre-commit/mirrors-mypy
+    # Held at v1.19.1 until pre-existing mypy 2.x PySide6/None-narrowing errors are addressed.
     rev: 'v1.19.1'
     hooks:
     -   id: mypy
