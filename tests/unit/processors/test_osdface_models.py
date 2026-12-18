@@ -865,3 +865,127 @@ def test_reference_redetect_reuses_selected_detector_and_skips_vr180_ping_pong()
     )
     assert fw.run_detect.call_count == 1
     assert fw.run_detect.call_args.kwargs["detect_mode"] == "RetinaFace"
+
+
+def test_swapper_template_selection_and_restorer_blend_dst_sync():
+    """Inswapper128/InStyleSwapper256 use centered inswapper128 template; SimSwap512 keeps arcface128; Blend honors blend_dst."""
+    from unittest.mock import MagicMock, patch
+
+    import numpy as np
+    import torch
+
+    from app.processors.face_restorers import FaceRestorers
+    from app.processors.models_data import ARCFACE_DST, FFHQ_KPS
+    from app.processors.utils import faceutil
+    from app.processors.workers.frame_worker import FrameWorker
+
+    worker = FrameWorker.__new__(FrameWorker)
+    worker.models_processor = MagicMock()
+    worker.models_processor.FFHQ_kps = FFHQ_KPS.copy()
+
+    kps = faceutil.arcface_src[0].copy() * 4.0 + np.array(
+        [200.0, 200.0], dtype=np.float32
+    )
+
+    tf_ins = worker.get_face_similarity_tform("Inswapper128", kps)
+    tf_iss = worker.get_face_similarity_tform("InStyleSwapper256 Version A", kps)
+    tf_dfm = worker.get_face_similarity_tform("DeepFaceLive (DFM)", kps)
+    tf_sim = worker.get_face_similarity_tform("SimSwap512", kps)
+
+    # Inswapper128, InStyleSwapper256, and DFM share the exact same 0.8877x centered crop
+    assert np.allclose(tf_ins.params, tf_iss.params, atol=1e-5)
+    assert np.allclose(tf_ins.params, tf_dfm.params, atol=1e-5)
+    assert np.isclose(tf_ins.scale, 0.8877, atol=1e-3)
+    # SimSwap512 stays on canonical 1.00x arcface128
+    assert np.isclose(tf_sim.scale, 1.0000, atol=1e-3)
+
+    # Canonical templates for Blend mode match each swapper
+    tpl_ins = worker.get_swapper_canonical_template("Inswapper128")
+    tpl_sim = worker.get_swapper_canonical_template("SimSwap512")
+    tpl_cscs = worker.get_swapper_canonical_template("CSCS")
+    assert np.allclose(
+        tpl_ins,
+        np.squeeze(faceutil.get_arcface_template(image_size=512, mode="inswapper128")),
+    )
+    assert np.allclose(
+        tpl_sim,
+        np.squeeze(faceutil.get_arcface_template(image_size=512, mode="arcface128")),
+    )
+    assert np.allclose(tpl_cscs, FFHQ_KPS)
+
+    # Verify FaceRestorers Blend mode consumes supplied blend_dst instead of hardcoded arcface_dst*4+32
+    mp = MagicMock()
+    mp.device = torch.device("cpu")
+    mp.FFHQ_kps = FFHQ_KPS.copy()
+    mp.arcface_dst = ARCFACE_DST.copy()
+    fr = FaceRestorers(mp, MagicMock())
+    fr.run_GPEN_256 = lambda _inp, out: (out.zero_(), True)[1]  # type: ignore[method-assign]
+    fr._set_active_model = lambda *_a, **_kw: None  # type: ignore[method-assign]
+
+    captured_dsts: list[np.ndarray] = []
+    from skimage import transform as trans
+
+    orig_from_estimate = trans.SimilarityTransform.from_estimate
+
+    def _spy_from_estimate(src_pts, dst_pts, *args, **kwargs):
+        captured_dsts.append(np.asarray(src_pts, dtype=np.float32).copy())
+        return orig_from_estimate(src_pts, dst_pts, *args, **kwargs)
+
+    face = torch.full((3, 512, 512), 128, dtype=torch.uint8)
+    with patch.object(
+        trans.SimilarityTransform, "from_estimate", side_effect=_spy_from_estimate
+    ):
+        fr.apply_facerestorer(
+            face,
+            "Blend",
+            "GPEN-256",
+            100.0,
+            0.5,
+            50.0,
+            blend_dst=tpl_ins,
+        )
+        fr.apply_facerestorer(
+            face,
+            "Blend",
+            "GPEN-256",
+            100.0,
+            0.5,
+            50.0,
+            blend_dst=None,
+        )
+
+    assert len(captured_dsts) == 2
+    assert np.allclose(captured_dsts[0], tpl_ins, atol=1e-4)
+    expected_default = ARCFACE_DST.copy() * 4.0
+    expected_default[:, 0] += 32.0
+    assert np.allclose(captured_dsts[1], expected_default, atol=1e-4)
+
+    # Pose-aware swappers (AlphaFace / GhostFace) must attach the selected profile template
+    # dst[pose_idx] onto tform._swapper_template_dst instead of hardcoding frontal dst[2]
+    left_profile_kps = faceutil.src1.copy() * 4.0 + np.array(
+        [100.0, 100.0], dtype=np.float32
+    )
+    tf_af_prof = worker.get_face_similarity_tform("AlphaFace", left_profile_kps)
+    expected_af_src1 = faceutil.src1.copy() * 4.0
+    expected_af_src1[:, 0] += 32.0
+    assert np.allclose(tf_af_prof._swapper_template_dst, expected_af_src1, atol=1e-3)
+
+    tf_gh_prof = worker.get_face_similarity_tform("GhostFace-v3", left_profile_kps)
+    expected_gh_src1 = faceutil.src1.copy() * (512.0 / 112.0)
+    assert np.allclose(tf_gh_prof._swapper_template_dst, expected_gh_src1, atol=1e-3)
+
+    # Identity Blend alignment (CSCS: blend_dst == FFHQ_KPS on 512x512 crop) must skip
+    # both forward and inverse Kornia warp_affine calls completely
+    import kornia.geometry.transform as kgm
+
+    with patch.object(kgm, "warp_affine", wraps=kgm.warp_affine) as spy_warp:
+        fr.apply_facerestorer(
+            face,
+            "Blend",
+            "GPEN-256",
+            100.0,
+            0.5,
+            50.0,
+            blend_dst=FFHQ_KPS.copy(),
+        )
+        assert spy_warp.call_count == 0

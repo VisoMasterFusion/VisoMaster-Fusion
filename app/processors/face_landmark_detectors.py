@@ -1114,6 +1114,7 @@ class FaceLandmarkDetectors:
         return landmark2d68_5, landmark2d68, []
 
     def detect_face_landmark_98(self, img, bbox, det_kpss, from_points=False, **kwargs):
+        use_mean_eyes = kwargs.get("use_mean_eyes", False)
         # This model's warping function also has a unique return value ('detail').
         h, w = 0, 0
         if not from_points:
@@ -1165,7 +1166,7 @@ class FaceLandmarkDetectors:
                 )
 
             landmark_5, landmark_score = faceutil.convert_face_landmark_98_to_5(
-                landmark, landmark_score
+                landmark, landmark_score, use_mean_eyes=use_mean_eyes
             )
             return landmark_5, landmark, landmark_score
         return [], [], []
@@ -1173,6 +1174,7 @@ class FaceLandmarkDetectors:
     def detect_face_landmark_106(
         self, img, bbox, det_kpss, from_points=False, **kwargs
     ):
+        use_mean_eyes = kwargs.get("use_mean_eyes", False)
         aimg, _, IM = self._prepare_crop(
             img,
             bbox,
@@ -1208,7 +1210,11 @@ class FaceLandmarkDetectors:
 
         pred = faceutil.trans_points(pred, IM)
         pred_5 = (
-            faceutil.convert_face_landmark_106_to_5(pred) if pred is not None else []
+            faceutil.convert_face_landmark_106_to_5(
+                pred, use_mean_eyes=use_mean_eyes
+            )
+            if pred is not None
+            else []
         )
         return pred_5, pred, []
 
@@ -1384,6 +1390,7 @@ class FaceLandmarkDetectors:
         self, img, bbox, det_kpss, from_points=False, **kwargs
     ):
         """TUFA, 98-point WFLW topology. Output is normalised, hence the * 256.0."""
+        use_mean_eyes = kwargs.get("use_mean_eyes", False)
         aimg, IM = self._prepare_upright_square_crop(
             img,
             bbox,
@@ -1406,7 +1413,9 @@ class FaceLandmarkDetectors:
         # TUFA emits no per-point confidence, so scores stay empty and
         # run_detect_landmark passes the result through (same as 106 / 203). The
         # converter still requires a score array positionally, hence the zeros.
-        landmark_5, _ = faceutil.convert_face_landmark_98_to_5(pred, np.zeros(98))
+        landmark_5, _ = faceutil.convert_face_landmark_98_to_5(
+            pred, np.zeros(98), use_mean_eyes=use_mean_eyes
+        )
         return landmark_5, pred, []
 
     def detect_face_landmark_tufa314(
@@ -1853,6 +1862,7 @@ class FaceLandmarkDetectors:
         score threshold or against a detector confidence — only against other points on
         the same face.
         """
+        use_mean_eyes = kwargs.get("use_mean_eyes", False)
         aimg, IM = self._prepare_upright_square_crop(
             img,
             bbox,
@@ -1879,5 +1889,7 @@ class FaceLandmarkDetectors:
         visibility = (1.0 - occlusion[gy, gx]).astype(np.float32)
 
         pred = faceutil.trans_points2d(pred, IM)
-        landmark_5, _ = faceutil.convert_face_landmark_98_to_5(pred, visibility)
+        landmark_5, _ = faceutil.convert_face_landmark_98_to_5(
+            pred, visibility, use_mean_eyes=use_mean_eyes
+        )
         return landmark_5, pred, visibility

@@ -1403,6 +1403,7 @@ class FunctionWorker:
         osdface_timestep: int = 399,
         osdface_latent_strength: float = 1.0,
         redetect_reference: bool = False,
+        blend_dst: np.ndarray | None = None,
     ) -> torch.Tensor:
         return self.face_restorers.apply_facerestorer(
             swapped_face_upscaled,
@@ -1416,6 +1417,7 @@ class FunctionWorker:
             osdface_timestep=osdface_timestep,
             osdface_latent_strength=osdface_latent_strength,
             redetect_reference=redetect_reference,
+            blend_dst=blend_dst,
         )
 
     def apply_reaging(

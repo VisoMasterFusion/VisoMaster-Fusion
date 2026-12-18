@@ -510,6 +510,84 @@ def test_tufa314_forwards_use_mean_eyes_flag():
     assert seen_mean_eyes == [True]
 
 
+def test_98_106_tufa98_orformer98_forward_use_mean_eyes_flag():
+    from unittest.mock import patch
+
+    img = torch.zeros((3, 256, 256), dtype=torch.uint8)
+    bbox = np.array([10.0, 10.0, 110.0, 110.0], dtype=np.float32)
+
+    # 1. TUFA98
+    inst_tufa98 = FaceLandmarkDetectors.__new__(FaceLandmarkDetectors)
+    inst_tufa98._prepare_upright_square_crop = lambda *_a, **_k: (
+        torch.zeros((1, 3, 256, 256), dtype=torch.float32),
+        np.eye(2, 3, dtype=np.float32),
+    )
+    inst_tufa98._run_onnx_binding = lambda *_a, **_k: [
+        np.full((1, 98, 2), 0.5, dtype=np.float32)
+    ]
+    seen_98: list[bool] = []
+
+    def _spy_98(pts, scores, use_mean_eyes=False):
+        seen_98.append(bool(use_mean_eyes))
+        return np.zeros((5, 2), dtype=np.float32), np.zeros(5, dtype=np.float32)
+
+    with patch(
+        "app.processors.face_landmark_detectors.faceutil.convert_face_landmark_98_to_5",
+        side_effect=_spy_98,
+    ):
+        inst_tufa98.detect_face_landmark_tufa98(img, bbox, None, use_mean_eyes=True)
+
+        # 2. ORFormer98
+        inst_orf = FaceLandmarkDetectors.__new__(FaceLandmarkDetectors)
+        inst_orf._prepare_upright_square_crop = lambda *_a, **_k: (
+            torch.zeros((1, 3, 256, 256), dtype=torch.float32),
+            np.eye(2, 3, dtype=np.float32),
+        )
+        inst_orf._run_onnx_binding = lambda *_a, **_k: [
+            np.full((1, 98, 2), 128.0, dtype=np.float32),
+            np.zeros((1, 1, 16, 16), dtype=np.float32),
+        ]
+        inst_orf.detect_face_landmark_orformer98(img, bbox, None, use_mean_eyes=True)
+
+        # 3. Classic FaceLandmark98
+        inst_98 = FaceLandmarkDetectors.__new__(FaceLandmarkDetectors)
+        inst_98._run_onnx_binding = lambda *_a, **_k: [
+            np.full((1, 98, 3), 0.5, dtype=np.float32)
+        ]
+        with patch(
+            "app.processors.face_landmark_detectors.faceutil.warp_face_by_bounding_box_for_landmark_98",
+            return_value=(torch.zeros((3, 256, 256), dtype=torch.uint8), [256, 256, 0, 0, 0]),
+        ):
+            inst_98.detect_face_landmark_98(img, bbox, None, use_mean_eyes=True)
+
+    assert seen_98 == [True, True, True]
+
+    # 4. FaceLandmark106
+    inst_106 = FaceLandmarkDetectors.__new__(FaceLandmarkDetectors)
+    inst_106.models_processor = SimpleNamespace(normalize=lambda x: x)
+    inst_106._prepare_crop = lambda *_a, **_k: (
+        torch.zeros((3, 192, 192), dtype=torch.uint8),
+        np.eye(2, 3, dtype=np.float32),
+        np.eye(2, 3, dtype=np.float32),
+    )
+    inst_106._run_onnx_binding = lambda *_a, **_k: [
+        np.zeros((1, 212), dtype=np.float32)
+    ]
+    seen_106: list[bool] = []
+
+    def _spy_106(pts, use_mean_eyes=False):
+        seen_106.append(bool(use_mean_eyes))
+        return np.zeros((5, 2), dtype=np.float32)
+
+    with patch(
+        "app.processors.face_landmark_detectors.faceutil.convert_face_landmark_106_to_5",
+        side_effect=_spy_106,
+    ):
+        inst_106.detect_face_landmark_106(img, bbox, None, use_mean_eyes=True)
+
+    assert seen_106 == [True]
+
+
 def test_detect_face_landmark_5_prefers_crop_center_over_higher_scoring_edge_neighbor():
     import threading
     from unittest.mock import patch

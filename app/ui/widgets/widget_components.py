@@ -3,6 +3,7 @@ import os
 import traceback
 from functools import partial
 import uuid
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Dict, List
 from send2trash import send2trash
 import subprocess
@@ -1238,6 +1239,23 @@ class TargetMediaCardButton(CardButton):
             )
 
 
+_ARCFACE_112_RECOGNITION_MODELS: tuple[str, ...] = (
+    "Inswapper128ArcFace",
+    "SimSwapArcFace",
+    "GhostArcFace",
+)
+
+
+def _infer_crop_is_ffhq_aligned(embedding_store: Mapping[str, Any] | None) -> bool:
+    """Infer whether a card's stored 112x112 cropped_face uses FFHQ (CSCS) alignment."""
+    if not isinstance(embedding_store, Mapping):
+        return False
+    return "CSCSArcFace" in embedding_store and not any(
+        m in embedding_store and getattr(embedding_store[m], "size", 0) > 0
+        for m in _ARCFACE_112_RECOGNITION_MODELS
+    )
+
+
 class TargetFaceCardButton(CardButton):
     def __init__(
         self,
@@ -1265,6 +1283,11 @@ class TargetFaceCardButton(CardButton):
 
         self.embedding_store = (
             embedding_store  # Key: embedding_swap_model, Value: embedding
+        )
+        # Latch the alignment of cropped_face once at construction before lazy
+        # embeddings for other models are added to embedding_store.
+        self._crop_is_ffhq_aligned: bool = _infer_crop_is_ffhq_aligned(
+            self.embedding_store
         )
 
         self.assigned_input_faces: Dict[
@@ -1380,9 +1403,22 @@ class TargetFaceCardButton(CardButton):
                     face_img_rgb_tensor_chw = face_img_rgb_tensor.permute(2, 0, 1)
 
                     h, w = self.cropped_face.shape[:2]
+                    # CSCSArcFace produces 112x112 crops in FFHQ alignment (zoomed further
+                    # out than arcface112). Use the latched alignment flag so adding other
+                    # models into embedding_store never flips an FFHQ crop to skip_align=True.
+                    _is_ffhq_crop = getattr(self, "_crop_is_ffhq_aligned", None)
+                    if _is_ffhq_crop is None:
+                        _is_ffhq_crop = _infer_crop_is_ffhq_aligned(
+                            self.embedding_store
+                        )
+                        self._crop_is_ffhq_aligned = _is_ffhq_crop
                     # Inswapper128ArcFace / SimSwapArcFace / GhostArcFace all share the exact
                     # same 112x112 ArcFace alignment — feed directly without double-warping.
-                    if embedding_swap_model != "CSCSArcFace" and (h, w) == (112, 112):
+                    if (
+                        embedding_swap_model != "CSCSArcFace"
+                        and (h, w) == (112, 112)
+                        and not _is_ffhq_crop
+                    ):
                         new_embedding, _ = (
                             self.main_window.function_worker.run_recognize_direct(
                                 face_img_rgb_tensor_chw,
@@ -1394,8 +1430,9 @@ class TargetFaceCardButton(CardButton):
                         )
                     else:
                         # For CSCS (FFHQ alignment) or non-112 crops, detect 5-pt landmarks
-                        # on the crop, falling back to canonical arcface_src coordinates
-                        # (not bogus hardcoded ratios that shrink/shift the face).
+                        # on a 25% replicate-padded crop (so RetinaFace/SCRFD anchors handle
+                        # tight 112px/512px crops reliably at both 512px and 640px), falling
+                        # back to canonical coordinates matching the stored crop's alignment.
                         crop_kps_5 = None
                         try:
                             control = getattr(self.main_window, "control", None)
@@ -1417,6 +1454,7 @@ class TargetFaceCardButton(CardButton):
                                     input_size=detector_input_size,
                                     use_landmark_detection=False,
                                     bypass_bytetrack=True,
+                                    pad_frac=0.25,
                                 )
                             )
                             if det_kpss_5 is not None and len(det_kpss_5) > 0:
@@ -1425,11 +1463,18 @@ class TargetFaceCardButton(CardButton):
                             crop_kps_5 = None
 
                         if crop_kps_5 is None:
-                            from app.processors.utils import faceutil
+                            if _is_ffhq_crop:
+                                from app.processors.models_data import FFHQ_KPS
 
-                            crop_kps_5 = faceutil.arcface_src[0].copy() * np.array(
-                                [w / 112.0, h / 112.0], dtype=np.float32
-                            )
+                                crop_kps_5 = FFHQ_KPS.copy() * np.array(
+                                    [w / 512.0, h / 512.0], dtype=np.float32
+                                )
+                            else:
+                                from app.processors.utils import faceutil
+
+                                crop_kps_5 = faceutil.arcface_src[0].copy() * np.array(
+                                    [w / 112.0, h / 112.0], dtype=np.float32
+                                )
 
                         new_embedding, _ = (
                             self.main_window.function_worker.run_recognize_direct(
@@ -2090,6 +2135,11 @@ class InputFaceCardButton(CardButton):
         self.embedding_store = (
             embedding_store  # Key: embedding_swap_model, Value: embedding
         )
+        # Latch the alignment of cropped_face once at construction before lazy
+        # embeddings for other models are added to embedding_store.
+        self._crop_is_ffhq_aligned: bool = _infer_crop_is_ffhq_aligned(
+            self.embedding_store
+        )
         self.media_path = media_path
         self.folder_key: str = ""
         self.kv_map: Dict | None = None
@@ -2137,18 +2187,22 @@ class InputFaceCardButton(CardButton):
                         detector_input_size = misc_helpers.resolve_detector_input_size(
                             control, detect_mode
                         )
+                        detect_score = (
+                            float(control.get("DetectorScoreSlider", 50)) / 100.0
+                        )
+                        detect_rot_angles = (
+                            [0, 90, 180, 270]
+                            if bool(control.get("AutoRotationToggle", False))
+                            else [0]
+                        )
                         _, det_kpss_5, _ = fw.run_detect(
                             img_chw,
                             detect_mode,
                             max_num=1,
-                            score=float(control.get("DetectorScoreSlider", 50)) / 100.0,
+                            score=detect_score,
                             input_size=detector_input_size,
                             use_landmark_detection=False,
-                            rotation_angles=(
-                                [0, 90, 180, 270]
-                                if bool(control.get("AutoRotationToggle", False))
-                                else [0]
-                            ),
+                            rotation_angles=detect_rot_angles,
                             bypass_bytetrack=True,
                         )
                         if det_kpss_5 is not None and len(det_kpss_5) > 0:
@@ -2170,7 +2224,15 @@ class InputFaceCardButton(CardButton):
                 crop_rgb = np.ascontiguousarray(self.cropped_face[..., ::-1])
                 crop_chw = torch.from_numpy(crop_rgb).to(mp.device).permute(2, 0, 1)
                 h, w = self.cropped_face.shape[:2]
-                if embedding_swap_model != "CSCSArcFace" and (h, w) == (112, 112):
+                _is_ffhq_crop = getattr(self, "_crop_is_ffhq_aligned", None)
+                if _is_ffhq_crop is None:
+                    _is_ffhq_crop = _infer_crop_is_ffhq_aligned(self.embedding_store)
+                    self._crop_is_ffhq_aligned = _is_ffhq_crop
+                if (
+                    embedding_swap_model != "CSCSArcFace"
+                    and (h, w) == (112, 112)
+                    and not _is_ffhq_crop
+                ):
                     new_emb, _ = fw.run_recognize_direct(
                         crop_chw,
                         None,
@@ -2179,11 +2241,18 @@ class InputFaceCardButton(CardButton):
                         skip_align=True,
                     )
                 else:
-                    from app.processors.utils import faceutil
+                    if _is_ffhq_crop:
+                        from app.processors.models_data import FFHQ_KPS
 
-                    crop_kps_5 = faceutil.arcface_src[0].copy() * np.array(
-                        [w / 112.0, h / 112.0], dtype=np.float32
-                    )
+                        crop_kps_5 = FFHQ_KPS.copy() * np.array(
+                            [w / 512.0, h / 512.0], dtype=np.float32
+                        )
+                    else:
+                        from app.processors.utils import faceutil
+
+                        crop_kps_5 = faceutil.arcface_src[0].copy() * np.array(
+                            [w / 112.0, h / 112.0], dtype=np.float32
+                        )
                     new_emb, _ = fw.run_recognize_direct(
                         crop_chw, crop_kps_5, "Auto", embedding_swap_model
                     )

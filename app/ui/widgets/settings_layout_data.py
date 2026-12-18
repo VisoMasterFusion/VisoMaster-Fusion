@@ -704,10 +704,12 @@ SETTINGS_LAYOUT_DATA: Any = {
             "requiredSelectionValue": ["RetinaFace", "SCRFD"],
             "help": (
                 "Input resolution for RetinaFace and SCRFD face detectors. "
-                "512 is faster; 640 improves detection of small, extreme-profile, "
-                "and closely embracing faces. Newly built TensorRT engines cover both "
-                "512 and 640 in one cache so switching between them requires no rebuild "
-                "(older single-resolution caches expand once on first switch)."
+                "512 is faster and works well for close-up portraits; 640 improves "
+                "detection of small, extreme-profile, and closely embracing faces "
+                "(close-up portraits automatically retry with 25% border padding when "
+                "needed). Newly built TensorRT engines cover both 512 and 640 in one "
+                "cache so switching between them requires no rebuild (older "
+                "single-resolution caches expand once on first switch)."
             ),
         },
         "DetectorScoreSlider": {
@@ -886,7 +888,7 @@ SETTINGS_LAYOUT_DATA: Any = {
             "default": False,
             "parentToggle": "LandmarkDetectToggle",
             "requiredToggleValue": True,
-            "help": "Increases stability by averaging multiple points for eyes (Recommended for 203/478 models).",
+            "help": "Anchor eye alignment to the rigid inner/outer eye corners with anatomical upward compensation instead of pupils/irises, preventing swap shift during blinks or gaze changes across any head tilt or rotation (supported on 98/106/203/314/478 models; 68/3d68/HRFFA always use calibrated eye corners).",
         },
         "ShowLandmarksEnableToggle": {
             "level": 1,

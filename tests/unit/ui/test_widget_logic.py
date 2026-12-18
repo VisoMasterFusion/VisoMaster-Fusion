@@ -1459,3 +1459,83 @@ def test_target_and_input_face_lazy_embedding_avoids_double_warp(tmp_path):
     assert rec_calls[-1][0] == (3, 112, 112)
     assert rec_calls[-1][1] is None
     assert rec_calls[-1][3] is True
+
+    # 4. CSCS-only 112x112 crop (FFHQ alignment) must NOT skip_align for ArcFace-112 models
+    mw.function_worker.run_detect = lambda *a, **kw: (None, None, None)
+    tgt_cscs = wc.TargetFaceCardButton.__new__(wc.TargetFaceCardButton)
+    tgt_cscs.main_window = mw
+    tgt_cscs.face_id = "tgt_cscs"
+    tgt_cscs.cropped_face = np.full((112, 112, 3), 90, dtype=np.uint8)
+    tgt_cscs._source_roi = None
+    tgt_cscs._source_kps_5 = None
+    tgt_cscs.embedding_store = {"CSCSArcFace": np.ones(512, dtype=np.float32)}
+
+    emb_cscs_to_ins = tgt_cscs.get_embedding("Inswapper128ArcFace")
+    assert emb_cscs_to_ins.shape == (512,)
+    assert rec_calls[-1][0] == (3, 112, 112)
+    assert rec_calls[-1][1] is not None
+    assert rec_calls[-1][3] is False
+
+    # Multi-hop CSCS -> Inswapper128 -> SimSwap/Ghost must keep latched FFHQ alignment
+    # (must NOT flip to skip_align=True after Inswapper128ArcFace is stored!)
+    emb_cscs_to_sim = tgt_cscs.get_embedding("SimSwapArcFace")
+    assert emb_cscs_to_sim.shape == (512,)
+    assert rec_calls[-1][1] is not None
+    assert rec_calls[-1][3] is False
+
+    inp_cscs = wc.InputFaceCardButton.__new__(wc.InputFaceCardButton)
+    inp_cscs.main_window = mw
+    inp_cscs.face_id = "inp_cscs"
+    inp_cscs.media_path = ""
+    inp_cscs.cropped_face = np.full((112, 112, 3), 90, dtype=np.uint8)
+    inp_cscs.embedding_store = {"CSCSArcFace": np.ones(512, dtype=np.float32)}
+
+    emb_inp_cscs = inp_cscs.ensure_embedding("Inswapper128ArcFace")
+    assert emb_inp_cscs.shape == (512,)
+    assert rec_calls[-1][0] == (3, 112, 112)
+    assert rec_calls[-1][1] is not None
+    assert rec_calls[-1][3] is False
+
+    emb_inp_cscs_hop2 = inp_cscs.ensure_embedding("GhostArcFace")
+    assert emb_inp_cscs_hop2.shape == (512,)
+    assert rec_calls[-1][1] is not None
+    assert rec_calls[-1][3] is False
+
+    # 5. TargetFaceCardButton passes pad_frac=0.25 on tight crop redetection, and
+    #    InputFaceCardButton Path 1 delegates directly to fw.run_detect (which handles
+    #    automatic 25% replicate fallback internally without duplicate wrapper retries).
+    det_calls: list[tuple[tuple[int, ...], float]] = []
+
+    def _capture_detect(img_chw, *a, **kw):
+        det_calls.append((tuple(img_chw.shape), float(kw.get("pad_frac", 0.0))))
+        return (
+            np.array([[10.0, 10.0, 90.0, 90.0]], dtype=np.float32),
+            np.array([kps_5.copy()], dtype=np.float32),
+            None,
+        )
+
+    mw.function_worker.run_detect = _capture_detect
+    tgt_pad = wc.TargetFaceCardButton.__new__(wc.TargetFaceCardButton)
+    tgt_pad.main_window = mw
+    tgt_pad.face_id = "tgt_pad"
+    tgt_pad.cropped_face = np.full((112, 112, 3), 90, dtype=np.uint8)
+    tgt_pad._source_frame_bgr = None
+    tgt_pad._source_kps_5 = None
+    tgt_pad.embedding_store = {"CSCSArcFace": np.ones(512, dtype=np.float32)}
+    tgt_pad.get_embedding("Inswapper128ArcFace")
+    assert det_calls[-1] == ((3, 112, 112), 0.25)
+
+    det_calls.clear()
+    img_path = tmp_path / "tight_portrait.png"
+    cv2.imwrite(str(img_path), np.full((100, 100, 3), 120, dtype=np.uint8))
+    inp_direct = wc.InputFaceCardButton.__new__(wc.InputFaceCardButton)
+    inp_direct.main_window = mw
+    inp_direct.face_id = "inp_direct"
+    inp_direct.media_path = str(img_path)
+    inp_direct.cropped_face = None
+    inp_direct.embedding_store = {}
+
+    emb_direct = inp_direct.ensure_embedding("Inswapper128ArcFace")
+    assert emb_direct.shape == (512,)
+    assert det_calls == [((3, 100, 100), 0.0)]
+    assert np.allclose(inp_direct.embedding_store["kps_5"], kps_5, atol=1e-4)

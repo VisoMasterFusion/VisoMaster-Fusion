@@ -809,16 +809,20 @@ class InputFacesLoaderWorker(qtc.QThread):
                     detector_input_size = misc_helpers.resolve_detector_input_size(
                         control, detect_mode
                     )
+                    detect_rot_angles = (
+                        [0]
+                        if not bool(control.get("AutoRotationToggle", False))
+                        else [0, 90, 180, 270]
+                    )
+                    detect_score = float(control.get("DetectorScoreSlider", 50)) / 100.0
                     _, kpss_5, _ = self.main_window.function_worker.run_detect(
                         img,
                         detect_mode,
                         max_num=1,
-                        score=float(control.get("DetectorScoreSlider", 50)) / 100.0,
+                        score=detect_score,
                         input_size=detector_input_size,
                         use_landmark_detection=False,
-                        rotation_angles=[0]
-                        if not bool(control.get("AutoRotationToggle", False))
-                        else [0, 90, 180, 270],
+                        rotation_angles=detect_rot_angles,
                         bypass_bytetrack=True,
                     )
 

@@ -688,7 +688,7 @@ def test_bytetrack_reassociation_is_exclusive_and_translates_coasted_kps():
     idx = {"n": 0}
 
     def _fake_det(**_kw):
-        out = frame_dets[idx["n"]]
+        out = frame_dets[min(idx["n"], len(frame_dets) - 1)]
         idx["n"] += 1
         return out
 
@@ -734,3 +734,129 @@ def test_bytetrack_reassociation_is_exclusive_and_translates_coasted_kps():
         np.testing.assert_allclose(
             kps2_out[0], kps_1 + np.array([20.0, 0.0], dtype=np.float32)
         )
+
+
+def test_large_face_replicate_padding_fallback_unshifts_all_outputs():
+    """FaceDetectors.run_detect 25% replicate padding covers tight crops, close-up fallback,
+    object-array dense kpss unshifting, return_scores=True, and skips 16:9 empty frames."""
+    # 1. _should_retry_with_padding aspect-ratio & detector guard
+    portrait_img = torch.zeros((3, 800, 600), dtype=torch.uint8)
+    square_img = torch.zeros((3, 512, 512), dtype=torch.uint8)
+    landscape_16x9 = torch.zeros((3, 1080, 1920), dtype=torch.uint8)
+
+    assert FaceDetectors._should_retry_with_padding(portrait_img, "RetinaFace", (640, 640)) is True
+    assert FaceDetectors._should_retry_with_padding(square_img, "SCRFD", (640, 640)) is True
+    assert FaceDetectors._should_retry_with_padding(landscape_16x9, "RetinaFace", (640, 640)) is False
+    assert FaceDetectors._should_retry_with_padding(portrait_img, "Yolov8", (640, 640)) is False
+
+    # 2. Automatic 25% replicate fallback retry unshifts det, kpss_5, object-array dense kpss,
+    #    and preserves return_scores=True
+    seen_imgs: list[torch.Tensor] = []
+    base_bbox = np.array([[50.0, 60.0, 350.0, 460.0]], dtype=np.float32)
+    base_kps5 = np.array(
+        [[[140.0, 200.0], [260.0, 200.0], [200.0, 280.0], [155.0, 360.0], [245.0, 360.0]]],
+        dtype=np.float32,
+    )
+    base_dense = np.linspace(100.0, 300.0, 203 * 2, dtype=np.float32).reshape(203, 2)
+
+    def _retry_det(**kw):
+        im = kw["img"]
+        seen_imgs.append(im)
+        if len(seen_imgs) == 1:
+            return (
+                np.empty((0, 4), dtype=np.float32),
+                np.empty((0, 5, 2), dtype=np.float32),
+                np.empty((0,), dtype=object),
+                np.empty((0,), dtype=np.float32),
+            )
+        # Portrait 400x300 padded by 25% -> pad_y=100, pad_x=75 -> shape (3, 600, 450)
+        pad_x, pad_y = 75.0, 100.0
+        shift = np.array([pad_x, pad_y], dtype=np.float32)
+        dense_obj = np.empty(1, dtype=object)
+        dense_obj[0] = base_dense + shift
+        return (
+            base_bbox + np.array([pad_x, pad_y, pad_x, pad_y], dtype=np.float32),
+            base_kps5 + shift,
+            dense_obj,
+            np.array([0.88], dtype=np.float32),
+        )
+
+    fd = FaceDetectors.__new__(FaceDetectors)
+    fd.models_processor = SimpleNamespace(
+        models={"RetinaFace": object(), "YoloFace8n": object()},
+        load_model=lambda _n: object(),
+        unload_model=lambda _n: None,
+        main_window=SimpleNamespace(control={}),
+    )
+    fd.function_worker = SimpleNamespace()
+    fd.detector_map = {
+        "RetinaFace": {"model_name": "RetinaFace", "function": _retry_det},
+        "Yolov8": {"model_name": "YoloFace8n", "function": _retry_det},
+    }
+    fd._ort_model_lock = threading.Lock()
+    fd._tracker_lock = threading.Lock()
+    fd._track_history_lock = threading.Lock()
+    fd.current_detector_model = "RetinaFace"
+    fd.tracker = None
+    fd.track_history = {}
+    fd._tracker_frame_seq = 0
+    fd.last_track_ids = []
+
+    img_400x300 = torch.full((3, 400, 300), 42, dtype=torch.uint8)
+    img_400x300[:, 0, :] = 111  # top border value to verify replicate padding
+    det, k5, k_all, scores = fd.run_detect(
+        img_400x300,
+        "RetinaFace",
+        input_size=(640, 640),
+        return_scores=True,
+        control_override={},
+    )
+    assert len(seen_imgs) == 2
+    assert tuple(seen_imgs[0].shape) == (3, 400, 300)
+    assert tuple(seen_imgs[1].shape) == (3, 600, 450)
+    # Replicate padding must extend top edge pixel (111), not constant gray
+    assert int(seen_imgs[1][0, 0, 150].item()) == 111
+    np.testing.assert_allclose(det, base_bbox, atol=1e-4)
+    np.testing.assert_allclose(k5, base_kps5, atol=1e-4)
+    assert k_all.dtype == object and len(k_all) == 1
+    np.testing.assert_allclose(k_all[0], base_dense, atol=1e-4)
+    np.testing.assert_allclose(scores, [0.88], atol=1e-5)
+
+    # 3. large_face_pad_fallback=False suppresses automatic retry
+    seen_imgs.clear()
+    det_no_fb, _, _ = fd.run_detect(
+        img_400x300,
+        "RetinaFace",
+        input_size=(640, 640),
+        large_face_pad_fallback=False,
+        control_override={},
+    )
+    assert len(seen_imgs) == 1
+    assert len(det_no_fb) == 0
+
+    # 4. Explicit pad_frac=0.25 runs single-pass replicate padding for any detector (e.g. Yolov8)
+    explicit_shapes: list[tuple[int, ...]] = []
+
+    def _explicit_det(**kw):
+        im = kw["img"]
+        explicit_shapes.append(tuple(im.shape))
+        shift = np.array([128.0, 128.0], dtype=np.float32)
+        return (
+            base_bbox + np.array([128.0, 128.0, 128.0, 128.0], dtype=np.float32),
+            base_kps5 + shift,
+            base_kps5 + shift,
+            np.array([0.92], dtype=np.float32),
+        )
+
+    fd.detector_map["Yolov8"]["function"] = _explicit_det
+    crop_512 = torch.full((3, 512, 512), 120, dtype=torch.uint8)
+    det_exp, k5_exp, k_all_exp = fd.run_detect(
+        crop_512,
+        "Yolov8",
+        pad_frac=0.25,
+        control_override={},
+    )
+    assert explicit_shapes == [(3, 768, 768)]
+    np.testing.assert_allclose(det_exp, base_bbox, atol=1e-4)
+    np.testing.assert_allclose(k5_exp, base_kps5, atol=1e-4)
+    np.testing.assert_allclose(k_all_exp, base_kps5, atol=1e-4)

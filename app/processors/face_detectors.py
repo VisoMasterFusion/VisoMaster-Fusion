@@ -63,6 +63,116 @@ class FaceDetectors:
         if prev_model:
             self.models_processor.unload_model(prev_model)
 
+    LARGE_FACE_PAD_FRAC: float = 0.25
+
+    @staticmethod
+    def _pad_image_for_detection(
+        img: torch.Tensor, pad_frac: float
+    ) -> tuple[torch.Tensor, int, int]:
+        """Pad a CHW image symmetrically with edge-replicate padding.
+
+        RetinaFace and SCRFD2.5g have a fixed stride-32 maximum anchor receptive
+        field; tightly framed 512x512/112x112 face crops and close-up portraits
+        exceed that scale (especially at 640px input size) and drop below
+        threshold. Adding ~25% replicate border padding keeps large faces inside
+        the optimal anchor range across detectors without altering input size.
+        """
+        if (
+            pad_frac <= 0.0
+            or not isinstance(img, torch.Tensor)
+            or img.ndim != 3
+        ):
+            return img, 0, 0
+        h, w = int(img.shape[1]), int(img.shape[2])
+        if h < 2 or w < 2:
+            return img, 0, 0
+        pad_x = max(1, round(w * float(pad_frac)))
+        pad_y = max(1, round(h * float(pad_frac)))
+        padded = torch.nn.functional.pad(
+            img.unsqueeze(0),
+            (pad_x, pad_x, pad_y, pad_y),
+            mode="replicate",
+        ).squeeze(0)
+        return padded, pad_x, pad_y
+
+    @staticmethod
+    def _unpad_detection_outputs(
+        det: np.ndarray,
+        kpss_5: np.ndarray,
+        kpss: np.ndarray,
+        pad_x: int,
+        pad_y: int,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Shift detected boxes and keypoints back into unpadded image coordinates."""
+        if pad_x == 0 and pad_y == 0:
+            return det, kpss_5, kpss
+        px = float(pad_x)
+        py = float(pad_y)
+        if det is not None and len(det) > 0:
+            det = np.asarray(det, dtype=np.float32).copy()
+            det[:, [0, 2]] -= px
+            det[:, [1, 3]] -= py
+        if kpss_5 is not None and len(kpss_5) > 0:
+            kpss_5 = np.asarray(kpss_5, dtype=np.float32).copy()
+            kpss_5[:, :, 0] -= px
+            kpss_5[:, :, 1] -= py
+        if kpss is not None and len(kpss) > 0:
+            if (
+                isinstance(kpss, np.ndarray)
+                and kpss.dtype != object
+                and kpss.ndim == 3
+                and kpss.shape[-1] >= 2
+            ):
+                kpss = kpss.astype(np.float32, copy=True)
+                kpss[:, :, 0] -= px
+                kpss[:, :, 1] -= py
+            else:
+                shifted_kpss: list[np.ndarray] = []
+                for kp in kpss:
+                    kp_arr = np.asarray(kp, dtype=np.float32).copy()
+                    if kp_arr.ndim >= 2 and kp_arr.shape[-1] >= 2:
+                        kp_arr[..., 0] -= px
+                        kp_arr[..., 1] -= py
+                    shifted_kpss.append(kp_arr)
+                if isinstance(kpss, np.ndarray) and kpss.dtype == object:
+                    kpss_obj = np.empty(len(shifted_kpss), dtype=object)
+                    for idx, kp_arr in enumerate(shifted_kpss):
+                        kpss_obj[idx] = kp_arr
+                    kpss = kpss_obj
+                else:
+                    kpss = np.asarray(shifted_kpss, dtype=np.float32)
+        return det, kpss_5, kpss
+
+    @staticmethod
+    def _should_retry_with_padding(
+        img: torch.Tensor, detect_mode: str, input_size: tuple[int, int] | int
+    ) -> bool:
+        """Return True when a close-up face could exceed SCRFD/RetinaFace's stride-32 ceiling.
+
+        16:9 landscape frames resize to new_h <= 360 even at 640x640, so empty
+        landscape frames never incur an unnecessary retry pass. Square, 4:3,
+        portrait, and 9:16 frames resize to new_h >= 400 and benefit from a
+        25%-per-side replicate-padded retry when the unpadded pass misses a large face.
+        """
+        if (
+            detect_mode not in ("RetinaFace", "SCRFD")
+            or not isinstance(img, torch.Tensor)
+            or img.ndim != 3
+        ):
+            return False
+        in_w, in_h = (
+            input_size
+            if isinstance(input_size, tuple)
+            else (int(input_size), int(input_size))
+        )
+        img_h, img_w = int(img.shape[1]), int(img.shape[2])
+        if img_h <= 0 or img_w <= 0 or in_w <= 0 or in_h <= 0:
+            return False
+        im_ratio = img_h / float(img_w)
+        model_ratio = in_h / float(in_w)
+        new_h = in_h if im_ratio >= model_ratio else round(in_w * im_ratio)
+        return new_h >= 400
+
     @staticmethod
     def _unrotate_bboxes(bboxes: np.ndarray, im_matrix: np.ndarray) -> np.ndarray:
         """Transform all 4 bbox corners by inverse affine ``im_matrix`` (handles any rotation angle)."""
@@ -668,6 +778,8 @@ class FaceDetectors:
         bypass_bytetrack: bool = False,
         control_override: dict | None = None,
         return_scores: bool = False,
+        pad_frac: float = 0.0,
+        large_face_pad_fallback: bool = True,
         **kwargs: Any,
     ) -> tuple:
         """
@@ -755,7 +867,32 @@ class FaceDetectors:
             )
 
         # Run the detector — returns (det, kpss_5, kpss, det_scores)
-        det, kpss_5, kpss, det_scores = detection_function(**args)
+        if pad_frac > 0.0:
+            padded_img, pad_x, pad_y = self._pad_image_for_detection(
+                img, float(pad_frac)
+            )
+            args["img"] = padded_img
+            det, kpss_5, kpss, det_scores = detection_function(**args)
+            det, kpss_5, kpss = self._unpad_detection_outputs(
+                det, kpss_5, kpss, pad_x, pad_y
+            )
+        else:
+            det, kpss_5, kpss, det_scores = detection_function(**args)
+            if (
+                large_face_pad_fallback
+                and len(det) == 0
+                and self._should_retry_with_padding(img, detect_mode, input_size)
+            ):
+                padded_img, pad_x, pad_y = self._pad_image_for_detection(
+                    img, self.LARGE_FACE_PAD_FRAC
+                )
+                if pad_x > 0 or pad_y > 0:
+                    retry_args = dict(args)
+                    retry_args["img"] = padded_img
+                    det, kpss_5, kpss, det_scores = detection_function(**retry_args)
+                    det, kpss_5, kpss = self._unpad_detection_outputs(
+                        det, kpss_5, kpss, pad_x, pad_y
+                    )
 
         # BT-02: guarantee det_scores is always a 1-D array so downstream boolean
         # indexing and math operations behave consistently (some detectors return (N,1))
