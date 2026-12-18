@@ -2057,15 +2057,11 @@ def load_job_settings(main_window: "MainWindow", job_data: dict):
         )
         if resuming_current_job and active_recording is not None:
             from app.processors.video_utils.recovery_session import (
-                CheckpointError,
                 load_snapshot,
                 recovery_directory,
             )
 
-            rec_dir = recovery_directory()
-            if rec_dir is None:
-                raise CheckpointError("Recovery directory is not configured")
-            recorded = load_snapshot(rec_dir, active_recording["snapshot"])
+            recorded = load_snapshot(recovery_directory(), active_recording["snapshot"])
             processor.restored_recording_snapshot = (
                 active_recording["snapshot"],
                 recorded,

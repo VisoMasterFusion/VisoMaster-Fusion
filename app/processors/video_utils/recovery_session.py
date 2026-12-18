@@ -176,7 +176,9 @@ def save_snapshot(directory: Path, snapshot: dict) -> dict:
         raise CheckpointError(f"Cannot save recovery snapshot: {exc}") from exc
 
 
-def load_snapshot(directory: Path, reference: dict) -> dict:
+def load_snapshot(directory: Path | None, reference: dict) -> dict:
+    if directory is None:
+        raise CheckpointError("Recovery directory is not configured")
     directory = Path(directory).resolve(strict=True)
     try:
         path = Path(reference["path"]).resolve(strict=True)

@@ -617,7 +617,7 @@ class MediaPipeline(QObject):
             is_segment_mode and getattr(self.vp, "segment_checkpoint", None) is not None
         )
         checkpointed_recording = getattr(self.vp, "rolling_recording", None) is not None
-        expected_end: int = self.vp.max_frame_number
+        expected_end: int = self.vp.max_frame_number if checkpointed_recording else 0
         self.recording_input_eof = None
         self.recording_tail_shortfall = 0
         read_failure_deadline = None
@@ -628,7 +628,7 @@ class MediaPipeline(QObject):
         tail_probe_attempted = False
         rolling = getattr(self.vp, "rolling_recording", None)
         grid_fps = float(getattr(rolling, "fps", 0))
-        recovery_state = self.vp.recovery_state
+        recovery_state = getattr(self.vp, "recovery_state", None)
         fps_grid = (
             rolling.checkpoint
             if rolling is not None
