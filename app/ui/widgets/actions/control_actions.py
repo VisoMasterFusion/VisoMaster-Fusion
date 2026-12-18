@@ -215,7 +215,7 @@ def change_theme(main_window: "MainWindow", new_theme):
     def get_style_data(filename, theme="dark", custom_colors=None):
         custom_colors = custom_colors or {"primary": "#4090a3"}
         styles_dir = Path(__file__).resolve().parent.parent.parent / "styles"
-        with open(styles_dir / filename, "r") as f:  # pylint: disable=unspecified-encoding
+        with open(styles_dir / filename, "r", encoding="utf-8") as f:
             _style = f.read()
             _style = (
                 qdarktheme.load_stylesheet(theme=theme, custom_colors=custom_colors)
