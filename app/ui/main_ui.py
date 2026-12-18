@@ -3175,6 +3175,10 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             self._iris_set_swatch_fn = _set_swatch
             self._iris_preview_gen = 0
             self._iris_preview_widget = None
+            self._iris_preview_dirty = False
+            self._iris_preview_worker_lock = threading.Lock()
+            self._iris_preview_pending: tuple[int, object, bool, object] | None = None
+            self._iris_preview_worker_active = False
             row_widget = getattr(combo, "row_widget", None)
             parent_container = (
                 row_widget.parentWidget() if row_widget is not None else None
@@ -3246,6 +3250,14 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
     def refresh_iris_source_preview(self, force_resample: bool = False) -> None:
         """Update the Layout Tab iris preview widget from cached or async-sampled input sources."""
+        if not force_resample and (
+            getattr(self, "_batch_update_in_progress", False)
+            or getattr(self, "_syncing_marker_widgets", False)
+        ):
+            self._iris_preview_dirty = True
+            return
+        self._iris_preview_dirty = False
+
         preview = getattr(self, "_iris_preview_widget", None)
         if preview is None or not isValid(preview):
             return
@@ -3297,36 +3309,88 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         widgets = getattr(self, "parameter_widgets", None) or {}
         enable_toggle = widgets.get("IrisColorEnableToggle")
         combo = widgets.get("IrisColorSelection")
-        iris_active = bool(enable_toggle is not None and enable_toggle.isChecked()) or (
+        iris_enabled = bool(enable_toggle is not None and enable_toggle.isChecked())
+        is_source_mode = bool(
             combo is not None and combo.currentText() == iris_color.SOURCE
         )
+        iris_active = iris_enabled and is_source_mode
         should_analyze = bool(force_resample) or (needs_async and iris_active)
         if not should_analyze:
             if cached_prof is None and needs_async:
-                preview.set_profile(
-                    None, placeholder_hint="Enable Iris Color or click ↻ to sample"
+                hint = (
+                    "Select 'Sample input face' or click ↻ to sample"
+                    if iris_enabled
+                    else "Enable Iris Color or click ↻ to sample"
                 )
+                preview.set_profile(None, placeholder_hint=hint)
             return
+
+        if not force_resample:
+            vp = getattr(self, "video_processor", None)
+            is_recording = bool(getattr(vp, "recording", False))
+            scan_active = bool(
+                video_control_actions.is_issue_scan_active(self)
+                if hasattr(video_control_actions, "is_issue_scan_active")
+                else False
+            )
+            if is_recording or scan_active:
+                if cached_prof is None:
+                    preview.set_profile(
+                        None, placeholder_hint="Sampling deferred while busy"
+                    )
+                return
+
+        snapshot = iris_color.snapshot_target_sources(self, target)
+        if snapshot is None:
+            return
+        fw = getattr(self, "function_worker", None)
 
         self._iris_preview_gen = int(getattr(self, "_iris_preview_gen", 0)) + 1
         req_gen = self._iris_preview_gen
         preview.set_loading("Analyzing input eyes...")
 
-        def _worker():
-            prof = None
-            try:
-                prof = iris_color.resolve_target_iris_profile(
-                    self, target, force=force_resample, include_thumbnail=True
-                )
-            except Exception:  # noqa: BLE001
-                prof = None
-            try:
-                if isValid(preview):
-                    preview.profile_ready.emit(req_gen, prof, force_resample)
-            except RuntimeError:
-                pass
+        worker_lock = getattr(self, "_iris_preview_worker_lock", None)
+        if worker_lock is None:
+            worker_lock = threading.Lock()
+            self._iris_preview_worker_lock = worker_lock
 
-        threading.Thread(target=_worker, daemon=True, name="iris-preview").start()
+        def _drain_worker() -> None:
+            while True:
+                with worker_lock:
+                    job = getattr(self, "_iris_preview_pending", None)
+                    self._iris_preview_pending = None
+                    if job is None:
+                        self._iris_preview_worker_active = False
+                        return
+                job_gen, job_snap, job_force, job_fw = job
+                if job_gen != getattr(self, "_iris_preview_gen", 0):
+                    continue
+                prof = None
+                try:
+                    prof = iris_color.resolve_snapshot_iris_profile(
+                        job_fw,
+                        job_snap,
+                        force=job_force,
+                        include_thumbnail=True,
+                    )
+                except Exception:  # noqa: BLE001
+                    prof = None
+                try:
+                    if isValid(preview):
+                        preview.profile_ready.emit(job_gen, prof, job_force)
+                except RuntimeError:
+                    pass
+
+        start_thread = False
+        with worker_lock:
+            self._iris_preview_pending = (req_gen, snapshot, force_resample, fw)
+            if not getattr(self, "_iris_preview_worker_active", False):
+                self._iris_preview_worker_active = True
+                start_thread = True
+        if start_thread:
+            threading.Thread(
+                target=_drain_worker, daemon=True, name="iris-preview"
+            ).start()
 
     def _sync_viewer_menu_actions(self):
         fullscreen_action = getattr(self, "actionView_Fullscreen_F11", None)

@@ -1369,6 +1369,9 @@ class MediaPipeline(QObject):
                 )
                 if is_non_contiguous:
                     self.vp.sequential_detector.reset_state()
+                    from app.processors import iris_color
+
+                    iris_color.reset_temporal_states(self.vp.main_window)
                 prev_frame_num = frame_num_to_process
                 is_gpu_frame = isinstance(frame_raw, torch.Tensor)
                 if is_gpu_frame:
@@ -1643,6 +1646,9 @@ class MediaPipeline(QObject):
 
                     if self.vp._video_had_targets:
                         self.vp.sequential_detector.reset_state()
+                        from app.processors import iris_color
+
+                        iris_color.reset_temporal_states(self.vp.main_window)
                         self.vp._video_had_targets = False
 
                 if cross_gpu_copied and detector_stream is not None:
@@ -1921,6 +1927,9 @@ class MediaPipeline(QObject):
 
                         if self.vp._webcam_had_targets:
                             self.vp.sequential_detector.reset_state()
+                            from app.processors import iris_color
+
+                            iris_color.reset_temporal_states(self.vp.main_window)
                             self.vp._webcam_had_targets = False
 
                     task = (

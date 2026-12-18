@@ -1042,6 +1042,14 @@ def set_widgets_values_using_face_id_parameters(
                     widget.enable_refresh_frame = prev_refresh
     finally:
         main_window._batch_update_in_progress = previous_batch_flag
+        if (
+            not previous_batch_flag
+            and not getattr(main_window, "_syncing_marker_widgets", False)
+            and getattr(main_window, "_iris_preview_dirty", False)
+            and hasattr(main_window, "refresh_iris_source_preview")
+        ):
+            main_window._iris_preview_dirty = False
+            main_window.refresh_iris_source_preview()
         # Trigger a single refresh only if this function owns the outermost batch scope.
         if refresh and not previous_batch_flag:
             refresh_frame(main_window)

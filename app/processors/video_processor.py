@@ -1285,6 +1285,9 @@ class VideoProcessor(QObject):
 
         # --- 8. STARTING THE FEEDER THREAD AND METRONOME VIA MEDIAPIPELINE ---
         # Initialize timing BEFORE starting the metronome to ensure immediate execution.
+        from app.processors import iris_color
+
+        iris_color.reset_temporal_states(self.main_window)
         self.media_pipeline.last_display_schedule_time_sec = time.perf_counter()
 
         if self.recording:
@@ -2046,6 +2049,9 @@ class VideoProcessor(QObject):
 
         # We ensure state is completely cleared on full abort
         self.sequential_detector.reset_state()
+        from app.processors import iris_color
+
+        iris_color.reset_temporal_states(self.main_window)
 
         # 8. RE-OPEN media capture IMMEDIATELY.
         # VP-34: This is critical. By ensuring media_capture is re-opened before

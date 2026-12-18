@@ -14,11 +14,12 @@ import base64
 import binascii
 import colorsys
 import math
+import time
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 from typing import Any
 
 import cv2
@@ -92,6 +93,15 @@ DEFAULTS: dict[str, Any] = {
 }
 
 # Precomputed lateral arc angles (left and right sclera borders, avoiding top/bottom lids).
+_COARSE_LATERAL_ARC_ANGLES = np.concatenate(
+    (
+        np.deg2rad(np.linspace(-35.0, 35.0, 8, dtype=np.float32)),
+        np.deg2rad(np.linspace(145.0, 215.0, 8, dtype=np.float32)),
+    )
+)
+_COARSE_LATERAL_COS = np.cos(_COARSE_LATERAL_ARC_ANGLES).astype(np.float32)
+_COARSE_LATERAL_SIN = np.sin(_COARSE_LATERAL_ARC_ANGLES).astype(np.float32)
+
 _LATERAL_ARC_ANGLES = np.concatenate(
     (
         np.deg2rad(np.linspace(-35.0, 35.0, 14, dtype=np.float32)),
@@ -101,17 +111,91 @@ _LATERAL_ARC_ANGLES = np.concatenate(
 _LATERAL_COS = np.cos(_LATERAL_ARC_ANGLES).astype(np.float32)
 _LATERAL_SIN = np.sin(_LATERAL_ARC_ANGLES).astype(np.float32)
 
-_COARSE_OFFSETS = np.array([-4.0, -2.5, -1.0, 0.0, 1.0, 2.5, 4.0], dtype=np.float32)
-_COARSE_R_SCALES = np.linspace(0.72, 1.24, 13, dtype=np.float32)
+_COARSE_OFFSETS = np.array([-4.0, -2.0, 0.0, 2.0, 4.0], dtype=np.float32)
+_COARSE_R_SCALES = np.linspace(0.72, 1.24, 9, dtype=np.float32)
 _FINE_OFFSETS = np.array([-1.0, -0.5, 0.0, 0.5, 1.0], dtype=np.float32)
-_FINE_R_DELTAS = np.array([-0.05, -0.025, 0.0, 0.025, 0.05], dtype=np.float32)
+_FINE_R_DELTAS = np.array([-0.04, -0.02, 0.0, 0.02, 0.04], dtype=np.float32)
+
+_SKIN_RING_K_INNER = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+_SKIN_RING_K_OUTER = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
 
 _MAX_THUMBNAIL_B64_LEN = 65536
 _IMAGE_SUFFIXES = {".png", ".bmp", ".jpg", ".jpeg", ".tiff", ".tif", ".webp"}
+_STAT_TTL_SEC = 5.0
+_NEGATIVE_CACHE_TTL_SEC = 30.0
+
+
+@dataclass(slots=True)
+class _SampleCacheEntry:
+    profile: dict[str, Any] | None
+    has_thumbnail: bool
+    cached_at: float
+
+
+@dataclass(frozen=True, slots=True)
+class _CardSnapshot:
+    card_id: Any
+    card_obj_id: int
+    cropped_face_id: int
+    cropped_face: np.ndarray | None
+    media_path: str
+    kps_5: np.ndarray | None
+    kps5_token: tuple[float, ...] | None
+
+
+@dataclass(frozen=True, slots=True)
+class _TargetSourcesSnapshot:
+    cards: list[_CardSnapshot]
+    embed_profiles: list[tuple[str, dict[str, Any]]]
+
+
+class _RuntimeIrisProfile(dict):
+    """Immutable runtime-only iris profile without thumbnail payload; O(1) copy/deepcopy."""
+
+    linear_rgb_np: np.ndarray
+    inner_lin_np: np.ndarray
+    outer_lin_np: np.ndarray
+    has_two_zone: bool
+
+    def __init__(self, sanitized: dict[str, Any]):
+        runtime_data = {
+            "version": 1,
+            "rgb": list(sanitized["rgb"]),
+            "linear_rgb": list(sanitized["linear_rgb"]),
+            "inner_rgb": list(sanitized["inner_rgb"]),
+            "outer_rgb": list(sanitized["outer_rgb"]),
+            "lightness_ratio": float(sanitized["lightness_ratio"]),
+            "sclera_wb_applied": bool(sanitized.get("sclera_wb_applied", False)),
+            "quality": float(sanitized.get("quality", 0.5)),
+            "sample_count": int(sanitized.get("sample_count", 1)),
+            "source_label": str(sanitized.get("source_label", "") or ""),
+            "thumbnail_png_b64": "",
+        }
+        super().__init__(runtime_data)
+        self.linear_rgb_np = np.asarray(runtime_data["linear_rgb"], dtype=np.float32)
+        self.inner_lin_np = _srgb_to_linear_np(
+            np.asarray(runtime_data["inner_rgb"], dtype=np.float32) / 255.0
+        )
+        self.outer_lin_np = _srgb_to_linear_np(
+            np.asarray(runtime_data["outer_rgb"], dtype=np.float32) / 255.0
+        )
+        self.has_two_zone = (
+            float(np.linalg.norm(self.inner_lin_np - self.outer_lin_np)) > 0.015
+        )
+
+    def __copy__(self) -> _RuntimeIrisProfile:
+        return self
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _RuntimeIrisProfile:
+        return self
+
 
 _SOURCE_LOCK = Lock()
 _LOG_LOCK = Lock()
-_samples: OrderedDict[tuple[Any, ...], dict[str, Any] | None] = OrderedDict()
+_samples: OrderedDict[tuple[Any, ...], _SampleCacheEntry] = OrderedDict()
+_samples_gen: int = 0
+_inflight: dict[tuple[Any, ...], Event] = {}
+_stat_cache: dict[str, tuple[int, int, float]] = {}
 _logged_messages: set[str] = set()
 
 
@@ -121,12 +205,38 @@ class IrisTemporalState:
 
     radius_ratio: dict[int, float] = field(default_factory=dict)
     sclera_wb: dict[int, np.ndarray] = field(default_factory=dict)
+    last_frame_number: int | None = None
     lock: Lock = field(default_factory=Lock, repr=False)
+
+    def __copy__(self) -> IrisTemporalState:
+        return self
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> IrisTemporalState:
+        return self
 
     def reset(self) -> None:
         with self.lock:
             self.radius_ratio.clear()
             self.sclera_wb.clear()
+            self.last_frame_number = None
+
+
+def reset_temporal_states(main_window: Any) -> None:
+    """Reset ``IrisTemporalState`` on every target face attached to ``main_window``."""
+    target_faces = getattr(main_window, "target_faces", None)
+    if not isinstance(target_faces, dict):
+        return
+    values: list[Any] = []
+    for _ in range(2):
+        try:
+            values = list(target_faces.values())
+            break
+        except RuntimeError:
+            continue
+    for target in values:
+        state = getattr(target, "iris_color_state", None)
+        if isinstance(state, IrisTemporalState):
+            state.reset()
 
 
 @dataclass
@@ -160,8 +270,11 @@ def _log_once(key: str, text: str) -> None:
 
 def clear_sample_cache() -> None:
     """Clear cached input-face iris profile samples."""
+    global _samples_gen
     with _SOURCE_LOCK:
         _samples.clear()
+        _stat_cache.clear()
+        _samples_gen += 1
 
 
 def build_layout_section() -> dict[str, dict[str, Any]]:
@@ -309,26 +422,22 @@ def build_layout_section() -> dict[str, dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
-def _ramp(a: float, b: float, x: np.ndarray | float) -> np.ndarray | float:
+def _ramp(
+    a: np.ndarray | float, b: np.ndarray | float, x: np.ndarray | float
+) -> np.ndarray | float:
     denom = b - a
+    if isinstance(denom, np.ndarray):
+        safe_denom = np.where(np.abs(denom) < 1e-6, 1e-6, denom)
+        t = np.clip((x - a) / safe_denom, 0.0, 1.0)
+        return (t * t * (3.0 - 2.0 * t)).astype(np.float32)
     if abs(denom) < 1e-8:
         if isinstance(x, np.ndarray):
             return (x >= b).astype(np.float32)
         return 1.0 if x >= b else 0.0
     t = np.clip((x - a) / denom, 0.0, 1.0)
-    return t * t * (3.0 - 2.0 * t)
-
-
-def _ramp_t(
-    a: torch.Tensor | float, b: torch.Tensor | float, x: torch.Tensor
-) -> torch.Tensor:
-    denom = b - a
-    if isinstance(denom, torch.Tensor):
-        denom = torch.where(denom.abs() < 1e-6, torch.full_like(denom, 1e-6), denom)
-    elif abs(denom) < 1e-6:
-        denom = 1e-6 if denom >= 0 else -1e-6
-    t = ((x - a) / denom).clamp(0.0, 1.0)
-    return t * t * (3.0 - 2.0 * t)
+    if isinstance(t, np.ndarray):
+        return (t * t * (3.0 - 2.0 * t)).astype(np.float32)
+    return float(t * t * (3.0 - 2.0 * t))
 
 
 def _srgb_to_linear_np(srgb: np.ndarray) -> np.ndarray:
@@ -336,6 +445,11 @@ def _srgb_to_linear_np(srgb: np.ndarray) -> np.ndarray:
     return np.where(x <= 0.04045, x / 12.92, np.power((x + 0.055) / 1.055, 2.4)).astype(
         np.float32
     )
+
+
+_SRGB_U8_TO_LINEAR_LUT: np.ndarray = _srgb_to_linear_np(
+    np.arange(256, dtype=np.float32) / 255.0
+)
 
 
 def _linear_to_srgb_np(lin: np.ndarray) -> np.ndarray:
@@ -377,88 +491,47 @@ def _oklab_to_linear_rgb_np(lab: np.ndarray) -> np.ndarray:
     return np.stack((r, g, b), axis=-1).astype(np.float32)
 
 
-def _srgb_to_linear_torch(srgb: torch.Tensor) -> torch.Tensor:
-    x = srgb.clamp(0.0, 1.0)
-    return torch.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055).pow(2.4))
+def _adapt_linear_color_np(lin_rgb: np.ndarray, illuminant: np.ndarray) -> np.ndarray:
+    """Multiply linear RGB by scene illuminant without clipping channels independently."""
+    adapted = np.maximum(lin_rgb * illuminant, 0.0).astype(np.float32)
+    peak = float(adapted.max())
+    if peak > 1.0:
+        adapted = (adapted / peak).astype(np.float32)
+    return adapted
 
 
-def _linear_to_srgb_torch(lin: torch.Tensor) -> torch.Tensor:
-    x = lin.clamp(0.0, 1.0)
-    return torch.where(
-        x <= 0.0031308, 12.92 * x, 1.055 * x.clamp_min(1e-12).pow(1.0 / 2.4) - 0.055
-    ).clamp(0.0, 1.0)
-
-
-def _signed_cbrt_torch(x: torch.Tensor) -> torch.Tensor:
-    return (
-        torch.sign(x) * x.abs().clamp_min(1e-12).pow(1.0 / 3.0) * (x != 0).to(x.dtype)
-    )
-
-
-def _linear_rgb_to_oklab_torch(
-    lin: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Convert ``[3, H, W]`` linear RGB tensor to ``(L, a, b)`` each ``[1, H, W]``."""
-    r, g, b = lin[0:1], lin[1:2], lin[2:3]
-    l_ = _signed_cbrt_torch(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
-    m_ = _signed_cbrt_torch(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
-    s_ = _signed_cbrt_torch(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
-    L = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_
-    a = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
-    bv = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
-    return L, a, bv
-
-
-def _oklab_to_linear_rgb_torch(
-    L: torch.Tensor, a: torch.Tensor, bv: torch.Tensor
-) -> torch.Tensor:
-    l_ = L + 0.3963377774 * a + 0.2158037573 * bv
-    m_ = L - 0.1055613458 * a - 0.0638541728 * bv
-    s_ = L - 0.0894841775 * a - 1.2914855480 * bv
-    lv = l_ * l_ * l_
-    m = m_ * m_ * m_
-    s = s_ * s_ * s_
-    r = +4.0767416621 * lv - 3.3077115913 * m + 0.2309699292 * s
-    g = -1.2684380046 * lv + 2.6097574011 * m - 0.3413193965 * s
-    b = -0.0041960863 * lv - 0.7034186147 * m + 1.7076147010 * s
-    return torch.cat((r, g, b), dim=0)
-
-
-def _compress_oklab_to_srgb_gamut_torch(
-    L: torch.Tensor, a: torch.Tensor, bv: torch.Tensor
-) -> torch.Tensor:
-    """Convert Oklab to linear RGB, scaling chroma toward 0 where out of sRGB gamut."""
-    Lc = L.clamp(0.0, 1.0)
-    lin = _oklab_to_linear_rgb_torch(Lc, a, bv)
-    out = (lin.amin(dim=0, keepdim=True) < 0.0) | (lin.amax(dim=0, keepdim=True) > 1.0)
-    if not bool(out.any()):
-        return lin.clamp(0.0, 1.0)
-
-    lo = torch.zeros_like(Lc)
-    hi = torch.ones_like(Lc)
-    for _ in range(5):
-        mid = 0.5 * (lo + hi)
-        test = _oklab_to_linear_rgb_torch(Lc, a * mid, bv * mid)
-        inside = (test.amin(dim=0, keepdim=True) >= 0.0) & (
-            test.amax(dim=0, keepdim=True) <= 1.0
-        )
-        lo = torch.where(inside, mid, lo)
-        hi = torch.where(inside, hi, mid)
-
-    scale = torch.where(out, lo, torch.ones_like(Lc))
-    return _oklab_to_linear_rgb_torch(Lc, a * scale, bv * scale).clamp(0.0, 1.0)
+def _compress_oklab_to_srgb_gamut_np(
+    L: np.ndarray, a: np.ndarray, bv: np.ndarray
+) -> np.ndarray:
+    """Convert 1D Oklab arrays ``(N,)`` to linear RGB ``(N, 3)``, scaling chroma into gamut."""
+    Lc = np.clip(L, 0.0, 1.0).astype(np.float32)
+    a_f = np.asarray(a, dtype=np.float32)
+    b_f = np.asarray(bv, dtype=np.float32)
+    lin = _oklab_to_linear_rgb_np(np.stack((Lc, a_f, b_f), axis=-1))
+    bad = np.flatnonzero((lin.min(axis=1) < 0.0) | (lin.max(axis=1) > 1.0))
+    if bad.size > 0:
+        L_b = Lc[bad]
+        a_b = a_f[bad]
+        b_b = b_f[bad]
+        lo = np.zeros_like(L_b)
+        hi = np.ones_like(L_b)
+        for _ in range(5):
+            mid = 0.5 * (lo + hi)
+            test = _oklab_to_linear_rgb_np(
+                np.stack((L_b, a_b * mid, b_b * mid), axis=-1)
+            )
+            inside = (test.min(axis=1) >= 0.0) & (test.max(axis=1) <= 1.0)
+            lo = np.where(inside, mid, lo)
+            hi = np.where(inside, hi, mid)
+        lin[bad] = _oklab_to_linear_rgb_np(np.stack((L_b, a_b * lo, b_b * lo), axis=-1))
+    return np.clip(lin, 0.0, 1.0).astype(np.float32)
 
 
 def _color_tuple_to_linear_np(color: tuple[float, float, float]) -> np.ndarray:
-    """Convert a preset/custom ``[0..255]`` RGB tuple or legacy normalized chroma ratio to linear RGB."""
+    """Convert a preset/custom ``[0..255]`` sRGB tuple to linear RGB."""
     arr = np.asarray(color, dtype=np.float32).reshape(3)
     if not np.isfinite(arr).all():
         return np.array([0.25, 0.25, 0.25], dtype=np.float32)
-    if float(arr.max()) <= 2.5:
-        # Legacy normalized chroma ratios (around 1.0) -> mid-luminance sRGB.
-        luma = max(1e-6, float(arr @ LUMA_WEIGHTS))
-        srgb = np.clip((arr / luma) * 0.5, 0.0, 1.0)
-        return _srgb_to_linear_np(srgb)
     return _srgb_to_linear_np(np.clip(arr / 255.0, 0.0, 1.0))
 
 
@@ -470,6 +543,7 @@ def _color_tuple_to_linear_np(color: tuple[float, float, float]) -> np.ndarray:
 def _bilinear_sample(img: np.ndarray, xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
     """Fast vectorized bilinear sampling of a 2D float32 array at ``(xs, ys)``."""
     h, w = img.shape
+    img_flat = np.ascontiguousarray(img, dtype=np.float32).ravel()
     x = np.clip(xs, 0.0, float(w - 1) - 1e-4)
     y = np.clip(ys, 0.0, float(h - 1) - 1e-4)
     x0 = np.floor(x).astype(np.int32)
@@ -478,8 +552,10 @@ def _bilinear_sample(img: np.ndarray, xs: np.ndarray, ys: np.ndarray) -> np.ndar
     y1 = np.minimum(y0 + 1, h - 1)
     wx = x - x0
     wy = y - y0
-    top = img[y0, x0] * (1.0 - wx) + img[y0, x1] * wx
-    bot = img[y1, x0] * (1.0 - wx) + img[y1, x1] * wx
+    row0 = y0 * w
+    row1 = y1 * w
+    top = img_flat[row0 + x0] * (1.0 - wx) + img_flat[row0 + x1] * wx
+    bot = img_flat[row1 + x0] * (1.0 - wx) + img_flat[row1 + x1] * wx
     return top * (1.0 - wy) + bot * wy
 
 
@@ -489,9 +565,16 @@ def _validate_eye_geometry(
     tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float, float, float] | None
 ):
     """Validate 478-landmark eye openness and iris geometry, returning key geometric primitives."""
-    lid = points[list(ids)]
-    center = points[index]
-    edge = points[index + 1 : index + 5]
+    pts = np.asarray(points, dtype=np.float32)
+    if pts.ndim != 2 or pts.shape[0] < 478 or pts.shape[1] < 2:
+        return None
+    lid = pts[list(ids), :2]
+    center = pts[index, :2]
+    edge = pts[index + 1 : index + 5, :2]
+    if not (
+        np.isfinite(lid).all() and np.isfinite(center).all() and np.isfinite(edge).all()
+    ):
+        return None
     axis = (edge[0] - edge[2]) * 0.5
     rx = float(np.linalg.norm(axis))
     ry = float(np.linalg.norm(edge[1] - edge[3])) * 0.5
@@ -526,6 +609,30 @@ def _validate_eye_geometry(
         return None
 
     return lid, center, axis, rx, ry, width, aperture, visible
+
+
+def _eye_roi_bounds(
+    lid: np.ndarray, center: np.ndarray, rx_0: float, ry_0: float
+) -> tuple[int, int, int, int]:
+    """Compute padded 512x512 ROI bounds covering the eyelid opening and outer skin ring."""
+    pad = max(10, math.ceil(max(rx_0, ry_0) * 0.25 + 8))
+    x0 = max(
+        0,
+        math.floor(min(float(lid[:, 0].min()), float(center[0]) - rx_0 * 1.3)) - pad,
+    )
+    y0 = max(
+        0,
+        math.floor(min(float(lid[:, 1].min()), float(center[1]) - ry_0 * 1.3)) - pad,
+    )
+    x1 = min(
+        512,
+        math.ceil(max(float(lid[:, 0].max()), float(center[0]) + rx_0 * 1.3)) + pad + 1,
+    )
+    y1 = min(
+        512,
+        math.ceil(max(float(lid[:, 1].max()), float(center[1]) + ry_0 * 1.3)) + pad + 1,
+    )
+    return x0, y0, x1, y1
 
 
 def eye_mask(
@@ -584,7 +691,7 @@ def regions(
 
 def _search_lateral_limbus(
     contrast_field: np.ndarray,
-    lid_cov: np.ndarray,
+    lid_valid_flat: np.ndarray,
     cx_local: float,
     cy_local: float,
     rx_0: float,
@@ -596,6 +703,8 @@ def _search_lateral_limbus(
     r_scales: np.ndarray,
     cx_prior: float,
     cy_prior: float,
+    cos_vals: np.ndarray,
+    sin_vals: np.ndarray,
 ) -> tuple[float, float, float, float]:
     """Vectorized lateral-arc Daugman limbus search over ``(dx, dy, r_scale)``."""
     h, w = contrast_field.shape
@@ -611,8 +720,8 @@ def _search_lateral_limbus(
     cand_rs = g_rs.ravel()
 
     # Arc offsets along eye-aligned horizontal/vertical directions: shape (1, A)
-    cos_a = _LATERAL_COS[None, :]
-    sin_a = _LATERAL_SIN[None, :]
+    cos_a = cos_vals[None, :]
+    sin_a = sin_vals[None, :]
 
     # Sample at r - 1.5 (inner iris), r (border), and r + 1.5 (outer sclera)
     r_in_x = np.maximum(cand_rx - 1.5, 2.0)
@@ -639,8 +748,9 @@ def _search_lateral_limbus(
         & (oy >= 1.0)
         & (oy <= h - 2.0)
     )
-    mid_lid = _bilinear_sample(lid_cov, mx, my)
-    valid = in_bounds & (mid_lid > 0.52)
+    mx_i = np.clip(np.rint(mx).astype(np.int32), 0, w - 1)
+    my_i = np.clip(np.rint(my).astype(np.int32), 0, h - 1)
+    valid = in_bounds & lid_valid_flat[my_i * w + mx_i]
     vis_count = valid.sum(axis=1)
 
     b_in = _bilinear_sample(contrast_field, ix, iy)
@@ -649,13 +759,14 @@ def _search_lateral_limbus(
     mean_step = diff.sum(axis=1) / np.maximum(vis_count, 1)
 
     # Require enough visible lateral arc samples and a positive outward step.
+    min_vis = max(4, int(len(cos_vals) * 0.22))
     prior_dx = cand_cx[:, 0] - cx_prior
     prior_dy = cand_cy[:, 0] - cy_prior
     prior_pen = 0.025 * (
         (prior_dx * prior_dx + prior_dy * prior_dy) / max(rx_0 * rx_0, 1.0)
         + 1.5 * (cand_rs - 1.0) ** 2
     )
-    scores = np.where(vis_count >= 6, mean_step - prior_pen, -1e9)
+    scores = np.where(vis_count >= min_vis, mean_step - prior_pen, -1e9)
     best_idx = int(np.argmax(scores))
     if scores[best_idx] <= -1e8:
         return cx_local, cy_local, 1.0, 0.0
@@ -677,6 +788,11 @@ def _analyze_single_eye(
     auto_fit: bool = True,
     temporal_state: IrisTemporalState | None = None,
     update_temporal: bool = True,
+    *,
+    reuse_temporal: bool = False,
+    frame_number: int | None = None,
+    roi_offset: tuple[int, int] = (0, 0),
+    compute_quality: bool = True,
 ) -> EyeRegion | None:
     """Build a refined 512x512 ``EyeRegion`` using 478 landmarks plus optional pixel refinement."""
     geom = _validate_eye_geometry(points, index, ids)
@@ -684,24 +800,7 @@ def _analyze_single_eye(
         return None
     lid, center, axis, rx_0, ry_0, width, _aperture, visible = geom
 
-    # Padded ROI covering the full eyelid opening + outer skin ring for tissue sampling.
-    pad = math.ceil(max(rx_0, ry_0) * 0.45 + 12)
-    x0 = max(
-        0,
-        math.floor(min(float(lid[:, 0].min()), float(center[0]) - rx_0 * 1.3)) - pad,
-    )
-    y0 = max(
-        0,
-        math.floor(min(float(lid[:, 1].min()), float(center[1]) - ry_0 * 1.3)) - pad,
-    )
-    x1 = min(
-        512,
-        math.ceil(max(float(lid[:, 0].max()), float(center[0]) + rx_0 * 1.3)) + pad + 1,
-    )
-    y1 = min(
-        512,
-        math.ceil(max(float(lid[:, 1].max()), float(center[1]) + ry_0 * 1.3)) + pad + 1,
-    )
+    x0, y0, x1, y1 = _eye_roi_bounds(lid, center, rx_0, ry_0)
     roi_w = x1 - x0
     roi_h = y1 - y0
     if roi_w < 8 or roi_h < 8:
@@ -775,9 +874,16 @@ def _analyze_single_eye(
         )
 
     # --- Pixel-level refinement on the 512x512 eye patch ---
-    patch_u8 = rgb_512_np[y0:y1, x0:x1]
-    patch_01 = patch_u8.astype(np.float32) / 255.0
-    patch_lin = _srgb_to_linear_np(patch_01)
+    ox, oy = roi_offset
+    sy0, sy1 = y0 - oy, y1 - oy
+    sx0, sx1 = x0 - ox, x1 - ox
+    if sy0 < 0 or sx0 < 0 or sy1 > rgb_512_np.shape[0] or sx1 > rgb_512_np.shape[1]:
+        return None
+    patch_u8 = rgb_512_np[sy0:sy1, sx0:sx1]
+    if patch_u8.dtype == np.uint8:
+        patch_lin = _SRGB_U8_TO_LINEAR_LUT[patch_u8]
+    else:
+        patch_lin = _srgb_to_linear_np(patch_u8.astype(np.float32) / 255.0)
     patch_oklab = _linear_rgb_to_oklab_np(patch_lin)
     L_map = patch_oklab[..., 0]
     a_map = patch_oklab[..., 1]
@@ -788,11 +894,9 @@ def _analyze_single_eye(
 
     # 1. Sample eyelid skin reference from ring just outside eyelid polygon.
     lid_bin = (lid_cov > 0.35).astype(np.uint8)
-    k_inner = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    k_outer = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
     skin_ring = (
-        (cv2.dilate(lid_bin, k_outer) > 0)
-        & ~(cv2.dilate(lid_bin, k_inner) > 0)
+        (cv2.dilate(lid_bin, _SKIN_RING_K_OUTER) > 0)
+        & ~(cv2.dilate(lid_bin, _SKIN_RING_K_INNER) > 0)
         & (L_map > 0.18)
         & (L_map < 0.94)
     )
@@ -814,12 +918,13 @@ def _analyze_single_eye(
         np.float32
     )
     contrast_field = cv2.GaussianBlur(contrast_raw, (3, 3), 0.7)
+    lid_valid_flat = np.ascontiguousarray(lid_cov > 0.52).ravel()
 
     cx_loc_0 = cx - x0
     cy_loc_0 = cy - y0
     best_cx, best_cy, best_rs, raw_step = _search_lateral_limbus(
         contrast_field,
-        lid_cov,
+        lid_valid_flat,
         cx_loc_0,
         cy_loc_0,
         rx_0,
@@ -831,12 +936,14 @@ def _analyze_single_eye(
         _COARSE_R_SCALES,
         cx_loc_0,
         cy_loc_0,
+        _COARSE_LATERAL_COS,
+        _COARSE_LATERAL_SIN,
     )
     if raw_step > 0.03:
         fine_rs = np.clip(best_rs + _FINE_R_DELTAS, 0.70, 1.26).astype(np.float32)
         best_cx, best_cy, best_rs, raw_step = _search_lateral_limbus(
             contrast_field,
-            lid_cov,
+            lid_valid_flat,
             best_cx,
             best_cy,
             rx_0,
@@ -848,6 +955,8 @@ def _analyze_single_eye(
             fine_rs,
             cx_loc_0,
             cy_loc_0,
+            _LATERAL_COS,
+            _LATERAL_SIN,
         )
 
     fit_conf = float(_ramp(0.035, 0.14, raw_step))
@@ -860,18 +969,41 @@ def _analyze_single_eye(
     rx = float(np.clip(rx_fitted, max(3.0, rx_0 * 0.70), min(40.0, rx_0 * 1.26)))
     ry = float(np.clip(ry_fitted, max(3.0, ry_0 * 0.70), min(40.0, ry_0 * 1.26)))
 
+    use_ema = temporal_state is not None and (update_temporal or reuse_temporal)
+
     # Smooth relative iris radius ratio over time in video playback to avoid breathing.
-    if temporal_state is not None and width > 12.0:
+    if use_ema and temporal_state is not None and width > 12.0:
         cur_ratio = rx / width
+        smooth_ratio: float | None = None
         with temporal_state.lock:
-            prev_ratio = temporal_state.radius_ratio.get(eye_slot)
-            if prev_ratio is not None and 0.09 < prev_ratio < 0.39:
-                smooth_ratio = 0.65 * prev_ratio + 0.35 * cur_ratio
-            else:
-                smooth_ratio = cur_ratio
             if update_temporal:
+                if frame_number is not None and frame_number >= 0:
+                    last_fn = temporal_state.last_frame_number
+                    if last_fn is not None and (
+                        frame_number < last_fn - 8 or frame_number > last_fn + 12
+                    ):
+                        temporal_state.radius_ratio.clear()
+                        temporal_state.sclera_wb.clear()
+                    temporal_state.last_frame_number = frame_number
+                prev_ratio = temporal_state.radius_ratio.get(eye_slot)
+                if (
+                    prev_ratio is not None
+                    and 0.09 < prev_ratio < 0.39
+                    and abs(cur_ratio - prev_ratio) <= 0.08
+                ):
+                    smooth_ratio = 0.65 * prev_ratio + 0.35 * cur_ratio
+                else:
+                    smooth_ratio = cur_ratio
                 temporal_state.radius_ratio[eye_slot] = smooth_ratio
-        if update_temporal or prev_ratio is not None:
+            elif reuse_temporal:
+                prev_ratio = temporal_state.radius_ratio.get(eye_slot)
+                if (
+                    prev_ratio is not None
+                    and 0.09 < prev_ratio < 0.39
+                    and abs(cur_ratio - prev_ratio) <= 0.12
+                ):
+                    smooth_ratio = prev_ratio
+        if smooth_ratio is not None:
             aspect = ry / max(rx, 1e-4)
             rx = float(np.clip(smooth_ratio * width, 3.0, 40.0))
             ry = float(np.clip(rx * aspect, 3.0, 40.0))
@@ -879,13 +1011,14 @@ def _analyze_single_eye(
     r_norm = _compute_r_norm(cx, cy, rx, ry)
 
     # 4. Stroma reference (prefer unshadowed lower/mid stroma) & adaptive pupil detection.
+    patch_max = patch_u8.max(axis=2)
     stroma_sel = (
         (r_norm >= 0.48)
         & (r_norm <= 0.82)
         & (lid_cov > 0.60)
         & (L_map > 0.06)
         & (L_map < 0.88)
-        & (patch_u8.max(axis=2) < 238)
+        & (patch_max < 238)
     )
     lit_stroma_sel = stroma_sel & (ys_grid >= cy - 0.15 * ry)
     if int(np.count_nonzero(lit_stroma_sel)) >= 8:
@@ -930,7 +1063,7 @@ def _analyze_single_eye(
         (lid_cov > 0.65)
         & (r_norm > 1.15)
         & (L_map > max(0.22, L_stroma + 0.04))
-        & (patch_u8.max(axis=2) < 252)
+        & (patch_max < 252)
     )
     n_sclera_cand = int(np.count_nonzero(sclera_cand))
     sclera_oklab: np.ndarray | None = None
@@ -953,18 +1086,26 @@ def _analyze_single_eye(
             )
 
     # Temporal smoothing for normalized sclera white balance in video playback.
-    if temporal_state is not None and sclera_confidence > 0.20:
+    if use_ema and temporal_state is not None and sclera_confidence > 0.20:
         s_luma_lin = max(1e-5, float(sclera_lin_rgb @ LUMA_WEIGHTS))
         cur_wb = np.clip(sclera_lin_rgb / s_luma_lin, 0.65, 1.45).astype(np.float32)
+        smooth_wb: np.ndarray | None = None
         with temporal_state.lock:
-            prev_wb = temporal_state.sclera_wb.get(eye_slot)
-            if prev_wb is not None:
-                smooth_wb = (0.75 * prev_wb + 0.25 * cur_wb).astype(np.float32)
-            else:
-                smooth_wb = cur_wb
             if update_temporal:
+                prev_wb = temporal_state.sclera_wb.get(eye_slot)
+                if (
+                    prev_wb is not None
+                    and float(np.linalg.norm(cur_wb - prev_wb)) <= 0.28
+                ):
+                    smooth_wb = (0.75 * prev_wb + 0.25 * cur_wb).astype(np.float32)
+                else:
+                    smooth_wb = cur_wb
                 temporal_state.sclera_wb[eye_slot] = smooth_wb
-        if update_temporal or prev_wb is not None:
+            elif reuse_temporal:
+                prev_wb = temporal_state.sclera_wb.get(eye_slot)
+                if prev_wb is not None:
+                    smooth_wb = prev_wb.copy()
+        if smooth_wb is not None:
             sclera_lin_rgb = (smooth_wb * s_luma_lin).astype(np.float32)
 
     # 6. Soft tissue gating (sclera & eyelid-skin bleed suppression).
@@ -1015,26 +1156,27 @@ def _analyze_single_eye(
         return None
 
     # 7. Eye quality metric (for multi-face weighting & picking sharpest thumbnail).
-    gray_u8 = cv2.cvtColor(patch_u8, cv2.COLOR_RGB2GRAY)
-    lap = cv2.Laplacian(gray_u8, cv2.CV_32F)
-    iris_px_mask = alpha > 0.35
-    iris_px_count = int(np.count_nonzero(iris_px_mask))
-    if iris_px_count >= 12:
-        sharpness = float(np.var(lap[iris_px_mask]))
-    else:
-        sharpness = float(np.var(lap))
-    sharp_score = float(_ramp(15.0, 600.0, sharpness))
-    size_score = float(_ramp(40.0, 480.0, float(iris_px_count)))
-    quality = float(
-        np.clip(
-            0.35 * visible
-            + 0.25 * size_score
-            + 0.25 * sharp_score
-            + 0.15 * sclera_confidence,
-            0.05,
-            1.0,
+    if compute_quality:
+        gray_u8 = cv2.cvtColor(patch_u8, cv2.COLOR_RGB2GRAY)
+        lap = cv2.Laplacian(gray_u8, cv2.CV_32F)
+        iris_px_mask = alpha > 0.35
+        iris_px_count = int(np.count_nonzero(iris_px_mask))
+        if iris_px_count >= 12:
+            sharpness = float(np.var(lap[iris_px_mask]))
+        else:
+            sharpness = float(np.var(lap))
+        sharp_score = float(_ramp(15.0, 600.0, sharpness))
+        size_score = float(_ramp(40.0, 480.0, float(iris_px_count)))
+        quality = float(
+            np.clip(
+                0.35 * visible
+                + 0.25 * size_score
+                + 0.25 * sharp_score
+                + 0.15 * sclera_confidence,
+                0.05,
+                1.0,
+            )
         )
-    )
 
     return EyeRegion(
         eye_index=eye_slot,
@@ -1063,6 +1205,11 @@ def analyze_eyes(
     auto_fit: bool = True,
     temporal_state: IrisTemporalState | None = None,
     update_temporal: bool = True,
+    *,
+    reuse_temporal: bool = False,
+    frame_number: int | None = None,
+    roi_offset: tuple[int, int] = (0, 0),
+    compute_quality: bool = True,
 ) -> list[EyeRegion]:
     """Analyze visible eyes on a 512x512 RGB image using 478 landmarks and optional pixel refinement."""
     if points is None:
@@ -1079,6 +1226,10 @@ def analyze_eyes(
             auto_fit=auto_fit,
             temporal_state=temporal_state,
             update_temporal=update_temporal,
+            reuse_temporal=reuse_temporal,
+            frame_number=frame_number,
+            roi_offset=roi_offset,
+            compute_quality=compute_quality,
         )
         if region is not None:
             results.append(region)
@@ -1091,6 +1242,8 @@ def analyze_eyes(
 
 
 def _get_function_worker(worker_or_mw: Any) -> Any:
+    if hasattr(worker_or_mw, "face_landmark_detectors"):
+        return worker_or_mw
     fw = getattr(worker_or_mw, "function_worker", None)
     if fw is not None:
         return fw
@@ -1143,8 +1296,12 @@ def _encode_eye_thumbnail_b64(rgb512: np.ndarray, eye: EyeRegion) -> str:
     return encoded if len(encoded) <= _MAX_THUMBNAIL_B64_LEN else ""
 
 
-def sanitize_profile(data: Any) -> dict[str, Any] | None:
+def sanitize_profile(
+    data: Any, *, validate_thumbnail: bool = True
+) -> dict[str, Any] | None:
     """Validate and sanitize a serialized ``iris_profile`` dictionary."""
+    if isinstance(data, _RuntimeIrisProfile):
+        return dict(data)
     if not isinstance(data, dict):
         return None
 
@@ -1201,7 +1358,7 @@ def sanitize_profile(data: Any) -> dict[str, Any] | None:
     thumb = data.get("thumbnail_png_b64", "")
     if not isinstance(thumb, str) or len(thumb) > _MAX_THUMBNAIL_B64_LEN:
         thumb = ""
-    elif thumb:
+    elif thumb and validate_thumbnail:
         try:
             raw = base64.b64decode(thumb, validate=True)
             if not raw.startswith(b"\x89PNG"):
@@ -1375,7 +1532,11 @@ def _aggregate_profiles(
     profiles: list[dict[str, Any]], source_label: str = ""
 ) -> dict[str, Any] | None:
     """Aggregate multiple ``iris_profile`` dicts using quality-weighted robust averaging."""
-    valid = [p for p in (sanitize_profile(x) for x in profiles) if p is not None]
+    valid = [
+        p
+        for p in (sanitize_profile(x, validate_thumbnail=False) for x in profiles)
+        if p is not None
+    ]
     if not valid:
         return None
     if len(valid) == 1:
@@ -1440,17 +1601,95 @@ def _aggregate_profiles(
             "sample_count": sum(int(p.get("sample_count", 1)) for p in valid),
             "source_label": source_label or valid[0].get("source_label", ""),
             "thumbnail_png_b64": best_thumb,
-        }
+        },
+        validate_thumbnail=False,
     )
 
 
-def _aligned_input(card: Any):
-    """Yield 512x512 RGB aligned views of an assigned input face card."""
-    points = (getattr(card, "embedding_store", None) or {}).get("kps_5")
-    photo = str(getattr(card, "media_path", "") or "")
+def _safe_dict_keys(mapping: Any) -> list[Any]:
+    if not isinstance(mapping, dict):
+        return []
+    for _ in range(2):
+        try:
+            return list(mapping.keys())
+        except RuntimeError:
+            continue
+    return []
+
+
+def _safe_dict_items(mapping: Any) -> list[tuple[Any, Any]]:
+    if not isinstance(mapping, dict):
+        return []
+    for _ in range(2):
+        try:
+            return list(mapping.items())
+        except RuntimeError:
+            continue
+    return []
+
+
+def _kps5_token(embedding_store: Any) -> tuple[float, ...] | None:
+    if not isinstance(embedding_store, dict):
+        return None
+    kps_5 = embedding_store.get("kps_5")
+    if kps_5 is None:
+        return None
+    try:
+        p = np.asarray(kps_5, dtype=np.float32).reshape(-1, 2)
+    except (TypeError, ValueError):
+        return None
+    if len(p) < 2 or not np.isfinite(p[:2]).all():
+        return None
+    return tuple(round(float(v), 1) for v in p[:2].ravel())
+
+
+def snapshot_card(card_id: Any, card: Any) -> _CardSnapshot:
+    """Capture a pure-Python snapshot of an ``InputFaceCardButton`` for thread-safe analysis."""
+    emb_store = getattr(card, "embedding_store", None)
+    kps_raw = emb_store.get("kps_5") if isinstance(emb_store, dict) else None
+    kps_copy: np.ndarray | None = None
+    if kps_raw is not None:
+        try:
+            kps_copy = np.asarray(kps_raw, dtype=np.float32).copy()
+        except (TypeError, ValueError):
+            kps_copy = None
+    crop = getattr(card, "cropped_face", None)
+    crop_arr = crop if isinstance(crop, np.ndarray) else None
+    media_path = str(getattr(card, "media_path", "") or "")
+    return _CardSnapshot(
+        card_id=card_id,
+        card_obj_id=id(card),
+        cropped_face_id=id(crop),
+        cropped_face=crop_arr,
+        media_path=media_path,
+        kps_5=kps_copy,
+        kps5_token=_kps5_token(emb_store),
+    )
+
+
+def snapshot_input_face_cards(
+    cards: list[Any], *, max_faces: int | None = None
+) -> list[_CardSnapshot]:
+    """Snapshot up to ``max_faces`` input face cards on the caller's thread."""
+    snaps: list[_CardSnapshot] = []
+    for idx, card in enumerate(cards):
+        if card is None:
+            continue
+        cid = getattr(card, "face_id", idx)
+        snaps.append(snapshot_card(cid, card))
+        if max_faces is not None and len(snaps) >= max_faces:
+            break
+    return snaps
+
+
+def _aligned_input_snapshot(snap: _CardSnapshot):
+    """Yield 512x512 RGB aligned views from a ``_CardSnapshot``."""
+    points = snap.kps_5
+    photo = snap.media_path
     path = Path(photo)
     if (
         points is not None
+        and photo
         and not photo.startswith(("\\\\", "//"))
         and path.suffix.lower() in _IMAGE_SUFFIXES
         and path.is_file()
@@ -1478,7 +1717,7 @@ def _aligned_input(card: Any):
                         borderMode=cv2.BORDER_REPLICATE,
                     )
                     yield cv2.cvtColor(aligned, cv2.COLOR_BGR2RGB)
-    crop = getattr(card, "cropped_face", None)
+    crop = snap.cropped_face
     if isinstance(crop, np.ndarray) and crop.ndim == 3 and min(crop.shape[:2]) >= 72:
         yield cv2.cvtColor(
             cv2.resize(crop, (512, 512), interpolation=cv2.INTER_LINEAR),
@@ -1486,25 +1725,172 @@ def _aligned_input(card: Any):
         )
 
 
-def _file_stat_token(path_str: str) -> tuple[int, int]:
+def _aligned_input(card: Any):
+    """Yield 512x512 RGB aligned views of an assigned input face card."""
+    yield from _aligned_input_snapshot(snapshot_card(getattr(card, "face_id", 0), card))
+
+
+def _file_stat_token(path_str: str, *, force_stat: bool = False) -> tuple[int, int]:
     if not path_str or path_str.startswith(("\\\\", "//")):
         return (0, 0)
+    now = time.monotonic()
+    if not force_stat:
+        with _SOURCE_LOCK:
+            cached = _stat_cache.get(path_str)
+            if cached is not None and (now - cached[2]) < _STAT_TTL_SEC:
+                return (cached[0], cached[1])
     try:
         st = Path(path_str).stat()
-        return (st.st_mtime_ns, st.st_size)
+        tok = (st.st_mtime_ns, st.st_size)
     except OSError:
-        return (0, 0)
+        tok = (0, 0)
+    with _SOURCE_LOCK:
+        if len(_stat_cache) > 512:
+            _stat_cache.clear()
+        _stat_cache[path_str] = (tok[0], tok[1], now)
+    return tok
 
 
-def _card_cache_key(card_id: Any, card: Any) -> tuple[Any, ...]:
-    media_path = str(getattr(card, "media_path", "") or "")
+def _card_snapshot_cache_key(
+    snap: _CardSnapshot, *, force_stat: bool = False
+) -> tuple[Any, ...]:
     return (
-        card_id,
-        id(card),
-        id(getattr(card, "cropped_face", None)),
-        media_path,
-        _file_stat_token(media_path),
+        snap.card_id,
+        snap.card_obj_id,
+        snap.cropped_face_id,
+        snap.media_path,
+        _file_stat_token(snap.media_path, force_stat=force_stat),
+        snap.kps5_token,
     )
+
+
+def _card_cache_key(
+    card_id: Any, card: Any, *, force_stat: bool = False
+) -> tuple[Any, ...]:
+    return _card_snapshot_cache_key(snapshot_card(card_id, card), force_stat=force_stat)
+
+
+def _lookup_sample_cache_unlocked(
+    key: tuple[Any, ...], *, include_thumbnail: bool, now: float
+) -> tuple[bool, dict[str, Any] | None]:
+    """Return ``(hit, profile)`` while caller holds ``_SOURCE_LOCK``."""
+    entry = _samples.get(key)
+    if entry is None:
+        return False, None
+    if entry.profile is not None:
+        if include_thumbnail and not entry.has_thumbnail:
+            return False, None
+        _samples.move_to_end(key)
+        return True, entry.profile
+    if (now - entry.cached_at) < _NEGATIVE_CACHE_TTL_SEC:
+        _samples.move_to_end(key)
+        return True, None
+    return False, None
+
+
+def _analyze_card_snapshot(
+    snap: _CardSnapshot,
+    worker_or_mw: Any,
+    *,
+    force: bool = False,
+    include_thumbnail: bool = True,
+) -> dict[str, Any] | None:
+    global _samples_gen
+    key = _card_snapshot_cache_key(snap, force_stat=force)
+
+    while True:
+        wait_event: Event | None = None
+        own_event: Event | None = None
+        now = time.monotonic()
+        with _SOURCE_LOCK:
+            if not force:
+                hit, cached_prof = _lookup_sample_cache_unlocked(
+                    key, include_thumbnail=include_thumbnail, now=now
+                )
+                if hit:
+                    return cached_prof
+            existing_ev = _inflight.get(key)
+            if existing_ev is not None:
+                wait_event = existing_ev
+            else:
+                own_event = Event()
+                _inflight[key] = own_event
+        if wait_event is not None:
+            wait_event.wait(timeout=15.0)
+            if force:
+                # Re-attempt forced recomputation once previous flight ends.
+                continue
+            with _SOURCE_LOCK:
+                hit, cached_prof = _lookup_sample_cache_unlocked(
+                    key, include_thumbnail=include_thumbnail, now=time.monotonic()
+                )
+                if hit:
+                    return cached_prof
+            # Previous flight did not produce a reusable entry; retry/acquire once.
+            force = False
+            continue
+        assert own_event is not None
+        break
+
+    profile: dict[str, Any] | None = None
+    detector_ran = False
+    cacheable = True
+    try:
+        fw = _get_function_worker(worker_or_mw)
+        fld = getattr(fw, "face_landmark_detectors", None)
+        if fld is None:
+            cacheable = False
+            return None
+
+        def detect_fn(t: torch.Tensor) -> np.ndarray | None:
+            nonlocal detector_ran, cacheable
+            try:
+                res = fld.detect_face_landmark_478_aligned(t)
+                detector_ran = True
+                return res
+            except Exception:  # noqa: BLE001
+                cacheable = False
+                return None
+
+        label = Path(snap.media_path).stem if snap.media_path else str(snap.card_id)
+        for aligned in _aligned_input_snapshot(snap):
+            profile = sample_photo_profile(
+                aligned,
+                detect_fn,
+                include_thumbnail=include_thumbnail,
+                source_label=label,
+            )
+            if profile is not None:
+                break
+
+        if profile is not None:
+            with _SOURCE_LOCK:
+                _samples[key] = _SampleCacheEntry(
+                    profile=profile,
+                    has_thumbnail=bool(profile.get("thumbnail_png_b64")),
+                    cached_at=time.monotonic(),
+                )
+                _samples.move_to_end(key)
+                while len(_samples) > 128:
+                    _samples.popitem(last=False)
+                _samples_gen += 1
+        elif cacheable and detector_ran:
+            with _SOURCE_LOCK:
+                _samples[key] = _SampleCacheEntry(
+                    profile=None,
+                    has_thumbnail=False,
+                    cached_at=time.monotonic(),
+                )
+                _samples.move_to_end(key)
+                while len(_samples) > 128:
+                    _samples.popitem(last=False)
+                _samples_gen += 1
+        return profile
+    finally:
+        with _SOURCE_LOCK:
+            if _inflight.get(key) is own_event:
+                _inflight.pop(key, None)
+            own_event.set()
 
 
 def _analyze_single_card(
@@ -1515,52 +1901,27 @@ def _analyze_single_card(
     force: bool = False,
     include_thumbnail: bool = True,
 ) -> dict[str, Any] | None:
-    key = _card_cache_key(card_id, card)
-    if not force:
-        with _SOURCE_LOCK:
-            if key in _samples:
-                _samples.move_to_end(key)
-                return _samples[key]
-
-    def detect_fn(t):
-        return _detect_from_worker(worker_or_mw, t)
-
-    profile: dict[str, Any] | None = None
-    media_path = str(getattr(card, "media_path", "") or "")
-    label = Path(media_path).stem if media_path else str(card_id)
-    for aligned in _aligned_input(card):
-        profile = sample_photo_profile(
-            aligned,
-            detect_fn,
-            include_thumbnail=include_thumbnail,
-            source_label=label,
-        )
-        if profile is not None:
-            break
-
-    with _SOURCE_LOCK:
-        _samples[key] = profile
-        _samples.move_to_end(key)
-        while len(_samples) > 128:
-            _samples.popitem(last=False)
-    return profile
+    snap = snapshot_card(card_id, card)
+    return _analyze_card_snapshot(
+        snap,
+        worker_or_mw,
+        force=force,
+        include_thumbnail=include_thumbnail,
+    )
 
 
-def analyze_input_face_cards(
-    cards: list[Any],
+def analyze_card_snapshots(
+    snapshots: list[_CardSnapshot],
     worker_or_mw: Any,
     *,
     include_thumbnail: bool = True,
     source_label: str = "",
 ) -> dict[str, Any] | None:
-    """Analyze a list of ``InputFaceCardButton`` instances and aggregate their iris profiles."""
+    """Analyze pure-data ``_CardSnapshot`` objects off the GUI thread and aggregate profiles."""
     profiles: list[dict[str, Any]] = []
-    for idx, card in enumerate(cards):
-        if card is None:
-            continue
-        cid = getattr(card, "face_id", idx)
-        prof = _analyze_single_card(
-            cid, card, worker_or_mw, include_thumbnail=include_thumbnail
+    for snap in snapshots:
+        prof = _analyze_card_snapshot(
+            snap, worker_or_mw, include_thumbnail=include_thumbnail
         )
         if prof is not None:
             profiles.append(prof)
@@ -1572,8 +1933,62 @@ def analyze_input_face_cards(
     return _aggregate_profiles(profiles, source_label=label)
 
 
+def peek_cached_cards_iris_profile(
+    cards: list[Any],
+    *,
+    include_thumbnail: bool = True,
+    source_label: str = "",
+) -> tuple[dict[str, Any] | None, bool]:
+    """Return ``(cached_profile, needs_inference)`` for input face cards without running inference."""
+    snaps = snapshot_input_face_cards(cards)
+    if not snaps:
+        return None, False
+    profiles: list[dict[str, Any]] = []
+    needs_infer = False
+    now = time.monotonic()
+    keys = [_card_snapshot_cache_key(snap, force_stat=False) for snap in snaps]
+    with _SOURCE_LOCK:
+        for key in keys:
+            hit, prof = _lookup_sample_cache_unlocked(
+                key, include_thumbnail=include_thumbnail, now=now
+            )
+            if hit:
+                if prof is not None:
+                    profiles.append(prof)
+            else:
+                needs_infer = True
+    if not profiles:
+        return None, needs_infer
+    label = source_label or (
+        "1 input face" if len(profiles) == 1 else f"{len(profiles)} input faces"
+    )
+    return _aggregate_profiles(profiles, source_label=label), needs_infer
+
+
+def analyze_input_face_cards(
+    cards: list[Any],
+    worker_or_mw: Any,
+    *,
+    include_thumbnail: bool = True,
+    source_label: str = "",
+    max_faces: int | None = None,
+) -> dict[str, Any] | None:
+    """Analyze a list of ``InputFaceCardButton`` instances and aggregate their iris profiles."""
+    snaps = snapshot_input_face_cards(cards, max_faces=max_faces)
+    return analyze_card_snapshots(
+        snaps,
+        worker_or_mw,
+        include_thumbnail=include_thumbnail,
+        source_label=source_label,
+    )
+
+
 def analyze_image_file_profile(
-    image_path: str, worker_or_mw: Any
+    image_path: str,
+    worker_or_mw: Any,
+    *,
+    models_processor: Any = None,
+    control: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Analyze an arbitrary image file on disk to extract an ``iris_profile``."""
     path = Path(str(image_path or ""))
@@ -1593,19 +2008,29 @@ def analyze_image_file_profile(
 
     # Try face detection alignment first so full-body / wide portrait photos align cleanly.
     try:
-        fw = _get_function_worker(worker_or_mw)
+        fw = (
+            worker_or_mw
+            if hasattr(worker_or_mw, "face_landmark_detectors")
+            else _get_function_worker(worker_or_mw)
+        )
         mw = _get_main_window(worker_or_mw)
-        mp = getattr(mw, "models_processor", None) or getattr(
-            fw, "models_processor", None
+        mp = (
+            models_processor
+            or getattr(mw, "models_processor", None)
+            or getattr(fw, "models_processor", None)
         )
         if fw is not None and mp is not None and hasattr(fw, "run_detect"):
             from app.helpers import miscellaneous as misc_helpers
 
             frame_rgb = np.ascontiguousarray(image_bgr[..., ::-1])
             img_chw = torch.from_numpy(frame_rgb).to(mp.device).permute(2, 0, 1)
-            control = getattr(mw, "control", {}) or {}
-            detect_mode = str(control.get("DetectorModelSelection", "RetinaFace"))
-            det_size = misc_helpers.resolve_detector_input_size(control, detect_mode)
+            ctrl = (
+                control
+                if isinstance(control, dict)
+                else dict(getattr(mw, "control", None) or {})
+            )
+            detect_mode = str(ctrl.get("DetectorModelSelection", "RetinaFace"))
+            det_size = misc_helpers.resolve_detector_input_size(ctrl, detect_mode)
             _, det_kpss_5, _ = fw.run_detect(
                 img_chw,
                 detect_mode,
@@ -1665,14 +2090,59 @@ def analyze_image_file_profile(
 def _collect_all_merged_embeddings(mw: Any) -> dict[Any, Any]:
     all_embeds: dict[Any, Any] = {}
     merged_map = getattr(mw, "merged_embeddings", None)
-    if isinstance(merged_map, dict):
-        all_embeds.update(merged_map)
+    for k, v in _safe_dict_items(merged_map):
+        all_embeds[k] = v
     tab_states = getattr(mw, "embedding_tab_states", None)
     if isinstance(tab_states, list):
-        for state in tab_states:
-            if isinstance(state, dict) and isinstance(state.get("embeddings"), dict):
-                all_embeds.update(state["embeddings"])
+        try:
+            states_copy = list(tab_states)
+        except RuntimeError:
+            states_copy = []
+        for state in states_copy:
+            if isinstance(state, dict):
+                for k, v in _safe_dict_items(state.get("embeddings")):
+                    all_embeds[k] = v
     return all_embeds
+
+
+def snapshot_target_sources(
+    worker_or_mw: Any, target: Any
+) -> _TargetSourcesSnapshot | None:
+    """Safely snapshot a target's assigned input faces and merged embedding profiles."""
+    if target is None:
+        return None
+    mw = _get_main_window(worker_or_mw)
+    if mw is None:
+        return None
+
+    cards_map = dict(_safe_dict_items(getattr(mw, "input_faces", None)))
+    all_embeds = _collect_all_merged_embeddings(mw)
+
+    assigned_inputs = _safe_dict_keys(getattr(target, "assigned_input_faces", None))
+    assigned_embeds = _safe_dict_keys(
+        getattr(target, "assigned_merged_embeddings", None)
+    )
+
+    embed_profiles: list[tuple[str, dict[str, Any]]] = []
+    for eid in assigned_embeds:
+        ebtn = all_embeds.get(eid)
+        if ebtn is None:
+            continue
+        prof = sanitize_profile(
+            getattr(ebtn, "iris_profile", None), validate_thumbnail=False
+        )
+        if prof is not None:
+            embed_profiles.append(
+                (str(getattr(ebtn, "embedding_name", "") or eid), prof)
+            )
+
+    card_snaps: list[_CardSnapshot] = []
+    for fid in assigned_inputs:
+        card = cards_map.get(fid)
+        if card is not None:
+            card_snaps.append(snapshot_card(fid, card))
+
+    return _TargetSourcesSnapshot(cards=card_snaps, embed_profiles=embed_profiles)
 
 
 def _format_source_label(embed_names: list[str], face_count: int) -> str:
@@ -1691,41 +2161,23 @@ def peek_cached_target_iris_profile(
     worker_or_mw: Any, target: Any
 ) -> tuple[dict[str, Any] | None, bool]:
     """Return ``(cached_profile, needs_async_compute)`` without running any neural inference."""
-    if target is None:
-        return None, False
-    mw = _get_main_window(worker_or_mw)
-    if mw is None:
+    snapshot = snapshot_target_sources(worker_or_mw, target)
+    if snapshot is None:
         return None, False
 
-    cards = getattr(mw, "input_faces", None) or {}
-    all_embeds = _collect_all_merged_embeddings(mw)
-
-    assigned_inputs = list(getattr(target, "assigned_input_faces", None) or ())
-    assigned_embeds = list(getattr(target, "assigned_merged_embeddings", None) or ())
-
-    profiles: list[dict[str, Any]] = []
-    embed_names: list[str] = []
+    profiles: list[dict[str, Any]] = [p for _name, p in snapshot.embed_profiles]
+    embed_names: list[str] = [name for name, _p in snapshot.embed_profiles]
     cached_face_count = 0
     needs_async = False
 
-    for eid in assigned_embeds:
-        ebtn = all_embeds.get(eid)
-        if ebtn is None:
-            continue
-        prof = sanitize_profile(getattr(ebtn, "iris_profile", None))
-        if prof is not None:
-            profiles.append(prof)
-            embed_names.append(str(getattr(ebtn, "embedding_name", "") or eid))
-
+    keys = [_card_snapshot_cache_key(snap, force_stat=False) for snap in snapshot.cards]
+    now = time.monotonic()
     with _SOURCE_LOCK:
-        for fid in assigned_inputs:
-            card = cards.get(fid)
-            if card is None:
-                continue
-            key = _card_cache_key(fid, card)
-            if key in _samples:
-                _samples.move_to_end(key)
-                prof = _samples[key]
+        for key in keys:
+            hit, prof = _lookup_sample_cache_unlocked(
+                key, include_thumbnail=True, now=now
+            )
+            if hit:
                 if prof is not None:
                     profiles.append(prof)
                     cached_face_count += 1
@@ -1738,48 +2190,24 @@ def peek_cached_target_iris_profile(
     return _aggregate_profiles(profiles, source_label=label), needs_async
 
 
-def resolve_target_iris_profile(
+def resolve_snapshot_iris_profile(
     worker_or_mw: Any,
-    target: Any,
+    snapshot: _TargetSourcesSnapshot | None,
     *,
     force: bool = False,
     include_thumbnail: bool = True,
 ) -> dict[str, Any] | None:
-    """Aggregate iris profiles across ALL assigned input faces and merged embeddings."""
-    if target is None:
-        return None
-    mw = _get_main_window(worker_or_mw)
-    if mw is None:
+    """Resolve and aggregate iris profiles from a pre-captured ``_TargetSourcesSnapshot``."""
+    if snapshot is None or (not snapshot.cards and not snapshot.embed_profiles):
         return None
 
-    cards = getattr(mw, "input_faces", None) or {}
-    all_embeds = _collect_all_merged_embeddings(mw)
-
-    assigned_inputs = list(getattr(target, "assigned_input_faces", None) or ())
-    assigned_embeds = list(getattr(target, "assigned_merged_embeddings", None) or ())
-    if not assigned_inputs and not assigned_embeds:
-        return None
-
-    profiles: list[dict[str, Any]] = []
-    embed_names: list[str] = []
+    profiles: list[dict[str, Any]] = [p for _name, p in snapshot.embed_profiles]
+    embed_names: list[str] = [name for name, _p in snapshot.embed_profiles]
     face_count = 0
 
-    for eid in assigned_embeds:
-        ebtn = all_embeds.get(eid)
-        if ebtn is None:
-            continue
-        prof = sanitize_profile(getattr(ebtn, "iris_profile", None))
-        if prof is not None:
-            profiles.append(prof)
-            embed_names.append(str(getattr(ebtn, "embedding_name", "") or eid))
-
-    for fid in assigned_inputs:
-        card = cards.get(fid)
-        if card is None:
-            continue
-        prof = _analyze_single_card(
-            fid,
-            card,
+    for snap in snapshot.cards:
+        prof = _analyze_card_snapshot(
+            snap,
             worker_or_mw,
             force=force,
             include_thumbnail=include_thumbnail,
@@ -1792,6 +2220,23 @@ def resolve_target_iris_profile(
         return None
     label = _format_source_label(embed_names, face_count)
     return _aggregate_profiles(profiles, source_label=label)
+
+
+def resolve_target_iris_profile(
+    worker_or_mw: Any,
+    target: Any,
+    *,
+    force: bool = False,
+    include_thumbnail: bool = True,
+) -> dict[str, Any] | None:
+    """Aggregate iris profiles across ALL assigned input faces and merged embeddings."""
+    snapshot = snapshot_target_sources(worker_or_mw, target)
+    return resolve_snapshot_iris_profile(
+        worker_or_mw,
+        snapshot,
+        force=force,
+        include_thumbnail=include_thumbnail,
+    )
 
 
 def source_color(worker: Any, target: Any) -> tuple[float, float, float] | None:
@@ -1830,7 +2275,7 @@ def selected_color(
         r = float(_bounded(params, CHANNELS[0], 0, 255))
         g = float(_bounded(params, CHANNELS[1], 0, 255))
         b = float(_bounded(params, CHANNELS[2], 0, 255))
-        return (r, g, b) if (r or g or b) else (1.0, 1.0, 1.0)
+        return (r, g, b)
     preset = PALETTE.get(mode)
     if preset is None:
         return None
@@ -1887,8 +2332,9 @@ def tint(
     auto_tone: bool = True,
     lighting_match: int = 80,
     iris_profile: dict[str, Any] | None = None,
+    pre_fetched_roi: tuple[int, int, np.ndarray] | None = None,
 ) -> torch.Tensor:
-    """Apply scene-illumination-aware Oklab/linear iris color correction on ``rgb.device``."""
+    """Apply scene-illumination-aware Oklab/linear iris color correction preserving ``rgb.device``."""
     if not local_regions or not strength:
         return rgb
 
@@ -1902,17 +2348,22 @@ def tint(
     y1 = max(r.y0 + r.alpha.shape[0] for r in eye_regions)
     H = y1 - y0
     W = x1 - x0
+    if H <= 0 or W <= 0:
+        return rgb
 
+    num_eyes = len(eye_regions)
     alpha_np = np.zeros((H, W), dtype=np.float32)
     r_norm_np = np.full((H, W), 0.65, dtype=np.float32)
-    illuminant_np = np.ones((3, H, W), dtype=np.float32)
-    l_white_np = np.full((H, W), 0.85, dtype=np.float32)
-    l_iris_cur_np = np.full((H, W), 0.50, dtype=np.float32)
-    sclera_conf_np = np.zeros((H, W), dtype=np.float32)
+    eye_idx_np = np.full((H, W), -1, dtype=np.int16)
+
+    eye_i_scene = np.ones((num_eyes, 3), dtype=np.float32)
+    eye_l_white = np.full(num_eyes, 0.85, dtype=np.float32)
+    eye_l_iris_cur = np.full(num_eyes, 0.50, dtype=np.float32)
+    eye_sclera_conf = np.zeros(num_eyes, dtype=np.float32)
 
     light_w = float(np.clip(lighting_match, 0, 100)) / 100.0
 
-    for reg in eye_regions:
+    for k, reg in enumerate(eye_regions):
         rh, rw = reg.alpha.shape
         ry0 = reg.y0 - y0
         rx0 = reg.x0 - x0
@@ -1923,191 +2374,276 @@ def tint(
         r_slice = r_norm_np[ry0 : ry0 + rh, rx0 : rx0 + rw]
         r_slice[take] = reg.r_norm[take]
 
-        # Local scene illuminant gain derived from each eye's sclera.
+        idx_slice = eye_idx_np[ry0 : ry0 + rh, rx0 : rx0 + rw]
+        idx_slice[take] = k
+
+        # Local scene illuminant gain derived from each eye's sclera (constant per eye).
         s_luma_lin = max(1e-5, float(reg.sclera_lin_rgb @ LUMA_WEIGHTS))
         w_norm = np.clip(reg.sclera_lin_rgb / s_luma_lin, 0.65, 1.45)
         s_conf = float(np.clip(reg.sclera_confidence, 0.0, 1.0))
         w_adapt = light_w * s_conf
-        i_scene = (1.0 + w_adapt * (w_norm - 1.0)).astype(np.float32)
-        for ch in range(3):
-            ill_slice = illuminant_np[ch, ry0 : ry0 + rh, rx0 : rx0 + rw]
-            ill_slice[take] = i_scene[ch]
+        eye_i_scene[k] = (1.0 + w_adapt * (w_norm - 1.0)).astype(np.float32)
+        eye_l_white[k] = 0.85 + s_conf * (max(0.58, float(reg.sclera_luma)) - 0.85)
+        eye_l_iris_cur[k] = float(np.clip(reg.iris_oklab_median[0], 0.12, 0.86))
+        eye_sclera_conf[k] = s_conf
 
-        lw_eff = 0.85 + s_conf * (max(0.58, float(reg.sclera_luma)) - 0.85)
-        lw_slice = l_white_np[ry0 : ry0 + rh, rx0 : rx0 + rw]
-        lw_slice[take] = lw_eff
+    active_mask = (alpha_np > 0.0) & (eye_idx_np >= 0)
+    if not bool(active_mask.any()):
+        return rgb
 
-        li_slice = l_iris_cur_np[ry0 : ry0 + rh, rx0 : rx0 + rw]
-        li_slice[take] = float(np.clip(reg.iris_oklab_median[0], 0.12, 0.86))
+    src_hwc: np.ndarray | None = None
+    if pre_fetched_roi is not None:
+        rx_off, ry_off, roi_arr = pre_fetched_roi
+        if (
+            rx_off <= x0
+            and ry_off <= y0
+            and rx_off + roi_arr.shape[1] >= x1
+            and ry_off + roi_arr.shape[0] >= y1
+        ):
+            src_hwc = roi_arr[y0 - ry_off : y1 - ry_off, x0 - rx_off : x1 - rx_off]
+    if src_hwc is None:
+        src_hwc = rgb[:, y0:y1, x0:x1].detach().permute(1, 2, 0).cpu().numpy()
 
-        sc_slice = sclera_conf_np[ry0 : ry0 + rh, rx0 : rx0 + rw]
-        sc_slice[take] = s_conf
+    src_act = src_hwc[active_mask]
+    pixel_f = src_act.astype(np.float32)
+    pixel_01 = np.clip(pixel_f / 255.0, 0.0, 1.0)
+    luma_srgb = (
+        pixel_01[:, 0] * 0.2126 + pixel_01[:, 1] * 0.7152 + pixel_01[:, 2] * 0.0722
+    ).astype(np.float32)
 
-    # Pack all 8 per-pixel maps into one compact [8, H, W] host->device transfer.
-    packed_np = np.concatenate(
-        (
-            alpha_np[None, ...],
-            r_norm_np[None, ...],
-            illuminant_np,
-            l_white_np[None, ...],
-            l_iris_cur_np[None, ...],
-            sclera_conf_np[None, ...],
-        ),
-        axis=0,
-    )
-    packed = torch.from_numpy(np.ascontiguousarray(packed_np)).to(
-        rgb.device, non_blocking=True
-    )
-    alpha_t = packed[0:1]
-    r_norm_t = packed[1:2]
-    illuminant_t = packed[2:5]
-    l_white_t = packed[5:6]
-    l_iris_cur_t = packed[6:7]
-    sclera_conf_t = packed[7:8]
+    if src_act.dtype == np.uint8:
+        pixel_lin = _SRGB_U8_TO_LINEAR_LUT[src_act]
+    else:
+        pixel_lin = _srgb_to_linear_np(pixel_01)
+    lab_orig = _linear_rgb_to_oklab_np(pixel_lin)
+    L = lab_orig[:, 0]
+    a_orig = lab_orig[:, 1]
+    b_orig = lab_orig[:, 2]
+    C_orig = np.hypot(a_orig, b_orig).astype(np.float32)
 
-    src = rgb[:, y0:y1, x0:x1]
-    pixel = src.float()
-    pixel_01 = pixel.div(255.0).clamp_(0.0, 1.0)
-    luma_srgb = pixel_01[0:1] * 0.2126 + pixel_01[1:2] * 0.7152 + pixel_01[2:3] * 0.0722
-
-    pixel_lin = _srgb_to_linear_torch(pixel_01)
-    L, a_orig, b_orig = _linear_rgb_to_oklab_torch(pixel_lin)
-    C_orig = torch.hypot(a_orig, b_orig)
+    eidx = eye_idx_np[active_mask]
+    l_white = eye_l_white[eidx]
+    l_iris_cur = eye_l_iris_cur[eidx]
+    sclera_conf = eye_sclera_conf[eidx]
+    r_norm_act = r_norm_np[active_mask]
+    alpha_act = alpha_np[active_mask]
 
     # Pupil darkness guard + relative & absolute corneal catchlight preservation.
-    dark_gate = ((luma_srgb * 255.0 - 10.0) / 18.0).clamp(0.0, 1.0)
-    l_spec_lo = torch.minimum(
-        l_white_t * 0.90,
-        torch.maximum(l_iris_cur_t + 0.22, torch.full_like(L, 0.72)),
+    dark_gate = np.clip((luma_srgb * 255.0 - 10.0) / 18.0, 0.0, 1.0).astype(np.float32)
+    l_spec_lo = np.minimum(
+        l_white * 0.90,
+        np.maximum(l_iris_cur + 0.22, 0.72),
+    ).astype(np.float32)
+    l_spec_hi = np.minimum(l_spec_lo + 0.14, 0.97).astype(np.float32)
+    rel_spec = np.asarray(_ramp(l_spec_lo, l_spec_hi, L), dtype=np.float32) * (
+        1.0 - np.asarray(_ramp(0.045, 0.13, C_orig), dtype=np.float32)
     )
-    l_spec_hi = (l_spec_lo + 0.14).clamp_max(0.97)
-    rel_spec = _ramp_t(l_spec_lo, l_spec_hi, L) * (1.0 - _ramp_t(0.045, 0.13, C_orig))
-    abs_glint = _ramp_t(
-        224.0 / 255.0, 244.0 / 255.0, pixel_01.amax(dim=0, keepdim=True)
+    abs_glint = np.asarray(
+        _ramp(224.0 / 255.0, 244.0 / 255.0, pixel_01.max(axis=1)), dtype=np.float32
     )
-    spec_protect = 1.0 - torch.maximum(rel_spec, abs_glint)
-    gate = dark_gate * spec_protect
+    spec_protect = 1.0 - np.maximum(rel_spec, abs_glint)
+    gate = (dark_gate * spec_protect).astype(np.float32)
+    amount_act = (alpha_act * gate).astype(np.float32)
 
-    amount = alpha_t * gate
+    if not bool((amount_act > 0.0).any()):
+        return rgb
 
     if preview:
-        adjusted = torch.cat(
-            (
-                torch.zeros_like(L),
-                torch.full_like(L, 255.0),
-                torch.full_like(L, 232.0),
-            ),
-            dim=0,
+        adjusted = np.broadcast_to(
+            np.array([0.0, 255.0, 232.0], dtype=np.float32), pixel_f.shape
         )
     else:
-        prof = sanitize_profile(iris_profile) if iris_profile is not None else None
-        if prof is not None:
-            tgt_lin_np = np.asarray(prof["linear_rgb"], dtype=np.float32)
+        runtime_prof: _RuntimeIrisProfile | None = None
+        if isinstance(iris_profile, _RuntimeIrisProfile):
+            runtime_prof = iris_profile
+        elif iris_profile is not None:
+            sanitized = sanitize_profile(iris_profile, validate_thumbnail=False)
+            if sanitized is not None:
+                runtime_prof = _RuntimeIrisProfile(sanitized)
+
+        if runtime_prof is not None:
+            tgt_lin_np = runtime_prof.linear_rgb_np
         else:
             tgt_lin_np = _color_tuple_to_linear_np(color)
 
-        tgt_lin = torch.from_numpy(tgt_lin_np).to(rgb.device).view(3, 1, 1)
-        tgt_adapted_lin = (tgt_lin * illuminant_t).clamp(0.0, 1.0)
-        L_tgt, a_tgt, b_tgt = _linear_rgb_to_oklab_torch(tgt_adapted_lin)
+        # Per-eye scalar Oklab target (chromaticity-preserving illuminant adaptation).
+        eye_tgt_lab = np.empty((num_eyes, 3), dtype=np.float32)
+        for k in range(num_eyes):
+            adapted_lin = _adapt_linear_color_np(tgt_lin_np, eye_i_scene[k])
+            eye_tgt_lab[k] = _linear_rgb_to_oklab_np(adapted_lin)
+
+        L_tgt = eye_tgt_lab[eidx, 0]
+        a_tgt = eye_tgt_lab[eidx, 1]
+        b_tgt = eye_tgt_lab[eidx, 2]
 
         # Optional 2-zone radial color (inner collarette vs. outer stroma) from sampled profile.
-        if auto_tone and prof is not None:
-            in_lin_np = _srgb_to_linear_np(
-                np.asarray(prof["inner_rgb"], dtype=np.float32) / 255.0
-            )
-            out_lin_np = _srgb_to_linear_np(
-                np.asarray(prof["outer_rgb"], dtype=np.float32) / 255.0
-            )
-            if float(np.linalg.norm(in_lin_np - out_lin_np)) > 0.015:
-                in_lin = torch.from_numpy(in_lin_np).to(rgb.device).view(3, 1, 1)
-                out_lin = torch.from_numpy(out_lin_np).to(rgb.device).view(3, 1, 1)
-                L_in, a_in, b_in = _linear_rgb_to_oklab_torch(
-                    (in_lin * illuminant_t).clamp(0.0, 1.0)
+        if auto_tone and runtime_prof is not None and runtime_prof.has_two_zone:
+            eye_in_lab = np.empty((num_eyes, 3), dtype=np.float32)
+            eye_out_lab = np.empty((num_eyes, 3), dtype=np.float32)
+            for k in range(num_eyes):
+                eye_in_lab[k] = _linear_rgb_to_oklab_np(
+                    _adapt_linear_color_np(runtime_prof.inner_lin_np, eye_i_scene[k])
                 )
-                L_out, a_out, b_out = _linear_rgb_to_oklab_torch(
-                    (out_lin * illuminant_t).clamp(0.0, 1.0)
+                eye_out_lab[k] = _linear_rgb_to_oklab_np(
+                    _adapt_linear_color_np(runtime_prof.outer_lin_np, eye_i_scene[k])
                 )
-                w_outer = _ramp_t(0.45, 0.72, r_norm_t)
-                L_tgt = torch.lerp(L_in, L_out, w_outer)
-                a_tgt = torch.lerp(a_in, a_out, w_outer)
-                b_tgt = torch.lerp(b_in, b_out, w_outer)
+            w_outer = np.asarray(_ramp(0.45, 0.72, r_norm_act), dtype=np.float32)
+            L_tgt = (
+                eye_in_lab[eidx, 0]
+                + (eye_out_lab[eidx, 0] - eye_in_lab[eidx, 0]) * w_outer
+            )
+            a_tgt = (
+                eye_in_lab[eidx, 1]
+                + (eye_out_lab[eidx, 1] - eye_in_lab[eidx, 1]) * w_outer
+            )
+            b_tgt = (
+                eye_in_lab[eidx, 2]
+                + (eye_out_lab[eidx, 2] - eye_in_lab[eidx, 2]) * w_outer
+            )
 
         # Tone / brightness grading.
         if auto_tone:
-            l_anchor = l_white_t.clamp_min(0.58)
-            if prof is not None:
-                cur_r = (l_iris_cur_t / l_white_t.clamp_min(0.50)).clamp(0.18, 0.85)
-                tgt_r = float(np.clip(prof["lightness_ratio"], 0.18, 0.78))
-                raw_gamma = math.log(tgt_r) / torch.log(cur_r)
+            l_anchor = np.maximum(l_white, 0.58)
+            if runtime_prof is not None:
+                cur_r = np.clip(l_iris_cur / np.maximum(l_white, 0.50), 0.18, 0.85)
+                tgt_r = float(np.clip(runtime_prof["lightness_ratio"], 0.18, 0.78))
+                raw_gamma = math.log(tgt_r) / np.log(cur_r)
                 # Asymmetric damping: keep brightening subtle so eyes stay grounded in
                 # scene shadows, while allowing firmer darkening toward dark brown eyes.
-                bright_gamma = (1.0 + 0.35 * (raw_gamma.clamp(0.55, 1.0) - 1.0)).clamp(
-                    0.84, 1.0
+                bright_gamma = np.clip(
+                    1.0 + 0.35 * (np.clip(raw_gamma, 0.55, 1.0) - 1.0), 0.84, 1.0
                 )
-                dark_gamma = (1.0 + 0.55 * (raw_gamma.clamp(1.0, 1.85) - 1.0)).clamp(
-                    1.0, 1.45
+                dark_gamma = np.clip(
+                    1.0 + 0.55 * (np.clip(raw_gamma, 1.0, 1.85) - 1.0), 1.0, 1.45
                 )
-                damped_gamma = torch.where(raw_gamma < 1.0, bright_gamma, dark_gamma)
-                wb_weight = 1.0 if prof.get("sclera_wb_applied") else 0.5
-                tone_conf = (sclera_conf_t * wb_weight).clamp(0.0, 1.0)
-                gamma_auto = 1.0 + tone_conf * (damped_gamma - 1.0)
+                damped_gamma = np.where(raw_gamma < 1.0, bright_gamma, dark_gamma)
+                wb_weight = 1.0 if runtime_prof.get("sclera_wb_applied") else 0.5
+                tone_conf = np.clip(sclera_conf * wb_weight, 0.0, 1.0)
+                gamma_auto: np.ndarray | float = 1.0 + tone_conf * (damped_gamma - 1.0)
             else:
                 gamma_auto = 1.0
             gamma_user = 2.0 ** (-float(lift) / 85.0)
-            gamma_total = gamma_auto * gamma_user
-            if isinstance(gamma_total, torch.Tensor):
-                gamma_total = gamma_total.clamp(0.60, 2.10)
-            else:
-                gamma_total = max(0.60, min(2.10, gamma_total))
-            u = (L / l_anchor).clamp(1e-5, 1.0)
-            L_curved = (l_anchor * u.pow(gamma_total)).clamp(0.0, 1.0)
-            L_new = torch.where(L <= l_anchor, L_curved, L)
+            gamma_total = np.clip(gamma_auto * gamma_user, 0.60, 2.10).astype(
+                np.float32
+            )
+            u = np.clip(L / l_anchor, 1e-5, 1.0)
+            L_curved = np.clip(l_anchor * np.power(u, gamma_total), 0.0, 1.0)
+            L_new = np.where(L <= l_anchor, L_curved, L).astype(np.float32)
         else:
-            L_new = (L + (float(lift) / 255.0) * 0.65).clamp(0.0, 1.0)
+            L_new = np.clip(L + (float(lift) / 255.0) * 0.65, 0.0, 1.0).astype(
+                np.float32
+            )
 
         if detail:
             # Masked high-pass detail enhancement inside the iris stroma (no sclera/glint halos).
-            weight = amount.clamp(0.0, 1.0)
-            pair = torch.cat((L_new * weight, weight), dim=0)
-            means = torch.nn.functional.avg_pool2d(pair, 5, stride=1, padding=2)
-            base = means[0:1] / means[1:2].clamp_min(1e-5)
-            high = (L_new - base).clamp(-0.075, 0.075)
-            L_new = (
-                L_new
-                + high * (float(detail) / 100.0) * means[1:2].mul(2.0).clamp_max(1.0)
-            ).clamp(0.0, 1.0)
+            weight = np.clip(amount_act, 0.0, 1.0)
+            num_2d = np.zeros((H, W), dtype=np.float32)
+            den_2d = np.zeros((H, W), dtype=np.float32)
+            num_2d[active_mask] = L_new * weight
+            den_2d[active_mask] = weight
+            m_num = cv2.boxFilter(
+                num_2d, -1, (5, 5), normalize=True, borderType=cv2.BORDER_CONSTANT
+            )
+            m_den = cv2.boxFilter(
+                den_2d, -1, (5, 5), normalize=True, borderType=cv2.BORDER_CONSTANT
+            )
+            num_act = m_num[active_mask]
+            den_act = m_den[active_mask]
+            base = num_act / np.maximum(den_act, 1e-5)
+            high = np.clip(L_new - base, -0.075, 0.075)
+            L_new = np.clip(
+                L_new + high * (float(detail) / 100.0) * np.minimum(den_act * 2.0, 1.0),
+                0.0,
+                1.0,
+            ).astype(np.float32)
 
-        # Illumination-scaled chromaticity grading with soft limbal taper & stroma texture.
-        chroma_gain = (L_new / L_tgt.clamp_min(0.32)).clamp(0.35, 1.05)
-        # Taper chroma gently as lightness approaches specular white.
-        hi_desat = 1.0 - 0.5 * _ramp_t(0.84, 0.98, L_new)
-        chroma_gain = chroma_gain * hi_desat
+        # Illumination-scaled chromaticity grading with dark & highlight tapers.
+        chroma_gain = np.clip(L_new / np.maximum(L_tgt, 0.32), 0.35, 1.05).astype(
+            np.float32
+        )
+        dark_desat = np.asarray(_ramp(0.08, 0.22, L_new), dtype=np.float32)
+        hi_desat = 1.0 - 0.5 * np.asarray(_ramp(0.84, 0.98, L_new), dtype=np.float32)
+        chroma_gain = (chroma_gain * dark_desat * hi_desat).astype(np.float32)
 
         if auto_tone:
-            limbal_taper = 1.0 - 0.35 * _ramp_t(0.80, 0.98, r_norm_t)
-            w_m = amount.clamp(0.0, 1.0)
-            w_sum = w_m.sum().clamp_min(1e-5)
-            a_med = (a_orig * w_m).sum() / w_sum
-            b_med = (b_orig * w_m).sum() / w_sum
-            a_micro = (a_orig - a_med).clamp(-0.04, 0.04) * 0.15
-            b_micro = (b_orig - b_med).clamp(-0.04, 0.04) * 0.15
+            limbal_taper = 1.0 - 0.35 * np.asarray(
+                _ramp(0.80, 0.98, r_norm_act), dtype=np.float32
+            )
+            w_m = np.clip(amount_act, 0.0, 1.0)
+            w_sum = max(1e-5, float(w_m.sum()))
+            a_med = float((a_orig * w_m).sum()) / w_sum
+            b_med = float((b_orig * w_m).sum()) / w_sum
+            a_micro = np.clip(a_orig - a_med, -0.04, 0.04) * 0.15
+            b_micro = np.clip(b_orig - b_med, -0.04, 0.04) * 0.15
             a_new = a_tgt * chroma_gain * limbal_taper + a_micro
             b_new = b_tgt * chroma_gain * limbal_taper + b_micro
         else:
             a_new = a_tgt * chroma_gain
             b_new = b_tgt * chroma_gain
 
-        graded_lin = _compress_oklab_to_srgb_gamut_torch(L_new, a_new, b_new)
-        adjusted = _linear_to_srgb_torch(graded_lin) * 255.0
-        amount = amount * (float(strength) / 100.0)
+        graded_lin = _compress_oklab_to_srgb_gamut_np(L_new, a_new, b_new)
+        adjusted = _linear_to_srgb_np(graded_lin) * 255.0
+        amount_act = (amount_act * (float(strength) / 100.0)).astype(np.float32)
 
-    mixed = torch.lerp(pixel, adjusted, amount).clamp_(0.0, 255.0)
+    mixed = np.clip(
+        pixel_f + (adjusted - pixel_f) * amount_act[:, None], 0.0, 255.0
+    ).astype(np.float32)
     if not rgb.is_floating_point():
-        mixed = mixed.round()
+        mixed = np.rint(mixed)
 
+    out_hwc = src_hwc.copy()
+    write_idx = amount_act > 0.0
+    out_act = src_act.copy()
+    out_act[write_idx] = mixed[write_idx].astype(out_hwc.dtype)
+    out_hwc[active_mask] = out_act
+
+    out_chw = torch.from_numpy(np.ascontiguousarray(out_hwc.transpose(2, 0, 1))).to(
+        device=rgb.device, dtype=rgb.dtype
+    )
     result = rgb.clone()
-    result[:, y0:y1, x0:x1] = torch.where(amount > 0.0, mixed.to(rgb.dtype), src)
+    result[:, y0:y1, x0:x1] = out_chw
     return result
+
+
+def _build_runtime_source_signature(worker: Any, target: Any) -> tuple[Any, ...] | None:
+    """Build a lightweight assignment signature (no stat/base64) for O(1) per-frame memoization."""
+    mw = _get_main_window(worker)
+    if mw is None or target is None:
+        return None
+    in_ids = tuple(_safe_dict_keys(getattr(target, "assigned_input_faces", None)))
+    emb_ids = tuple(
+        _safe_dict_keys(getattr(target, "assigned_merged_embeddings", None))
+    )
+    if not in_ids and not emb_ids:
+        return None
+
+    cards_map = getattr(mw, "input_faces", None)
+    card_tokens: list[tuple[Any, ...]] = []
+    if isinstance(cards_map, dict):
+        for fid in in_ids:
+            card = cards_map.get(fid)
+            if card is None:
+                continue
+            card_tokens.append(
+                (
+                    fid,
+                    id(card),
+                    id(getattr(card, "cropped_face", None)),
+                    str(getattr(card, "media_path", "") or ""),
+                    _kps5_token(getattr(card, "embedding_store", None)),
+                )
+            )
+
+    all_embeds = _collect_all_merged_embeddings(mw) if emb_ids else {}
+    embed_tokens: list[tuple[Any, ...]] = []
+    for eid in emb_ids:
+        ebtn = all_embeds.get(eid)
+        if ebtn is None:
+            continue
+        prof = getattr(ebtn, "iris_profile", None)
+        embed_tokens.append((eid, id(ebtn), id(prof)))
+
+    return (tuple(card_tokens), tuple(embed_tokens), _samples_gen)
 
 
 def prepare_parameters(
@@ -2128,8 +2664,33 @@ def prepare_parameters(
         return prepared if prepared is not None else params
 
     try:
-        profile = resolve_target_iris_profile(worker, target, include_thumbnail=True)
-        if profile is None:
+        sig = _build_runtime_source_signature(worker, target)
+        if sig is None:
+            _log_once(
+                "missing",
+                "Input iris sample unavailable. Choose a preset or custom color for this face.",
+            )
+            return prepared if prepared is not None else params
+
+        runtime_prof: _RuntimeIrisProfile | None = None
+        cached = getattr(target, "_iris_runtime_cache", None)
+        if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == sig:
+            runtime_prof = cached[1]
+        else:
+            profile = resolve_target_iris_profile(
+                worker, target, include_thumbnail=False
+            )
+            if profile is not None:
+                runtime_prof = _RuntimeIrisProfile(profile)
+            # Re-read signature with updated _samples_gen after cold-cache fill.
+            new_sig = _build_runtime_source_signature(worker, target)
+            if new_sig is not None:
+                try:
+                    target._iris_runtime_cache = (new_sig, runtime_prof)
+                except (AttributeError, TypeError):
+                    pass
+
+        if runtime_prof is None:
             _log_once(
                 "missing",
                 "Input iris sample unavailable. Choose a preset or custom color for this face.",
@@ -2137,8 +2698,8 @@ def prepare_parameters(
             return prepared if prepared is not None else params
         if prepared is None:
             prepared = params.copy()
-        prepared["_iris_profile"] = profile
-        rgb = profile["rgb"]
+        prepared["_iris_profile"] = runtime_prof
+        rgb = runtime_prof["rgb"]
         prepared["_iris_sample_rgb"] = (float(rgb[0]), float(rgb[1]), float(rgb[2]))
         return prepared
     except Exception as exc:  # noqa: BLE001
@@ -2196,23 +2757,51 @@ def apply(rgb: torch.Tensor, params: dict[str, Any], worker: Any) -> torch.Tenso
         temporal_state = params.get("_iris_temporal_state")
         if not isinstance(temporal_state, IrisTemporalState):
             temporal_state = None
+        reuse_vr_ema = bool(params.get("_vr_reuse_color_stats_ema", False))
+        raw_frame_num = getattr(worker, "frame_number", None)
+        frame_num = (
+            raw_frame_num
+            if isinstance(raw_frame_num, int) and raw_frame_num >= 0
+            else None
+        )
 
+        pre_fetched_roi: tuple[int, int, np.ndarray] | None = None
         if auto_fit:
-            rgb_np = (
-                rgb.detach()
-                .clamp(0.0, 255.0)
-                .to(torch.uint8)
-                .permute(1, 2, 0)
-                .cpu()
-                .numpy()
-            )
+            bounds: list[tuple[int, int, int, int]] = []
+            for ix, ids in EYES:
+                geom = _validate_eye_geometry(points, ix, ids)
+                if geom is not None:
+                    lid, center, _axis, rx_0, ry_0, _w, _ap, _vis = geom
+                    bx0, by0, bx1, by1 = _eye_roi_bounds(lid, center, rx_0, ry_0)
+                    if bx1 - bx0 >= 8 and by1 - by0 >= 8:
+                        bounds.append((bx0, by0, bx1, by1))
+            if not bounds:
+                return rgb
+
+            ux0 = min(b[0] for b in bounds)
+            uy0 = min(b[1] for b in bounds)
+            ux1 = max(b[2] for b in bounds)
+            uy1 = max(b[3] for b in bounds)
+            roi_t = rgb[:, uy0:uy1, ux0:ux1]
+            if rgb.dtype == torch.uint8:
+                roi_hwc = roi_t.detach().permute(1, 2, 0).cpu().numpy()
+                roi_u8 = roi_hwc
+            else:
+                roi_hwc = roi_t.detach().float().permute(1, 2, 0).cpu().numpy()
+                roi_u8 = np.clip(roi_hwc, 0.0, 255.0).astype(np.uint8)
+            pre_fetched_roi = (ux0, uy0, roi_hwc)
+
             eye_regions = analyze_eyes(
-                rgb_np,
+                roi_u8,
                 points,
                 scale=scale,
                 auto_fit=True,
-                temporal_state=temporal_state,
-                update_temporal=not is_single_frame,
+                temporal_state=None if is_single_frame else temporal_state,
+                update_temporal=not is_single_frame and not reuse_vr_ema,
+                reuse_temporal=not is_single_frame and reuse_vr_ema,
+                frame_number=frame_num,
+                roi_offset=(ux0, uy0),
+                compute_quality=False,
             )
         else:
             eye_regions = analyze_eyes(
@@ -2220,7 +2809,11 @@ def apply(rgb: torch.Tensor, params: dict[str, Any], worker: Any) -> torch.Tenso
                 points,
                 scale=scale,
                 auto_fit=False,
+                compute_quality=False,
             )
+
+        if not eye_regions:
+            return rgb
 
         iris_profile = (
             params.get("_iris_profile")
@@ -2239,6 +2832,7 @@ def apply(rgb: torch.Tensor, params: dict[str, Any], worker: Any) -> torch.Tenso
             auto_tone=auto_tone,
             lighting_match=lighting_match,
             iris_profile=iris_profile,
+            pre_fetched_roi=pre_fetched_roi,
         )
     except Exception as exc:  # noqa: BLE001
         _log_once(

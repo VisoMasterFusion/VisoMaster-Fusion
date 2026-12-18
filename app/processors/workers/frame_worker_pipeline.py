@@ -1991,6 +1991,7 @@ class PipelineProcessor:
         use_precomputed_ratio: bool = False,
         bbox_frame_size: "tuple[int, int] | None" = None,
         source_frame_chw: "torch.Tensor | None" = None,
+        enable_iris: bool = True,
     ) -> dict:
         """Check auto-mouth state and, if active, return a modified params dict.
 
@@ -2004,9 +2005,10 @@ class PipelineProcessor:
 
         Returns *params* unchanged (same object) when disabled or not triggered.
         """
-        from app.processors import iris_color
+        if enable_iris:
+            from app.processors import iris_color
 
-        params = iris_color.prepare_parameters(params, target_fb, self.worker)
+            params = iris_color.prepare_parameters(params, target_fb, self.worker)
 
         if not params.get("AutoMouthExpressionEnableToggle", False):
             return params

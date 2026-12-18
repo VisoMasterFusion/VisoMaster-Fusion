@@ -2872,6 +2872,14 @@ def update_widget_values_from_markers(main_window: "MainWindow", new_position: i
         )
     finally:
         main_window._syncing_marker_widgets = prev_sync
+        if (
+            not prev_sync
+            and not getattr(main_window, "_batch_update_in_progress", False)
+            and getattr(main_window, "_iris_preview_dirty", False)
+            and hasattr(main_window, "refresh_iris_source_preview")
+        ):
+            main_window._iris_preview_dirty = False
+            main_window.refresh_iris_source_preview()
 
 
 def on_slider_moved(main_window: "MainWindow"):
@@ -2896,6 +2904,9 @@ def run_post_seek_actions(main_window: "MainWindow", new_position: int):
     # Reset ByteTracker state on every user-initiated seek so stale Kalman predictions
     # from the previous position do not corrupt detection on the new position.
     main_window.function_worker.reset_face_tracker()
+    from app.processors import iris_color
+
+    iris_color.reset_temporal_states(main_window)
 
     # Check if the user wants to update the UI based on markers when seeking
     track_markers_enabled = main_window.control.get("TrackMarkersToggle", False)

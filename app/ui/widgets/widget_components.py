@@ -3,6 +3,7 @@ import gc
 import os
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import uuid
@@ -2743,6 +2744,9 @@ class InputFaceCardButton(CardButton):
 
 
 class EmbeddingCardButton(CardButton):
+    _iris_sample_finished = QtCore.Signal(object, str)
+    _iris_profile_bg_ready = QtCore.Signal(object)
+
     def __init__(
         self,
         embedding_name: str,
@@ -2762,6 +2766,9 @@ class EmbeddingCardButton(CardButton):
         self._kv_map: dict | None = None
         self._kv_map_list: list[dict] | None = None
         self.iris_profile: dict[str, Any] | None = None
+        self._iris_sampling_in_progress: bool = False
+        self._iris_sample_finished.connect(self._on_iris_sample_finished)
+        self._iris_profile_bg_ready.connect(self._on_iris_profile_bg_ready)
 
         self.setCheckable(True)
         self.setText(embedding_name)
@@ -2939,6 +2946,19 @@ class EmbeddingCardButton(CardButton):
             self.main_window, "sample iris color"
         ):
             return
+        vp = getattr(self.main_window, "video_processor", None)
+        if vp is not None and (
+            getattr(vp, "recording", False) or getattr(vp, "processing", False)
+        ):
+            common_widget_actions.create_and_show_toast_message(
+                self.main_window,
+                "Playback / Recording Active",
+                "Stop playback or recording before sampling an iris image.",
+                style_type="warning",
+            )
+            return
+        if self._iris_sampling_in_progress:
+            return
         start_dir = getattr(self.main_window, "last_input_media_folder_path", "") or ""
         image_path, _ = QtWidgets.QFileDialog.getOpenFileName(
             self.main_window,
@@ -2948,17 +2968,46 @@ class EmbeddingCardButton(CardButton):
         )
         if not image_path:
             return
-        from app.processors import iris_color
 
-        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
-        try:
-            profile = iris_color.analyze_image_file_profile(
-                image_path, self.main_window
-            )
-        finally:
-            QtWidgets.QApplication.restoreOverrideCursor()
+        fw = getattr(self.main_window, "function_worker", None)
+        mp = getattr(self.main_window, "models_processor", None)
+        control_snap = dict(getattr(self.main_window, "control", None) or {})
+        self._iris_sampling_in_progress = True
+        common_widget_actions.create_and_show_toast_message(
+            self.main_window,
+            "Sampling Iris Color",
+            "Analyzing selected reference image in the background...",
+        )
 
-        if profile is None:
+        def _worker() -> None:
+            prof = None
+            try:
+                from app.processors import iris_color
+
+                prof = iris_color.analyze_image_file_profile(
+                    image_path,
+                    fw,
+                    models_processor=mp,
+                    control=control_snap,
+                )
+            except Exception as exc:  # noqa: BLE001
+                print(
+                    f"[WARN] Could not sample iris from '{image_path}': {type(exc).__name__}: {exc}"
+                )
+                prof = None
+            try:
+                if isValid(self):
+                    self._iris_sample_finished.emit(prof, image_path)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="iris-image-sample").start()
+
+    def _on_iris_sample_finished(self, profile: object, _image_path: str) -> None:
+        self._iris_sampling_in_progress = False
+        if not isValid(self):
+            return
+        if not isinstance(profile, dict):
             common_widget_actions.create_and_show_toast_message(
                 self.main_window,
                 "Iris Sample Failed",
@@ -2976,6 +3025,13 @@ class EmbeddingCardButton(CardButton):
             "Iris Color Sampled",
             f"Saved iris profile for embedding '{self.embedding_name}'.",
         )
+
+    def _on_iris_profile_bg_ready(self, profile: object) -> None:
+        if not isValid(self) or not isinstance(profile, dict):
+            return
+        self.iris_profile = profile
+        if hasattr(self.main_window, "refresh_iris_source_preview"):
+            self.main_window.refresh_iris_source_preview()
 
     def remove_embedding_from_list(self) -> None:
         if video_control_actions.block_if_issue_scan_active(
@@ -3033,6 +3089,21 @@ class CreateEmbeddingDialog(QtWidgets.QDialog):
             "Will extract K/V Maps from selected faces and merge them. This might take a moment."
         )
 
+        # Checkbox to optionally extract Iris Color profile in background
+        self.include_iris_checkbox = QtWidgets.QCheckBox(
+            "Extract Iris Color profile (background)", self
+        )
+        iris_any_enabled = any(
+            bool(p.get("IrisColorEnableToggle", False))
+            for p in (getattr(main_window, "parameters", None) or {}).values()
+        )
+        self.include_iris_checkbox.setChecked(iris_any_enabled)
+        self.include_iris_checkbox.setToolTip(
+            "Samples eye colors from up to 12 selected faces in the background so "
+            "'Sample input face' works with this embedding without keeping input faces loaded. "
+            "You can also sample later via right-click -> Sample Iris from Image."
+        )
+
         # Create button box
         QBtn = QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
         self.buttonBox = QtWidgets.QDialogButtonBox(QBtn)
@@ -3046,6 +3117,7 @@ class CreateEmbeddingDialog(QtWidgets.QDialog):
         layout.addWidget(QtWidgets.QLabel("Merge Type:"))
         layout.addWidget(self.merge_type_selection)
         layout.addWidget(self.include_kv_checkbox)
+        layout.addWidget(self.include_iris_checkbox)
         layout.addWidget(self.buttonBox)
 
         # Set dialog layout
@@ -3196,14 +3268,53 @@ class CreateEmbeddingDialog(QtWidgets.QDialog):
             try:
                 from app.processors import iris_color
 
-                iris_prof = iris_color.analyze_input_face_cards(
-                    self.selected_faces,
-                    self.main_window,
+                label = f"Embedding: {self.embedding_name}"
+                cached_prof, needs_infer = iris_color.peek_cached_cards_iris_profile(
+                    self.selected_faces[:12],
                     include_thumbnail=True,
-                    source_label=f"Embedding: {self.embedding_name}",
+                    source_label=label,
                 )
-                if iris_prof is not None:
-                    new_embed_btn.iris_profile = iris_prof
+                if cached_prof is not None:
+                    new_embed_btn.iris_profile = cached_prof
+
+                if needs_infer and self.include_iris_checkbox.isChecked():
+                    vp = getattr(self.main_window, "video_processor", None)
+                    busy = bool(
+                        (
+                            vp is not None
+                            and (
+                                getattr(vp, "recording", False)
+                                or getattr(vp, "processing", False)
+                            )
+                        )
+                        or video_control_actions.is_issue_scan_active(self.main_window)
+                    )
+                    if not busy:
+                        snaps = iris_color.snapshot_input_face_cards(
+                            self.selected_faces, max_faces=12
+                        )
+                        fw = getattr(self.main_window, "function_worker", None)
+
+                        def _bg_extract_iris() -> None:
+                            try:
+                                prof = iris_color.analyze_card_snapshots(
+                                    snaps,
+                                    fw,
+                                    include_thumbnail=True,
+                                    source_label=label,
+                                )
+                                if prof is not None and isValid(new_embed_btn):
+                                    new_embed_btn._iris_profile_bg_ready.emit(prof)
+                            except Exception as bg_exc:  # noqa: BLE001
+                                print(
+                                    f"[WARN] Could not extract iris profile for embedding '{self.embedding_name}': {bg_exc}"
+                                )
+
+                        threading.Thread(
+                            target=_bg_extract_iris,
+                            daemon=True,
+                            name="iris-embed-extract",
+                        ).start()
             except Exception as exc:  # noqa: BLE001
                 print(
                     f"[WARN] Could not extract iris profile for embedding '{self.embedding_name}': {exc}"

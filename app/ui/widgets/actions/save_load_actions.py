@@ -563,6 +563,8 @@ def open_embeddings_from_file(main_window: "MainWindow"):
                                     f"[ERROR] Error loading K/V map for imported embedding from {kv_map_path}: {e}"
                                 )
 
+            if hasattr(main_window, "refresh_iris_source_preview"):
+                main_window.refresh_iris_source_preview()
         except (json.JSONDecodeError, KeyError, TypeError, Exception) as e:
             QtWidgets.QMessageBox.critical(
                 main_window, "Error", f"Failed to load embeddings: {e}"

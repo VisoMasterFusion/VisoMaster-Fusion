@@ -63,7 +63,7 @@ def test_selected_color_modes():
             "IrisColorGreenSlider": 0,
             "IrisColorBlueSlider": 0,
         }
-    ) == (1.0, 1.0, 1.0)
+    ) == (0.0, 0.0, 0.0)
     hue_rgb = iris_color.selected_color(
         {
             "IrisColorSelection": iris_color.HUE,
@@ -648,3 +648,371 @@ def test_auto_tone_does_not_overbrighten_dark_video_eyes():
     orig_luma = float(dark_t[:, 214, 173].float().mean())
     no_sclera_luma = float(out_no_sclera[:, 214, 173].float().mean())
     assert abs(no_sclera_luma - orig_luma) < 8.0
+
+
+def test_parameters_dict_copy_and_deepcopy_with_temporal_state_and_profile():
+    import copy
+
+    from app.helpers.miscellaneous import ParametersDict
+
+    iris_color.clear_sample_cache()
+    pts = _make_synthetic_478_points(open_eye=True)
+    img = _make_realistic_eye_image(iris_rgb=(72, 130, 185))
+    prof = iris_color.sample_photo_profile(
+        img, lambda _t: pts, include_thumbnail=True, source_label="studio"
+    )
+    assert prof is not None and prof["thumbnail_png_b64"]
+
+    embed_btn = SimpleNamespace(embedding_name="Alice", iris_profile=prof)
+    worker = SimpleNamespace(
+        function_worker=SimpleNamespace(
+            face_landmark_detectors=SimpleNamespace(
+                detect_face_landmark_478_aligned=lambda _t: pts
+            )
+        ),
+        main_window=SimpleNamespace(
+            input_faces={},
+            merged_embeddings={"emb1": embed_btn},
+            embedding_tab_states=[],
+        ),
+    )
+    state = iris_color.IrisTemporalState()
+    target = SimpleNamespace(
+        assigned_input_faces={},
+        assigned_merged_embeddings={"emb1": {}},
+        iris_color_state=state,
+    )
+    params = ParametersDict(
+        {
+            **iris_color.DEFAULTS,
+            "IrisColorEnableToggle": True,
+            "IrisColorSelection": iris_color.SOURCE,
+        },
+        iris_color.DEFAULTS,
+    )
+
+    prepared = iris_color.prepare_parameters(params, target, worker)
+    assert isinstance(prepared, ParametersDict)
+    assert prepared["_iris_temporal_state"] is state
+    assert isinstance(prepared["_iris_profile"], dict)
+    assert prepared["_iris_profile"]["thumbnail_png_b64"] == ""
+
+    # Must not raise TypeError: cannot pickle '_thread.lock' object
+    copied = prepared.copy()
+    deep_copied = copy.deepcopy(prepared)
+    assert copied["_iris_temporal_state"] is state
+    assert deep_copied["_iris_temporal_state"] is state
+    assert copied["_iris_profile"] is prepared["_iris_profile"]
+    assert deep_copied["_iris_profile"] is prepared["_iris_profile"]
+
+
+def test_temporal_state_paused_bypass_vr_reuse_and_resets():
+    pts = _make_synthetic_478_points(open_eye=True)
+    warm_img = _make_realistic_eye_image(
+        sclera_rgb=(242, 190, 132), iris_rgb=(110, 88, 68)
+    )
+    cool_img = _make_realistic_eye_image(
+        sclera_rgb=(176, 212, 245), iris_rgb=(110, 88, 68)
+    )
+    state = iris_color.IrisTemporalState()
+
+    # 1. Warm playback frame populates EMA.
+    warm_eyes = iris_color.analyze_eyes(
+        warm_img,
+        pts,
+        scale=1.0,
+        auto_fit=True,
+        temporal_state=state,
+        update_temporal=True,
+        frame_number=10,
+    )
+    assert len(warm_eyes) == 2
+    assert 0 in state.sclera_wb and 0 in state.radius_ratio
+    saved_wb_0 = state.sclera_wb[0].copy()
+    saved_r_0 = state.radius_ratio[0]
+
+    # 2. Paused single-frame (update_temporal=False, reuse_temporal=False) on cool scene
+    #    must completely ignore stale warm EMA (identical to temporal_state=None).
+    cool_paused = iris_color.analyze_eyes(
+        cool_img,
+        pts,
+        scale=1.0,
+        auto_fit=True,
+        temporal_state=state,
+        update_temporal=False,
+        reuse_temporal=False,
+    )
+    cool_fresh = iris_color.analyze_eyes(
+        cool_img,
+        pts,
+        scale=1.0,
+        auto_fit=True,
+        temporal_state=None,
+    )
+    assert np.allclose(cool_paused[0].sclera_lin_rgb, cool_fresh[0].sclera_lin_rgb)
+    assert cool_paused[0].rx == cool_fresh[0].rx
+    assert np.allclose(state.sclera_wb[0], saved_wb_0)
+
+    # 3. VR 2nd eye (reuse_temporal=True, update_temporal=False) reuses 1st eye EMA
+    #    without double-ticking / mutating state.
+    vr_eye2 = iris_color.analyze_eyes(
+        cool_img,
+        pts,
+        scale=1.0,
+        auto_fit=True,
+        temporal_state=state,
+        update_temporal=False,
+        reuse_temporal=True,
+    )
+    assert np.allclose(state.sclera_wb[0], saved_wb_0)
+    assert state.radius_ratio[0] == saved_r_0
+    # Reused WB stays warm (R > B) matching eye 1 rather than cool_img's raw B > R.
+    assert vr_eye2[0].sclera_lin_rgb[0] > vr_eye2[0].sclera_lin_rgb[2]
+
+    # 4. Frame discontinuity (>12 frame jump) resets EMA automatically.
+    jumped = iris_color.analyze_eyes(
+        cool_img,
+        pts,
+        scale=1.0,
+        auto_fit=True,
+        temporal_state=state,
+        update_temporal=True,
+        frame_number=500,
+    )
+    assert jumped[0].sclera_lin_rgb[2] > jumped[0].sclera_lin_rgb[0]
+
+    # 5. reset_temporal_states clears all target faces' states.
+    mw = SimpleNamespace(target_faces={"t1": SimpleNamespace(iris_color_state=state)})
+    iris_color.reset_temporal_states(mw)
+    assert state.sclera_wb == {}
+    assert state.radius_ratio == {}
+    assert state.last_frame_number is None
+
+
+def test_custom_rgb_dark_continuity_and_custom_hue_warm_lighting():
+    # Custom RGB dark values (0..3) must be smooth/monotonic with no neon-255 jump.
+    l0 = iris_color._color_tuple_to_linear_np((0.0, 0.0, 0.0))
+    l1 = iris_color._color_tuple_to_linear_np((0.0, 0.0, 1.0))
+    l2 = iris_color._color_tuple_to_linear_np((0.0, 0.0, 2.0))
+    l3 = iris_color._color_tuple_to_linear_np((0.0, 0.0, 3.0))
+    assert np.allclose(l0, [0.0, 0.0, 0.0])
+    assert 0.0 < l1[2] < l2[2] < l3[2] < 0.01
+
+    pts = _make_synthetic_478_points(open_eye=True)
+    regs = iris_color.regions(pts, scale=0.98)
+    rgb = torch.full((3, 512, 512), 110, dtype=torch.uint8)
+    out_2 = iris_color.tint(rgb, regs, (0.0, 0.0, 2.0), strength=90, lift=0)
+    out_3 = iris_color.tint(rgb, regs, (0.0, 0.0, 3.0), strength=90, lift=0)
+    out_255 = iris_color.tint(rgb, regs, (0.0, 0.0, 255.0), strength=90, lift=0)
+    px_2 = out_2[:, 210, 172].float()
+    px_3 = out_3[:, 210, 172].float()
+    px_255 = out_255[:, 210, 172].float()
+    assert torch.allclose(px_2, px_3, atol=4.0)
+    assert float(px_2[2] - px_2[0]) < float(px_255[2] - px_255[0]) * 0.4
+
+    # Custom Hue Sat=0% (white/grey) under strong warm scene lighting must stay warm neutral
+    # (R > G > B), NOT clip R and shift greenish-yellow (G >= R).
+    warm_img = _make_realistic_eye_image(
+        sclera_rgb=(245, 190, 130),
+        iris_rgb=(110, 95, 85),
+    )
+    warm_eyes = iris_color.analyze_eyes(warm_img, pts, scale=1.0, auto_fit=True)
+    warm_t = torch.from_numpy(warm_img).permute(2, 0, 1).contiguous()
+    grey_hue_rgb = iris_color.selected_color(
+        {
+            "IrisColorSelection": iris_color.HUE,
+            "IrisColorHueSlider": 0,
+            "IrisColorSaturationSlider": 0,
+        }
+    )
+    assert grey_hue_rgb == (255.0, 255.0, 255.0)
+    out_warm_grey = iris_color.tint(
+        warm_t,
+        warm_eyes,
+        grey_hue_rgb,
+        strength=100,
+        lift=0,
+        auto_tone=True,
+        lighting_match=100,
+    )
+    px = out_warm_grey[:, 214, 173].float().tolist()
+    assert px[0] > px[1] > px[2]
+
+
+def test_sample_cache_transient_failure_kps5_thumbnail_upgrade_and_single_flight():
+    import threading
+    import time
+
+    iris_color.clear_sample_cache()
+    pts = _make_synthetic_478_points(open_eye=True)
+    crop_bgr = np.full((256, 256, 3), (180, 120, 60), dtype=np.uint8)
+    card = SimpleNamespace(
+        face_id="f1",
+        media_path="",
+        embedding_store={},
+        cropped_face=crop_bgr,
+    )
+
+    # 1. Transient failure (face_landmark_detectors is None) must NOT poison cache.
+    worker_no_det = SimpleNamespace(
+        function_worker=SimpleNamespace(face_landmark_detectors=None),
+        main_window=SimpleNamespace(input_faces={"f1": card}),
+    )
+    target = SimpleNamespace(assigned_input_faces={"f1": object()})
+    assert iris_color.resolve_target_iris_profile(worker_no_det, target) is None
+
+    # Now detector becomes available -> must succeed.
+    calls = []
+
+    class SlowDetector:
+        def detect_face_landmark_478_aligned(self, _t):
+            calls.append(1)
+            time.sleep(0.05)
+            return pts
+
+    worker_ok = SimpleNamespace(
+        function_worker=SimpleNamespace(face_landmark_detectors=SlowDetector()),
+        main_window=SimpleNamespace(input_faces={"f1": card}),
+    )
+
+    # 2. Single-flight: 4 concurrent threads on cold cache trigger only 1 detector call.
+    results: list[object] = []
+
+    def _run():
+        results.append(
+            iris_color.resolve_target_iris_profile(
+                worker_ok, target, include_thumbnail=False
+            )
+        )
+
+    threads = [threading.Thread(target=_run) for _ in range(4)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert len(calls) == 1
+    assert all(isinstance(r, dict) for r in results)
+    assert results[0]["thumbnail_png_b64"] == ""  # type: ignore[index]
+
+    # 3. Requesting include_thumbnail=True upgrades cache entry instead of staying empty.
+    upgraded = iris_color.resolve_target_iris_profile(
+        worker_ok, target, include_thumbnail=True
+    )
+    assert upgraded is not None
+    assert upgraded["thumbnail_png_b64"] != ""
+    assert len(calls) == 2
+
+    # 4. Lazily populating kps_5 changes cache key and triggers re-sampling.
+    card.embedding_store["kps_5"] = np.array(
+        [
+            [100.0, 120.0],
+            [200.0, 120.0],
+            [150.0, 170.0],
+            [120.0, 210.0],
+            [180.0, 210.0],
+        ],
+        dtype=np.float32,
+    )
+    resampled = iris_color.resolve_target_iris_profile(
+        worker_ok, target, include_thumbnail=True
+    )
+    assert resampled is not None
+    assert len(calls) == 3
+
+
+def test_malformed_landmarks_handled_safely():
+    assert iris_color.regions(np.zeros((10, 2), dtype=np.float32)) == []
+    assert iris_color.regions(np.zeros((478,), dtype=np.float32)) == []
+    assert iris_color.analyze_eyes(None, np.zeros((10, 2), dtype=np.float32)) == []
+
+    pts_nan = _make_synthetic_478_points(open_eye=True)
+    # Put NaN into a non-corner lid vertex of both eyes.
+    pts_nan[iris_color.EYES[0][1][4]] = [np.nan, 200.0]
+    pts_nan[iris_color.EYES[1][1][4]] = [np.inf, 200.0]
+    assert iris_color.regions(pts_nan) == []
+    assert iris_color.analyze_eyes(None, pts_nan) == []
+
+
+def test_refresh_iris_source_preview_gating_and_batch_guard():
+    from PySide6 import QtWidgets
+
+    from app.ui.main_ui import MainWindow, _IrisSourcePreviewWidget
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    assert app is not None
+
+    iris_color.clear_sample_cache()
+    preview = _IrisSourcePreviewWidget()
+    crop_bgr = np.full((256, 256, 3), (180, 120, 60), dtype=np.uint8)
+    card = SimpleNamespace(
+        face_id="f1", media_path="", embedding_store={}, cropped_face=crop_bgr
+    )
+    target = SimpleNamespace(
+        assigned_input_faces={"f1": {}},
+        assigned_merged_embeddings={},
+    )
+    detect_calls = []
+
+    class FakeToggle:
+        def __init__(self, checked: bool):
+            self._checked = checked
+
+        def isChecked(self) -> bool:
+            return self._checked
+
+    class FakeCombo:
+        def __init__(self, text: str):
+            self._text = text
+
+        def currentText(self) -> str:
+            return self._text
+
+    toggle = FakeToggle(False)
+    combo = FakeCombo(iris_color.SOURCE)
+    fake_mw = SimpleNamespace(
+        _iris_preview_widget=preview,
+        _iris_preview_gen=0,
+        _iris_preview_dirty=False,
+        _iris_set_swatch_fn=None,
+        _batch_update_in_progress=False,
+        _syncing_marker_widgets=False,
+        cur_selected_target_face_button=target,
+        input_faces={"f1": card},
+        merged_embeddings={},
+        embedding_tab_states=[],
+        parameter_widgets={
+            "IrisColorEnableToggle": toggle,
+            "IrisColorSelection": combo,
+        },
+        video_processor=SimpleNamespace(recording=False),
+        function_worker=SimpleNamespace(
+            face_landmark_detectors=SimpleNamespace(
+                detect_face_landmark_478_aligned=lambda _t: (
+                    detect_calls.append(1),
+                    None,
+                )[1]
+            )
+        ),
+    )
+
+    # 1. Disabled toggle + SOURCE selection must NOT launch background analysis (or -> and fix).
+    MainWindow.refresh_iris_source_preview(fake_mw)  # type: ignore[arg-type]
+    assert fake_mw._iris_preview_gen == 0
+    assert detect_calls == []
+
+    # 2. Enabled toggle + static preset "Blue" must NOT launch background analysis.
+    toggle._checked = True
+    combo._text = "Blue"
+    MainWindow.refresh_iris_source_preview(fake_mw)  # type: ignore[arg-type]
+    assert fake_mw._iris_preview_gen == 0
+    assert detect_calls == []
+
+    # 3. Batch update in progress defers refresh and marks dirty without launching thread.
+    combo._text = iris_color.SOURCE
+    fake_mw._batch_update_in_progress = True
+    MainWindow.refresh_iris_source_preview(fake_mw)  # type: ignore[arg-type]
+    assert fake_mw._iris_preview_dirty is True
+    assert fake_mw._iris_preview_gen == 0
+    assert detect_calls == []
+
+    preview.deleteLater()
