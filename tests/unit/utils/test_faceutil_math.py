@@ -629,3 +629,44 @@ def test_validate_refined_kps5_accepts_good_heatmaps_and_blocks_hijack():
         face_index=0,
         landmark_scores=np.full(5, 0.92, dtype=np.float32),
     )
+
+
+def test_inswapper128_template_is_centered_symmetric_and_scaled():
+    """inswapper128 mode restores legacy 0.8877x scale/chin room without horizontal/eye skew."""
+    tpl_ins = np.squeeze(
+        faceutil.get_arcface_template(image_size=512, mode="inswapper128")
+    )
+    tpl_128 = np.squeeze(
+        faceutil.get_arcface_template(image_size=512, mode="arcface128")
+    )
+    assert tpl_ins.shape == (5, 2)
+
+    # Centered horizontally at x=256 and vertically at y=294
+    assert np.isclose(tpl_ins[:, 0].mean(), 256.0, atol=0.05)
+    assert np.isclose(tpl_ins[:, 1].mean(), 294.0, atol=0.05)
+
+    # Eyes stay level (no legacy +32px left-eye Y corruption) and match ~0.8877x scale
+    assert abs(float(tpl_ins[0, 1] - tpl_ins[1, 1])) < 1.0
+    ed_ins = float(np.linalg.norm(tpl_ins[1] - tpl_ins[0]))
+    ed_128 = float(np.linalg.norm(tpl_128[1] - tpl_128[0]))
+    assert np.isclose(ed_ins / ed_128, 0.8877, atol=1e-3)
+    # Canonical arcface128 remains unchanged (1.00x)
+    assert np.isclose(ed_128, 140.95, atol=0.1)
+
+
+def test_calc_face_yaw_pitch_continuous_across_vertical_basis_boundary():
+    """Yaw must not drop abruptly when eye_dist crosses 0.25 * vertical_len."""
+    # vertical_len = 40.0 -> boundary at eye_dist = 10.0; nose offset = +6.4px right
+    kps_above = np.array(
+        [[44.8, 40.0], [55.2, 40.0], [56.4, 60.0], [48.0, 80.0], [52.0, 80.0]],
+        dtype=np.float32,
+    )
+    kps_below = np.array(
+        [[45.2, 40.0], [54.8, 40.0], [56.4, 60.0], [48.0, 80.0], [52.0, 80.0]],
+        dtype=np.float32,
+    )
+    yaw_above, _ = faceutil.calc_face_yaw_pitch(kps_above)
+    yaw_below, _ = faceutil.calc_face_yaw_pitch(kps_below)
+    assert yaw_above > 85.0
+    assert yaw_below > 85.0
+    assert abs(yaw_above - yaw_below) < 5.0

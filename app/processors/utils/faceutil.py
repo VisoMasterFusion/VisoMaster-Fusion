@@ -822,6 +822,18 @@ def get_arcface_template(image_size=112, mode="arcface112"):
         factor = float(image_size) / 128.0
         template = arcface_src.copy() * factor
         template[:, :, 0] += factor * 8.0
+    elif mode == "inswapper128":
+        # Clean centered symmetric template matching legacy VisoMaster/Rope crop
+        # scale (0.8877x relative to arcface128, vertical center 73.5/128 = 294/512)
+        # without the legacy off-center left-eye axis-indexing skew. Preserves full
+        # chin margin inside the default 10% border mask, FFHQ restorer eye scale,
+        # and native InStyleSwapper256 framing.
+        factor = float(image_size) / 128.0
+        base = arcface_src.copy()
+        base[:, :, 0] += 8.0
+        mean = base.mean(axis=1, keepdims=True)
+        center = np.array([[[64.0, 73.5]]], dtype=np.float32)
+        template = ((base - mean) * np.float32(0.8877) + center) * factor
     else:
         template = float(image_size) / 112.0 * src_map[112]
 
@@ -4336,11 +4348,13 @@ def calc_face_yaw_pitch(kps):
     if use_vertical_basis:
         # Extreme side profile: derive orthonormal head frame from eye->mouth axis
         # so collapsed/crossed eyes cannot flip the basis by 90-180 degrees.
+        # Uses 2 * nose_offset_x / (0.25 * vertical_len) so yaw is continuous
+        # across the eye_dist == 0.25 * vertical_len switch boundary.
         v = vertical_vec / vertical_len
         u = np.array([v[1], -v[0]], dtype=np.float64)
         nose_offset_x = float(np.dot(n - eye_center, u))
-        yaw_scale = max(eye_dist, 0.35 * vertical_len) + 1e-6
-        yaw = float(np.clip((nose_offset_x / yaw_scale) * 90.0, -90.0, 90.0))
+        yaw_scale = 0.25 * vertical_len + 1e-6
+        yaw = float(np.clip((2.0 * nose_offset_x / yaw_scale) * 90.0, -90.0, 90.0))
     else:
         if not np.isfinite(eye_dist) or eye_dist < 1e-6:
             return 0.0, 0.0

@@ -1459,3 +1459,32 @@ def test_target_and_input_face_lazy_embedding_avoids_double_warp(tmp_path):
     assert rec_calls[-1][0] == (3, 112, 112)
     assert rec_calls[-1][1] is None
     assert rec_calls[-1][3] is True
+
+    # 4. CSCS-only 112x112 crop (FFHQ alignment) must NOT skip_align for ArcFace-112 models
+    mw.function_worker.run_detect = lambda *a, **kw: (None, None, None)
+    tgt_cscs = wc.TargetFaceCardButton.__new__(wc.TargetFaceCardButton)
+    tgt_cscs.main_window = mw
+    tgt_cscs.face_id = "tgt_cscs"
+    tgt_cscs.cropped_face = np.full((112, 112, 3), 90, dtype=np.uint8)
+    tgt_cscs._source_roi = None
+    tgt_cscs._source_kps_5 = None
+    tgt_cscs.embedding_store = {"CSCSArcFace": np.ones(512, dtype=np.float32)}
+
+    emb_cscs_to_ins = tgt_cscs.get_embedding("Inswapper128ArcFace")
+    assert emb_cscs_to_ins.shape == (512,)
+    assert rec_calls[-1][0] == (3, 112, 112)
+    assert rec_calls[-1][1] is not None
+    assert rec_calls[-1][3] is False
+
+    inp_cscs = wc.InputFaceCardButton.__new__(wc.InputFaceCardButton)
+    inp_cscs.main_window = mw
+    inp_cscs.face_id = "inp_cscs"
+    inp_cscs.media_path = ""
+    inp_cscs.cropped_face = np.full((112, 112, 3), 90, dtype=np.uint8)
+    inp_cscs.embedding_store = {"CSCSArcFace": np.ones(512, dtype=np.float32)}
+
+    emb_inp_cscs = inp_cscs.ensure_embedding("Inswapper128ArcFace")
+    assert emb_inp_cscs.shape == (512,)
+    assert rec_calls[-1][0] == (3, 112, 112)
+    assert rec_calls[-1][1] is not None
+    assert rec_calls[-1][3] is False

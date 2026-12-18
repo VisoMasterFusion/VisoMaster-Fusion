@@ -3161,6 +3161,16 @@ class PipelineProcessor:
         ones_column_ref = np.ones((kps_5.shape[0], 1), dtype=np.float32)
         kps_ref = np.hstack([kps_5, ones_column_ref]) @ M_ref.T
 
+        _blend_dst_fn = getattr(self.worker, "get_swapper_canonical_template", None)
+        _blend_dst_raw = (
+            _blend_dst_fn(swapper_model) if callable(_blend_dst_fn) else None
+        )
+        swapper_blend_dst: np.ndarray | None = (
+            _blend_dst_raw
+            if isinstance(_blend_dst_raw, np.ndarray) and _blend_dst_raw.shape == (5, 2)
+            else None
+        )
+
         swap = torch.clamp(swap, 0.0, 255.0)
         geometry_modified = bool(apply_pre_swap_shaping)
 
@@ -3324,6 +3334,7 @@ class PipelineProcessor:
                         "OSDFaceLatentStrengthDecimalSlider", 1.0
                     ),
                     redetect_reference=geometry_modified,
+                    blend_dst=swapper_blend_dst,
                 )
             # When manual blend is active (non-auto), blend immediately so downstream
             # FaceParser sees the actual blended face rather than the unblended 100% pass.
@@ -3727,6 +3738,7 @@ class PipelineProcessor:
                         "OSDFaceLatentStrength2DecimalSlider", 1.0
                     ),
                     redetect_reference=geometry_modified,
+                    blend_dst=swapper_blend_dst,
                 )
             swap = self._apply_restorer_with_auto(
                 swap,
@@ -4288,6 +4300,7 @@ class PipelineProcessor:
                         "OSDFaceLatentStrength2DecimalSlider", 1.0
                     ),
                     redetect_reference=geometry_modified,
+                    blend_dst=swapper_blend_dst,
                 )
             swap = self._apply_restorer_with_auto(
                 swap,

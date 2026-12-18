@@ -237,6 +237,7 @@ class FaceRestorers:
         osdface_timestep: int = 399,
         osdface_latent_strength: float = 1.0,
         redetect_reference: bool = False,
+        blend_dst: Optional[np.ndarray] = None,
     ) -> torch.Tensor:
         model_name_to_load = self.model_map.get(restorer_type)
         if not model_name_to_load:
@@ -248,9 +249,17 @@ class FaceRestorers:
         # If using a separate detection mode
         if restorer_det_type in ["Blend", "Reference"]:
             if restorer_det_type == "Blend":
-                # Set up Transformation
-                dst = self.models_processor.arcface_dst * 4.0
-                dst[:, 0] += 32.0
+                # Set up Transformation from the active swapper's canonical 512px
+                # template (or default arcface128 when not supplied) into FFHQ space.
+                if (
+                    blend_dst is not None
+                    and isinstance(blend_dst, np.ndarray)
+                    and blend_dst.shape == (5, 2)
+                ):
+                    dst = blend_dst.astype(np.float32, copy=False)
+                else:
+                    dst = self.models_processor.arcface_dst * 4.0
+                    dst[:, 0] += 32.0
 
             elif restorer_det_type == "Reference":
                 # Hybrid Reference alignment: keep fast, jitter-free target_kps on

@@ -51,6 +51,19 @@ class FrameWorker(threading.Thread):
     GHOSTFACE_MODELS: frozenset[str] = frozenset(
         {"GhostFace-v1", "GhostFace-v2", "GhostFace-v3"}
     )
+    # Swappers that use the centered symmetric 0.8877x crop template (matching
+    # InStyleSwapper256's native framing, FFHQ restorer eye scale, and full chin
+    # coverage inside the default 10% border mask). SimSwap512 stays on canonical
+    # 1.00x arcface128.
+    INSWAPPER_TEMPLATE_MODELS: frozenset[str] = frozenset(
+        {
+            "Inswapper128",
+            "InStyleSwapper256 Version A",
+            "InStyleSwapper256 Version B",
+            "InStyleSwapper256 Version C",
+            "DeepFaceLive (DFM)",
+        }
+    )
 
     # Q-IMP-01: interpolation mode constants for face alignment
     _BICUBIC_INTERP: str = "bicubic"
@@ -1096,6 +1109,31 @@ class FrameWorker(threading.Thread):
             np.uint8, copy=False
         )
 
+    def get_swapper_canonical_template(self, swapper_model: str) -> np.ndarray:
+        """Return the canonical frontal 5-point template in 512x512 crop space for *swapper_model*.
+
+        Used both by ``get_face_similarity_tform`` (for single-template swappers) and by
+        FaceRestorer ``Blend`` mode so the crop-to-FFHQ alignment matches the actual
+        swapper framing instead of assuming hardcoded 1.00x arcface128.
+        """
+        if swapper_model == "CSCS":
+            return np.asarray(self.models_processor.FFHQ_kps, dtype=np.float32)
+        if swapper_model in self.INSWAPPER_TEMPLATE_MODELS:
+            return np.squeeze(
+                faceutil.get_arcface_template(image_size=512, mode="inswapper128")
+            )
+        if swapper_model == "AlphaFace":
+            dst = faceutil.get_arcface_template(image_size=512, mode="arcfacemap")
+            frontal = dst[2].copy() * (112.0 / 128.0)
+            frontal[:, 0] += (512.0 / 128.0) * 8.0
+            return frontal
+        if swapper_model in self.GHOSTFACE_MODELS:
+            dst = faceutil.get_arcface_template(image_size=512, mode="arcfacemap")
+            return dst[2].copy()
+        return np.squeeze(
+            faceutil.get_arcface_template(image_size=512, mode="arcface128")
+        )
+
     def get_face_similarity_tform(
         self, swapper_model: str, kps_5: np.ndarray
     ) -> trans.SimilarityTransform:
@@ -1104,7 +1142,8 @@ class FrameWorker(threading.Thread):
         to the canonical face template for the given *swapper_model*.
 
         Different swapper architectures use different alignment templates
-        (ArcFace 128 crop, pose-aware ArcFace map crop, or FFHQ-aligned crop).
+        (centered symmetric inswapper128 crop, canonical ArcFace 128 crop,
+        pose-aware ArcFace map crop, or FFHQ-aligned crop).
 
         Args:
             swapper_model: The name of the active swapper (e.g. ``"Inswapper128"``).
@@ -1121,7 +1160,12 @@ class FrameWorker(threading.Thread):
             swapper_model in self.GHOSTFACE_MODELS or swapper_model == "AlphaFace"
         )
         if not uses_pose_aware_template and swapper_model != "CSCS":
-            dst = faceutil.get_arcface_template(image_size=512, mode="arcface128")
+            template_mode = (
+                "inswapper128"
+                if swapper_model in self.INSWAPPER_TEMPLATE_MODELS
+                else "arcface128"
+            )
+            dst = faceutil.get_arcface_template(image_size=512, mode=template_mode)
             dst = np.squeeze(dst)
             # Use instance initialization + .estimate() for older skimage versions
             if hasattr(trans.SimilarityTransform, "from_estimate"):
