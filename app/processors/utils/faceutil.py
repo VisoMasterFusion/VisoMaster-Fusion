@@ -1370,15 +1370,70 @@ def create_bounding_box_from_face_landmark_106_98_68(face_landmark_106_98_68):
     return bounding_box
 
 
+# Rigid eye-corner (canthus) midpoints sit ~3.0% of the eye-to-mouth height below
+# the anatomical pupil/iris center expected by ArcFace/FFHQ templates. Measured
+# empirically across 10 dense landmark models (68, 3d68, hrffa, 98, tufa98, orformer98,
+# 106, 203, tufa314, 478) vs RetinaFace: mean +0.0316 +/- 0.0132 of vertical_len.
+_EYE_CORNER_UPWARD_OFFSET_RATIO: float = 0.030
+
+
+def _compensate_eye_corner_offset(
+    eye_left: np.ndarray,
+    eye_right: np.ndarray,
+    lip_left: np.ndarray,
+    lip_right: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Shift rigid eye-corner midpoints upward along the face's own mouth->eye axis.
+
+    Because the offset vector is derived purely from (eye_center - mouth_center), it is
+    strictly invariant to head roll, frame rotation / AutoRotate, face scale, and
+    extreme side profiles where eye_dist collapses toward zero.
+    """
+    le = np.asarray(eye_left, dtype=np.float64)
+    re = np.asarray(eye_right, dtype=np.float64)
+    ll = np.asarray(lip_left, dtype=np.float64)
+    lr = np.asarray(lip_right, dtype=np.float64)
+    if not (
+        np.all(np.isfinite(le))
+        and np.all(np.isfinite(re))
+        and np.all(np.isfinite(ll))
+        and np.all(np.isfinite(lr))
+    ):
+        return eye_left, eye_right
+
+    eye_center = 0.5 * (le + re)
+    mouth_center = 0.5 * (ll + lr)
+    up_vec = eye_center - mouth_center
+    if float(np.hypot(up_vec[0], up_vec[1])) <= 1e-6:
+        return eye_left, eye_right
+
+    offset = up_vec * _EYE_CORNER_UPWARD_OFFSET_RATIO
+    out_dtype = np.asarray(eye_left).dtype
+    if not np.issubdtype(out_dtype, np.floating):
+        out_dtype = np.float32
+    return (
+        (le + offset).astype(out_dtype, copy=False),
+        (re + offset).astype(out_dtype, copy=False),
+    )
+
+
 def convert_face_landmark_68_to_5(face_landmark_68, face_landmark_68_score):
     lm_idx = np.array([31, 37, 40, 43, 46, 49, 55], dtype=np.int32) - 1
+    eye_left = np.mean(face_landmark_68[lm_idx[[1, 2]], :], 0)
+    eye_right = np.mean(face_landmark_68[lm_idx[[3, 4]], :], 0)
+    nose = face_landmark_68[lm_idx[0], :]
+    lip_left = face_landmark_68[lm_idx[5], :]
+    lip_right = face_landmark_68[lm_idx[6], :]
+    eye_left, eye_right = _compensate_eye_corner_offset(
+        eye_left, eye_right, lip_left, lip_right
+    )
     face_landmark_5 = np.stack(
         [
-            np.mean(face_landmark_68[lm_idx[[1, 2]], :], 0),  # left eye
-            np.mean(face_landmark_68[lm_idx[[3, 4]], :], 0),  # right eye
-            face_landmark_68[lm_idx[0], :],  # nose
-            face_landmark_68[lm_idx[5], :],  # lip
-            face_landmark_68[lm_idx[6], :],  # lip
+            eye_left,  # left eye
+            eye_right,  # right eye
+            nose,  # nose
+            lip_left,  # lip
+            lip_right,  # lip
         ],
         axis=0,
     )
@@ -1413,25 +1468,47 @@ def convert_face_landmark_68_to_5(face_landmark_68, face_landmark_68_score):
     return face_landmark_5, face_landmark_5_score
 
 
-def convert_face_landmark_98_to_5(face_landmark_98, face_landmark_98_score):
+def convert_face_landmark_98_to_5(
+    face_landmark_98, face_landmark_98_score, use_mean_eyes: bool = False
+):
+    nose = face_landmark_98[54]
+    lip_left = face_landmark_98[76]
+    lip_right = face_landmark_98[82]
+    if use_mean_eyes:
+        eye_left = np.mean(face_landmark_98[[60, 64]], axis=0)
+        eye_right = np.mean(face_landmark_98[[68, 72]], axis=0)
+        eye_left, eye_right = _compensate_eye_corner_offset(
+            eye_left, eye_right, lip_left, lip_right
+        )
+    else:
+        eye_left = face_landmark_98[96]
+        eye_right = face_landmark_98[97]
+
     face_landmark_5 = np.array(
         [
-            face_landmark_98[96],  # eye left
-            face_landmark_98[97],  # eye-right
-            face_landmark_98[54],  # nose,
-            face_landmark_98[76],  # lip left
-            face_landmark_98[82],  # lip right
+            eye_left,  # eye left
+            eye_right,  # eye-right
+            nose,  # nose,
+            lip_left,  # lip left
+            lip_right,  # lip right
         ]
     )
 
     if face_landmark_98_score is not None and len(face_landmark_98_score) > 0:
+        scores_arr = np.asarray(face_landmark_98_score)
+        if use_mean_eyes:
+            eye_left_score = np.mean(scores_arr[[60, 64]], axis=0)
+            eye_right_score = np.mean(scores_arr[[68, 72]], axis=0)
+        else:
+            eye_left_score = scores_arr[96]
+            eye_right_score = scores_arr[97]
         face_landmark_5_score = np.array(
             [
-                face_landmark_98_score[96],  # eye left
-                face_landmark_98_score[97],  # eye-right
-                face_landmark_98_score[54],  # nose,
-                face_landmark_98_score[76],  # lip left
-                face_landmark_98_score[82],  # lip right
+                eye_left_score,  # eye left
+                eye_right_score,  # eye-right
+                scores_arr[54],  # nose,
+                scores_arr[76],  # lip left
+                scores_arr[82],  # lip right
             ]
         )
     else:
@@ -1452,10 +1529,7 @@ LANDMARK_314_EYE_RIGHT = 313
 LANDMARK_314_NOSE_TIP = 154
 LANDMARK_314_LIP_LEFT = 51
 LANDMARK_314_LIP_RIGHT = 258
-# Eye corners, used only for the use_mean_eyes variant. WFLW's lid points (62/66,
-# 70/74) have no exact counterpart in the 314 set, so this averages the two corners
-# per eye instead of four points; on the canonical face that lands within a pixel of
-# the four-point mean.
+# Rigid eye corners, used only for the use_mean_eyes variant (outer + inner canthi).
 LANDMARK_314_EYE_LEFT_CORNERS = [28, 126]  # WFLW 60 (outer), 64 (inner)
 LANDMARK_314_EYE_RIGHT_CORNERS = [186, 283]  # WFLW 68 (inner), 72 (outer)
 
@@ -1466,9 +1540,16 @@ def convert_face_landmark_314_to_5(
     use_mean_eyes: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Converts 314-point dense landmarks to canonical 5-point ArcFace layout."""
+    nose = face_landmark_314[LANDMARK_314_NOSE_TIP]
+    lip_left = face_landmark_314[LANDMARK_314_LIP_LEFT]
+    lip_right = face_landmark_314[LANDMARK_314_LIP_RIGHT]
+
     if use_mean_eyes:
         eye_left = np.mean(face_landmark_314[LANDMARK_314_EYE_LEFT_CORNERS], axis=0)
         eye_right = np.mean(face_landmark_314[LANDMARK_314_EYE_RIGHT_CORNERS], axis=0)
+        eye_left, eye_right = _compensate_eye_corner_offset(
+            eye_left, eye_right, lip_left, lip_right
+        )
         eye_left_score = (
             np.mean(face_landmark_314_score[LANDMARK_314_EYE_LEFT_CORNERS])
             if len(face_landmark_314_score) > 0
@@ -1493,10 +1574,6 @@ def convert_face_landmark_314_to_5(
             else 0.0
         )
 
-    nose = face_landmark_314[LANDMARK_314_NOSE_TIP]
-    lip_left = face_landmark_314[LANDMARK_314_LIP_LEFT]
-    lip_right = face_landmark_314[LANDMARK_314_LIP_RIGHT]
-
     face_landmark_5 = np.array([eye_left, eye_right, nose, lip_left, lip_right])
 
     if len(face_landmark_314_score) > 0:
@@ -1515,14 +1592,27 @@ def convert_face_landmark_314_to_5(
     return face_landmark_5, face_landmark_5_score
 
 
-def convert_face_landmark_106_to_5(face_landmark_106):
+def convert_face_landmark_106_to_5(face_landmark_106, use_mean_eyes: bool = False):
+    nose = face_landmark_106[86]
+    lip_left = face_landmark_106[52]
+    lip_right = face_landmark_106[61]
+    if use_mean_eyes:
+        eye_left = np.mean(face_landmark_106[[35, 39]], axis=0)
+        eye_right = np.mean(face_landmark_106[[89, 93]], axis=0)
+        eye_left, eye_right = _compensate_eye_corner_offset(
+            eye_left, eye_right, lip_left, lip_right
+        )
+    else:
+        eye_left = face_landmark_106[38]
+        eye_right = face_landmark_106[88]
+
     face_landmark_5 = np.array(
         [
-            face_landmark_106[38],  # eye left
-            face_landmark_106[88],  # eye-right
-            face_landmark_106[86],  # nose,
-            face_landmark_106[52],  # lip left
-            face_landmark_106[61],  # lip right
+            eye_left,  # eye left
+            eye_right,  # eye-right
+            nose,  # nose,
+            lip_left,  # lip left
+            lip_right,  # lip right
         ]
     )
 
@@ -1530,20 +1620,23 @@ def convert_face_landmark_106_to_5(face_landmark_106):
 
 
 def convert_face_landmark_203_to_5(face_landmark_203, use_mean_eyes=False):
-    if use_mean_eyes:
-        eye_left = np.mean(
-            face_landmark_203[[0, 6, 12, 18]], axis=0
-        )  # Average of left eye points
-        eye_right = np.mean(
-            face_landmark_203[[24, 30, 36, 42]], axis=0
-        )  # Average of right eye points
-    else:
-        eye_left = face_landmark_203[197]  # Specific left eye point
-        eye_right = face_landmark_203[198]  # Specific right eye point
-
     nose = face_landmark_203[201]  # Nose
     lip_left = face_landmark_203[48]  # Left lip corner
     lip_right = face_landmark_203[66]  # Right lip corner
+
+    if use_mean_eyes:
+        eye_left = np.mean(
+            face_landmark_203[[0, 12]], axis=0
+        )  # Rigid left eye corners (outer, inner)
+        eye_right = np.mean(
+            face_landmark_203[[24, 36]], axis=0
+        )  # Rigid right eye corners (inner, outer)
+        eye_left, eye_right = _compensate_eye_corner_offset(
+            eye_left, eye_right, lip_left, lip_right
+        )
+    else:
+        eye_left = face_landmark_203[197]  # Specific left eye point
+        eye_right = face_landmark_203[198]  # Specific right eye point
 
     face_landmark_5 = np.array([eye_left, eye_right, nose, lip_left, lip_right])
 
@@ -1551,20 +1644,23 @@ def convert_face_landmark_203_to_5(face_landmark_203, use_mean_eyes=False):
 
 
 def convert_face_landmark_478_to_5(face_landmark_478, use_mean_eyes=False):
-    if use_mean_eyes:
-        eye_left = np.mean(
-            face_landmark_478[[472, 471, 470, 469]], axis=0
-        )  # Average of left eye points
-        eye_right = np.mean(
-            face_landmark_478[[477, 476, 475, 474]], axis=0
-        )  # Average of right eye points
-    else:
-        eye_left = face_landmark_478[468]  # Specific left eye point
-        eye_right = face_landmark_478[473]  # Specific right eye point
-
     nose = face_landmark_478[4]  # Nose
     lip_left = face_landmark_478[61]  # Left lip corner
     lip_right = face_landmark_478[291]  # Right lip corner
+
+    if use_mean_eyes:
+        eye_left = np.mean(
+            face_landmark_478[[33, 133]], axis=0
+        )  # Rigid left eye corners (outer, inner)
+        eye_right = np.mean(
+            face_landmark_478[[362, 263]], axis=0
+        )  # Rigid right eye corners (inner, outer)
+        eye_left, eye_right = _compensate_eye_corner_offset(
+            eye_left, eye_right, lip_left, lip_right
+        )
+    else:
+        eye_left = face_landmark_478[468]  # Specific left eye point
+        eye_right = face_landmark_478[473]  # Specific right eye point
 
     face_landmark_5 = np.array([eye_left, eye_right, nose, lip_left, lip_right])
 
@@ -1583,7 +1679,9 @@ def convert_face_landmark_x_to_5(pts, **kwargs):
         )
     elif pts.shape[0] == 98:
         pt5, _ = convert_face_landmark_98_to_5(
-            face_landmark_98=pts, face_landmark_98_score=pts_score
+            face_landmark_98=pts,
+            face_landmark_98_score=pts_score,
+            use_mean_eyes=use_mean_eyes,
         )
     elif pts.shape[0] == 314:
         pt5, _ = convert_face_landmark_314_to_5(
@@ -1592,7 +1690,9 @@ def convert_face_landmark_x_to_5(pts, **kwargs):
             use_mean_eyes=use_mean_eyes,
         )
     elif pts.shape[0] == 106:
-        pt5 = convert_face_landmark_106_to_5(face_landmark_106=pts)
+        pt5 = convert_face_landmark_106_to_5(
+            face_landmark_106=pts, use_mean_eyes=use_mean_eyes
+        )
     elif pts.shape[0] == 203:
         pt5 = convert_face_landmark_203_to_5(
             face_landmark_203=pts, use_mean_eyes=use_mean_eyes
@@ -1998,11 +2098,11 @@ def parse_pt2_from_pt98(pt98, use_lip=True, use_mean_eyes=False):
     """
     if use_mean_eyes:
         pt_left_eye = np.mean(
-            pt98[[66, 60, 62, 64]], axis=0
-        )  # Average of left eye points
+            pt98[[60, 64]], axis=0
+        )  # Rigid left eye corners (outer, inner)
         pt_right_eye = np.mean(
-            pt98[[74, 68, 70, 72]], axis=0
-        )  # Average of right eye points
+            pt98[[68, 72]], axis=0
+        )  # Rigid right eye corners (inner, outer)
     else:
         pt_left_eye = pt98[96]  # Specific left eye point
         pt_right_eye = pt98[97]  # Specific right eye point
@@ -2025,11 +2125,11 @@ def parse_pt2_from_pt106(pt106, use_lip=True, use_mean_eyes=False):
     """
     if use_mean_eyes:
         pt_left_eye = np.mean(
-            pt106[[33, 35, 40, 39]], axis=0
-        )  # Average of left eye points
+            pt106[[35, 39]], axis=0
+        )  # Rigid left eye corners (outer, inner)
         pt_right_eye = np.mean(
-            pt106[[87, 89, 94, 93]], axis=0
-        )  # Average of right eye points
+            pt106[[89, 93]], axis=0
+        )  # Rigid right eye corners (inner, outer)
     else:
         pt_left_eye = pt106[38]  # Specific left eye point
         pt_right_eye = pt106[88]  # Specific right eye point
@@ -2052,11 +2152,11 @@ def parse_pt2_from_pt203(pt203, use_lip=True, use_mean_eyes=False):
     """
     if use_mean_eyes:
         pt_left_eye = np.mean(
-            pt203[[0, 6, 12, 18]], axis=0
-        )  # Average of left eye points
+            pt203[[0, 12]], axis=0
+        )  # Rigid left eye corners (outer, inner)
         pt_right_eye = np.mean(
-            pt203[[24, 30, 36, 42]], axis=0
-        )  # Average of right eye points
+            pt203[[24, 36]], axis=0
+        )  # Rigid right eye corners (inner, outer)
     else:
         pt_left_eye = pt203[197]  # Specific left eye point
         pt_right_eye = pt203[198]  # Specific right eye point
@@ -2074,15 +2174,15 @@ def parse_pt2_from_pt203(pt203, use_lip=True, use_mean_eyes=False):
 
 def parse_pt2_from_pt478(pt478, use_lip=True, use_mean_eyes=False):
     """
-    parsing the 2 points according to the 203 points, which cancels the roll
+    parsing the 2 points according to the 478 points, which cancels the roll
     """
     if use_mean_eyes:
         pt_left_eye = np.mean(
-            pt478[[472, 471, 470, 469]], axis=0
-        )  # Average of left eye points
+            pt478[[33, 133]], axis=0
+        )  # Rigid left eye corners (outer, inner)
         pt_right_eye = np.mean(
-            pt478[[477, 476, 475, 474]], axis=0
-        )  # Average of right eye points
+            pt478[[362, 263]], axis=0
+        )  # Rigid right eye corners (inner, outer)
     else:
         pt_left_eye = pt478[468]  # Specific left eye point
         pt_right_eye = pt478[473]  # Specific right eye point

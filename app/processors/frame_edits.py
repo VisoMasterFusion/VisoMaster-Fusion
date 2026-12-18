@@ -287,6 +287,7 @@ class FrameEdits:
                     "FaceExpressionVYRatioBothDecimalSlider", -0.125
                 ),
                 interpolation=interp_mode,
+                use_mean_eyes=use_mean_eyes,
             )
 
             driving_face_256 = t256_face(driving_face_512)
@@ -330,6 +331,7 @@ class FrameEdits:
                     "FaceExpressionVYRatioBothDecimalSlider", -0.125
                 ),
                 interpolation=interp_mode,
+                use_mean_eyes=use_mean_eyes,
             )
             target_face_256 = t256_face(target_face_512)
             x_s_info = self.function_worker.lp_motion_extractor(
@@ -1231,6 +1233,7 @@ class FrameEdits:
                 # with black — prevents all-black face crops when the crop window
                 # extends past the image (the VR180 black-crop bug).
                 padding_mode="border",
+                use_mean_eyes=use_mean_eyes,
             )
             driving_face_256 = t256_face(driving_face_512)
 
@@ -1262,6 +1265,7 @@ class FrameEdits:
                 vy_ratio=vy_ratio,
                 interpolation=interp_mode,
                 padding_mode="border",
+                use_mean_eyes=use_mean_eyes,
             )
             target_face_256 = t256_face(target_face_512)
 
@@ -1464,6 +1468,7 @@ class FrameEdits:
                     scale=parameters["FaceEditorCropScaleDecimalSlider"],
                     vy_ratio=parameters["FaceEditorVYRatioDecimalSlider"],
                     interpolation=interp_mode,
+                    use_mean_eyes=use_mean_eyes,
                 )
 
                 original_face_256 = t256_face(original_face_512)
@@ -1724,6 +1729,7 @@ class FrameEdits:
 
             # Use the interpolation mode passed from FrameWorker, or default to BILINEAR
             _, interp_mode = self._get_transforms()
+            use_mean_eyes = control.get("LandmarkMeanEyesToggle", False)
 
             # Prepare Image
             original_face_512, M_o2c, M_c2o = faceutil.warp_face_by_face_landmark_x(
@@ -1733,6 +1739,7 @@ class FrameEdits:
                 scale=parameters["FaceEditorCropScaleDecimalSlider"],
                 vy_ratio=parameters["FaceEditorVYRatioDecimalSlider"],
                 interpolation=interp_mode,
+                use_mean_eyes=use_mean_eyes,
             )
 
             # 1. The call generates both the makeup image AND the exact mask from FaceParser

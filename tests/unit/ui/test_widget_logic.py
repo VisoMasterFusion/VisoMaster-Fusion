@@ -1501,32 +1501,41 @@ def test_target_and_input_face_lazy_embedding_avoids_double_warp(tmp_path):
     assert rec_calls[-1][1] is not None
     assert rec_calls[-1][3] is False
 
-    # 5. InputFaceCardButton Path 1 retries with 25% replicate padding on 0 detections
-    det_shapes: list[tuple[int, ...]] = []
+    # 5. TargetFaceCardButton passes pad_frac=0.25 on tight crop redetection, and
+    #    InputFaceCardButton Path 1 delegates directly to fw.run_detect (which handles
+    #    automatic 25% replicate fallback internally without duplicate wrapper retries).
+    det_calls: list[tuple[tuple[int, ...], float]] = []
 
-    def _retry_detect(img_chw, *a, **kw):
-        det_shapes.append(tuple(img_chw.shape))
-        if len(det_shapes) == 1:
-            return np.empty((0, 4)), np.empty((0, 5, 2)), np.empty((0,), dtype=object)
-        # Padded 100x100 -> 150x150 (pad=25)
-        kps_padded = kps_5.copy() + 25.0
+    def _capture_detect(img_chw, *a, **kw):
+        det_calls.append((tuple(img_chw.shape), float(kw.get("pad_frac", 0.0))))
         return (
-            np.array([[35.0, 35.0, 115.0, 115.0]], dtype=np.float32),
-            np.array([kps_padded], dtype=np.float32),
+            np.array([[10.0, 10.0, 90.0, 90.0]], dtype=np.float32),
+            np.array([kps_5.copy()], dtype=np.float32),
             None,
         )
 
-    mw.function_worker.run_detect = _retry_detect
+    mw.function_worker.run_detect = _capture_detect
+    tgt_pad = wc.TargetFaceCardButton.__new__(wc.TargetFaceCardButton)
+    tgt_pad.main_window = mw
+    tgt_pad.face_id = "tgt_pad"
+    tgt_pad.cropped_face = np.full((112, 112, 3), 90, dtype=np.uint8)
+    tgt_pad._source_frame_bgr = None
+    tgt_pad._source_kps_5 = None
+    tgt_pad.embedding_store = {"CSCSArcFace": np.ones(512, dtype=np.float32)}
+    tgt_pad.get_embedding("Inswapper128ArcFace")
+    assert det_calls[-1] == ((3, 112, 112), 0.25)
+
+    det_calls.clear()
     img_path = tmp_path / "tight_portrait.png"
     cv2.imwrite(str(img_path), np.full((100, 100, 3), 120, dtype=np.uint8))
-    inp_retry = wc.InputFaceCardButton.__new__(wc.InputFaceCardButton)
-    inp_retry.main_window = mw
-    inp_retry.face_id = "inp_retry"
-    inp_retry.media_path = str(img_path)
-    inp_retry.cropped_face = None
-    inp_retry.embedding_store = {}
+    inp_direct = wc.InputFaceCardButton.__new__(wc.InputFaceCardButton)
+    inp_direct.main_window = mw
+    inp_direct.face_id = "inp_direct"
+    inp_direct.media_path = str(img_path)
+    inp_direct.cropped_face = None
+    inp_direct.embedding_store = {}
 
-    emb_retry = inp_retry.ensure_embedding("Inswapper128ArcFace")
-    assert emb_retry.shape == (512,)
-    assert det_shapes == [(3, 100, 100), (3, 150, 150)]
-    assert np.allclose(inp_retry.embedding_store["kps_5"], kps_5, atol=1e-4)
+    emb_direct = inp_direct.ensure_embedding("Inswapper128ArcFace")
+    assert emb_direct.shape == (512,)
+    assert det_calls == [((3, 100, 100), 0.0)]
+    assert np.allclose(inp_direct.embedding_store["kps_5"], kps_5, atol=1e-4)

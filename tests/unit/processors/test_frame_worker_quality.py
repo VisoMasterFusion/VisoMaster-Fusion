@@ -2292,3 +2292,82 @@ def test_swap_core_propagates_scaled_and_pose_aware_blend_dst():
     assert got_profile is not None
     expected_gh_src1 = faceutil.src1.copy() * (512.0 / 112.0)
     assert np.allclose(got_profile, expected_gh_src1, atol=1e-3)
+
+
+def test_frame_edits_forwards_use_mean_eyes_to_warp():
+    models_processor = SimpleNamespace(device=torch.device("cpu"), device_type="cpu")
+    worker = MagicMock()
+    worker.device = torch.device("cpu")
+    worker.interpolation_liveportrait = v2.InterpolationMode.BILINEAR
+    edits = FrameEdits(models_processor, worker)  # type: ignore[arg-type]
+
+    img = torch.zeros((3, 512, 512), dtype=torch.uint8)
+    lmk203 = np.zeros((203, 2), dtype=np.float32)
+    lmk203[[0, 12]] = [[170.0, 210.0], [210.0, 210.0]]
+    lmk203[[24, 36]] = [[302.0, 210.0], [342.0, 210.0]]
+    lmk203[48] = [216.0, 350.0]
+    lmk203[66] = [296.0, 350.0]
+
+    # 1. swap_edit_face_core_makeup forwards LandmarkMeanEyesToggle=True
+    seen_makeup_mean_eyes: list[bool] = []
+
+    def _fake_warp(image, pts, **kwargs):
+        seen_makeup_mean_eyes.append(bool(kwargs.get("use_mean_eyes", False)))
+        raise RuntimeError("stop-after-makeup-warp-check")
+
+    makeup_params = {
+        "FaceMakeupEnableToggle": True,
+        "HairMakeupEnableToggle": False,
+        "EyeBrowsMakeupEnableToggle": False,
+        "LipsMakeupEnableToggle": False,
+        "FaceEditorCropScaleDecimalSlider": 1.5,
+        "FaceEditorVYRatioDecimalSlider": -0.1,
+    }
+    with (
+        patch(
+            "app.processors.frame_edits.faceutil.warp_face_by_face_landmark_x",
+            side_effect=_fake_warp,
+        ),
+        pytest.raises(RuntimeError, match="stop-after-makeup-warp-check"),
+    ):
+        edits.swap_edit_face_core_makeup(
+            img,
+            lmk203,
+            makeup_params,
+            {"LandmarkMeanEyesToggle": True},
+        )
+    assert seen_makeup_mean_eyes == [True]
+
+    # 2. swap_edit_face_core forwards LandmarkMeanEyesToggle=True
+    seen_edit_mean_eyes: list[bool] = []
+
+    def _fake_warp_edit(image, pts, **kwargs):
+        seen_edit_mean_eyes.append(bool(kwargs.get("use_mean_eyes", False)))
+        raise RuntimeError("stop-after-warp-check")
+
+    worker.run_detect_landmark.return_value = (
+        np.zeros((5, 2), dtype=np.float32),
+        lmk203,
+        [],
+    )
+    edit_params = _default_swapper_params(
+        FaceEditorEnableToggle=True,
+        FaceEditorTypeSelection="Human-Face",
+        FaceEditorCropScaleDecimalSlider=1.5,
+        FaceEditorVYRatioDecimalSlider=-0.1,
+        HeadPitchSlider=1.0,
+    )
+    with (
+        patch(
+            "app.processors.frame_edits.faceutil.warp_face_by_face_landmark_x",
+            side_effect=_fake_warp_edit,
+        ),
+        pytest.raises(RuntimeError, match="stop-after-warp-check"),
+    ):
+        edits.swap_edit_face_core(
+            img,
+            img,
+            edit_params,
+            {"LandmarkMeanEyesToggle": True, "FaceEditorEnableToggle": True},
+        )
+    assert seen_edit_mean_eyes == [True]

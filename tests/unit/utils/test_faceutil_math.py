@@ -241,24 +241,227 @@ def test_srgb_gamma_and_rgb_lab_round_trips():
 
 
 def test_convert_face_landmarks_106_203_478_to_5():
+    ratio = faceutil._EYE_CORNER_UPWARD_OFFSET_RATIO
+
+    def _expected_compensated(le, re, ll, lr):
+        offset = (0.5 * (le + re) - 0.5 * (ll + lr)) * ratio
+        return le + offset, re + offset
+
+    # 68 always uses rigid eye corners [36, 39] / [42, 45] with upward compensation
+    lm68 = np.arange(68 * 2, dtype=np.float32).reshape(68, 2)
+    out68, _ = faceutil.convert_face_landmark_68_to_5(lm68, [])
+    exp68_le, exp68_re = _expected_compensated(
+        lm68[[36, 39]].mean(axis=0),
+        lm68[[42, 45]].mean(axis=0),
+        lm68[48],
+        lm68[54],
+    )
+    np.testing.assert_allclose(out68[0], exp68_le, atol=1e-5)
+    np.testing.assert_allclose(out68[1], exp68_re, atol=1e-5)
+    np.testing.assert_allclose(out68[2:], lm68[[30, 48, 54]])
+
+    # 98: pupils 96/97 when False, rigid corners [60, 64] / [68, 72] + compensation when True
+    lm98 = np.arange(98 * 2, dtype=np.float32).reshape(98, 2)
+    scores98 = np.linspace(0.1, 1.0, 98, dtype=np.float32)
+    out98_direct, sc98_direct = faceutil.convert_face_landmark_98_to_5(
+        lm98, scores98, use_mean_eyes=False
+    )
+    np.testing.assert_allclose(out98_direct, lm98[[96, 97, 54, 76, 82]])
+    np.testing.assert_allclose(sc98_direct, scores98[[96, 97, 54, 76, 82]])
+    out98_mean, sc98_mean = faceutil.convert_face_landmark_98_to_5(
+        lm98, scores98, use_mean_eyes=True
+    )
+    exp98_le, exp98_re = _expected_compensated(
+        lm98[[60, 64]].mean(axis=0),
+        lm98[[68, 72]].mean(axis=0),
+        lm98[76],
+        lm98[82],
+    )
+    np.testing.assert_allclose(out98_mean[0], exp98_le, atol=1e-5)
+    np.testing.assert_allclose(out98_mean[1], exp98_re, atol=1e-5)
+    np.testing.assert_allclose(sc98_mean[0], scores98[[60, 64]].mean(), atol=1e-5)
+    np.testing.assert_allclose(sc98_mean[1], scores98[[68, 72]].mean(), atol=1e-5)
+    np.testing.assert_allclose(
+        faceutil.convert_face_landmark_x_to_5(lm98, use_mean_eyes=True), out98_mean
+    )
+
+    # 106: pupils 38/88 when False, rigid corners [35, 39] / [89, 93] + compensation when True
     lm106 = np.arange(106 * 2, dtype=np.float32).reshape(106, 2)
     out106 = faceutil.convert_face_landmark_106_to_5(lm106)
     assert out106.shape == (5, 2)
     np.testing.assert_allclose(out106, lm106[[38, 88, 86, 52, 61]])
+    out106_mean = faceutil.convert_face_landmark_106_to_5(lm106, use_mean_eyes=True)
+    exp106_le, exp106_re = _expected_compensated(
+        lm106[[35, 39]].mean(axis=0),
+        lm106[[89, 93]].mean(axis=0),
+        lm106[52],
+        lm106[61],
+    )
+    np.testing.assert_allclose(out106_mean[0], exp106_le, atol=1e-5)
+    np.testing.assert_allclose(out106_mean[1], exp106_re, atol=1e-5)
+    np.testing.assert_allclose(
+        faceutil.convert_face_landmark_x_to_5(lm106, use_mean_eyes=True), out106_mean
+    )
 
+    # 203: pupils 197/198 when False, rigid corners [0, 12] / [24, 36] + compensation when True
     lm203 = np.arange(203 * 2, dtype=np.float32).reshape(203, 2)
     out203_direct = faceutil.convert_face_landmark_203_to_5(lm203, use_mean_eyes=False)
     np.testing.assert_allclose(out203_direct, lm203[[197, 198, 201, 48, 66]])
     out203_mean = faceutil.convert_face_landmark_203_to_5(lm203, use_mean_eyes=True)
-    np.testing.assert_allclose(out203_mean[0], lm203[[0, 6, 12, 18]].mean(axis=0))
-    np.testing.assert_allclose(out203_mean[1], lm203[[24, 30, 36, 42]].mean(axis=0))
+    exp203_le, exp203_re = _expected_compensated(
+        lm203[[0, 12]].mean(axis=0),
+        lm203[[24, 36]].mean(axis=0),
+        lm203[48],
+        lm203[66],
+    )
+    np.testing.assert_allclose(out203_mean[0], exp203_le, atol=1e-5)
+    np.testing.assert_allclose(out203_mean[1], exp203_re, atol=1e-5)
 
+    # 314: pupils 312/313 when False, rigid corners [28, 126] / [186, 283] + compensation when True
+    lm314 = np.arange(314 * 2, dtype=np.float32).reshape(314, 2)
+    out314_direct, _ = faceutil.convert_face_landmark_314_to_5(
+        lm314, np.array([]), use_mean_eyes=False
+    )
+    np.testing.assert_allclose(out314_direct, lm314[[312, 313, 154, 51, 258]])
+    out314_mean, _ = faceutil.convert_face_landmark_314_to_5(
+        lm314, np.array([]), use_mean_eyes=True
+    )
+    exp314_le, exp314_re = _expected_compensated(
+        lm314[faceutil.LANDMARK_314_EYE_LEFT_CORNERS].mean(axis=0),
+        lm314[faceutil.LANDMARK_314_EYE_RIGHT_CORNERS].mean(axis=0),
+        lm314[faceutil.LANDMARK_314_LIP_LEFT],
+        lm314[faceutil.LANDMARK_314_LIP_RIGHT],
+    )
+    np.testing.assert_allclose(out314_mean[0], exp314_le, atol=1e-5)
+    np.testing.assert_allclose(out314_mean[1], exp314_re, atol=1e-5)
+
+    # 478: iris centers 468/473 when False, rigid corners [33, 133] / [362, 263] + compensation when True
     lm478 = np.arange(478 * 2, dtype=np.float32).reshape(478, 2)
     out478_direct = faceutil.convert_face_landmark_478_to_5(lm478, use_mean_eyes=False)
     np.testing.assert_allclose(out478_direct, lm478[[468, 473, 4, 61, 291]])
     out478_mean = faceutil.convert_face_landmark_478_to_5(lm478, use_mean_eyes=True)
-    np.testing.assert_allclose(out478_mean[0], lm478[[472, 471, 470, 469]].mean(axis=0))
-    np.testing.assert_allclose(out478_mean[1], lm478[[477, 476, 475, 474]].mean(axis=0))
+    exp478_le, exp478_re = _expected_compensated(
+        lm478[[33, 133]].mean(axis=0),
+        lm478[[362, 263]].mean(axis=0),
+        lm478[61],
+        lm478[291],
+    )
+    np.testing.assert_allclose(out478_mean[0], exp478_le, atol=1e-5)
+    np.testing.assert_allclose(out478_mean[1], exp478_re, atol=1e-5)
+
+
+def test_mean_eyes_rotation_blink_gaze_and_profile_invariance():
+    # Canonical upright synthetic face geometry (eye corners at y=210, lips at y=350)
+    le_corners = np.array([[170.0, 210.0], [210.0, 210.0]], dtype=np.float32)
+    re_corners = np.array([[302.0, 210.0], [342.0, 210.0]], dtype=np.float32)
+    nose = np.array([256.0, 280.0], dtype=np.float32)
+    lip_l = np.array([216.0, 350.0], dtype=np.float32)
+    lip_r = np.array([296.0, 350.0], dtype=np.float32)
+    center = np.array([256.0, 256.0], dtype=np.float32)
+
+    specs = [
+        (68, [36, 39], [42, 45], 30, 48, 54),
+        (98, [60, 64], [68, 72], 54, 76, 82),
+        (106, [35, 39], [89, 93], 86, 52, 61),
+        (203, [0, 12], [24, 36], 201, 48, 66),
+        (
+            314,
+            faceutil.LANDMARK_314_EYE_LEFT_CORNERS,
+            faceutil.LANDMARK_314_EYE_RIGHT_CORNERS,
+            faceutil.LANDMARK_314_NOSE_TIP,
+            faceutil.LANDMARK_314_LIP_LEFT,
+            faceutil.LANDMARK_314_LIP_RIGHT,
+        ),
+        (478, [33, 133], [362, 263], 4, 61, 291),
+    ]
+
+    def _rotate_pts(pts: np.ndarray, deg: float) -> np.ndarray:
+        rad = np.deg2rad(deg)
+        c, s = np.cos(rad), np.sin(rad)
+        rot = np.array([[c, -s], [s, c]], dtype=np.float64)
+        return ((pts.astype(np.float64) - center) @ rot.T + center).astype(np.float32)
+
+    # 1. Exact rotation invariance across 0, 37, 90, 180, 270 deg for all 6 topologies
+    for count, le_idx, re_idx, nose_idx, ll_idx, lr_idx in specs:
+        pts = np.zeros((count, 2), dtype=np.float32)
+        pts[le_idx] = le_corners
+        pts[re_idx] = re_corners
+        pts[nose_idx] = nose
+        pts[ll_idx] = lip_l
+        pts[lr_idx] = lip_r
+        base_5 = faceutil.convert_face_landmark_x_to_5(pts, use_mean_eyes=True)
+        assert base_5[0, 1] == pytest.approx(
+            210.0 - 140.0 * faceutil._EYE_CORNER_UPWARD_OFFSET_RATIO, abs=1e-4
+        )
+        for angle in (0.0, 37.0, 90.0, 180.0, 270.0):
+            rot_pts = _rotate_pts(pts, angle)
+            rot_5 = faceutil.convert_face_landmark_x_to_5(rot_pts, use_mean_eyes=True)
+            np.testing.assert_allclose(rot_5, _rotate_pts(base_5, angle), atol=1e-4)
+
+    # 2. Blink & gaze invariance on 203 (upper lids 6/30 and pupils 197/198 must not move mean eyes)
+    pts203 = np.zeros((203, 2), dtype=np.float32)
+    pts203[[0, 12]] = le_corners
+    pts203[[24, 36]] = re_corners
+    pts203[201] = nose
+    pts203[48] = lip_l
+    pts203[66] = lip_r
+    pts203[[6, 30]] = [[190.0, 195.0], [322.0, 195.0]]
+    pts203[[18, 42]] = [[190.0, 222.0], [322.0, 222.0]]
+    pts203[[197, 198]] = [[190.0, 206.0], [322.0, 206.0]]
+    open_5 = faceutil.convert_face_landmark_203_to_5(pts203, use_mean_eyes=True)
+    open_pt2 = faceutil.parse_pt2_from_pt203(pts203, use_mean_eyes=True)
+
+    pts203_blink_gaze = pts203.copy()
+    pts203_blink_gaze[[6, 30]] = pts203[[18, 42]]
+    pts203_blink_gaze[[197, 198]] = [[208.0, 218.0], [340.0, 218.0]]
+    np.testing.assert_allclose(
+        faceutil.convert_face_landmark_203_to_5(pts203_blink_gaze, use_mean_eyes=True),
+        open_5,
+        atol=0.0,
+    )
+    np.testing.assert_allclose(
+        faceutil.parse_pt2_from_pt203(pts203_blink_gaze, use_mean_eyes=True),
+        open_pt2,
+        atol=0.0,
+    )
+
+    # 3. Gaze invariance on 478 (moving iris center + ring 468..477 must not move mean eyes)
+    pts478 = np.zeros((478, 2), dtype=np.float32)
+    pts478[[33, 133]] = le_corners
+    pts478[[362, 263]] = re_corners
+    pts478[4] = nose
+    pts478[61] = lip_l
+    pts478[291] = lip_r
+    pts478[468:478] = 200.0
+    base478_5 = faceutil.convert_face_landmark_478_to_5(pts478, use_mean_eyes=True)
+    base478_pt2 = faceutil.parse_pt2_from_pt478(pts478, use_mean_eyes=True)
+
+    pts478_gaze = pts478.copy()
+    pts478_gaze[468:478] += np.array([25.0, -15.0], dtype=np.float32)
+    np.testing.assert_allclose(
+        faceutil.convert_face_landmark_478_to_5(pts478_gaze, use_mean_eyes=True),
+        base478_5,
+        atol=0.0,
+    )
+    np.testing.assert_allclose(
+        faceutil.parse_pt2_from_pt478(pts478_gaze, use_mean_eyes=True),
+        base478_pt2,
+        atol=0.0,
+    )
+
+    # 4. Extreme side profile where eye_left == eye_right (eye_dist == 0) remains finite and shifts along mouth->eye
+    profile_eye = np.array([250.0, 200.0], dtype=np.float32)
+    profile_lip = np.array([260.0, 340.0], dtype=np.float32)
+    comp_le, comp_re = faceutil._compensate_eye_corner_offset(
+        profile_eye, profile_eye, profile_lip, profile_lip
+    )
+    expected_profile = (
+        profile_eye
+        + (profile_eye - profile_lip) * faceutil._EYE_CORNER_UPWARD_OFFSET_RATIO
+    )
+    assert np.all(np.isfinite(comp_le)) and np.all(np.isfinite(comp_re))
+    np.testing.assert_allclose(comp_le, expected_profile, atol=1e-5)
+    np.testing.assert_allclose(comp_re, expected_profile, atol=1e-5)
 
 
 # --- Fast GPU warp/blur, Umeyama, and zero-sync color transfer regression tests ---
@@ -658,34 +861,6 @@ def test_inswapper128_template_is_centered_symmetric_and_scaled():
     M_ins, _ = faceutil.estimate_norm(kps, image_size=512, mode="inswapper128")
     scale_ins = float(np.hypot(M_ins[0, 0], M_ins[0, 1]))
     assert np.isclose(scale_ins, 0.8877, atol=1e-3)
-
-
-def test_run_detect_with_edge_padding_pads_and_unshifts_coordinates():
-    """25% replicate-padded crop detection must unshift bboxes, kpss_5, and kpss back cleanly."""
-    from unittest.mock import MagicMock
-
-    from app.helpers.miscellaneous import run_detect_with_edge_padding
-
-    img = torch.full((3, 512, 512), 120, dtype=torch.uint8)
-    pad = 128  # round(512 * 0.25)
-    raw_bbox = np.array([[50.0 + pad, 60.0 + pad, 450.0 + pad, 460.0 + pad]], dtype=np.float32)
-    raw_kps5 = np.array(
-        [[[180.0 + pad, 220.0 + pad], [320.0 + pad, 220.0 + pad], [256.0 + pad, 290.0 + pad],
-          [200.0 + pad, 365.0 + pad], [310.0 + pad, 365.0 + pad]]],
-        dtype=np.float32,
-    )
-    fw = MagicMock()
-    fw.run_detect.return_value = (raw_bbox, raw_kps5, raw_kps5.copy())
-
-    bboxes, kpss_5, kpss = run_detect_with_edge_padding(
-        fw, img, detect_mode="RetinaFace", max_num=1, score=0.5
-    )
-    assert fw.run_detect.call_count == 1
-    passed_img = fw.run_detect.call_args.args[0]
-    assert tuple(passed_img.shape) == (3, 768, 768)
-    assert np.allclose(bboxes, [[50.0, 60.0, 450.0, 460.0]], atol=1e-4)
-    assert np.allclose(kpss_5[0, 2], [256.0, 290.0], atol=1e-4)
-    assert np.allclose(kpss[0, 2], [256.0, 290.0], atol=1e-4)
 
 
 def test_calc_face_yaw_pitch_continuous_across_vertical_basis_boundary():

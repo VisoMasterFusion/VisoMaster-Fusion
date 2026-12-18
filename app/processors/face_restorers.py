@@ -14,7 +14,6 @@ import kornia.geometry.transform as kgm
 from app.helpers.miscellaneous import (
     resolve_detector_input_size,
     resolve_kps5_detector_mode,
-    run_detect_with_edge_padding,
 )
 
 if TYPE_CHECKING:
@@ -292,8 +291,7 @@ class FaceRestorers:
                                 control,
                                 detect_mode,
                             )
-                            _, kpss_5_det, _ = run_detect_with_edge_padding(
-                                self.function_worker,
+                            _, kpss_5_det, _ = self.function_worker.run_detect(
                                 swapped_face_upscaled,
                                 detect_mode=detect_mode,
                                 max_num=1,
@@ -301,6 +299,7 @@ class FaceRestorers:
                                 input_size=detector_input_size,
                                 use_landmark_detection=False,
                                 bypass_bytetrack=True,
+                                pad_frac=0.25,
                             )
                             if kpss_5_det is not None and len(kpss_5_det) > 0:
                                 dst = kpss_5_det[0]

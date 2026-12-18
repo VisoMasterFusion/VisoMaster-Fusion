@@ -825,20 +825,6 @@ class InputFacesLoaderWorker(qtc.QThread):
                         rotation_angles=detect_rot_angles,
                         bypass_bytetrack=True,
                     )
-                    # Retry with 25% edge-replicate padding when a tightly cropped portrait
-                    # exceeds RetinaFace/SCRFD's stride-32 anchor scale (especially at 640px).
-                    if kpss_5 is None or len(kpss_5) == 0:
-                        _, kpss_5, _ = misc_helpers.run_detect_with_edge_padding(
-                            self.main_window.function_worker,
-                            img,
-                            detect_mode,
-                            max_num=1,
-                            score=detect_score,
-                            input_size=detector_input_size,
-                            use_landmark_detection=False,
-                            rotation_angles=detect_rot_angles,
-                            bypass_bytetrack=True,
-                        )
 
                     if kpss_5 is None or len(kpss_5) == 0:
                         self.file_skipped.emit(folder_key)

@@ -1446,8 +1446,7 @@ class TargetFaceCardButton(CardButton):
                                 )
                             )
                             _, det_kpss_5, _ = (
-                                misc_helpers.run_detect_with_edge_padding(
-                                    self.main_window.function_worker,
+                                self.main_window.function_worker.run_detect(
                                     face_img_rgb_tensor_chw,
                                     detect_mode=detect_mode,
                                     max_num=1,
@@ -1455,6 +1454,7 @@ class TargetFaceCardButton(CardButton):
                                     input_size=detector_input_size,
                                     use_landmark_detection=False,
                                     bypass_bytetrack=True,
+                                    pad_frac=0.25,
                                 )
                             )
                             if det_kpss_5 is not None and len(det_kpss_5) > 0:
@@ -2205,22 +2205,6 @@ class InputFaceCardButton(CardButton):
                             rotation_angles=detect_rot_angles,
                             bypass_bytetrack=True,
                         )
-                        # Retry with 25% edge-replicate padding when a tightly cropped
-                        # portrait exceeds RetinaFace/SCRFD's stride-32 anchor scale.
-                        if det_kpss_5 is None or len(det_kpss_5) == 0:
-                            _, det_kpss_5, _ = (
-                                misc_helpers.run_detect_with_edge_padding(
-                                    fw,
-                                    img_chw,
-                                    detect_mode,
-                                    max_num=1,
-                                    score=detect_score,
-                                    input_size=detector_input_size,
-                                    use_landmark_detection=False,
-                                    rotation_angles=detect_rot_angles,
-                                    bypass_bytetrack=True,
-                                )
-                            )
                         if det_kpss_5 is not None and len(det_kpss_5) > 0:
                             kps_5 = det_kpss_5[0]
                             self.embedding_store["kps_5"] = kps_5
