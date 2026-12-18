@@ -14,6 +14,7 @@ import kornia.geometry.transform as kgm
 from app.helpers.miscellaneous import (
     resolve_detector_input_size,
     resolve_kps5_detector_mode,
+    run_detect_with_edge_padding,
 )
 
 if TYPE_CHECKING:
@@ -247,7 +248,10 @@ class FaceRestorers:
         self._set_active_model(slot_id, restorer_type)
 
         # If using a separate detection mode
+        did_warp = False
+        tform = None
         if restorer_det_type in ["Blend", "Reference"]:
+            dst: Any = None
             if restorer_det_type == "Blend":
                 # Set up Transformation from the active swapper's canonical 512px
                 # template (or default arcface128 when not supplied) into FFHQ space.
@@ -288,7 +292,8 @@ class FaceRestorers:
                                 control,
                                 detect_mode,
                             )
-                            _, kpss_5_det, _ = self.function_worker.run_detect(
+                            _, kpss_5_det, _ = run_detect_with_edge_padding(
+                                self.function_worker,
                                 swapped_face_upscaled,
                                 detect_mode=detect_mode,
                                 max_num=1,
@@ -321,35 +326,47 @@ class FaceRestorers:
             except Exception:
                 return swapped_face_upscaled
 
-            # Push matrix to device with non_blocking=True to hide PCIe transfer latency
-            M_tensor = (
-                torch.from_numpy(tform.params[0:2])
-                .to(
-                    device=swapped_face_upscaled.device,
-                    dtype=torch.float32,
-                    non_blocking=True,
+            # Skip redundant forward/inverse Kornia bilinear warps when the crop
+            # is already in 512x512 FFHQ alignment (e.g. CSCS + Blend mode).
+            _is_identity_512 = (
+                swapped_face_upscaled.shape[-2],
+                swapped_face_upscaled.shape[-1],
+            ) == (512, 512) and np.allclose(
+                tform.params[0:2],
+                np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64),
+                atol=1e-4,
+            )
+            if not _is_identity_512:
+                # Push matrix to device with non_blocking=True to hide PCIe transfer latency
+                M_tensor = (
+                    torch.from_numpy(tform.params[0:2])
+                    .to(
+                        device=swapped_face_upscaled.device,
+                        dtype=torch.float32,
+                        non_blocking=True,
+                    )
+                    .unsqueeze(0)
                 )
-                .unsqueeze(0)
-            )
-            img_b = (
-                swapped_face_upscaled.unsqueeze(0)
-                if swapped_face_upscaled.dim() == 3
-                else swapped_face_upscaled
-            )
+                img_b = (
+                    swapped_face_upscaled.unsqueeze(0)
+                    if swapped_face_upscaled.dim() == 3
+                    else swapped_face_upscaled
+                )
 
-            # Kornia allocates a new tensor here, so we own this memory space.
-            temp = kgm.warp_affine(
-                img_b.to(dtype=torch.float32, non_blocking=True),
-                M_tensor,
-                dsize=(512, 512),
-                mode="bilinear",
-                align_corners=True,
-            ).squeeze(0)
+                # Kornia allocates a new tensor here, so we own this memory space.
+                temp = kgm.warp_affine(
+                    img_b.to(dtype=torch.float32, non_blocking=True),
+                    M_tensor,
+                    dsize=(512, 512),
+                    mode="bilinear",
+                    align_corners=True,
+                ).squeeze(0)
 
-            # Safe to perform in-place math since 'temp' is a brand new tensor from Kornia
-            temp.mul_(1.0 / 255.0)
+                # Safe to perform in-place math since 'temp' is a brand new tensor from Kornia
+                temp.mul_(1.0 / 255.0)
+                did_warp = True
 
-        else:
+        if not did_warp:
             # If we did not warp the image, we MUST clone the original tensor
             # copy=True safely detaches it for this thread; in-place math saves a VRAM allocation.
             temp = swapped_face_upscaled.to(
@@ -516,7 +533,7 @@ class FaceRestorers:
             outpred.clamp_(0.0, 255.0)  # Suppress ringing artifacts after downscale
 
         # Invert Transform
-        if restorer_det_type in ["Blend", "Reference"]:
+        if did_warp and tform is not None:
             # OPTIMIZED: Direct Inverse GPU Affine Warp with non_blocking=True
             M_inv_tensor = (
                 torch.from_numpy(tform.inverse.params[0:2])

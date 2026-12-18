@@ -582,6 +582,65 @@ def resolve_detector_input_size(
     return (512, 512)
 
 
+def run_detect_with_edge_padding(
+    function_worker: Any,
+    img_chw: torch.Tensor,
+    *args: Any,
+    pad_ratio: float = 0.25,
+    **kwargs: Any,
+) -> tuple[Any, Any, Any]:
+    """Run ``function_worker.run_detect`` on a replicate-padded CHW image and unshift outputs.
+
+    RetinaFace and SCRFD2.5g have a fixed stride-32 maximum anchor receptive field;
+    tightly framed 512x512/112x112 face crops and close-up portraits exceed that
+    scale (especially at 640px input size) and drop below detection threshold.
+    Adding ~25% edge-replicate padding keeps large faces inside the optimal anchor
+    range at both 512px and 640px without altering the detector's active input size.
+    """
+    if (
+        not isinstance(img_chw, torch.Tensor)
+        or img_chw.ndim != 3
+        or pad_ratio <= 0.0
+    ):
+        return function_worker.run_detect(img_chw, *args, **kwargs)
+    h, w = int(img_chw.shape[1]), int(img_chw.shape[2])
+    if h < 2 or w < 2:
+        return function_worker.run_detect(img_chw, *args, **kwargs)
+
+    pad_y = max(1, int(round(h * pad_ratio)))
+    pad_x = max(1, int(round(w * pad_ratio)))
+    padded = torch.nn.functional.pad(
+        img_chw.unsqueeze(0),
+        (pad_x, pad_x, pad_y, pad_y),
+        mode="replicate",
+    ).squeeze(0)
+
+    bboxes, kpss_5, kpss = function_worker.run_detect(padded, *args, **kwargs)
+
+    if bboxes is not None and len(bboxes) > 0:
+        bboxes = np.asarray(bboxes, dtype=np.float32).copy()
+        bboxes[:, [0, 2]] -= float(pad_x)
+        bboxes[:, [1, 3]] -= float(pad_y)
+    if kpss_5 is not None and len(kpss_5) > 0:
+        kpss_5 = np.asarray(kpss_5, dtype=np.float32).copy()
+        kpss_5[:, :, 0] -= float(pad_x)
+        kpss_5[:, :, 1] -= float(pad_y)
+    if kpss is not None and len(kpss) > 0:
+        shifted_kpss = []
+        for kp in kpss:
+            kp_arr = np.asarray(kp, dtype=np.float32).copy()
+            if kp_arr.ndim >= 2 and kp_arr.shape[-1] >= 2:
+                kp_arr[..., 0] -= float(pad_x)
+                kp_arr[..., 1] -= float(pad_y)
+            shifted_kpss.append(kp_arr)
+        kpss = (
+            np.array(shifted_kpss, dtype=object)
+            if isinstance(kpss, np.ndarray) and kpss.dtype == object
+            else np.asarray(shifted_kpss, dtype=np.float32)
+        )
+    return bboxes, kpss_5, kpss
+
+
 def _extract_target_embedding_and_id(
     target_id: object,
     target_face: Any,

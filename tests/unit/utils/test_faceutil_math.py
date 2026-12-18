@@ -653,6 +653,40 @@ def test_inswapper128_template_is_centered_symmetric_and_scaled():
     # Canonical arcface128 remains unchanged (1.00x)
     assert np.isclose(ed_128, 140.95, atol=0.1)
 
+    # estimate_norm must share get_arcface_template so mode='inswapper128' matches 0.8877x
+    kps = faceutil.arcface_src[0].copy() * 4.0 + np.array([120.0, 80.0], dtype=np.float32)
+    M_ins, _ = faceutil.estimate_norm(kps, image_size=512, mode="inswapper128")
+    scale_ins = float(np.hypot(M_ins[0, 0], M_ins[0, 1]))
+    assert np.isclose(scale_ins, 0.8877, atol=1e-3)
+
+
+def test_run_detect_with_edge_padding_pads_and_unshifts_coordinates():
+    """25% replicate-padded crop detection must unshift bboxes, kpss_5, and kpss back cleanly."""
+    from unittest.mock import MagicMock
+
+    from app.helpers.miscellaneous import run_detect_with_edge_padding
+
+    img = torch.full((3, 512, 512), 120, dtype=torch.uint8)
+    pad = 128  # round(512 * 0.25)
+    raw_bbox = np.array([[50.0 + pad, 60.0 + pad, 450.0 + pad, 460.0 + pad]], dtype=np.float32)
+    raw_kps5 = np.array(
+        [[[180.0 + pad, 220.0 + pad], [320.0 + pad, 220.0 + pad], [256.0 + pad, 290.0 + pad],
+          [200.0 + pad, 365.0 + pad], [310.0 + pad, 365.0 + pad]]],
+        dtype=np.float32,
+    )
+    fw = MagicMock()
+    fw.run_detect.return_value = (raw_bbox, raw_kps5, raw_kps5.copy())
+
+    bboxes, kpss_5, kpss = run_detect_with_edge_padding(
+        fw, img, detect_mode="RetinaFace", max_num=1, score=0.5
+    )
+    assert fw.run_detect.call_count == 1
+    passed_img = fw.run_detect.call_args.args[0]
+    assert tuple(passed_img.shape) == (3, 768, 768)
+    assert np.allclose(bboxes, [[50.0, 60.0, 450.0, 460.0]], atol=1e-4)
+    assert np.allclose(kpss_5[0, 2], [256.0, 290.0], atol=1e-4)
+    assert np.allclose(kpss[0, 2], [256.0, 290.0], atol=1e-4)
+
 
 def test_calc_face_yaw_pitch_continuous_across_vertical_basis_boundary():
     """Yaw must not drop abruptly when eye_dist crosses 0.25 * vertical_len."""

@@ -789,16 +789,7 @@ def get_matrix(lmk, templates):
 def align_crop(
     img, lmk, image_size, mode="arcfacemap", interpolation=v2.InterpolationMode.BILINEAR
 ):
-    if mode != "arcfacemap":
-        if mode == "arcface112":
-            templates = float(image_size) / 112.0 * arcface_src
-        else:
-            factor = float(image_size) / 128.0
-            # F-05: copy before modifying to avoid mutating the module-level template
-            templates = arcface_src.copy() * factor
-            templates[:, :, 0] += factor * 8.0
-    else:
-        templates = float(image_size) / 112.0 * src_map[112]
+    templates = get_arcface_template(image_size=image_size, mode=mode)
 
     matrix = get_matrix(lmk, templates)
     warped = warp_affine_torchvision(
@@ -829,11 +820,9 @@ def get_arcface_template(image_size=112, mode="arcface112"):
         # chin margin inside the default 10% border mask, FFHQ restorer eye scale,
         # and native InStyleSwapper256 framing.
         factor = float(image_size) / 128.0
-        base = arcface_src.copy()
-        base[:, :, 0] += 8.0
-        mean = base.mean(axis=1, keepdims=True)
+        mean = arcface_src.mean(axis=1, keepdims=True)
         center = np.array([[[64.0, 73.5]]], dtype=np.float32)
-        template = ((base - mean) * np.float32(0.8877) + center) * factor
+        template = ((arcface_src - mean) * np.float32(0.8877) + center) * factor
     else:
         template = float(image_size) / 112.0 * src_map[112]
 
@@ -937,16 +926,7 @@ def estimate_face_similarity(lmk, template):
 def estimate_norm(lmk, image_size=112, mode="arcface112", *, strict=False):
     if lmk.shape != (5, 2):
         raise FaceAlignmentError("Expected five finite face landmarks")
-    if mode != "arcfacemap":
-        if mode == "arcface112":
-            src = float(image_size) / 112.0 * arcface_src
-        else:
-            factor = float(image_size) / 128.0
-            # F-05: copy before modifying to avoid mutating the module-level template
-            src = arcface_src.copy() * factor
-            src[:, :, 0] += factor * 8.0
-    else:
-        src = float(image_size) / 112.0 * src_map[112]
+    src = get_arcface_template(image_size=image_size, mode=mode)
     try:
         with np.errstate(over="raise", invalid="raise", divide="raise"):
             return _estimate_similarity_2d_batch(lmk, src, strict=strict)

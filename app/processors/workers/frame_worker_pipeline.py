@@ -2366,6 +2366,7 @@ class PipelineProcessor:
             }
         )
         alphaface_scale_val = 1.0
+        crop_scale_matrix: np.ndarray | None = None
         _uses_alphaface = (swapper_model == "AlphaFace") or (
             sec_enabled
             and sec_model == "AlphaFace"
@@ -2442,6 +2443,7 @@ class PipelineProcessor:
 
                     # Update tform. Because Python assigns objects by reference, tform_original
                     # remains safely pointing to the unscaled bounds.
+                    crop_scale_matrix = scale_matrix
                     tform = trans.SimilarityTransform(
                         matrix=scale_matrix @ tform.params
                     )
@@ -3161,15 +3163,27 @@ class PipelineProcessor:
         ones_column_ref = np.ones((kps_5.shape[0], 1), dtype=np.float32)
         kps_ref = np.hstack([kps_5, ones_column_ref]) @ M_ref.T
 
-        _blend_dst_fn = getattr(self.worker, "get_swapper_canonical_template", None)
-        _blend_dst_raw = (
-            _blend_dst_fn(swapper_model) if callable(_blend_dst_fn) else None
-        )
-        swapper_blend_dst: np.ndarray | None = (
-            _blend_dst_raw
-            if isinstance(_blend_dst_raw, np.ndarray) and _blend_dst_raw.shape == (5, 2)
-            else None
-        )
+        _tform_dst = getattr(tform_original, "_swapper_template_dst", None)
+        if isinstance(_tform_dst, np.ndarray) and _tform_dst.shape == (5, 2):
+            swapper_blend_dst: np.ndarray | None = _tform_dst.astype(
+                np.float32, copy=True
+            )
+        else:
+            _blend_dst_fn = getattr(self.worker, "get_swapper_canonical_template", None)
+            _blend_dst_raw = (
+                _blend_dst_fn(swapper_model) if callable(_blend_dst_fn) else None
+            )
+            swapper_blend_dst = (
+                _blend_dst_raw.astype(np.float32, copy=True)
+                if isinstance(_blend_dst_raw, np.ndarray)
+                and _blend_dst_raw.shape == (5, 2)
+                else None
+            )
+        if swapper_blend_dst is not None and crop_scale_matrix is not None:
+            ones_blend: np.ndarray = np.ones((5, 1), dtype=np.float32)
+            swapper_blend_dst = (
+                np.hstack([swapper_blend_dst, ones_blend]) @ crop_scale_matrix[:2].T
+            ).astype(np.float32, copy=False)
 
         swap = torch.clamp(swap, 0.0, 255.0)
         geometry_modified = bool(apply_pre_swap_shaping)

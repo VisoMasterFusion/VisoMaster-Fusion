@@ -2198,3 +2198,97 @@ def test_mask_lifecycle_audit_fixes_semantic_gate_xseg_texture_border_and_face_e
     # View Face Mask shows the actual swap_mask rather than an all-ones override
     assert diag_mask_ed is not None
     assert torch.allclose(diag_mask_ed, out_mask_ed)
+
+
+def test_swap_core_propagates_scaled_and_pose_aware_blend_dst():
+    """swap_core must transform blend_dst by scale_matrix under FaceScaleAmountSlider != 0
+    and carry the pose-specific template (not frontal dst[2]) for GhostFace/AlphaFace."""
+    orig_512 = torch.full((3, 512, 512), 128, dtype=torch.uint8)
+    pipeline, worker = _make_pipeline_and_worker(orig_512)
+    worker.get_face_similarity_tform = FrameWorker.get_face_similarity_tform.__get__(
+        worker, FrameWorker
+    )
+    worker.get_swapper_canonical_template = (
+        FrameWorker.get_swapper_canonical_template.__get__(worker, FrameWorker)
+    )
+    worker.INSWAPPER_TEMPLATE_MODELS = FrameWorker.INSWAPPER_TEMPLATE_MODELS
+    worker.GHOSTFACE_MODELS = FrameWorker.GHOSTFACE_MODELS
+    cast(Any, pipeline).get_affined_face_dim_and_swapping_latents = MagicMock(
+        side_effect=lambda original_faces, *_a, **_kw: (
+            original_faces[0],
+            None,
+            4,
+            torch.zeros((1, 512)),
+        )
+    )
+
+    captured_blend_dsts: list[np.ndarray | None] = []
+
+    def _capture_restorer(img_in, *_args, **kwargs):
+        captured_blend_dsts.append(kwargs.get("blend_dst"))
+        return img_in
+
+    worker.function_worker.apply_facerestorer.side_effect = _capture_restorer
+
+    # 1) Non-AlphaFace swapper with FaceScaleAmountSlider = -20 (scale = 0.80)
+    params_scaled = _default_swapper_params(
+        SwapModelSelection="Inswapper128",
+        FaceAdjEnableToggle=True,
+        FaceScaleAmountSlider=-20,
+        FaceRestorerEnableToggle=True,
+        FaceRestorerDetTypeSelection="Blend",
+        FaceRestorerTypeSelection="GFPGAN-v1.4",
+        FaceRestorerBlendSlider=100,
+        FaceFidelityWeightDecimalSlider=0.5,
+        FaceRestorerPassSlider=1,
+        FaceRestorerAutoEnableToggle=False,
+    )
+    ctrl = {"DetectorScoreSlider": 50}
+    img = torch.full((3, 512, 512), 120, dtype=torch.uint8)
+    pipeline.swap_core(
+        img,
+        _sample_kps_5(),
+        s_e=np.ones(512, dtype=np.float32),
+        t_e=np.ones(512, dtype=np.float32),
+        parameters=params_scaled,
+        control=ctrl,
+        is_perspective_crop=True,
+    )
+    assert len(captured_blend_dsts) == 1
+    got_scaled = captured_blend_dsts[0]
+    assert got_scaled is not None
+    base_inswapper = np.squeeze(faceutil.get_arcface_template(512, mode="inswapper128"))
+    expected_scaled = (base_inswapper - 256.0) * 0.80 + 256.0
+    assert np.allclose(got_scaled, expected_scaled, atol=1e-3)
+
+    # 2) Pose-aware GhostFace-v3 on a left-profile face must pass src1 (pose_idx=0), not frontal src3
+    captured_blend_dsts.clear()
+    left_profile_kps = faceutil.src1.copy() * 4.0 + np.array(
+        [30.0, 20.0], dtype=np.float32
+    )
+    params_profile = _default_swapper_params(
+        SwapModelSelection="GhostFace-v3",
+        FaceAdjEnableToggle=False,
+        FaceScaleAmountSlider=0,
+        FaceRestorerEnableToggle=True,
+        FaceRestorerDetTypeSelection="Blend",
+        FaceRestorerTypeSelection="GFPGAN-v1.4",
+        FaceRestorerBlendSlider=100,
+        FaceFidelityWeightDecimalSlider=0.5,
+        FaceRestorerPassSlider=1,
+        FaceRestorerAutoEnableToggle=False,
+    )
+    pipeline.swap_core(
+        img,
+        left_profile_kps,
+        s_e=np.ones(512, dtype=np.float32),
+        t_e=np.ones(512, dtype=np.float32),
+        parameters=params_profile,
+        control=ctrl,
+        is_perspective_crop=True,
+    )
+    assert len(captured_blend_dsts) == 1
+    got_profile = captured_blend_dsts[0]
+    assert got_profile is not None
+    expected_gh_src1 = faceutil.src1.copy() * (512.0 / 112.0)
+    assert np.allclose(got_profile, expected_gh_src1, atol=1e-3)

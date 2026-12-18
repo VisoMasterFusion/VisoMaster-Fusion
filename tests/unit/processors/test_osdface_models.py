@@ -959,3 +959,33 @@ def test_swapper_template_selection_and_restorer_blend_dst_sync():
     expected_default = ARCFACE_DST.copy() * 4.0
     expected_default[:, 0] += 32.0
     assert np.allclose(captured_dsts[1], expected_default, atol=1e-4)
+
+    # Pose-aware swappers (AlphaFace / GhostFace) must attach the selected profile template
+    # dst[pose_idx] onto tform._swapper_template_dst instead of hardcoding frontal dst[2]
+    left_profile_kps = faceutil.src1.copy() * 4.0 + np.array(
+        [100.0, 100.0], dtype=np.float32
+    )
+    tf_af_prof = worker.get_face_similarity_tform("AlphaFace", left_profile_kps)
+    expected_af_src1 = faceutil.src1.copy() * 4.0
+    expected_af_src1[:, 0] += 32.0
+    assert np.allclose(tf_af_prof._swapper_template_dst, expected_af_src1, atol=1e-3)
+
+    tf_gh_prof = worker.get_face_similarity_tform("GhostFace-v3", left_profile_kps)
+    expected_gh_src1 = faceutil.src1.copy() * (512.0 / 112.0)
+    assert np.allclose(tf_gh_prof._swapper_template_dst, expected_gh_src1, atol=1e-3)
+
+    # Identity Blend alignment (CSCS: blend_dst == FFHQ_KPS on 512x512 crop) must skip
+    # both forward and inverse Kornia warp_affine calls completely
+    import kornia.geometry.transform as kgm
+
+    with patch.object(kgm, "warp_affine", wraps=kgm.warp_affine) as spy_warp:
+        fr.apply_facerestorer(
+            face,
+            "Blend",
+            "GPEN-256",
+            100.0,
+            0.5,
+            50.0,
+            blend_dst=FFHQ_KPS.copy(),
+        )
+        assert spy_warp.call_count == 0

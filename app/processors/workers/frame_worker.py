@@ -1179,6 +1179,7 @@ class FrameWorker(threading.Thread):
                 # FW-ROBUST-11: check return value of tform.estimate()
                 if not tform.estimate(kps_5, dst):
                     raise ValueError("Similarity transform estimation failed for face")
+            tform._swapper_template_dst = np.asarray(dst, dtype=np.float32).copy()  # type: ignore[attr-defined]
         elif swapper_model == "CSCS":
             # Use instance initialization + .estimate() for older skimage versions
             if hasattr(trans.SimilarityTransform, "from_estimate"):
@@ -1196,6 +1197,9 @@ class FrameWorker(threading.Thread):
                     raise ValueError(
                         "Similarity transform estimation failed for CSCS face"
                     )
+            tform._swapper_template_dst = np.asarray(  # type: ignore[attr-defined]
+                self.models_processor.FFHQ_kps, dtype=np.float32
+            ).copy()
         else:
             # FW-QUAL-10: swapper_model in GHOSTFACE_MODELS, or AlphaFace
             tform = trans.SimilarityTransform()
@@ -1211,13 +1215,16 @@ class FrameWorker(threading.Thread):
                 # Re-center the face horizontally by shifting X coordinates
                 dst[:, :, 0] += (512.0 / 128.0) * 8.0
 
-            M, _ = faceutil.estimate_norm_arcface_template(kps_5, src=dst)
+            M, pose_idx = faceutil.estimate_norm_arcface_template(kps_5, src=dst)
             if M is None or np.any(np.isnan(M)) or np.any(np.isinf(M)):
                 raise ValueError(
                     f"{swapper_model} transform estimation failed "
                     "(degenerate face geometry)"
                 )
             tform.params[0:2] = M
+            tform._swapper_template_dst = np.asarray(  # type: ignore[attr-defined]
+                dst[pose_idx], dtype=np.float32
+            ).copy()
         return tform
 
     @torch.no_grad()

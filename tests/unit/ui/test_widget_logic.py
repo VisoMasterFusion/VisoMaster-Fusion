@@ -1476,6 +1476,13 @@ def test_target_and_input_face_lazy_embedding_avoids_double_warp(tmp_path):
     assert rec_calls[-1][1] is not None
     assert rec_calls[-1][3] is False
 
+    # Multi-hop CSCS -> Inswapper128 -> SimSwap/Ghost must keep latched FFHQ alignment
+    # (must NOT flip to skip_align=True after Inswapper128ArcFace is stored!)
+    emb_cscs_to_sim = tgt_cscs.get_embedding("SimSwapArcFace")
+    assert emb_cscs_to_sim.shape == (512,)
+    assert rec_calls[-1][1] is not None
+    assert rec_calls[-1][3] is False
+
     inp_cscs = wc.InputFaceCardButton.__new__(wc.InputFaceCardButton)
     inp_cscs.main_window = mw
     inp_cscs.face_id = "inp_cscs"
@@ -1488,3 +1495,38 @@ def test_target_and_input_face_lazy_embedding_avoids_double_warp(tmp_path):
     assert rec_calls[-1][0] == (3, 112, 112)
     assert rec_calls[-1][1] is not None
     assert rec_calls[-1][3] is False
+
+    emb_inp_cscs_hop2 = inp_cscs.ensure_embedding("GhostArcFace")
+    assert emb_inp_cscs_hop2.shape == (512,)
+    assert rec_calls[-1][1] is not None
+    assert rec_calls[-1][3] is False
+
+    # 5. InputFaceCardButton Path 1 retries with 25% replicate padding on 0 detections
+    det_shapes: list[tuple[int, ...]] = []
+
+    def _retry_detect(img_chw, *a, **kw):
+        det_shapes.append(tuple(img_chw.shape))
+        if len(det_shapes) == 1:
+            return np.empty((0, 4)), np.empty((0, 5, 2)), np.empty((0,), dtype=object)
+        # Padded 100x100 -> 150x150 (pad=25)
+        kps_padded = kps_5.copy() + 25.0
+        return (
+            np.array([[35.0, 35.0, 115.0, 115.0]], dtype=np.float32),
+            np.array([kps_padded], dtype=np.float32),
+            None,
+        )
+
+    mw.function_worker.run_detect = _retry_detect
+    img_path = tmp_path / "tight_portrait.png"
+    cv2.imwrite(str(img_path), np.full((100, 100, 3), 120, dtype=np.uint8))
+    inp_retry = wc.InputFaceCardButton.__new__(wc.InputFaceCardButton)
+    inp_retry.main_window = mw
+    inp_retry.face_id = "inp_retry"
+    inp_retry.media_path = str(img_path)
+    inp_retry.cropped_face = None
+    inp_retry.embedding_store = {}
+
+    emb_retry = inp_retry.ensure_embedding("Inswapper128ArcFace")
+    assert emb_retry.shape == (512,)
+    assert det_shapes == [(3, 100, 100), (3, 150, 150)]
+    assert np.allclose(inp_retry.embedding_store["kps_5"], kps_5, atol=1e-4)

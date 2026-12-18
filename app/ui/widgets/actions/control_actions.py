@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 from app.helpers.miscellaneous import (
     resolve_detector_input_size,
     resolve_kps5_detector_mode,
+    run_detect_with_edge_padding,
 )
 from app.processors.utils import platform_support
 from app.ui.widgets.actions import common_actions as common_widget_actions
@@ -1248,7 +1249,8 @@ def apply_face_reaging(main_window: "MainWindow", *_args) -> None:
             control = getattr(main_window, "control", None)
             detect_mode = resolve_kps5_detector_mode(control) or "RetinaFace"
             detector_input_size = resolve_detector_input_size(control, detect_mode)
-            _, det_kpss_5, _ = function_worker.run_detect(
+            _, det_kpss_5, _ = run_detect_with_edge_padding(
+                function_worker,
                 aged_chw_dev,
                 detect_mode=detect_mode,
                 max_num=1,
