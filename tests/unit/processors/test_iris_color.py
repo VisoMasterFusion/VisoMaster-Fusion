@@ -82,8 +82,8 @@ def test_eye_mask_open_vs_closed_and_pupil_protection():
 
     x0, y0, mask = open_regions[0]
     # Center of the iris (pupil) should be protected (near 0), ring should be active (>0.5).
-    cx = int(round(180.0)) - x0
-    cy = int(round(210.0)) - y0
+    cx = round(180.0) - x0
+    cy = round(210.0) - y0
     assert mask[cy, cx] < 0.05
     assert mask[cy, cx + 8] > 0.5
 
@@ -125,9 +125,7 @@ def test_tint_shifts_iris_color_and_preserves_pupil_and_glint():
     assert prev_px[1] > prev_px[0] and prev_px[2] > prev_px[0]
 
     # Strength=0 is a no-op returning the same tensor.
-    noop = iris_color.tint(
-        rgb, regs, iris_color.PALETTE["Blue"], strength=0, lift=0
-    )
+    noop = iris_color.tint(rgb, regs, iris_color.PALETTE["Blue"], strength=0, lift=0)
     assert noop is rgb
 
 
@@ -201,3 +199,452 @@ def test_source_color_samples_cropped_face_and_caches():
     assert len(detect_calls) == 1
     # In RGB, blue channel (index 2) should dominate red (index 0).
     assert c1[2] > c1[0]
+
+
+def _make_realistic_eye_image(
+    *,
+    cx_left: float = 180.0,
+    cy_left: float = 210.0,
+    cx_right: float = 332.0,
+    cy_right: float = 210.0,
+    r_iris: float = 14.0,
+    r_pupil: float = 4.5,
+    skin_rgb: tuple[int, int, int] = (195, 148, 122),
+    sclera_rgb: tuple[int, int, int] = (228, 226, 222),
+    iris_rgb: tuple[int, int, int] = (118, 80, 56),
+    inner_iris_rgb: tuple[int, int, int] | None = None,
+    upper_shadow: bool = False,
+    catchlight_rgb: tuple[int, int, int] | None = (248, 248, 248),
+) -> np.ndarray:
+    """Build a synthetic 512x512 RGB face crop with realistic skin, sclera, iris, pupil, and glint."""
+    img = np.empty((512, 512, 3), dtype=np.uint8)
+    img[:, :] = skin_rgb
+    yy, xx = np.ogrid[:512, :512]
+
+    for cx, cy in ((cx_left, cy_left), (cx_right, cy_right)):
+        lid_inside = ((xx - cx) / 34.0) ** 2 + ((yy - cy) / 16.0) ** 2 <= 1.0
+        img[lid_inside] = sclera_rgb
+
+        dist = np.hypot(xx - cx, yy - cy)
+        iris_inside = lid_inside & (dist <= r_iris)
+        img[iris_inside] = iris_rgb
+
+        if inner_iris_rgb is not None:
+            inner_inside = lid_inside & (dist <= r_iris * 0.54)
+            img[inner_inside] = inner_iris_rgb
+
+        if upper_shadow:
+            shadow_band = iris_inside & (yy < cy - 2.0)
+            img[shadow_band] = np.clip(
+                img[shadow_band].astype(np.float32) * 0.55, 0, 255
+            ).astype(np.uint8)
+
+        pupil_inside = lid_inside & (dist <= r_pupil)
+        img[pupil_inside] = (10, 10, 10)
+
+        if catchlight_rgb is not None:
+            glint = ((xx - (cx + 6.0)) ** 2 + (yy - (cy - 3.0)) ** 2) <= 2.2**2
+            img[glint] = catchlight_rgb
+
+    return img
+
+
+def test_auto_controls_placed_underneath_existing_options():
+    from app.ui.widgets.swapper_layout_data import SWAPPER_LAYOUT_DATA
+
+    section = SWAPPER_LAYOUT_DATA["Iris Color"]
+    keys = list(section.keys())
+    existing_tail = keys.index("IrisColorPreviewToggle")
+
+    assert keys.index("IrisColorAutoFitToggle") > existing_tail
+    assert keys.index("IrisColorAutoToneToggle") > existing_tail
+    assert keys.index("IrisColorLightingMatchSlider") > existing_tail
+
+    assert section["IrisColorAutoFitToggle"]["default"] is True
+    assert section["IrisColorAutoToneToggle"]["default"] is True
+    assert section["IrisColorLightingMatchSlider"]["default"] == "80"
+
+
+def test_auto_fit_snaps_offset_and_oversized_iris_and_adapts_pupil():
+    true_img = _make_realistic_eye_image(r_iris=14.0, r_pupil=4.0)
+    # Feed landmarks intentionally shifted (+3.0, +1.5) and oversized (+22%).
+    bad_pts = _make_synthetic_478_points(open_eye=True)
+    for ix, _ids in iris_color.EYES:
+        orig_c = bad_pts[ix].copy()
+        shifted_c = orig_c + np.array([3.0, 1.5], dtype=np.float32)
+        bad_pts[ix] = shifted_c
+        for k in range(1, 5):
+            vec = (bad_pts[ix + k] - orig_c) * 1.22
+            bad_pts[ix + k] = shifted_c + vec
+
+    manual_eyes = iris_color.analyze_eyes(None, bad_pts, scale=1.0, auto_fit=False)
+    auto_eyes = iris_color.analyze_eyes(true_img, bad_pts, scale=1.0, auto_fit=True)
+    assert len(manual_eyes) == 2 and len(auto_eyes) == 2
+
+    m0, a0 = manual_eyes[0], auto_eyes[0]
+    manual_center_err = float(np.hypot(m0.cx - 180.0, m0.cy - 210.0))
+    auto_center_err = float(np.hypot(a0.cx - 180.0, a0.cy - 210.0))
+    assert auto_center_err < manual_center_err * 0.65
+
+    manual_r_err = abs(m0.rx - 14.0)
+    auto_r_err = abs(a0.rx - 14.0)
+    assert auto_r_err < manual_r_err * 0.65
+
+    # Sclera pixel at (x=196, y=210) is 16 px from true center (outside r_iris=14)
+    # and should be strongly suppressed by auto_fit compared to oversized manual mask.
+    sx_m, sy_m = 196 - m0.x0, 210 - m0.y0
+    sx_a, sy_a = 196 - a0.x0, 210 - a0.y0
+    assert a0.alpha[sy_a, sx_a] < m0.alpha[sy_m, sx_m] * 0.5
+
+    # Pupil adaptation: dilated pupil should yield larger pupil_r_ratio than constricted.
+    pts_true = _make_synthetic_478_points(open_eye=True)
+    constricted_img = _make_realistic_eye_image(r_iris=14.0, r_pupil=3.5)
+    dilated_img = _make_realistic_eye_image(r_iris=14.0, r_pupil=7.0)
+    c_eyes = iris_color.analyze_eyes(
+        constricted_img, pts_true, scale=1.0, auto_fit=True
+    )
+    d_eyes = iris_color.analyze_eyes(dilated_img, pts_true, scale=1.0, auto_fit=True)
+    assert d_eyes[0].pupil_r_ratio > c_eyes[0].pupil_r_ratio + 0.12
+
+
+def test_color_corrector_adapts_to_scene_lighting_and_preserves_shadows_and_dim_catchlight():
+    pts = _make_synthetic_478_points(open_eye=True)
+    warm_img = _make_realistic_eye_image(
+        sclera_rgb=(238, 194, 140),
+        iris_rgb=(118, 92, 72),
+        upper_shadow=True,
+    )
+    cool_img = _make_realistic_eye_image(
+        sclera_rgb=(188, 214, 240),
+        iris_rgb=(118, 92, 72),
+        upper_shadow=True,
+    )
+
+    warm_eyes = iris_color.analyze_eyes(warm_img, pts, scale=1.0, auto_fit=True)
+    cool_eyes = iris_color.analyze_eyes(cool_img, pts, scale=1.0, auto_fit=True)
+
+    warm_t = torch.from_numpy(warm_img).permute(2, 0, 1).contiguous()
+    cool_t = torch.from_numpy(cool_img).permute(2, 0, 1).contiguous()
+
+    warm_out = iris_color.tint(
+        warm_t,
+        warm_eyes,
+        iris_color.PALETTE["Blue"],
+        strength=90,
+        lift=0,
+        auto_tone=True,
+        lighting_match=90,
+    )
+    cool_out = iris_color.tint(
+        cool_t,
+        cool_eyes,
+        iris_color.PALETTE["Blue"],
+        strength=90,
+        lift=0,
+        auto_tone=True,
+        lighting_match=90,
+    )
+    warm_px = warm_out[:, 214, 173].float()
+    cool_px = cool_out[:, 214, 173].float()
+    assert (
+        float(warm_px[0] / warm_px[2].clamp_min(1.0))
+        > float(cool_px[0] / cool_px[2].clamp_min(1.0)) + 0.12
+    )
+
+    # Upper-lid shadow stays darker than lit lower iris even with positive lift.
+    warm_lifted = iris_color.tint(
+        warm_t,
+        warm_eyes,
+        iris_color.PALETTE["Blue"],
+        strength=90,
+        lift=18,
+        auto_tone=True,
+        lighting_match=80,
+    )
+    top_luma = float(warm_lifted[:, 203, 180].float().mean())
+    bot_luma = float(warm_lifted[:, 216, 180].float().mean())
+    assert top_luma < bot_luma - 15.0
+
+    # With lighting_match=0, warm and cool scenes produce matching chroma on identical iris pixels.
+    warm_unadapt = iris_color.tint(
+        warm_t,
+        warm_eyes,
+        iris_color.PALETTE["Blue"],
+        strength=90,
+        lift=0,
+        auto_tone=False,
+        lighting_match=0,
+    )
+    cool_unadapt = iris_color.tint(
+        cool_t,
+        cool_eyes,
+        iris_color.PALETTE["Blue"],
+        strength=90,
+        lift=0,
+        auto_tone=False,
+        lighting_match=0,
+    )
+    assert torch.allclose(
+        warm_unadapt[:, 214, 173].float(),
+        cool_unadapt[:, 214, 173].float(),
+        atol=4.0,
+    )
+
+    # Dim-room catchlight (luma ~175 on a dim ~48 iris) should remain bright & near-neutral.
+    dim_img = _make_realistic_eye_image(
+        skin_rgb=(95, 72, 60),
+        sclera_rgb=(140, 138, 135),
+        iris_rgb=(50, 40, 34),
+        catchlight_rgb=(176, 174, 172),
+    )
+    dim_eyes = iris_color.analyze_eyes(dim_img, pts, scale=1.0, auto_fit=True)
+    dim_t = torch.from_numpy(dim_img).permute(2, 0, 1).contiguous()
+    dim_out = iris_color.tint(
+        dim_t,
+        dim_eyes,
+        iris_color.PALETTE["Blue"],
+        strength=95,
+        lift=10,
+        auto_tone=True,
+        lighting_match=80,
+    )
+    glint_px = dim_out[:, 207, 186].tolist()
+    assert min(glint_px) > 155 and abs(glint_px[2] - glint_px[0]) < 22
+
+
+def test_sclera_wb_profile_2zone_thumbnail_and_embedding_aggregation():
+    import base64
+
+    iris_color.clear_sample_cache()
+    pts = _make_synthetic_478_points(open_eye=True)
+
+    # Warm-lit photo with amber inner collarette and green-blue outer stroma.
+    warm_photo = _make_realistic_eye_image(
+        sclera_rgb=(236, 198, 152),
+        iris_rgb=(82, 130, 120),
+        inner_iris_rgb=(156, 118, 66),
+    )
+    prof = iris_color.sample_photo_profile(
+        warm_photo, lambda _t: pts, include_thumbnail=True, source_label="studio"
+    )
+    assert prof is not None
+    assert prof["sclera_wb_applied"] is True
+    assert 0.14 <= prof["lightness_ratio"] <= 0.86
+
+    # Valid PNG thumbnail encoded in base64.
+    raw_png = base64.b64decode(prof["thumbnail_png_b64"])
+    assert raw_png.startswith(b"\x89PNG")
+
+    # Inner ring should be warmer (higher R - B) than outer ring.
+    in_r, _in_g, in_b = prof["inner_rgb"]
+    out_r, _out_g, out_b = prof["outer_rgb"]
+    assert (in_r - in_b) > (out_r - out_b) + 15.0
+
+    # Merged embedding without assigned_input_faces should resolve via resolve_target_iris_profile.
+    embed_btn = SimpleNamespace(
+        embedding_name="Alice",
+        iris_profile=prof,
+    )
+    worker = SimpleNamespace(
+        function_worker=SimpleNamespace(
+            face_landmark_detectors=SimpleNamespace(
+                detect_face_landmark_478_aligned=lambda _t: pts
+            )
+        ),
+        main_window=SimpleNamespace(
+            input_faces={},
+            merged_embeddings={},
+            embedding_tab_states=[{"embeddings": {"emb1": embed_btn}}],
+        ),
+    )
+    target = SimpleNamespace(
+        assigned_input_faces={},
+        assigned_merged_embeddings={"emb1": {}},
+    )
+    cached, needs_async = iris_color.peek_cached_target_iris_profile(worker, target)
+    assert cached is not None
+    assert needs_async is False
+    assert "Alice" in cached["source_label"]
+
+    resolved_rgb = iris_color.source_color(worker, target)
+    assert resolved_rgb is not None
+    params = dict(iris_color.DEFAULTS)
+    params["IrisColorEnableToggle"] = True
+    params["IrisColorSelection"] = iris_color.SOURCE
+    prepared = iris_color.prepare_parameters(params, target, worker)
+    assert "_iris_profile" in prepared
+    assert "_iris_sample_rgb" in prepared
+
+    # Sanitizer rejects corrupt payloads & non-PNG thumbnails safely.
+    assert iris_color.sanitize_profile("bad") is None
+    assert iris_color.sanitize_profile({"rgb": [1, 2]}) is None
+    cleaned = iris_color.sanitize_profile(
+        {"rgb": [300, -5, 100], "thumbnail_png_b64": "not-a-png!!!"}
+    )
+    assert cleaned is not None
+    assert cleaned["rgb"] == [255.0, 0.0, 100.0]
+    assert cleaned["thumbnail_png_b64"] == ""
+
+
+def test_pipeline_order_runs_iris_before_post_artefacts():
+    from pathlib import Path
+
+    pipeline_path = (
+        Path(__file__).resolve().parents[3]
+        / "app"
+        / "processors"
+        / "workers"
+        / "frame_worker_pipeline.py"
+    )
+    text = pipeline_path.read_text(encoding="utf-8")
+    idx_autocolor = text.index('parameters.get("EndingColorTransferEnableToggle"')
+    idx_t512 = text.index("if swap.shape[-1] != 512:", idx_autocolor)
+    idx_iris = text.index("swap = iris_color.apply(swap, parameters, self.worker)")
+    idx_jpeg = text.index(
+        'if parameters["JPEGCompressionEnableToggle"]:', idx_autocolor
+    )
+    idx_block = text.index('if parameters["BlockShiftEnableToggle"]:', idx_autocolor)
+    idx_noise = text.index(
+        'if parameters["ColorNoiseDecimalSlider"] > 0:', idx_autocolor
+    )
+
+    assert idx_autocolor < idx_t512 < idx_iris < idx_jpeg < idx_block < idx_noise
+
+
+def test_iris_preview_widget_and_embedding_signature_compat():
+    from PySide6 import QtWidgets
+
+    from app.ui.main_ui import _IrisSourcePreviewWidget
+    from app.ui.widgets.actions import list_view_actions
+    from app.ui.widgets.actions.job_manager_actions import JobProcessor
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    assert app is not None
+
+    pts = _make_synthetic_478_points(open_eye=True)
+    img = _make_realistic_eye_image(
+        iris_rgb=(72, 130, 185), inner_iris_rgb=(150, 125, 70)
+    )
+    prof = iris_color.sample_photo_profile(
+        img, lambda _t: pts, include_thumbnail=True, source_label="2 input faces"
+    )
+    assert prof is not None
+
+    widget = _IrisSourcePreviewWidget()
+    widget.set_profile(prof)
+    assert "Input Iris: #" in widget.color_label.text()
+    assert "2 input faces" in widget.source_label.text()
+    assert not widget.thumb_label.pixmap().isNull()
+    assert not widget.swatch_label.pixmap().isNull()
+
+    widget.set_profile(None, placeholder_hint="No source")
+    assert widget.color_label.text() == "Input Iris: Not sampled"
+    assert widget.source_label.text() == "No source"
+    widget.deleteLater()
+
+    # Legacy embedding signature (without iris_profile) must remain stable and differ when iris_profile is added.
+    legacy = {
+        "embedding_name": "A",
+        "embedding_store": {"m": [1.0, 2.0]},
+        "kv_map": None,
+    }
+    with_iris = {**legacy, "iris_profile": prof}
+    sig_legacy = JobProcessor._embedding_signature(legacy)
+    sig_with_iris = JobProcessor._embedding_signature(with_iris)
+    assert sig_legacy != sig_with_iris
+
+    # Verify _place_restored_embedding preserves iris_profile across tab moves.
+    old_list = QtWidgets.QListWidget()
+    new_list = QtWidgets.QListWidget()
+    mw = SimpleNamespace(
+        inputEmbeddingsList=old_list,
+        merged_embeddings={},
+        embedding_tab_states=[],
+        control={},
+    )
+    list_view_actions.create_and_add_embed_button_to_list(
+        mw, "Alice", {"Inswapper128ArcFace": np.ones(4, dtype=np.float32)}, "eid-1"
+    )
+    orig_btn = mw.merged_embeddings["eid-1"]
+    orig_btn.iris_profile = prof
+    target_state = {"list_widget": new_list, "embeddings": {}}
+    list_view_actions._place_restored_embedding(mw, target_state, "eid-1", orig_btn)
+    restored_btn = target_state["embeddings"]["eid-1"]
+    assert restored_btn.iris_profile == prof
+    old_list.deleteLater()
+    new_list.deleteLater()
+
+
+def test_auto_tone_does_not_overbrighten_dark_video_eyes():
+    pts = _make_synthetic_478_points(open_eye=True)
+    dark_video_img = _make_realistic_eye_image(
+        skin_rgb=(155, 118, 98),
+        sclera_rgb=(175, 172, 168),
+        iris_rgb=(48, 36, 28),
+        upper_shadow=True,
+    )
+    dark_eyes = iris_color.analyze_eyes(dark_video_img, pts, scale=1.0, auto_fit=True)
+    dark_t = torch.from_numpy(dark_video_img).permute(2, 0, 1).contiguous()
+
+    # 1. Preset "Blue" at default lift=6: auto_tone=True stays closely matched in brightness to auto_tone=False.
+    out_auto = iris_color.tint(
+        dark_t,
+        dark_eyes,
+        iris_color.PALETTE["Blue"],
+        strength=85,
+        lift=6,
+        auto_tone=True,
+        lighting_match=80,
+    )
+    out_manual = iris_color.tint(
+        dark_t,
+        dark_eyes,
+        iris_color.PALETTE["Blue"],
+        strength=85,
+        lift=6,
+        auto_tone=False,
+        lighting_match=80,
+    )
+    auto_luma = float(out_auto[:, 214, 173].float().mean())
+    manual_luma = float(out_manual[:, 214, 173].float().mean())
+    assert abs(auto_luma - manual_luma) < 8.0
+
+    # 2. Sampled bright studio blue input face onto a dark video eye must remain grounded (not glowing).
+    studio_img = _make_realistic_eye_image(
+        sclera_rgb=(220, 220, 220),
+        iris_rgb=(95, 145, 195),
+    )
+    bright_prof = iris_color.sample_photo_profile(
+        studio_img, lambda _t: pts, include_thumbnail=False
+    )
+    assert bright_prof is not None
+    out_sampled = iris_color.tint(
+        dark_t,
+        dark_eyes,
+        tuple(bright_prof["rgb"]),
+        strength=85,
+        lift=6,
+        auto_tone=True,
+        lighting_match=80,
+        iris_profile=bright_prof,
+    )
+    sampled_lit_luma = float(out_sampled[:, 214, 173].float().mean())
+    sampled_shadow_luma = float(out_sampled[:, 203, 180].float().mean())
+    assert sampled_lit_luma < 68.0
+    assert sampled_shadow_luma < sampled_lit_luma - 10.0
+
+    # 3. With unmeasured sclera (sclera_confidence == 0), auto_tone must not inflate brightness.
+    no_sclera_eyes = iris_color.analyze_eyes(None, pts, scale=1.0, auto_fit=False)
+    out_no_sclera = iris_color.tint(
+        dark_t,
+        no_sclera_eyes,
+        tuple(bright_prof["rgb"]),
+        strength=85,
+        lift=0,
+        auto_tone=True,
+        lighting_match=80,
+        iris_profile=bright_prof,
+    )
+    orig_luma = float(dark_t[:, 214, 173].float().mean())
+    no_sclera_luma = float(out_no_sclera[:, 214, 173].float().mean())
+    assert abs(no_sclera_luma - orig_luma) < 8.0

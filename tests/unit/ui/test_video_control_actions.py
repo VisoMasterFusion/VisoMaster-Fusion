@@ -51,7 +51,9 @@ def test_batch_recording_error_is_recorded_without_popup(video_actions_env):
     dialog = video_actions_env.common_widget_actions.create_and_show_messagebox
     dialog.reset_mock()
 
-    video_actions_env.module.report_recording_error(window, "Recording Error", "Encoder failed.")
+    video_actions_env.module.report_recording_error(
+        window, "Recording Error", "Encoder failed."
+    )
 
     assert processor.last_processing_error == "Encoder failed."
     dialog.assert_not_called()
@@ -1112,7 +1114,9 @@ def test_start_recording_keeps_journal_while_recording(video_actions_env):
     processor._close_recording_journal.assert_not_called()
 
 
-def test_record_video_cancels_batch_without_aborting_partial_recording(video_actions_env):
+def test_record_video_cancels_batch_without_aborting_partial_recording(
+    video_actions_env,
+):
     main_window = _make_record_stop_window(recording=True, confirm_before_stop=False)
     main_window.job_processor = SimpleNamespace(
         isRunning=lambda: True, request_cancel=MagicMock()
@@ -1486,7 +1490,9 @@ def test_process_batch_images_all_faces_uses_non_confirming_close(
 
 @pytest.mark.parametrize("first_frame_ok", [True, False])
 def test_process_batch_images_mixed_batch_checks_video_first_frame(
-    monkeypatch, video_actions_env, first_frame_ok,
+    monkeypatch,
+    video_actions_env,
+    first_frame_ok,
 ):
     _FakeProgressDialog.instances = []
     _FakeProgressDialog.confirmed_sequence = [False]
@@ -1548,7 +1554,10 @@ def test_process_batch_images_mixed_batch_checks_video_first_frame(
     monkeypatch.setattr(
         video_actions_env.module.misc_helpers,
         "read_frame",
-        lambda *_args, **_kwargs: (first_frame_ok, _FakeBatchFrame() if first_frame_ok else None),
+        lambda *_args, **_kwargs: (
+            first_frame_ok,
+            _FakeBatchFrame() if first_frame_ok else None,
+        ),
     )
     monkeypatch.setattr(
         video_actions_env.module.misc_helpers,

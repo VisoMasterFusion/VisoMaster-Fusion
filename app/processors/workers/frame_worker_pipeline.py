@@ -1,18 +1,18 @@
 import math
 import re
 import threading
-from math import ceil
 from collections import OrderedDict, deque
+from math import ceil
 from typing import TYPE_CHECKING, Any, cast
 
+import kornia.color as kc
+import kornia.enhance as ke
+import kornia.geometry.transform as kgm
 import numpy as np
 import skimage.transform as trans
 import torch
 import torch.nn.functional as F
 from torchvision.transforms import v2
-import kornia.enhance as ke
-import kornia.color as kc
-import kornia.geometry.transform as kgm
 
 from app.processors.utils import faceutil
 
@@ -2017,7 +2017,7 @@ class PipelineProcessor:
         _threshold = params.get("AutoMouthOpenThresholdDecimalSlider", 0.50)
         # None = no detection; triggers occlusion grace period in state machine.
         if use_precomputed_ratio:
-            _ratio: "float | None" = precomputed_ratio
+            _ratio: float | None = precomputed_ratio
         else:
             _ratio = self._detect_mouth_action_score(
                 face_bbox=face_bbox,
@@ -2027,7 +2027,7 @@ class PipelineProcessor:
             )
 
         with self._MOUTH_STATE_LOCK:
-            _state: "MouthOpennessState | None" = getattr(
+            _state: MouthOpennessState | None = getattr(
                 target_fb, "mouth_openness_state", None
             )
             if _state is None:
@@ -4577,6 +4577,17 @@ class PipelineProcessor:
                 .contiguous()
             )
 
+        # Iris Color: runs after EndingColorTransfer / DenoiserAfterRestorers (so sclera
+        # reflects final scene lighting and auto-color cannot undo iris tinting) and before
+        # JPEG / BlockShift / ColorNoise so the iris inherits matching artefacts & grain.
+        if parameters.get("IrisColorEnableToggle", False) and (
+            valid_s_e is not None
+            or (swapper_model == "DeepFaceLive (DFM)" and dfm_model_name)
+        ):
+            from app.processors import iris_color
+
+            swap = iris_color.apply(swap, parameters, self.worker)
+
         # Artefacts: Jpeg
         if parameters["JPEGCompressionEnableToggle"]:
             jpeg_q = int(parameters["JPEGCompressionAmountSlider"])
@@ -4635,14 +4646,6 @@ class PipelineProcessor:
                 * parameters["ColorNoiseDecimalSlider"]
             )
             swap = torch.clamp(swap + noise, 0.0, 255.0)
-
-        if parameters.get("IrisColorEnableToggle", False) and (
-            valid_s_e is not None
-            or (swapper_model == "DeepFaceLive (DFM)" and dfm_model_name)
-        ):
-            from app.processors import iris_color
-
-            swap = iris_color.apply(swap, parameters, self.worker)
 
         if is_perspective_crop:
             # VR-F3e: draw AutoMouth debug contours directly on the 512x512 swap
@@ -5206,7 +5209,7 @@ class PipelineProcessor:
                 prev_alpha = 0.0
                 max_blur_strength = 10
 
-                for bs in range(0, max_blur_strength + 1):
+                for bs in range(max_blur_strength + 1):
                     if bs == 0:
                         score_new_swap_b = _combined_from_lg(L_o, Gx_o, Gy_o) * 100.0
                     else:

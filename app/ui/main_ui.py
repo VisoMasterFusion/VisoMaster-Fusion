@@ -1,66 +1,68 @@
-from typing import Dict, Optional
-from pathlib import Path
-from functools import partial
+import base64
+import binascii
 import copy
-import time
 import os
+import threading
+import time
+from functools import partial
+from pathlib import Path
 
-from PySide6 import QtWidgets, QtGui
-from PySide6 import QtCore
-from shiboken6 import delete as shiboken_delete, isValid
 import torch
+from PySide6 import QtCore, QtGui, QtWidgets
+from shiboken6 import delete as shiboken_delete
+from shiboken6 import isValid
 
-from app.ui.core.main_window import Ui_MainWindow
 import app.ui.widgets.actions.common_actions as common_widget_actions
-from app.ui.widgets.actions import card_actions
-from app.ui.widgets.actions import target_videos_list_actions
-from app.ui.widgets.actions import input_faces_list_actions
-from app.ui.widgets.actions import layout_actions
-from app.ui.widgets.actions import video_control_actions
-from app.ui.widgets.actions.video_seek_actions import CompositeTimelineWidget
-from app.ui.widgets.actions import filter_actions
-from app.ui.widgets.actions import save_load_actions
-from app.ui.widgets.actions import list_view_actions
-from app.ui.widgets.actions import graphics_view_actions
-from app.ui.widgets.actions import job_manager_actions
-from app.ui.widgets.actions import preset_actions
-from app.ui.widgets.advanced_embedding_editor import EmbeddingGUI
-import app.ui.widgets.actions.control_actions as control_actions
-from app.processors.video_processor import VideoProcessor
-from app.processors.models_processor import ModelsProcessor
-from app.processors.utils import platform_support
-from app.processors.workers.function_worker import FunctionWorker
-from app.ui.widgets import widget_components
-from app.ui.widgets.event_filters import (
-    DockDropEventFilter,
-    GraphicsViewEventFilter,
-    VideoSeekSliderEventFilter,
-    videoSeekSliderLineEditEventFilter,
-    ListWidgetEventFilter,
-)
-from app.ui.widgets import ui_workers
-from app.ui.widgets.card_manager import CardLayoutMode, CardManager
-from app.ui.widgets.common_layout_data import COMMON_LAYOUT_DATA
-from app.ui.widgets import sortable_widgets
-from app.ui.widgets.denoiser_layout_data import DENOISER_LAYOUT_DATA
-from app.ui.widgets.swapper_layout_data import (
-    SWAPPER_LAYOUT_DATA,
-    MASK_SHOW_DEFAULT,
-    MASK_SHOW_OPTIONS,
-)
-from app.ui.widgets.settings_layout_data import SETTINGS_LAYOUT_DATA
-from app.ui.widgets.face_editor_layout_data import FACE_EDITOR_LAYOUT_DATA
 from app.helpers.app_metadata import get_app_display_metadata
 from app.helpers.miscellaneous import DFMModelManager, ParametersDict, ThumbnailManager
 from app.helpers.typing_helper import (
-    FacesParametersTypes,
-    ParametersTypes,
     ControlTypes,
+    FacesParametersTypes,
     MarkerTypes,
+    ParametersTypes,
 )
 from app.processors.models_data import (
     models_dir as global_models_dir,
 )  # For UNet model discovery
+from app.processors.models_processor import ModelsProcessor
+from app.processors.utils import platform_support
+from app.processors.video_processor import VideoProcessor
+from app.processors.workers.function_worker import FunctionWorker
+from app.ui.core.main_window import Ui_MainWindow
+from app.ui.widgets import sortable_widgets, ui_workers, widget_components
+from app.ui.widgets.actions import (
+    card_actions,
+    control_actions,
+    filter_actions,
+    graphics_view_actions,
+    input_faces_list_actions,
+    job_manager_actions,
+    layout_actions,
+    list_view_actions,
+    preset_actions,
+    save_load_actions,
+    target_videos_list_actions,
+    video_control_actions,
+)
+from app.ui.widgets.actions.video_seek_actions import CompositeTimelineWidget
+from app.ui.widgets.advanced_embedding_editor import EmbeddingGUI
+from app.ui.widgets.card_manager import CardLayoutMode, CardManager
+from app.ui.widgets.common_layout_data import COMMON_LAYOUT_DATA
+from app.ui.widgets.denoiser_layout_data import DENOISER_LAYOUT_DATA
+from app.ui.widgets.event_filters import (
+    DockDropEventFilter,
+    GraphicsViewEventFilter,
+    ListWidgetEventFilter,
+    VideoSeekSliderEventFilter,
+    videoSeekSliderLineEditEventFilter,
+)
+from app.ui.widgets.face_editor_layout_data import FACE_EDITOR_LAYOUT_DATA
+from app.ui.widgets.settings_layout_data import SETTINGS_LAYOUT_DATA
+from app.ui.widgets.swapper_layout_data import (
+    MASK_SHOW_DEFAULT,
+    MASK_SHOW_OPTIONS,
+    SWAPPER_LAYOUT_DATA,
+)
 
 # --- Constants ---
 DENOISER_MODE_SINGLE_STEP = "Single Step (Fast)"
@@ -71,7 +73,7 @@ DENOISER_FULL_RESTORE_MODES = (
     DENOISER_MODE_FULL_RESTORE_DPM2M,
 )
 
-ParametersWidgetTypes = Dict[
+ParametersWidgetTypes = dict[
     str,
     widget_components.ToggleButton
     | widget_components.SelectionBox
@@ -89,6 +91,143 @@ _FACES_PANEL_ROW_HEIGHT = 147
 _FACES_LIST_MIN_WIDTH = 150
 _EMBEDDINGS_LIST_MIN_WIDTH = 200
 _EMBEDDINGS_SEARCH_MAX_WIDTH = 320
+
+
+class _IrisSourcePreviewWidget(QtWidgets.QFrame):
+    """Compact Layout Tab preview showing the analyzed input face/embedding iris and color swatch."""
+
+    profile_ready = QtCore.Signal(int, object, bool)
+
+    def __init__(self, parent: QtWidgets.QWidget | None = None):
+        super().__init__(parent)
+        self.setFrameShape(QtWidgets.QFrame.Shape.StyledPanel)
+        self.setStyleSheet(
+            "_IrisSourcePreviewWidget {"
+            " background-color: rgba(255, 255, 255, 0.03);"
+            " border: 1px solid #3c3f41;"
+            " border-radius: 5px;"
+            "}"
+        )
+        self.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding,
+            QtWidgets.QSizePolicy.Policy.Fixed,
+        )
+
+        outer = QtWidgets.QHBoxLayout(self)
+        outer.setContentsMargins(20, 4, 6, 4)
+        outer.setSpacing(8)
+
+        self.thumb_label = QtWidgets.QLabel("No Iris", self)
+        self.thumb_label.setFixedSize(64, 44)
+        self.thumb_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.thumb_label.setStyleSheet(
+            "QLabel { border: 1px solid #4a4d50; border-radius: 3px;"
+            " background-color: #181818; color: #7a7d80; font-size: 9px; }"
+        )
+        outer.addWidget(self.thumb_label)
+
+        self.swatch_label = QtWidgets.QLabel(self)
+        self.swatch_label.setFixedSize(22, 44)
+        self.swatch_label.setStyleSheet(
+            "QLabel { border: 1px solid #4a4d50; border-radius: 3px; background-color: #262626; }"
+        )
+        outer.addWidget(self.swatch_label)
+
+        info_col = QtWidgets.QVBoxLayout()
+        info_col.setContentsMargins(0, 0, 0, 0)
+        info_col.setSpacing(2)
+
+        self.color_label = QtWidgets.QLabel("Input Iris: Not sampled", self)
+        self.color_label.setStyleSheet(
+            "font-weight: bold; font-size: 10px; color: #e2e4e6;"
+        )
+        info_col.addWidget(self.color_label)
+
+        self.source_label = QtWidgets.QLabel("Assign an input face or embedding", self)
+        self.source_label.setStyleSheet("font-size: 9px; color: #9aa0a6;")
+        info_col.addWidget(self.source_label)
+        info_col.addStretch(1)
+
+        outer.addLayout(info_col, 1)
+
+        self.resample_button = QtWidgets.QPushButton("↻", self)
+        self.resample_button.setFixedSize(26, 26)
+        self.resample_button.setToolTip(
+            "Re-analyze assigned input faces / embeddings for iris color and thumbnail."
+        )
+        outer.addWidget(self.resample_button)
+
+        self._last_profile: dict | None = None
+
+    def set_loading(self, message: str = "Analyzing input eyes...") -> None:
+        self.source_label.setText(message)
+
+    def set_profile(
+        self,
+        profile: dict | None,
+        placeholder_hint: str = "Assign an input face or embedding",
+    ) -> None:
+        self._last_profile = profile
+        if not isinstance(profile, dict) or "rgb" not in profile:
+            self.thumb_label.setPixmap(QtGui.QPixmap())
+            self.thumb_label.setText("No Iris")
+            self.swatch_label.setPixmap(QtGui.QPixmap())
+            self.color_label.setText("Input Iris: Not sampled")
+            self.source_label.setText(placeholder_hint)
+            self.setToolTip(placeholder_hint)
+            return
+
+        rgb = profile["rgb"]
+        r, g, b = (round(max(0.0, min(255.0, float(v)))) for v in rgb)
+        hex_code = f"#{r:02X}{g:02X}{b:02X}"
+        self.color_label.setText(f"Input Iris: {hex_code}")
+
+        src = str(profile.get("source_label") or "input face")
+        wb_tag = " (sclera WB)" if profile.get("sclera_wb_applied") else ""
+        self.source_label.setText(f"from {src}")
+        self.setToolTip(f"Sampled input iris {hex_code} from {src}{wb_tag}")
+
+        # Draw solid or 2-zone (outer stroma + inner collarette) color swatch.
+        swatch = QtGui.QPixmap(22, 44)
+        swatch.fill(QtGui.QColor(r, g, b))
+        inner_rgb = profile.get("inner_rgb")
+        outer_rgb = profile.get("outer_rgb")
+        if (
+            isinstance(inner_rgb, (list, tuple))
+            and isinstance(outer_rgb, (list, tuple))
+            and len(inner_rgb) == 3
+            and len(outer_rgb) == 3
+        ):
+            diff = sum(abs(float(a) - float(bv)) for a, bv in zip(inner_rgb, outer_rgb))
+            if diff > 16.0:
+                ir, ig, ib = (round(max(0.0, min(255.0, float(v)))) for v in inner_rgb)
+                orr, og, ob = (round(max(0.0, min(255.0, float(v)))) for v in outer_rgb)
+                painter = QtGui.QPainter(swatch)
+                painter.fillRect(0, 0, 22, 22, QtGui.QColor(orr, og, ob))
+                painter.fillRect(0, 22, 22, 22, QtGui.QColor(ir, ig, ib))
+                painter.end()
+        self.swatch_label.setPixmap(swatch)
+
+        # Decode optional base64 PNG eye close-up thumbnail.
+        thumb_b64 = profile.get("thumbnail_png_b64") or ""
+        pix = QtGui.QPixmap()
+        if isinstance(thumb_b64, str) and thumb_b64:
+            try:
+                raw = base64.b64decode(thumb_b64, validate=True)
+                pix.loadFromData(raw, "PNG")
+            except (ValueError, binascii.Error):
+                pix = QtGui.QPixmap()
+        if not pix.isNull():
+            scaled = pix.scaled(
+                self.thumb_label.size(),
+                QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+                QtCore.Qt.TransformationMode.SmoothTransformation,
+            )
+            self.thumb_label.setText("")
+            self.thumb_label.setPixmap(scaled)
+        else:
+            self.thumb_label.setPixmap(QtGui.QPixmap())
+            self.thumb_label.setText("No Img")
 
 
 class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
@@ -124,19 +263,19 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.models_processor.show_build_dialog.connect(self.show_build_dialog)
         self.models_processor.hide_build_dialog.connect(self.hide_build_dialog)
 
-        self.target_videos: Dict[
+        self.target_videos: dict[
             str, widget_components.TargetMediaCardButton
         ] = {}  # Contains button objects of target videos (Set as list instead of single video to support batch processing in future)
-        self.target_faces: Dict[
+        self.target_faces: dict[
             str, widget_components.TargetFaceCardButton
         ] = {}  # Contains button objects of target faces
-        self.input_faces: Dict[
+        self.input_faces: dict[
             str, widget_components.InputFaceCardButton
         ] = {}  # Contains button objects of source faces (images)
-        self.merged_embeddings: Dict[str, widget_components.EmbeddingCardButton] = {}
-        self.cur_selected_target_face_button: Optional[
-            widget_components.TargetFaceCardButton
-        ] = None
+        self.merged_embeddings: dict[str, widget_components.EmbeddingCardButton] = {}
+        self.cur_selected_target_face_button: (
+            widget_components.TargetFaceCardButton | None
+        ) = None
         self.selected_video_button: widget_components.TargetMediaCardButton | None = (
             None
         )
@@ -202,7 +341,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
         # UNet related
         self.previous_kv_file_selection = ""
-        self.current_kv_tensors_map: Dict[str, torch.Tensor] | None = None
+        self.current_kv_tensors_map: dict[str, torch.Tensor] | None = None
         self.fixed_unet_model_name = "RefLDM_UNET_EXTERNAL_KV"
 
         self.loaded_embedding_filename: str = ""
@@ -250,11 +389,11 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
         # Deferred dock state restore state (re-applies saved QDockWidget
         # widths once the window reaches its target size after show/maximize).
-        self._pending_dock_state: Optional[QtCore.QByteArray] = None
+        self._pending_dock_state: QtCore.QByteArray | None = None
         self._pending_dock_state_generation: int = 0
         self._pending_dock_state_expect_maximized: bool = False
         self._pending_dock_state_expect_fullscreen: bool = False
-        self._pending_dock_state_expected_width: Optional[int] = None
+        self._pending_dock_state_expected_width: int | None = None
         self._pending_dock_state_deadline: float = 0.0
         self._pending_dock_state_reapply_queued: bool = False
         self._applying_dock_state: bool = False
@@ -1862,7 +2001,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         return True
 
     def __init__(self, gpu_id=0):
-        super(MainWindow, self).__init__()
+        super().__init__()
         self.gpu_id = gpu_id
         self._trt_startup_audit_done = False
         self.setupUi(self)
@@ -1997,7 +2136,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         *,
         expect_maximized: bool = False,
         expect_fullscreen: bool = False,
-        expected_width: Optional[int] = None,
+        expected_width: int | None = None,
     ) -> None:
         if not dock_state:
             self.cancel_pending_dock_state_restore()
@@ -2158,8 +2297,14 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
         job_processor = getattr(self, "job_processor", None)
         cancelled_job = None
-        if job_processor and job_processor.isRunning() and hasattr(job_processor, "request_cancel"):
-            job_processor.request_cancel("Application window closed.", stop_processing=False)
+        if (
+            job_processor
+            and job_processor.isRunning()
+            and hasattr(job_processor, "request_cancel")
+        ):
+            job_processor.request_cancel(
+                "Application window closed.", stop_processing=False
+            )
             cancelled_job = job_processor
 
         # Stop auto-watch timers / watchers first so no new folder scans trigger during shutdown
@@ -2308,6 +2453,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
     def _restore_target_folder_auto_watch(self) -> None:
         import os
+
         from app.ui.widgets.actions import list_view_actions
 
         enabled = bool(self.control.get("AutoLoadTargetFolderToggle", False))
@@ -2329,7 +2475,9 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         """
         # Show the load workspace dialog if the file exists
         last_workspace_path = self.last_workspace_path
-        auto_load_workspace_toggle = save_load_actions.load_last_workspace_appearance(self)
+        auto_load_workspace_toggle = save_load_actions.load_last_workspace_appearance(
+            self
+        )
         if last_workspace_path.is_file():
             if auto_load_workspace_toggle:
                 save_load_actions.load_saved_workspace(
@@ -2505,7 +2653,11 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         )
         style(
             icon_utility_buttons,
-            lambda b: 40 if b in (self.liveSoundButton, self.theatreModeButton) else utility_icon_size.width() + 12,
+            lambda b: (
+                40
+                if b in (self.liveSoundButton, self.theatreModeButton)
+                else utility_icon_size.width() + 12
+            ),
             utility_icon_size,
         )
         self.liveSoundButton.setIconSize(QtCore.QSize(24, 24))
@@ -2957,7 +3109,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             self._mask_show_selection_sync_installed = True
 
     def _setup_iris_color_widget_decorations(self):
-        """Attach color swatch icons and hue gradient styling to Iris Color widgets."""
+        """Attach color swatch icons, hue gradient styling, and input iris preview strip."""
         try:
             from app.processors import iris_color
 
@@ -2965,6 +3117,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             combo = widgets.get("IrisColorSelection")
             hue = widgets.get("IrisColorHueSlider")
             sat = widgets.get("IrisColorSaturationSlider")
+            enable_toggle = widgets.get("IrisColorEnableToggle")
             if combo is None or hue is None or sat is None:
                 return
             if not all(k in widgets for k in iris_color.CHANNELS):
@@ -2972,14 +3125,22 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
             combo.setIconSize(QtCore.QSize(22, 14))
 
-            def _set_swatch(name: str, color: tuple[float, float, float] | None) -> None:
-                if color is None:
-                    return
+            def _set_swatch(
+                name: str, color: tuple[float, float, float] | None
+            ) -> None:
                 row = combo.findText(name)
-                if row >= 0:
-                    tile = QtGui.QPixmap(22, 14)
-                    tile.fill(QtGui.QColor(*(int(round(v)) for v in color)))
-                    combo.setItemIcon(row, QtGui.QIcon(tile))
+                if row < 0:
+                    return
+                if color is None:
+                    combo.setItemIcon(row, QtGui.QIcon())
+                    return
+                tile = QtGui.QPixmap(22, 14)
+                tile.fill(
+                    QtGui.QColor(
+                        *(round(max(0.0, min(255.0, float(v)))) for v in color)
+                    )
+                )
+                combo.setItemIcon(row, QtGui.QIcon(tile))
 
             for preset_name, preset_rgb in iris_color.PALETTE.items():
                 _set_swatch(preset_name, preset_rgb)
@@ -3008,10 +3169,164 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                 slider_widget.valueChanged.connect(_redraw_custom_swatches)
             combo.currentIndexChanged.connect(_redraw_custom_swatches)
             _redraw_custom_swatches()
-        except Exception as exc:
+
+            # Insert compact Input Iris preview strip directly below IrisColorSelection
+            # using combo.below_row_widget so show/hide follows IrisColorEnableToggle natively.
+            self._iris_set_swatch_fn = _set_swatch
+            self._iris_preview_gen = 0
+            self._iris_preview_widget = None
+            row_widget = getattr(combo, "row_widget", None)
+            parent_container = (
+                row_widget.parentWidget() if row_widget is not None else None
+            )
+            form_layout = (
+                parent_container.layout() if parent_container is not None else None
+            )
+            if isinstance(form_layout, QtWidgets.QFormLayout):
+                preview_widget = _IrisSourcePreviewWidget(parent_container)
+                row_idx, _role = form_layout.getWidgetPosition(row_widget)
+                if row_idx >= 0:
+                    form_layout.insertRow(row_idx + 1, preview_widget)
+                else:
+                    form_layout.addRow(preview_widget)
+                combo.below_row_widget = preview_widget
+                preview_widget.setVisible(bool(row_widget.isVisible()))
+                preview_widget.profile_ready.connect(self._on_iris_preview_ready)
+                preview_widget.resample_button.clicked.connect(
+                    lambda: self.refresh_iris_source_preview(force_resample=True)
+                )
+                self._iris_preview_widget = preview_widget
+
+            if enable_toggle is not None:
+                enable_toggle.toggled.connect(
+                    lambda *_args: self.refresh_iris_source_preview()
+                )
+            combo.currentIndexChanged.connect(
+                lambda *_args: self.refresh_iris_source_preview()
+            )
+            self.refresh_iris_source_preview()
+        except Exception as exc:  # noqa: BLE001
             print(
                 f"[WARN] Iris Color swatch decorations unavailable ({type(exc).__name__}): {exc}"
             )
+
+    def _on_iris_preview_ready(
+        self, gen: int, profile: object, force_resample: bool
+    ) -> None:
+        if gen != getattr(self, "_iris_preview_gen", 0):
+            return
+        preview = getattr(self, "_iris_preview_widget", None)
+        if preview is None or not isValid(preview):
+            return
+        from app.processors import iris_color
+
+        clean_prof = profile if isinstance(profile, dict) else None
+        preview.set_profile(
+            clean_prof,
+            placeholder_hint="No open eyes detected in assigned sources",
+        )
+        set_swatch = getattr(self, "_iris_set_swatch_fn", None)
+        if callable(set_swatch):
+            set_swatch(
+                iris_color.SOURCE,
+                tuple(clean_prof["rgb"]) if clean_prof is not None else None,
+            )
+
+        if force_resample and clean_prof is not None:
+            widgets = getattr(self, "parameter_widgets", None) or {}
+            enable_toggle = widgets.get("IrisColorEnableToggle")
+            combo = widgets.get("IrisColorSelection")
+            if (
+                enable_toggle is not None
+                and enable_toggle.isChecked()
+                and combo is not None
+                and combo.currentText() == iris_color.SOURCE
+            ):
+                common_widget_actions.refresh_frame(self)
+
+    def refresh_iris_source_preview(self, force_resample: bool = False) -> None:
+        """Update the Layout Tab iris preview widget from cached or async-sampled input sources."""
+        preview = getattr(self, "_iris_preview_widget", None)
+        if preview is None or not isValid(preview):
+            return
+
+        from app.processors import iris_color
+
+        set_swatch = getattr(self, "_iris_set_swatch_fn", None)
+        target = getattr(self, "cur_selected_target_face_button", None)
+        if target is None or (
+            isinstance(target, QtCore.QObject) and not isValid(target)
+        ):
+            self._iris_preview_gen = int(getattr(self, "_iris_preview_gen", 0)) + 1
+            preview.set_profile(None, placeholder_hint="Select a target face")
+            if callable(set_swatch):
+                set_swatch(iris_color.SOURCE, None)
+            return
+
+        assigned_inputs = getattr(target, "assigned_input_faces", None) or {}
+        assigned_embeds = getattr(target, "assigned_merged_embeddings", None) or {}
+        if not assigned_inputs and not assigned_embeds:
+            self._iris_preview_gen = int(getattr(self, "_iris_preview_gen", 0)) + 1
+            preview.set_profile(
+                None, placeholder_hint="Assign an input face or embedding"
+            )
+            if callable(set_swatch):
+                set_swatch(iris_color.SOURCE, None)
+            return
+
+        cached_prof = None
+        needs_async = True
+        if not force_resample:
+            cached_prof, needs_async = iris_color.peek_cached_target_iris_profile(
+                self, target
+            )
+            if cached_prof is not None:
+                preview.set_profile(cached_prof)
+                if callable(set_swatch):
+                    set_swatch(iris_color.SOURCE, tuple(cached_prof["rgb"]))
+            elif not needs_async:
+                hint = (
+                    "No iris profile (right-click embedding to sample)"
+                    if assigned_embeds and not assigned_inputs
+                    else "No open eyes detected in assigned sources"
+                )
+                preview.set_profile(None, placeholder_hint=hint)
+                if callable(set_swatch):
+                    set_swatch(iris_color.SOURCE, None)
+
+        widgets = getattr(self, "parameter_widgets", None) or {}
+        enable_toggle = widgets.get("IrisColorEnableToggle")
+        combo = widgets.get("IrisColorSelection")
+        iris_active = bool(enable_toggle is not None and enable_toggle.isChecked()) or (
+            combo is not None and combo.currentText() == iris_color.SOURCE
+        )
+        should_analyze = bool(force_resample) or (needs_async and iris_active)
+        if not should_analyze:
+            if cached_prof is None and needs_async:
+                preview.set_profile(
+                    None, placeholder_hint="Enable Iris Color or click ↻ to sample"
+                )
+            return
+
+        self._iris_preview_gen = int(getattr(self, "_iris_preview_gen", 0)) + 1
+        req_gen = self._iris_preview_gen
+        preview.set_loading("Analyzing input eyes...")
+
+        def _worker():
+            prof = None
+            try:
+                prof = iris_color.resolve_target_iris_profile(
+                    self, target, force=force_resample, include_thumbnail=True
+                )
+            except Exception:  # noqa: BLE001
+                prof = None
+            try:
+                if isValid(preview):
+                    preview.profile_ready.emit(req_gen, prof, force_resample)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="iris-preview").start()
 
     def _sync_viewer_menu_actions(self):
         fullscreen_action = getattr(self, "actionView_Fullscreen_F11", None)
@@ -3109,9 +3424,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             separator_container = getattr(self, separator_name, None)
             if separator_container is None or separator_container.layout() is None:
                 continue
-            separator_container.layout().setContentsMargins(
-                3, 0, 3, 0
-            )
+            separator_container.layout().setContentsMargins(3, 0, 3, 0)
 
     def _configure_faces_panel_button_column(self):
         """Keep the left-side face buttons matched to the visible target-faces box height."""
@@ -3334,8 +3647,12 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
         self.inputEmbeddingsSearchBox.setMaximumWidth(_EMBEDDINGS_SEARCH_MAX_WIDTH)
         search = self.inputEmbeddingsSearchBox
-        placeholder_width = QtGui.QFontMetrics(search.font()).horizontalAdvance(search.placeholderText())
-        search.setMinimumWidth(min(_EMBEDDINGS_SEARCH_MAX_WIDTH, placeholder_width + 20))
+        placeholder_width = QtGui.QFontMetrics(search.font()).horizontalAdvance(
+            search.placeholderText()
+        )
+        search.setMinimumWidth(
+            min(_EMBEDDINGS_SEARCH_MAX_WIDTH, placeholder_width + 20)
+        )
         for btn in (
             self.openEditorButton,
             self.openEmbeddingButton,
@@ -3356,7 +3673,9 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         search_layout = QtWidgets.QHBoxLayout(search_corner)
         search_layout.setContentsMargins(6, 0, 0, 0)
         search_layout.addWidget(search)
-        self.embeddingTabs.setCornerWidget(search_corner, QtCore.Qt.Corner.TopRightCorner)
+        self.embeddingTabs.setCornerWidget(
+            search_corner, QtCore.Qt.Corner.TopRightCorner
+        )
         search.show()
 
         # Save Image keeps its own cell, centered next to the batch buttons.

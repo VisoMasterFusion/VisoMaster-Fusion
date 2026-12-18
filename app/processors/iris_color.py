@@ -1,20 +1,25 @@
 """Per-face iris color correction for VisoMaster Fusion.
 
 Uses VisoMaster's GPU-accelerated ``FaceLandmark478`` model via ``ModelsProcessor``
-and ``FaceLandmarkDetectors`` to locate each eye and iris on the aligned 512x512
-swap crop, then blends the target iris chromaticity directly on the swap's device
-while preserving pupil darkness, sclera whites, specular catchlights, and natural
-iris texture.
+and ``FaceLandmarkDetectors`` as a coarse eye prior on the aligned 512x512 swap crop,
+refines iris center, diameter, pupil core, eyelid skin, and sclera boundaries directly
+on the 512x512 eye pixels, and applies a Linear RGB + Oklab scene-illumination-aware
+color corrector on the swap's device while preserving pupil darkness, sclera whites,
+corneal catchlights, and natural iris texture.
 """
 
 from __future__ import annotations
 
+import base64
+import binascii
 import colorsys
 import math
 from collections import OrderedDict
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
-from typing import Any, Callable, Optional
+from typing import Any
 
 import cv2
 import numpy as np
@@ -81,14 +86,69 @@ DEFAULTS: dict[str, Any] = {
     "IrisColorLiftSlider": 6,
     "IrisColorSizeSlider": 98,
     "IrisColorPreviewToggle": False,
+    "IrisColorAutoFitToggle": True,
+    "IrisColorAutoToneToggle": True,
+    "IrisColorLightingMatchSlider": 80,
 }
+
+# Precomputed lateral arc angles (left and right sclera borders, avoiding top/bottom lids).
+_LATERAL_ARC_ANGLES = np.concatenate(
+    (
+        np.deg2rad(np.linspace(-35.0, 35.0, 14, dtype=np.float32)),
+        np.deg2rad(np.linspace(145.0, 215.0, 14, dtype=np.float32)),
+    )
+)
+_LATERAL_COS = np.cos(_LATERAL_ARC_ANGLES).astype(np.float32)
+_LATERAL_SIN = np.sin(_LATERAL_ARC_ANGLES).astype(np.float32)
+
+_COARSE_OFFSETS = np.array([-4.0, -2.5, -1.0, 0.0, 1.0, 2.5, 4.0], dtype=np.float32)
+_COARSE_R_SCALES = np.linspace(0.72, 1.24, 13, dtype=np.float32)
+_FINE_OFFSETS = np.array([-1.0, -0.5, 0.0, 0.5, 1.0], dtype=np.float32)
+_FINE_R_DELTAS = np.array([-0.05, -0.025, 0.0, 0.025, 0.05], dtype=np.float32)
+
+_MAX_THUMBNAIL_B64_LEN = 65536
+_IMAGE_SUFFIXES = {".png", ".bmp", ".jpg", ".jpeg", ".tiff", ".tif", ".webp"}
 
 _SOURCE_LOCK = Lock()
 _LOG_LOCK = Lock()
-_samples: OrderedDict[tuple[Any, ...], Optional[tuple[float, float, float]]] = (
-    OrderedDict()
-)
+_samples: OrderedDict[tuple[Any, ...], dict[str, Any] | None] = OrderedDict()
 _logged_messages: set[str] = set()
+
+
+@dataclass
+class IrisTemporalState:
+    """Per-target-face EMA state for stable video iris radius and sclera white balance."""
+
+    radius_ratio: dict[int, float] = field(default_factory=dict)
+    sclera_wb: dict[int, np.ndarray] = field(default_factory=dict)
+    lock: Lock = field(default_factory=Lock, repr=False)
+
+    def reset(self) -> None:
+        with self.lock:
+            self.radius_ratio.clear()
+            self.sclera_wb.clear()
+
+
+@dataclass
+class EyeRegion:
+    """Analyzed 512x512 eye region carrying refined iris mask and local photometric cues."""
+
+    eye_index: int
+    x0: int
+    y0: int
+    alpha: np.ndarray
+    r_norm: np.ndarray
+    cx: float
+    cy: float
+    rx: float
+    ry: float
+    pupil_r_ratio: float
+    sclera_lin_rgb: np.ndarray
+    sclera_luma: float
+    sclera_confidence: float
+    iris_oklab_median: np.ndarray
+    quality: float
+    visible: float
 
 
 def _log_once(key: str, text: str) -> None:
@@ -99,7 +159,7 @@ def _log_once(key: str, text: str) -> None:
 
 
 def clear_sample_cache() -> None:
-    """Clear cached input-face iris chromaticity samples."""
+    """Clear cached input-face iris profile samples."""
     with _SOURCE_LOCK:
         _samples.clear()
 
@@ -130,9 +190,7 @@ def build_layout_section() -> dict[str, dict[str, Any]]:
             step=1,
         )
 
-    def custom(
-        key: str, label: str, limit: int, mode: str, tip: str
-    ) -> dict[str, Any]:
+    def custom(key: str, label: str, limit: int, mode: str, tip: str) -> dict[str, Any]:
         option = slider(key, label, 0, limit, tip)
         option.pop("parentToggle")
         option.pop("requiredToggleValue")
@@ -157,7 +215,7 @@ def build_layout_section() -> dict[str, dict[str, Any]]:
         "IrisColorSelection": child(
             "IrisColorSelection",
             "Iris Color",
-            "Use a natural preset, dial in a custom hue or RGB color, or sample the first assigned input photo.",
+            "Use a natural preset, dial in a custom hue or RGB color, or sample assigned input faces / embeddings.",
             options=[*PALETTE, SOURCE, HUE, RGB],
         ),
         "IrisColorHueSlider": custom(
@@ -210,28 +268,227 @@ def build_layout_section() -> dict[str, dict[str, Any]]:
             "Iris Diameter (%)",
             70,
             115,
-            "Reduce if the tint reaches the whites. The visible area is also clipped to the eyelids.",
+            "Fine-tune iris diameter scale. When Auto Fit Iris & Pupil is enabled, 100% matches the auto-detected iris.",
         ),
         "IrisColorPreviewToggle": child(
             "IrisColorPreviewToggle",
             "Show Mask on Pause",
             "Show the affected iris region in cyan during single-frame preview only. Playback and recording use the actual color.",
         ),
+        "IrisColorAutoFitToggle": child(
+            "IrisColorAutoFitToggle",
+            "Auto Fit Iris & Pupil",
+            (
+                "Automatically refines iris position, diameter, pupil size, and eyelid/sclera boundaries "
+                "directly on the 512x512 eye pixels. Turn off to use raw 478-landmark geometry."
+            ),
+        ),
+        "IrisColorAutoToneToggle": child(
+            "IrisColorAutoToneToggle",
+            "Auto Tone & Color Match",
+            (
+                "Uses perceptual Oklab color-corrector grading, sclera-anchored midtone gamma, "
+                "limbal/collarette radial preservation, and automatic brightness matching from input faces/embeddings."
+            ),
+        ),
+        "IrisColorLightingMatchSlider": slider(
+            "IrisColorLightingMatchSlider",
+            "Scene Lighting Match (%)",
+            0,
+            100,
+            (
+                "Adapts the target iris color to the swapped face's local eye illumination measured from the sclera. "
+                "0 keeps unadapted color; 80 blends naturally into warm/cool scene lighting."
+            ),
+        ),
     }
 
 
+# ---------------------------------------------------------------------------
+# Color-space math (exact Björn Ottosson sRGB <-> Linear RGB <-> Oklab)
+# ---------------------------------------------------------------------------
+
+
 def _ramp(a: float, b: float, x: np.ndarray | float) -> np.ndarray | float:
-    t = np.clip((x - a) / (b - a), 0.0, 1.0)
+    denom = b - a
+    if abs(denom) < 1e-8:
+        if isinstance(x, np.ndarray):
+            return (x >= b).astype(np.float32)
+        return 1.0 if x >= b else 0.0
+    t = np.clip((x - a) / denom, 0.0, 1.0)
     return t * t * (3.0 - 2.0 * t)
 
 
-def eye_mask(
-    points: np.ndarray,
-    index: int,
-    ids: tuple[int, ...],
-    scale: float = 1.0,
-) -> Optional[tuple[int, int, np.ndarray]]:
-    """Return a local feathered iris annulus ``(x0, y0, alpha)`` clipped to the eyelid polygon."""
+def _ramp_t(
+    a: torch.Tensor | float, b: torch.Tensor | float, x: torch.Tensor
+) -> torch.Tensor:
+    denom = b - a
+    if isinstance(denom, torch.Tensor):
+        denom = torch.where(denom.abs() < 1e-6, torch.full_like(denom, 1e-6), denom)
+    elif abs(denom) < 1e-6:
+        denom = 1e-6 if denom >= 0 else -1e-6
+    t = ((x - a) / denom).clamp(0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _srgb_to_linear_np(srgb: np.ndarray) -> np.ndarray:
+    x = np.clip(np.asarray(srgb, dtype=np.float32), 0.0, 1.0)
+    return np.where(x <= 0.04045, x / 12.92, np.power((x + 0.055) / 1.055, 2.4)).astype(
+        np.float32
+    )
+
+
+def _linear_to_srgb_np(lin: np.ndarray) -> np.ndarray:
+    x = np.clip(np.asarray(lin, dtype=np.float32), 0.0, 1.0)
+    return np.where(
+        x <= 0.0031308,
+        12.92 * x,
+        1.055 * np.power(np.maximum(x, 0.0), 1.0 / 2.4) - 0.055,
+    ).astype(np.float32)
+
+
+def _linear_rgb_to_oklab_np(lin: np.ndarray) -> np.ndarray:
+    """Convert ``(..., 3)`` linear RGB in ``[0, 1]`` to Oklab ``(..., 3)``."""
+    r = lin[..., 0]
+    g = lin[..., 1]
+    b = lin[..., 2]
+    l_ = np.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+    m_ = np.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+    s_ = np.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+    L = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_
+    a = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
+    bv = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+    return np.stack((L, a, bv), axis=-1).astype(np.float32)
+
+
+def _oklab_to_linear_rgb_np(lab: np.ndarray) -> np.ndarray:
+    L = lab[..., 0]
+    a = lab[..., 1]
+    bv = lab[..., 2]
+    l_ = L + 0.3963377774 * a + 0.2158037573 * bv
+    m_ = L - 0.1055613458 * a - 0.0638541728 * bv
+    s_ = L - 0.0894841775 * a - 1.2914855480 * bv
+    lv = l_ * l_ * l_
+    m = m_ * m_ * m_
+    s = s_ * s_ * s_
+    r = +4.0767416621 * lv - 3.3077115913 * m + 0.2309699292 * s
+    g = -1.2684380046 * lv + 2.6097574011 * m - 0.3413193965 * s
+    b = -0.0041960863 * lv - 0.7034186147 * m + 1.7076147010 * s
+    return np.stack((r, g, b), axis=-1).astype(np.float32)
+
+
+def _srgb_to_linear_torch(srgb: torch.Tensor) -> torch.Tensor:
+    x = srgb.clamp(0.0, 1.0)
+    return torch.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055).pow(2.4))
+
+
+def _linear_to_srgb_torch(lin: torch.Tensor) -> torch.Tensor:
+    x = lin.clamp(0.0, 1.0)
+    return torch.where(
+        x <= 0.0031308, 12.92 * x, 1.055 * x.clamp_min(1e-12).pow(1.0 / 2.4) - 0.055
+    ).clamp(0.0, 1.0)
+
+
+def _signed_cbrt_torch(x: torch.Tensor) -> torch.Tensor:
+    return (
+        torch.sign(x) * x.abs().clamp_min(1e-12).pow(1.0 / 3.0) * (x != 0).to(x.dtype)
+    )
+
+
+def _linear_rgb_to_oklab_torch(
+    lin: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Convert ``[3, H, W]`` linear RGB tensor to ``(L, a, b)`` each ``[1, H, W]``."""
+    r, g, b = lin[0:1], lin[1:2], lin[2:3]
+    l_ = _signed_cbrt_torch(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+    m_ = _signed_cbrt_torch(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+    s_ = _signed_cbrt_torch(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+    L = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_
+    a = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
+    bv = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+    return L, a, bv
+
+
+def _oklab_to_linear_rgb_torch(
+    L: torch.Tensor, a: torch.Tensor, bv: torch.Tensor
+) -> torch.Tensor:
+    l_ = L + 0.3963377774 * a + 0.2158037573 * bv
+    m_ = L - 0.1055613458 * a - 0.0638541728 * bv
+    s_ = L - 0.0894841775 * a - 1.2914855480 * bv
+    lv = l_ * l_ * l_
+    m = m_ * m_ * m_
+    s = s_ * s_ * s_
+    r = +4.0767416621 * lv - 3.3077115913 * m + 0.2309699292 * s
+    g = -1.2684380046 * lv + 2.6097574011 * m - 0.3413193965 * s
+    b = -0.0041960863 * lv - 0.7034186147 * m + 1.7076147010 * s
+    return torch.cat((r, g, b), dim=0)
+
+
+def _compress_oklab_to_srgb_gamut_torch(
+    L: torch.Tensor, a: torch.Tensor, bv: torch.Tensor
+) -> torch.Tensor:
+    """Convert Oklab to linear RGB, scaling chroma toward 0 where out of sRGB gamut."""
+    Lc = L.clamp(0.0, 1.0)
+    lin = _oklab_to_linear_rgb_torch(Lc, a, bv)
+    out = (lin.amin(dim=0, keepdim=True) < 0.0) | (lin.amax(dim=0, keepdim=True) > 1.0)
+    if not bool(out.any()):
+        return lin.clamp(0.0, 1.0)
+
+    lo = torch.zeros_like(Lc)
+    hi = torch.ones_like(Lc)
+    for _ in range(5):
+        mid = 0.5 * (lo + hi)
+        test = _oklab_to_linear_rgb_torch(Lc, a * mid, bv * mid)
+        inside = (test.amin(dim=0, keepdim=True) >= 0.0) & (
+            test.amax(dim=0, keepdim=True) <= 1.0
+        )
+        lo = torch.where(inside, mid, lo)
+        hi = torch.where(inside, hi, mid)
+
+    scale = torch.where(out, lo, torch.ones_like(Lc))
+    return _oklab_to_linear_rgb_torch(Lc, a * scale, bv * scale).clamp(0.0, 1.0)
+
+
+def _color_tuple_to_linear_np(color: tuple[float, float, float]) -> np.ndarray:
+    """Convert a preset/custom ``[0..255]`` RGB tuple or legacy normalized chroma ratio to linear RGB."""
+    arr = np.asarray(color, dtype=np.float32).reshape(3)
+    if not np.isfinite(arr).all():
+        return np.array([0.25, 0.25, 0.25], dtype=np.float32)
+    if float(arr.max()) <= 2.5:
+        # Legacy normalized chroma ratios (around 1.0) -> mid-luminance sRGB.
+        luma = max(1e-6, float(arr @ LUMA_WEIGHTS))
+        srgb = np.clip((arr / luma) * 0.5, 0.0, 1.0)
+        return _srgb_to_linear_np(srgb)
+    return _srgb_to_linear_np(np.clip(arr / 255.0, 0.0, 1.0))
+
+
+# ---------------------------------------------------------------------------
+# Phase 1: Coarse geometric eye mask & 512x512 pixel-refined EyeRegion analysis
+# ---------------------------------------------------------------------------
+
+
+def _bilinear_sample(img: np.ndarray, xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
+    """Fast vectorized bilinear sampling of a 2D float32 array at ``(xs, ys)``."""
+    h, w = img.shape
+    x = np.clip(xs, 0.0, float(w - 1) - 1e-4)
+    y = np.clip(ys, 0.0, float(h - 1) - 1e-4)
+    x0 = np.floor(x).astype(np.int32)
+    y0 = np.floor(y).astype(np.int32)
+    x1 = np.minimum(x0 + 1, w - 1)
+    y1 = np.minimum(y0 + 1, h - 1)
+    wx = x - x0
+    wy = y - y0
+    top = img[y0, x0] * (1.0 - wx) + img[y0, x1] * wx
+    bot = img[y1, x0] * (1.0 - wx) + img[y1, x1] * wx
+    return top * (1.0 - wy) + bot * wy
+
+
+def _validate_eye_geometry(
+    points: np.ndarray, index: int, ids: tuple[int, ...]
+) -> (
+    tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float, float, float] | None
+):
+    """Validate 478-landmark eye openness and iris geometry, returning key geometric primitives."""
     lid = points[list(ids)]
     center = points[index]
     edge = points[index + 1 : index + 5]
@@ -268,7 +525,22 @@ def eye_mask(
     if visible < 0.025:
         return None
 
-    size = int(math.ceil(max(rx, ry) * 1.22 + 3))
+    return lid, center, axis, rx, ry, width, aperture, visible
+
+
+def eye_mask(
+    points: np.ndarray,
+    index: int,
+    ids: tuple[int, ...],
+    scale: float = 1.0,
+) -> tuple[int, int, np.ndarray] | None:
+    """Return a local feathered iris annulus ``(x0, y0, alpha)`` clipped to the eyelid polygon."""
+    geom = _validate_eye_geometry(points, index, ids)
+    if geom is None:
+        return None
+    lid, center, axis, rx, ry, _width, _aperture, visible = geom
+
+    size = math.ceil(max(rx, ry) * 1.22 + 3)
     x, y = np.rint(center).astype(int)
     x0, x1 = max(0, int(x) - size), min(512, int(x) + size + 1)
     y0, y1 = max(0, int(y) - size), min(512, int(y) + size + 1)
@@ -299,7 +571,7 @@ def eye_mask(
 
 
 def regions(
-    points: Optional[np.ndarray], scale: float = 1.0
+    points: np.ndarray | None, scale: float = 1.0
 ) -> list[tuple[int, int, np.ndarray]]:
     if points is None:
         return []
@@ -310,22 +582,657 @@ def regions(
     ]
 
 
+def _search_lateral_limbus(
+    contrast_field: np.ndarray,
+    lid_cov: np.ndarray,
+    cx_local: float,
+    cy_local: float,
+    rx_0: float,
+    ry_0: float,
+    hx: float,
+    hy: float,
+    dx_vals: np.ndarray,
+    dy_vals: np.ndarray,
+    r_scales: np.ndarray,
+    cx_prior: float,
+    cy_prior: float,
+) -> tuple[float, float, float, float]:
+    """Vectorized lateral-arc Daugman limbus search over ``(dx, dy, r_scale)``."""
+    h, w = contrast_field.shape
+    nx, ny = -hy, hx  # perpendicular to horizontal eye axis
+    aspect = ry_0 / max(rx_0, 1e-4)
+
+    # Candidate grid: shape (C, 1) where C = len(dx) * len(dy) * len(r_scales)
+    g_dx, g_dy, g_rs = np.meshgrid(dx_vals, dy_vals, r_scales, indexing="ij")
+    cand_cx = (cx_local + g_dx.ravel())[:, None]
+    cand_cy = (cy_local + g_dy.ravel())[:, None]
+    cand_rx = (rx_0 * g_rs.ravel())[:, None]
+    cand_ry = cand_rx * aspect
+    cand_rs = g_rs.ravel()
+
+    # Arc offsets along eye-aligned horizontal/vertical directions: shape (1, A)
+    cos_a = _LATERAL_COS[None, :]
+    sin_a = _LATERAL_SIN[None, :]
+
+    # Sample at r - 1.5 (inner iris), r (border), and r + 1.5 (outer sclera)
+    r_in_x = np.maximum(cand_rx - 1.5, 2.0)
+    r_in_y = np.maximum(cand_ry - 1.5, 2.0)
+    r_out_x = cand_rx + 1.5
+    r_out_y = cand_ry + 1.5
+
+    def _pts(rad_x: np.ndarray, rad_y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        lx = rad_x * cos_a
+        ly = rad_y * sin_a
+        return cand_cx + lx * hx + ly * nx, cand_cy + lx * hy + ly * ny
+
+    mx, my = _pts(cand_rx, cand_ry)
+    ix, iy = _pts(r_in_x, r_in_y)
+    ox, oy = _pts(r_out_x, r_out_y)
+
+    in_bounds = (
+        (ix >= 1.0)
+        & (ix <= w - 2.0)
+        & (iy >= 1.0)
+        & (iy <= h - 2.0)
+        & (ox >= 1.0)
+        & (ox <= w - 2.0)
+        & (oy >= 1.0)
+        & (oy <= h - 2.0)
+    )
+    mid_lid = _bilinear_sample(lid_cov, mx, my)
+    valid = in_bounds & (mid_lid > 0.52)
+    vis_count = valid.sum(axis=1)
+
+    b_in = _bilinear_sample(contrast_field, ix, iy)
+    b_out = _bilinear_sample(contrast_field, ox, oy)
+    diff = np.where(valid, b_out - b_in, 0.0)
+    mean_step = diff.sum(axis=1) / np.maximum(vis_count, 1)
+
+    # Require enough visible lateral arc samples and a positive outward step.
+    prior_dx = cand_cx[:, 0] - cx_prior
+    prior_dy = cand_cy[:, 0] - cy_prior
+    prior_pen = 0.025 * (
+        (prior_dx * prior_dx + prior_dy * prior_dy) / max(rx_0 * rx_0, 1.0)
+        + 1.5 * (cand_rs - 1.0) ** 2
+    )
+    scores = np.where(vis_count >= 6, mean_step - prior_pen, -1e9)
+    best_idx = int(np.argmax(scores))
+    if scores[best_idx] <= -1e8:
+        return cx_local, cy_local, 1.0, 0.0
+    return (
+        float(cand_cx[best_idx, 0]),
+        float(cand_cy[best_idx, 0]),
+        float(cand_rs[best_idx]),
+        float(max(0.0, mean_step[best_idx])),
+    )
+
+
+def _analyze_single_eye(
+    rgb_512_np: np.ndarray | None,
+    points: np.ndarray,
+    eye_slot: int,
+    index: int,
+    ids: tuple[int, ...],
+    scale: float = 1.0,
+    auto_fit: bool = True,
+    temporal_state: IrisTemporalState | None = None,
+    update_temporal: bool = True,
+) -> EyeRegion | None:
+    """Build a refined 512x512 ``EyeRegion`` using 478 landmarks plus optional pixel refinement."""
+    geom = _validate_eye_geometry(points, index, ids)
+    if geom is None:
+        return None
+    lid, center, axis, rx_0, ry_0, width, _aperture, visible = geom
+
+    # Padded ROI covering the full eyelid opening + outer skin ring for tissue sampling.
+    pad = math.ceil(max(rx_0, ry_0) * 0.45 + 12)
+    x0 = max(
+        0,
+        math.floor(min(float(lid[:, 0].min()), float(center[0]) - rx_0 * 1.3)) - pad,
+    )
+    y0 = max(
+        0,
+        math.floor(min(float(lid[:, 1].min()), float(center[1]) - ry_0 * 1.3)) - pad,
+    )
+    x1 = min(
+        512,
+        math.ceil(max(float(lid[:, 0].max()), float(center[0]) + rx_0 * 1.3)) + pad + 1,
+    )
+    y1 = min(
+        512,
+        math.ceil(max(float(lid[:, 1].max()), float(center[1]) + ry_0 * 1.3)) + pad + 1,
+    )
+    roi_w = x1 - x0
+    roi_h = y1 - y0
+    if roi_w < 8 or roi_h < 8:
+        return None
+
+    # 4x supersampled eyelid polygon coverage + inward feathering.
+    lid_hi = np.zeros((roi_h * 4, roi_w * 4), dtype=np.uint8)
+    poly = np.rint((lid - [x0, y0]) * 4 + 1.5).astype(np.int32)
+    cv2.fillPoly(lid_hi, [poly], 255)
+    lid_cov = (
+        cv2.resize(lid_hi, (roi_w, roi_h), interpolation=cv2.INTER_AREA).astype(
+            np.float32
+        )
+        / 255.0
+    )
+    lid_mask = lid_cov * cv2.GaussianBlur(lid_cov, (5, 5), 0.9)
+
+    u, v = axis / rx_0
+    eye_h = (lid[8] - lid[0]) / width
+    hx, hy = float(eye_h[0]), float(eye_h[1])
+
+    xs_grid = np.arange(x0, x1, dtype=np.float32)[None, :]
+    ys_grid = np.arange(y0, y1, dtype=np.float32)[:, None]
+
+    def _compute_r_norm(c_x: float, c_y: float, r_x: float, r_y: float) -> np.ndarray:
+        ddx = xs_grid - c_x
+        ddy = ys_grid - c_y
+        return np.sqrt(
+            ((ddx * u + ddy * v) / max(r_x, 1e-4)) ** 2
+            + ((ddy * u - ddx * v) / max(r_y, 1e-4)) ** 2
+        ).astype(np.float32)
+
+    cx = float(center[0])
+    cy = float(center[1])
+    rx = rx_0
+    ry = ry_0
+    pupil_r_ratio = 0.36
+    sclera_lin_rgb = np.array([0.72, 0.72, 0.72], dtype=np.float32)
+    sclera_luma = 0.85
+    sclera_confidence = 0.0
+    iris_oklab_median = np.array([0.50, 0.0, 0.0], dtype=np.float32)
+    quality = float(np.clip(visible, 0.0, 1.0))
+
+    if rgb_512_np is None or not auto_fit:
+        r_norm = _compute_r_norm(cx, cy, rx, ry)
+        alpha = (
+            lid_mask
+            * _ramp(0.29, 0.46, r_norm)
+            * (1.0 - _ramp(0.77, 1.01, r_norm / scale))
+            * visible
+        ).astype(np.float32)
+        if float(alpha.max()) < 0.02:
+            return None
+        return EyeRegion(
+            eye_index=eye_slot,
+            x0=x0,
+            y0=y0,
+            alpha=alpha,
+            r_norm=r_norm,
+            cx=cx,
+            cy=cy,
+            rx=rx,
+            ry=ry,
+            pupil_r_ratio=pupil_r_ratio,
+            sclera_lin_rgb=sclera_lin_rgb,
+            sclera_luma=sclera_luma,
+            sclera_confidence=sclera_confidence,
+            iris_oklab_median=iris_oklab_median,
+            quality=quality,
+            visible=visible,
+        )
+
+    # --- Pixel-level refinement on the 512x512 eye patch ---
+    patch_u8 = rgb_512_np[y0:y1, x0:x1]
+    patch_01 = patch_u8.astype(np.float32) / 255.0
+    patch_lin = _srgb_to_linear_np(patch_01)
+    patch_oklab = _linear_rgb_to_oklab_np(patch_lin)
+    L_map = patch_oklab[..., 0]
+    a_map = patch_oklab[..., 1]
+    b_map = patch_oklab[..., 2]
+    C_map = np.hypot(a_map, b_map).astype(np.float32)
+
+    r_init = _compute_r_norm(cx, cy, rx_0, ry_0)
+
+    # 1. Sample eyelid skin reference from ring just outside eyelid polygon.
+    lid_bin = (lid_cov > 0.35).astype(np.uint8)
+    k_inner = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    k_outer = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+    skin_ring = (
+        (cv2.dilate(lid_bin, k_outer) > 0)
+        & ~(cv2.dilate(lid_bin, k_inner) > 0)
+        & (L_map > 0.18)
+        & (L_map < 0.94)
+    )
+    skin_oklab: np.ndarray | None = None
+    if int(np.count_nonzero(skin_ring)) >= 18:
+        skin_oklab = np.median(patch_oklab[skin_ring], axis=0).astype(np.float32)
+
+    # 2. Initial iris core estimate for building the limbus contrast map.
+    init_iris_mask = (
+        (r_init < 0.78) & (lid_cov > 0.65) & (L_map > 0.09) & (L_map < 0.88)
+    )
+    if int(np.count_nonzero(init_iris_mask)) >= 10:
+        c_iris_init = float(np.median(C_map[init_iris_mask]))
+    else:
+        c_iris_init = 0.0
+
+    # 3. Lateral-arc Daugman-style limbus search (coarse -> fine).
+    contrast_raw = (L_map + 0.55 * np.maximum(0.0, c_iris_init - C_map)).astype(
+        np.float32
+    )
+    contrast_field = cv2.GaussianBlur(contrast_raw, (3, 3), 0.7)
+
+    cx_loc_0 = cx - x0
+    cy_loc_0 = cy - y0
+    best_cx, best_cy, best_rs, raw_step = _search_lateral_limbus(
+        contrast_field,
+        lid_cov,
+        cx_loc_0,
+        cy_loc_0,
+        rx_0,
+        ry_0,
+        hx,
+        hy,
+        _COARSE_OFFSETS,
+        _COARSE_OFFSETS,
+        _COARSE_R_SCALES,
+        cx_loc_0,
+        cy_loc_0,
+    )
+    if raw_step > 0.03:
+        fine_rs = np.clip(best_rs + _FINE_R_DELTAS, 0.70, 1.26).astype(np.float32)
+        best_cx, best_cy, best_rs, raw_step = _search_lateral_limbus(
+            contrast_field,
+            lid_cov,
+            best_cx,
+            best_cy,
+            rx_0,
+            ry_0,
+            hx,
+            hy,
+            _FINE_OFFSETS,
+            _FINE_OFFSETS,
+            fine_rs,
+            cx_loc_0,
+            cy_loc_0,
+        )
+
+    fit_conf = float(_ramp(0.035, 0.14, raw_step))
+    cx = cx + fit_conf * (best_cx - cx_loc_0)
+    cy = cy + fit_conf * (best_cy - cy_loc_0)
+    rx_fitted = rx_0 * (1.0 + fit_conf * (best_rs - 1.0))
+    ry_fitted = ry_0 * (1.0 + fit_conf * (best_rs - 1.0))
+
+    # Clamp fitted radii safely.
+    rx = float(np.clip(rx_fitted, max(3.0, rx_0 * 0.70), min(40.0, rx_0 * 1.26)))
+    ry = float(np.clip(ry_fitted, max(3.0, ry_0 * 0.70), min(40.0, ry_0 * 1.26)))
+
+    # Smooth relative iris radius ratio over time in video playback to avoid breathing.
+    if temporal_state is not None and width > 12.0:
+        cur_ratio = rx / width
+        with temporal_state.lock:
+            prev_ratio = temporal_state.radius_ratio.get(eye_slot)
+            if prev_ratio is not None and 0.09 < prev_ratio < 0.39:
+                smooth_ratio = 0.65 * prev_ratio + 0.35 * cur_ratio
+            else:
+                smooth_ratio = cur_ratio
+            if update_temporal:
+                temporal_state.radius_ratio[eye_slot] = smooth_ratio
+        if update_temporal or prev_ratio is not None:
+            aspect = ry / max(rx, 1e-4)
+            rx = float(np.clip(smooth_ratio * width, 3.0, 40.0))
+            ry = float(np.clip(rx * aspect, 3.0, 40.0))
+
+    r_norm = _compute_r_norm(cx, cy, rx, ry)
+
+    # 4. Stroma reference (prefer unshadowed lower/mid stroma) & adaptive pupil detection.
+    stroma_sel = (
+        (r_norm >= 0.48)
+        & (r_norm <= 0.82)
+        & (lid_cov > 0.60)
+        & (L_map > 0.06)
+        & (L_map < 0.88)
+        & (patch_u8.max(axis=2) < 238)
+    )
+    lit_stroma_sel = stroma_sel & (ys_grid >= cy - 0.15 * ry)
+    if int(np.count_nonzero(lit_stroma_sel)) >= 8:
+        iris_oklab_median = np.median(patch_oklab[lit_stroma_sel], axis=0).astype(
+            np.float32
+        )
+    elif int(np.count_nonzero(stroma_sel)) >= 8:
+        iris_oklab_median = np.median(patch_oklab[stroma_sel], axis=0).astype(
+            np.float32
+        )
+    elif int(np.count_nonzero(init_iris_mask)) >= 8:
+        iris_oklab_median = np.median(patch_oklab[init_iris_mask], axis=0).astype(
+            np.float32
+        )
+    L_stroma = float(iris_oklab_median[0])
+
+    adaptive_pupil = False
+    if L_stroma > 0.16:
+        dark_thresh = min(L_stroma * 0.60, L_stroma - 0.075)
+        pupil_cand = (
+            (r_norm <= 0.60) & (lid_cov > 0.45) & (L_map < dark_thresh)
+        ).astype(np.uint8)
+        if int(np.count_nonzero(pupil_cand)) >= 6:
+            _num_lbl, lbl_img = cv2.connectedComponents(pupil_cand, connectivity=8)
+            core_labels = set(np.unique(lbl_img[(r_norm <= 0.25) & (lbl_img > 0)]))
+            if core_labels:
+                pupil_blob = np.isin(lbl_img, list(core_labels))
+                pupil_area = int(np.count_nonzero(pupil_blob))
+                if pupil_area >= 6:
+                    equiv_r = math.sqrt(pupil_area / math.pi)
+                    denom_r = math.sqrt(max(rx * ry, 1.0))
+                    pupil_r_ratio = float(np.clip(equiv_r / denom_r, 0.22, 0.54))
+                    adaptive_pupil = True
+
+    if adaptive_pupil:
+        pupil_cutout = _ramp(pupil_r_ratio * 0.88, pupil_r_ratio * 1.28, r_norm)
+    else:
+        pupil_cutout = _ramp(0.29, 0.46, r_norm)
+
+    # 5. Clean sclera sampling outside snapped iris circle inside eyelid opening.
+    sclera_cand = (
+        (lid_cov > 0.65)
+        & (r_norm > 1.15)
+        & (L_map > max(0.22, L_stroma + 0.04))
+        & (patch_u8.max(axis=2) < 252)
+    )
+    n_sclera_cand = int(np.count_nonzero(sclera_cand))
+    sclera_oklab: np.ndarray | None = None
+    if n_sclera_cand >= 10:
+        cand_L = L_map[sclera_cand]
+        cand_C = C_map[sclera_cand]
+        sclera_score = cand_L - 1.4 * cand_C
+        cutoff = float(np.percentile(sclera_score, 65.0))
+        top_mask = sclera_score >= cutoff
+        if int(np.count_nonzero(top_mask)) >= 6:
+            cand_lin = patch_lin[sclera_cand][top_mask]
+            cand_lab = patch_oklab[sclera_cand][top_mask]
+            sclera_lin_rgb = np.median(cand_lin, axis=0).astype(np.float32)
+            sclera_oklab = np.median(cand_lab, axis=0).astype(np.float32)
+            sclera_luma = float(np.clip(sclera_oklab[0], 0.35, 0.99))
+            n_top = int(np.count_nonzero(top_mask))
+            sclera_confidence = float(
+                _ramp(6.0, 28.0, float(n_top))
+                * _ramp(0.04, 0.16, sclera_luma - L_stroma)
+            )
+
+    # Temporal smoothing for normalized sclera white balance in video playback.
+    if temporal_state is not None and sclera_confidence > 0.20:
+        s_luma_lin = max(1e-5, float(sclera_lin_rgb @ LUMA_WEIGHTS))
+        cur_wb = np.clip(sclera_lin_rgb / s_luma_lin, 0.65, 1.45).astype(np.float32)
+        with temporal_state.lock:
+            prev_wb = temporal_state.sclera_wb.get(eye_slot)
+            if prev_wb is not None:
+                smooth_wb = (0.75 * prev_wb + 0.25 * cur_wb).astype(np.float32)
+            else:
+                smooth_wb = cur_wb
+            if update_temporal:
+                temporal_state.sclera_wb[eye_slot] = smooth_wb
+        if update_temporal or prev_wb is not None:
+            sclera_lin_rgb = (smooth_wb * s_luma_lin).astype(np.float32)
+
+    # 6. Soft tissue gating (sclera & eyelid-skin bleed suppression).
+    outer_falloff = 1.0 - _ramp(0.79, 1.02, r_norm / scale)
+    alpha = (lid_mask * pupil_cutout * outer_falloff * visible).astype(np.float32)
+
+    tissue_keep = np.ones((roi_h, roi_w), dtype=np.float32)
+    diff_iris = np.linalg.norm(
+        patch_oklab - iris_oklab_median[None, None, :], axis=2
+    ).astype(np.float32)
+
+    if (
+        sclera_oklab is not None
+        and sclera_confidence > 0.15
+        and (sclera_luma - L_stroma) > 0.06
+    ):
+        diff_sclera = np.linalg.norm(
+            patch_oklab - sclera_oklab[None, None, :], axis=2
+        ).astype(np.float32)
+        outer_zone = _ramp(0.72, 0.90, r_norm)
+        bright_enough = _ramp(
+            0.45 * (L_stroma + sclera_luma),
+            0.70 * sclera_luma + 0.30 * L_stroma,
+            L_map,
+        )
+        sclera_closer = _ramp(0.90, 0.45, diff_sclera / (diff_iris + 1e-4))
+        sclera_reject = sclera_confidence * outer_zone * bright_enough * sclera_closer
+        tissue_keep *= np.clip(1.0 - sclera_reject, 0.0, 1.0)
+
+    if skin_oklab is not None:
+        skin_iris_sep = float(np.linalg.norm(skin_oklab - iris_oklab_median))
+        if skin_iris_sep > 0.10:
+            diff_skin = np.linalg.norm(
+                patch_oklab - skin_oklab[None, None, :], axis=2
+            ).astype(np.float32)
+            sep_conf = float(_ramp(0.10, 0.22, skin_iris_sep))
+            lid_border = np.maximum(
+                1.0 - _ramp(0.55, 0.96, lid_mask), _ramp(0.76, 0.95, r_norm)
+            )
+            skin_closer = _ramp(0.78, 0.35, diff_skin / (diff_iris + 1e-4))
+            skin_reject = sep_conf * lid_border * skin_closer
+            tissue_keep *= np.clip(1.0 - skin_reject, 0.0, 1.0)
+
+    tissue_keep = cv2.GaussianBlur(tissue_keep, (3, 3), 0.6)
+    alpha = (alpha * tissue_keep).astype(np.float32)
+
+    if float(alpha.max()) < 0.02:
+        return None
+
+    # 7. Eye quality metric (for multi-face weighting & picking sharpest thumbnail).
+    gray_u8 = cv2.cvtColor(patch_u8, cv2.COLOR_RGB2GRAY)
+    lap = cv2.Laplacian(gray_u8, cv2.CV_32F)
+    iris_px_mask = alpha > 0.35
+    iris_px_count = int(np.count_nonzero(iris_px_mask))
+    if iris_px_count >= 12:
+        sharpness = float(np.var(lap[iris_px_mask]))
+    else:
+        sharpness = float(np.var(lap))
+    sharp_score = float(_ramp(15.0, 600.0, sharpness))
+    size_score = float(_ramp(40.0, 480.0, float(iris_px_count)))
+    quality = float(
+        np.clip(
+            0.35 * visible
+            + 0.25 * size_score
+            + 0.25 * sharp_score
+            + 0.15 * sclera_confidence,
+            0.05,
+            1.0,
+        )
+    )
+
+    return EyeRegion(
+        eye_index=eye_slot,
+        x0=x0,
+        y0=y0,
+        alpha=alpha,
+        r_norm=r_norm,
+        cx=cx,
+        cy=cy,
+        rx=rx,
+        ry=ry,
+        pupil_r_ratio=pupil_r_ratio,
+        sclera_lin_rgb=sclera_lin_rgb,
+        sclera_luma=sclera_luma,
+        sclera_confidence=sclera_confidence,
+        iris_oklab_median=iris_oklab_median,
+        quality=quality,
+        visible=visible,
+    )
+
+
+def analyze_eyes(
+    rgb_512_np: np.ndarray | None,
+    points: np.ndarray | None,
+    scale: float = 1.0,
+    auto_fit: bool = True,
+    temporal_state: IrisTemporalState | None = None,
+    update_temporal: bool = True,
+) -> list[EyeRegion]:
+    """Analyze visible eyes on a 512x512 RGB image using 478 landmarks and optional pixel refinement."""
+    if points is None:
+        return []
+    results: list[EyeRegion] = []
+    for eye_slot, (ix, ids) in enumerate(EYES):
+        region = _analyze_single_eye(
+            rgb_512_np,
+            points,
+            eye_slot,
+            ix,
+            ids,
+            scale=scale,
+            auto_fit=auto_fit,
+            temporal_state=temporal_state,
+            update_temporal=update_temporal,
+        )
+        if region is not None:
+            results.append(region)
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: Input-face / embedding iris profile extraction, aggregation & cache
+# ---------------------------------------------------------------------------
+
+
+def _get_function_worker(worker_or_mw: Any) -> Any:
+    fw = getattr(worker_or_mw, "function_worker", None)
+    if fw is not None:
+        return fw
+    mw = getattr(worker_or_mw, "main_window", None)
+    if mw is not None:
+        return getattr(mw, "function_worker", None)
+    return None
+
+
+def _get_main_window(worker_or_mw: Any) -> Any:
+    mw = getattr(worker_or_mw, "main_window", None)
+    if mw is not None:
+        return mw
+    if hasattr(worker_or_mw, "input_faces") or hasattr(
+        worker_or_mw, "merged_embeddings"
+    ):
+        return worker_or_mw
+    return None
+
+
 def _detect_from_worker(
-    worker: Any, rgb_256_nchw: torch.Tensor
-) -> Optional[np.ndarray]:
+    worker_or_mw: Any, rgb_256_nchw: torch.Tensor
+) -> np.ndarray | None:
     """Run ``FaceLandmark478`` through VisoMaster's GPU-accelerated ``FaceLandmarkDetectors``."""
-    fw = getattr(worker, "function_worker", None)
+    fw = _get_function_worker(worker_or_mw)
     fld = getattr(fw, "face_landmark_detectors", None)
     if fld is None:
         return None
     return fld.detect_face_landmark_478_aligned(rgb_256_nchw)
 
 
-def sample_photo(
+def _encode_eye_thumbnail_b64(rgb512: np.ndarray, eye: EyeRegion) -> str:
+    """Crop a centered 64x48 RGB close-up of ``eye`` and encode it as base64 PNG."""
+    half_w = max(18.0, eye.rx * 1.9)
+    half_h = half_w * 0.75
+    x0 = max(0, round(eye.cx - half_w))
+    x1 = min(rgb512.shape[1], round(eye.cx + half_w))
+    y0 = max(0, round(eye.cy - half_h))
+    y1 = min(rgb512.shape[0], round(eye.cy + half_h))
+    if x1 - x0 < 8 or y1 - y0 < 6:
+        return ""
+    crop_rgb = rgb512[y0:y1, x0:x1]
+    interp = cv2.INTER_AREA if crop_rgb.shape[1] > 64 else cv2.INTER_CUBIC
+    thumb_rgb = cv2.resize(crop_rgb, (64, 48), interpolation=interp)
+    thumb_bgr = cv2.cvtColor(thumb_rgb, cv2.COLOR_RGB2BGR)
+    ok, buf = cv2.imencode(".png", thumb_bgr)
+    if not ok:
+        return ""
+    encoded = base64.b64encode(buf.tobytes()).decode("ascii")
+    return encoded if len(encoded) <= _MAX_THUMBNAIL_B64_LEN else ""
+
+
+def sanitize_profile(data: Any) -> dict[str, Any] | None:
+    """Validate and sanitize a serialized ``iris_profile`` dictionary."""
+    if not isinstance(data, dict):
+        return None
+
+    def _clean_rgb(val: Any) -> list[float] | None:
+        if not isinstance(val, (list, tuple)) or len(val) != 3:
+            return None
+        try:
+            nums = [float(v) for v in val]
+        except (TypeError, ValueError):
+            return None
+        if not all(math.isfinite(v) for v in nums):
+            return None
+        return [float(np.clip(v, 0.0, 255.0)) for v in nums]
+
+    def _clean_lin(val: Any, fallback_rgb: list[float]) -> list[float]:
+        if isinstance(val, (list, tuple)) and len(val) == 3:
+            try:
+                nums = [float(v) for v in val]
+                if all(math.isfinite(v) for v in nums):
+                    return [float(np.clip(v, 0.0, 1.0)) for v in nums]
+            except (TypeError, ValueError):
+                pass
+        lin = _srgb_to_linear_np(np.asarray(fallback_rgb, dtype=np.float32) / 255.0)
+        return [float(lin[0]), float(lin[1]), float(lin[2])]
+
+    rgb = _clean_rgb(data.get("rgb"))
+    if rgb is None:
+        return None
+    lin_rgb = _clean_lin(data.get("linear_rgb"), rgb)
+    inner_rgb = _clean_rgb(data.get("inner_rgb")) or list(rgb)
+    outer_rgb = _clean_rgb(data.get("outer_rgb")) or list(rgb)
+
+    try:
+        lightness_ratio = float(data.get("lightness_ratio", 0.45))
+        if not math.isfinite(lightness_ratio):
+            lightness_ratio = 0.45
+    except (TypeError, ValueError):
+        lightness_ratio = 0.45
+    lightness_ratio = float(np.clip(lightness_ratio, 0.12, 0.90))
+
+    try:
+        quality = float(data.get("quality", 0.5))
+        if not math.isfinite(quality):
+            quality = 0.5
+    except (TypeError, ValueError):
+        quality = 0.5
+    quality = float(np.clip(quality, 0.0, 1.0))
+
+    try:
+        sample_count = max(1, int(data.get("sample_count", 1)))
+    except (TypeError, ValueError):
+        sample_count = 1
+
+    thumb = data.get("thumbnail_png_b64", "")
+    if not isinstance(thumb, str) or len(thumb) > _MAX_THUMBNAIL_B64_LEN:
+        thumb = ""
+    elif thumb:
+        try:
+            raw = base64.b64decode(thumb, validate=True)
+            if not raw.startswith(b"\x89PNG"):
+                thumb = ""
+        except (ValueError, binascii.Error):
+            thumb = ""
+
+    source_label = str(data.get("source_label", "") or "")[:120]
+    return {
+        "version": 1,
+        "rgb": rgb,
+        "linear_rgb": lin_rgb,
+        "inner_rgb": inner_rgb,
+        "outer_rgb": outer_rgb,
+        "lightness_ratio": lightness_ratio,
+        "sclera_wb_applied": bool(data.get("sclera_wb_applied", False)),
+        "quality": quality,
+        "sample_count": sample_count,
+        "source_label": source_label,
+        "thumbnail_png_b64": thumb,
+    }
+
+
+def sample_photo_profile(
     rgb512: np.ndarray,
-    detect_fn: Callable[[torch.Tensor], Optional[np.ndarray]],
-) -> Optional[tuple[float, float, float]]:
-    """Extract robust iris chromaticity from a 512x512 RGB aligned face image."""
+    detect_fn: Callable[[torch.Tensor], np.ndarray | None],
+    *,
+    include_thumbnail: bool = True,
+    source_label: str = "",
+) -> dict[str, Any] | None:
+    """Extract a sclera-white-balanced 2-zone iris profile from a 512x512 RGB aligned face."""
     rgb256 = cv2.resize(rgb512, (256, 256), interpolation=cv2.INTER_AREA)
     tensor_256 = (
         torch.from_numpy(np.ascontiguousarray(rgb256.transpose(2, 0, 1)))
@@ -334,23 +1241,207 @@ def sample_photo(
         .unsqueeze(0)
     )
     points = detect_fn(tensor_256)
-    samples = []
-    for x, y, a in regions(points, 0.96):
-        patch = rgb512[y : y + a.shape[0], x : x + a.shape[1]].astype(np.float32)
-        luma = patch @ LUMA_WEIGHTS
-        ok = (a > 0.54) & (luma > 22.0) & (luma < 192.0) & (patch.max(2) < 222.0)
-        if int(np.count_nonzero(ok)) < 14:
-            continue
-        lo, hi = np.percentile(luma[ok], [12, 80])
-        ok &= (luma >= lo) & (luma <= hi)
-        if int(ok.sum()) >= 8:
-            samples.append(patch[ok] / luma[ok][:, None])
-    if not samples:
+    eyes = analyze_eyes(
+        rgb512, points, scale=0.96, auto_fit=True, update_temporal=False
+    )
+    if not eyes:
         return None
-    chroma = np.median(np.concatenate(samples, axis=0), axis=0)
-    chroma = chroma / max(1e-6, float(chroma @ LUMA_WEIGHTS))
-    clipped = np.clip(chroma, 0.22, 1.9)
-    return (float(clipped[0]), float(clipped[1]), float(clipped[2]))
+
+    eye_lin_samples: list[np.ndarray] = []
+    inner_lin_samples: list[np.ndarray] = []
+    outer_lin_samples: list[np.ndarray] = []
+    l_ratios: list[float] = []
+    weights: list[float] = []
+    wb_any = False
+    best_eye: EyeRegion | None = None
+    best_quality = -1.0
+
+    for eye in eyes:
+        patch_u8 = rgb512[
+            eye.y0 : eye.y0 + eye.alpha.shape[0],
+            eye.x0 : eye.x0 + eye.alpha.shape[1],
+        ]
+        patch_lin = _srgb_to_linear_np(patch_u8.astype(np.float32) / 255.0)
+        patch_oklab = _linear_rgb_to_oklab_np(patch_lin)
+        L_map = patch_oklab[..., 0]
+        C_map = np.hypot(patch_oklab[..., 1], patch_oklab[..., 2])
+
+        # Exclude dark pupil core and bright specular glints.
+        l_spec_cut = min(
+            0.88,
+            max(float(eye.iris_oklab_median[0]) + 0.24, 0.72),
+        )
+        is_glint = ((L_map > l_spec_cut) & (C_map < 0.08)) | (
+            patch_u8.max(axis=2) >= 232
+        )
+        ok = (eye.alpha > 0.45) & (L_map > 0.08) & (L_map < 0.90) & (~is_glint)
+        if int(np.count_nonzero(ok)) < 12:
+            continue
+
+        # Trim extreme dark/bright tails inside the iris annulus.
+        lo_l, hi_l = np.percentile(L_map[ok], [12, 82])
+        ok_trim = ok & (L_map >= lo_l) & (L_map <= hi_l)
+        if int(np.count_nonzero(ok_trim)) < 8:
+            ok_trim = ok
+
+        med_lin = np.median(patch_lin[ok_trim], axis=0).astype(np.float32)
+
+        inner_mask = ok_trim & (eye.r_norm < 0.56)
+        outer_mask = ok_trim & (eye.r_norm >= 0.56) & (eye.r_norm <= 0.86)
+        inner_lin = (
+            np.median(patch_lin[inner_mask], axis=0).astype(np.float32)
+            if int(np.count_nonzero(inner_mask)) >= 6
+            else med_lin.copy()
+        )
+        outer_lin = (
+            np.median(patch_lin[outer_mask], axis=0).astype(np.float32)
+            if int(np.count_nonzero(outer_mask)) >= 6
+            else med_lin.copy()
+        )
+
+        # Sclera white balance (chromatic adaptation back to neutral D65 reflectance).
+        if eye.sclera_confidence > 0.18:
+            s_luma_lin = max(1e-5, float(eye.sclera_lin_rgb @ LUMA_WEIGHTS))
+            wb_norm = np.clip(eye.sclera_lin_rgb / s_luma_lin, 0.65, 1.45)
+            wb_gain = 1.0 + (0.85 * eye.sclera_confidence) * (wb_norm - 1.0)
+            med_lin = np.clip(med_lin / wb_gain, 0.0, 1.0)
+            inner_lin = np.clip(inner_lin / wb_gain, 0.0, 1.0)
+            outer_lin = np.clip(outer_lin / wb_gain, 0.0, 1.0)
+            wb_any = True
+
+        med_oklab = _linear_rgb_to_oklab_np(med_lin)
+        denom_l = max(0.58, eye.sclera_luma) if eye.sclera_confidence > 0.18 else 0.82
+        l_ratio = float(np.clip(med_oklab[0] / denom_l, 0.14, 0.86))
+
+        eye_lin_samples.append(med_lin)
+        inner_lin_samples.append(inner_lin)
+        outer_lin_samples.append(outer_lin)
+        l_ratios.append(l_ratio)
+        weights.append(max(0.05, eye.quality))
+        if eye.quality > best_quality:
+            best_quality = eye.quality
+            best_eye = eye
+
+    if not eye_lin_samples:
+        return None
+
+    w_arr = np.asarray(weights, dtype=np.float32)
+    w_arr /= float(w_arr.sum())
+    agg_lin = np.sum(np.stack(eye_lin_samples, axis=0) * w_arr[:, None], axis=0)
+    agg_inner_lin = np.sum(np.stack(inner_lin_samples, axis=0) * w_arr[:, None], axis=0)
+    agg_outer_lin = np.sum(np.stack(outer_lin_samples, axis=0) * w_arr[:, None], axis=0)
+    agg_l_ratio = float(np.sum(np.asarray(l_ratios, dtype=np.float32) * w_arr))
+
+    agg_rgb = (_linear_to_srgb_np(agg_lin) * 255.0).tolist()
+    agg_inner_rgb = (_linear_to_srgb_np(agg_inner_lin) * 255.0).tolist()
+    agg_outer_rgb = (_linear_to_srgb_np(agg_outer_lin) * 255.0).tolist()
+
+    thumb_b64 = (
+        _encode_eye_thumbnail_b64(rgb512, best_eye)
+        if include_thumbnail and best_eye is not None
+        else ""
+    )
+
+    return sanitize_profile(
+        {
+            "version": 1,
+            "rgb": agg_rgb,
+            "linear_rgb": [float(agg_lin[0]), float(agg_lin[1]), float(agg_lin[2])],
+            "inner_rgb": agg_inner_rgb,
+            "outer_rgb": agg_outer_rgb,
+            "lightness_ratio": agg_l_ratio,
+            "sclera_wb_applied": wb_any,
+            "quality": float(max(weights)),
+            "sample_count": len(eye_lin_samples),
+            "source_label": source_label,
+            "thumbnail_png_b64": thumb_b64,
+        }
+    )
+
+
+def sample_photo(
+    rgb512: np.ndarray,
+    detect_fn: Callable[[torch.Tensor], np.ndarray | None],
+) -> tuple[float, float, float] | None:
+    """Extract robust iris chromaticity from a 512x512 RGB aligned face image."""
+    profile = sample_photo_profile(rgb512, detect_fn, include_thumbnail=False)
+    if profile is None:
+        return None
+    rgb = np.asarray(profile["rgb"], dtype=np.float32)
+    return (float(rgb[0]), float(rgb[1]), float(rgb[2]))
+
+
+def _aggregate_profiles(
+    profiles: list[dict[str, Any]], source_label: str = ""
+) -> dict[str, Any] | None:
+    """Aggregate multiple ``iris_profile`` dicts using quality-weighted robust averaging."""
+    valid = [p for p in (sanitize_profile(x) for x in profiles) if p is not None]
+    if not valid:
+        return None
+    if len(valid) == 1:
+        out = dict(valid[0])
+        if source_label:
+            out["source_label"] = source_label
+        return out
+
+    lin_arr = np.asarray([p["linear_rgb"] for p in valid], dtype=np.float32)
+    inner_arr = _srgb_to_linear_np(
+        np.asarray([p["inner_rgb"] for p in valid], dtype=np.float32) / 255.0
+    )
+    outer_arr = _srgb_to_linear_np(
+        np.asarray([p["outer_rgb"] for p in valid], dtype=np.float32) / 255.0
+    )
+    lr_arr = np.asarray([p["lightness_ratio"] for p in valid], dtype=np.float32)
+    q_arr = np.asarray(
+        [max(0.05, float(p["quality"])) for p in valid], dtype=np.float32
+    )
+
+    if len(valid) >= 3:
+        # Robustly downweight outliers far from the median linear RGB (e.g., sunglasses/shadow).
+        med = np.median(lin_arr, axis=0)
+        dists = np.linalg.norm(lin_arr - med[None, :], axis=1)
+        mad = float(np.median(dists)) + 0.05
+        inlier_w = np.exp(-0.5 * (dists / (1.8 * mad)) ** 2).astype(np.float32)
+        w = q_arr * inlier_w
+    else:
+        w = q_arr
+
+    w_sum = float(w.sum())
+    w = (
+        (w / w_sum)
+        if w_sum > 1e-6
+        else np.full(len(valid), 1.0 / len(valid), dtype=np.float32)
+    )
+
+    agg_lin = np.sum(lin_arr * w[:, None], axis=0)
+    agg_inner = np.sum(inner_arr * w[:, None], axis=0)
+    agg_outer = np.sum(outer_arr * w[:, None], axis=0)
+    agg_lr = float(np.sum(lr_arr * w))
+
+    # Pick thumbnail from highest-quality profile that actually has one.
+    best_thumb = ""
+    best_q = -1.0
+    for p in valid:
+        t = p.get("thumbnail_png_b64") or ""
+        if t and float(p.get("quality", 0.0)) > best_q:
+            best_q = float(p.get("quality", 0.0))
+            best_thumb = t
+
+    return sanitize_profile(
+        {
+            "version": 1,
+            "rgb": (_linear_to_srgb_np(agg_lin) * 255.0).tolist(),
+            "linear_rgb": [float(agg_lin[0]), float(agg_lin[1]), float(agg_lin[2])],
+            "inner_rgb": (_linear_to_srgb_np(agg_inner) * 255.0).tolist(),
+            "outer_rgb": (_linear_to_srgb_np(agg_outer) * 255.0).tolist(),
+            "lightness_ratio": agg_lr,
+            "sclera_wb_applied": any(bool(p.get("sclera_wb_applied")) for p in valid),
+            "quality": float(q_arr.max()),
+            "sample_count": sum(int(p.get("sample_count", 1)) for p in valid),
+            "source_label": source_label or valid[0].get("source_label", ""),
+            "thumbnail_png_b64": best_thumb,
+        }
+    )
 
 
 def _aligned_input(card: Any):
@@ -361,8 +1452,7 @@ def _aligned_input(card: Any):
     if (
         points is not None
         and not photo.startswith(("\\\\", "//"))
-        and path.suffix.lower()
-        in {".png", ".bmp", ".jpg", ".jpeg", ".tiff", ".tif", ".webp"}
+        and path.suffix.lower() in _IMAGE_SUFFIXES
         and path.is_file()
     ):
         p = np.asarray(points, dtype=np.float32).reshape(-1, 2)
@@ -406,44 +1496,311 @@ def _file_stat_token(path_str: str) -> tuple[int, int]:
         return (0, 0)
 
 
-def source_color(worker: Any, target: Any) -> Optional[tuple[float, float, float]]:
-    """Sample and cache iris chromaticity from the target's first assigned input photo."""
-    mw = getattr(worker, "main_window", None)
-    cards = getattr(mw, "input_faces", None) or {}
-    assigned = getattr(target, "assigned_input_faces", None) or {}
-    ids = tuple(assigned)
-    if not ids:
-        return None
-    card = cards.get(ids[0])
-    if card is None:
-        return None
-
+def _card_cache_key(card_id: Any, card: Any) -> tuple[Any, ...]:
     media_path = str(getattr(card, "media_path", "") or "")
-    key = (
-        ids[0],
+    return (
+        card_id,
         id(card),
         id(getattr(card, "cropped_face", None)),
         media_path,
         _file_stat_token(media_path),
     )
-    with _SOURCE_LOCK:
-        if key in _samples:
-            _samples.move_to_end(key)
-            return _samples[key]
 
-    detect_fn = lambda t: _detect_from_worker(worker, t)
-    value: Optional[tuple[float, float, float]] = None
+
+def _analyze_single_card(
+    card_id: Any,
+    card: Any,
+    worker_or_mw: Any,
+    *,
+    force: bool = False,
+    include_thumbnail: bool = True,
+) -> dict[str, Any] | None:
+    key = _card_cache_key(card_id, card)
+    if not force:
+        with _SOURCE_LOCK:
+            if key in _samples:
+                _samples.move_to_end(key)
+                return _samples[key]
+
+    def detect_fn(t):
+        return _detect_from_worker(worker_or_mw, t)
+
+    profile: dict[str, Any] | None = None
+    media_path = str(getattr(card, "media_path", "") or "")
+    label = Path(media_path).stem if media_path else str(card_id)
     for aligned in _aligned_input(card):
-        value = sample_photo(aligned, detect_fn)
-        if value is not None:
+        profile = sample_photo_profile(
+            aligned,
+            detect_fn,
+            include_thumbnail=include_thumbnail,
+            source_label=label,
+        )
+        if profile is not None:
             break
 
     with _SOURCE_LOCK:
-        _samples[key] = value
+        _samples[key] = profile
         _samples.move_to_end(key)
-        while len(_samples) > 32:
+        while len(_samples) > 128:
             _samples.popitem(last=False)
-    return value
+    return profile
+
+
+def analyze_input_face_cards(
+    cards: list[Any],
+    worker_or_mw: Any,
+    *,
+    include_thumbnail: bool = True,
+    source_label: str = "",
+) -> dict[str, Any] | None:
+    """Analyze a list of ``InputFaceCardButton`` instances and aggregate their iris profiles."""
+    profiles: list[dict[str, Any]] = []
+    for idx, card in enumerate(cards):
+        if card is None:
+            continue
+        cid = getattr(card, "face_id", idx)
+        prof = _analyze_single_card(
+            cid, card, worker_or_mw, include_thumbnail=include_thumbnail
+        )
+        if prof is not None:
+            profiles.append(prof)
+    if not profiles:
+        return None
+    label = source_label or (
+        "1 input face" if len(profiles) == 1 else f"{len(profiles)} input faces"
+    )
+    return _aggregate_profiles(profiles, source_label=label)
+
+
+def analyze_image_file_profile(
+    image_path: str, worker_or_mw: Any
+) -> dict[str, Any] | None:
+    """Analyze an arbitrary image file on disk to extract an ``iris_profile``."""
+    path = Path(str(image_path or ""))
+    if not path.is_file() or path.suffix.lower() not in _IMAGE_SUFFIXES:
+        return None
+
+    from app.helpers.miscellaneous import read_image_file
+
+    image_bgr = read_image_file(str(path))
+    if image_bgr is None or image_bgr.ndim != 3:
+        return None
+
+    def detect_fn(t):
+        return _detect_from_worker(worker_or_mw, t)
+
+    views: list[np.ndarray] = []
+
+    # Try face detection alignment first so full-body / wide portrait photos align cleanly.
+    try:
+        fw = _get_function_worker(worker_or_mw)
+        mw = _get_main_window(worker_or_mw)
+        mp = getattr(mw, "models_processor", None) or getattr(
+            fw, "models_processor", None
+        )
+        if fw is not None and mp is not None and hasattr(fw, "run_detect"):
+            from app.helpers import miscellaneous as misc_helpers
+
+            frame_rgb = np.ascontiguousarray(image_bgr[..., ::-1])
+            img_chw = torch.from_numpy(frame_rgb).to(mp.device).permute(2, 0, 1)
+            control = getattr(mw, "control", {}) or {}
+            detect_mode = str(control.get("DetectorModelSelection", "RetinaFace"))
+            det_size = misc_helpers.resolve_detector_input_size(control, detect_mode)
+            _, det_kpss_5, _ = fw.run_detect(
+                img_chw,
+                detect_mode,
+                max_num=1,
+                score=0.35,
+                input_size=det_size,
+                use_landmark_detection=False,
+                bypass_bytetrack=True,
+            )
+            if det_kpss_5 is not None and len(det_kpss_5) > 0:
+                p = np.asarray(det_kpss_5[0], dtype=np.float32).reshape(-1, 2)
+                if len(p) >= 2 and np.isfinite(p[:2]).all():
+                    delta = p[1] - p[0]
+                    span = float(np.linalg.norm(delta))
+                    if span > 20.0:
+                        a, b = delta * (144.0 / (span * span))
+                        rot = np.array([[a, b], [-b, a]], dtype=np.float32)
+                        shift = np.array([256.0, 207.0], dtype=np.float32) - rot @ p[
+                            :2
+                        ].mean(0)
+                        aligned = cv2.warpAffine(
+                            image_bgr,
+                            np.column_stack((rot, shift)),
+                            (512, 512),
+                            flags=cv2.INTER_LINEAR,
+                            borderMode=cv2.BORDER_REPLICATE,
+                        )
+                        views.append(cv2.cvtColor(aligned, cv2.COLOR_BGR2RGB))
+    except Exception as exc:  # noqa: BLE001
+        _log_once(
+            "align-fallback",
+            f"Face-detector alignment skipped ({type(exc).__name__}); using square crop.",
+        )
+
+    # Fallback: center-square resize of the image itself (handles already-cropped faces).
+    h, w = image_bgr.shape[:2]
+    side = min(h, w)
+    y0 = (h - side) // 2
+    x0 = (w - side) // 2
+    square = image_bgr[y0 : y0 + side, x0 : x0 + side]
+    views.append(
+        cv2.cvtColor(
+            cv2.resize(square, (512, 512), interpolation=cv2.INTER_LINEAR),
+            cv2.COLOR_BGR2RGB,
+        )
+    )
+
+    for view in views:
+        prof = sample_photo_profile(
+            view, detect_fn, include_thumbnail=True, source_label=path.name
+        )
+        if prof is not None:
+            return prof
+    return None
+
+
+def _collect_all_merged_embeddings(mw: Any) -> dict[Any, Any]:
+    all_embeds: dict[Any, Any] = {}
+    merged_map = getattr(mw, "merged_embeddings", None)
+    if isinstance(merged_map, dict):
+        all_embeds.update(merged_map)
+    tab_states = getattr(mw, "embedding_tab_states", None)
+    if isinstance(tab_states, list):
+        for state in tab_states:
+            if isinstance(state, dict) and isinstance(state.get("embeddings"), dict):
+                all_embeds.update(state["embeddings"])
+    return all_embeds
+
+
+def _format_source_label(embed_names: list[str], face_count: int) -> str:
+    parts: list[str] = []
+    if embed_names:
+        if len(embed_names) == 1:
+            parts.append(f"Embedding: {embed_names[0]}")
+        else:
+            parts.append(f"{len(embed_names)} embeddings")
+    if face_count > 0:
+        parts.append("1 input face" if face_count == 1 else f"{face_count} input faces")
+    return " + ".join(parts)
+
+
+def peek_cached_target_iris_profile(
+    worker_or_mw: Any, target: Any
+) -> tuple[dict[str, Any] | None, bool]:
+    """Return ``(cached_profile, needs_async_compute)`` without running any neural inference."""
+    if target is None:
+        return None, False
+    mw = _get_main_window(worker_or_mw)
+    if mw is None:
+        return None, False
+
+    cards = getattr(mw, "input_faces", None) or {}
+    all_embeds = _collect_all_merged_embeddings(mw)
+
+    assigned_inputs = list(getattr(target, "assigned_input_faces", None) or ())
+    assigned_embeds = list(getattr(target, "assigned_merged_embeddings", None) or ())
+
+    profiles: list[dict[str, Any]] = []
+    embed_names: list[str] = []
+    cached_face_count = 0
+    needs_async = False
+
+    for eid in assigned_embeds:
+        ebtn = all_embeds.get(eid)
+        if ebtn is None:
+            continue
+        prof = sanitize_profile(getattr(ebtn, "iris_profile", None))
+        if prof is not None:
+            profiles.append(prof)
+            embed_names.append(str(getattr(ebtn, "embedding_name", "") or eid))
+
+    with _SOURCE_LOCK:
+        for fid in assigned_inputs:
+            card = cards.get(fid)
+            if card is None:
+                continue
+            key = _card_cache_key(fid, card)
+            if key in _samples:
+                _samples.move_to_end(key)
+                prof = _samples[key]
+                if prof is not None:
+                    profiles.append(prof)
+                    cached_face_count += 1
+            else:
+                needs_async = True
+
+    if not profiles:
+        return None, needs_async
+    label = _format_source_label(embed_names, cached_face_count)
+    return _aggregate_profiles(profiles, source_label=label), needs_async
+
+
+def resolve_target_iris_profile(
+    worker_or_mw: Any,
+    target: Any,
+    *,
+    force: bool = False,
+    include_thumbnail: bool = True,
+) -> dict[str, Any] | None:
+    """Aggregate iris profiles across ALL assigned input faces and merged embeddings."""
+    if target is None:
+        return None
+    mw = _get_main_window(worker_or_mw)
+    if mw is None:
+        return None
+
+    cards = getattr(mw, "input_faces", None) or {}
+    all_embeds = _collect_all_merged_embeddings(mw)
+
+    assigned_inputs = list(getattr(target, "assigned_input_faces", None) or ())
+    assigned_embeds = list(getattr(target, "assigned_merged_embeddings", None) or ())
+    if not assigned_inputs and not assigned_embeds:
+        return None
+
+    profiles: list[dict[str, Any]] = []
+    embed_names: list[str] = []
+    face_count = 0
+
+    for eid in assigned_embeds:
+        ebtn = all_embeds.get(eid)
+        if ebtn is None:
+            continue
+        prof = sanitize_profile(getattr(ebtn, "iris_profile", None))
+        if prof is not None:
+            profiles.append(prof)
+            embed_names.append(str(getattr(ebtn, "embedding_name", "") or eid))
+
+    for fid in assigned_inputs:
+        card = cards.get(fid)
+        if card is None:
+            continue
+        prof = _analyze_single_card(
+            fid,
+            card,
+            worker_or_mw,
+            force=force,
+            include_thumbnail=include_thumbnail,
+        )
+        if prof is not None:
+            profiles.append(prof)
+            face_count += 1
+
+    if not profiles:
+        return None
+    label = _format_source_label(embed_names, face_count)
+    return _aggregate_profiles(profiles, source_label=label)
+
+
+def source_color(worker: Any, target: Any) -> tuple[float, float, float] | None:
+    """Sample and cache iris RGB from the target's assigned input faces / embeddings."""
+    profile = resolve_target_iris_profile(worker, target, include_thumbnail=True)
+    if profile is None:
+        return None
+    rgb = profile["rgb"]
+    return (float(rgb[0]), float(rgb[1]), float(rgb[2]))
 
 
 def _bounded(params: dict[str, Any], key: str, lo: int, hi: int) -> int:
@@ -452,98 +1809,296 @@ def _bounded(params: dict[str, Any], key: str, lo: int, hi: int) -> int:
 
 def selected_color(
     params: dict[str, Any],
-) -> Optional[tuple[float, float, float]]:
-    """Return the RGB chromaticity reference for the currently selected iris color mode."""
+) -> tuple[float, float, float] | None:
+    """Return the RGB reference for the currently selected iris color mode."""
     mode = params.get("IrisColorSelection", "Blue")
     if mode == SOURCE:
-        return params.get("_iris_sample_rgb")
+        sample = params.get("_iris_sample_rgb")
+        if sample is not None:
+            return sample
+        profile = params.get("_iris_profile")
+        if isinstance(profile, dict) and "rgb" in profile:
+            rgb = profile["rgb"]
+            return (float(rgb[0]), float(rgb[1]), float(rgb[2]))
+        return None
     if mode == HUE:
         h = _bounded(params, "IrisColorHueSlider", 0, 359)
         s = _bounded(params, "IrisColorSaturationSlider", 0, 100)
         r, g, b = colorsys.hsv_to_rgb(h / 360.0, s / 100.0, 1.0)
         return (r * 255.0, g * 255.0, b * 255.0)
     if mode == RGB:
-        values = tuple(float(_bounded(params, k, 0, 255)) for k in CHANNELS)
-        return values if any(values) else (1.0, 1.0, 1.0)
+        r = float(_bounded(params, CHANNELS[0], 0, 255))
+        g = float(_bounded(params, CHANNELS[1], 0, 255))
+        b = float(_bounded(params, CHANNELS[2], 0, 255))
+        return (r, g, b) if (r or g or b) else (1.0, 1.0, 1.0)
     preset = PALETTE.get(mode)
     if preset is None:
         return None
     return (float(preset[0]), float(preset[1]), float(preset[2]))
 
 
+# ---------------------------------------------------------------------------
+# Phase 1C: GPU-vectorized Linear RGB + Oklab illumination-aware color corrector
+# ---------------------------------------------------------------------------
+
+
+def _coerce_eye_regions(local_regions: list[Any]) -> list[EyeRegion]:
+    """Accept both legacy ``(x0, y0, alpha)`` tuples and ``EyeRegion`` objects."""
+    out: list[EyeRegion] = []
+    for idx, item in enumerate(local_regions):
+        if isinstance(item, EyeRegion):
+            out.append(item)
+        elif isinstance(item, tuple) and len(item) == 3:
+            x0, y0, alpha = item
+            a = np.asarray(alpha, dtype=np.float32)
+            h, w = a.shape
+            out.append(
+                EyeRegion(
+                    eye_index=idx,
+                    x0=int(x0),
+                    y0=int(y0),
+                    alpha=a,
+                    r_norm=np.full((h, w), 0.65, dtype=np.float32),
+                    cx=float(x0) + w * 0.5,
+                    cy=float(y0) + h * 0.5,
+                    rx=max(4.0, w * 0.25),
+                    ry=max(4.0, h * 0.25),
+                    pupil_r_ratio=0.36,
+                    sclera_lin_rgb=np.array([0.72, 0.72, 0.72], dtype=np.float32),
+                    sclera_luma=0.85,
+                    sclera_confidence=0.0,
+                    iris_oklab_median=np.array([0.50, 0.0, 0.0], dtype=np.float32),
+                    quality=0.5,
+                    visible=1.0,
+                )
+            )
+    return out
+
+
 def tint(
     rgb: torch.Tensor,
-    local_regions: list[tuple[int, int, np.ndarray]],
+    local_regions: list[Any],
     color: tuple[float, float, float],
     strength: int,
     lift: int,
     preview: bool = False,
     detail: int = 0,
+    *,
+    auto_tone: bool = True,
+    lighting_match: int = 80,
+    iris_profile: dict[str, Any] | None = None,
 ) -> torch.Tensor:
-    """Blend compact iris regions on ``rgb.device``, retaining original luma and texture."""
+    """Apply scene-illumination-aware Oklab/linear iris color correction on ``rgb.device``."""
     if not local_regions or not strength:
         return rgb
 
-    x0 = min(x for x, _y, _a in local_regions)
-    y0 = min(y for _x, y, _a in local_regions)
-    x1 = max(x + a.shape[1] for x, _y, a in local_regions)
-    y1 = max(y + a.shape[0] for _x, y, a in local_regions)
+    eye_regions = _coerce_eye_regions(local_regions)
+    if not eye_regions:
+        return rgb
 
-    alpha = np.zeros((y1 - y0, x1 - x0), dtype=np.float32)
-    for x, y, a in local_regions:
-        roi = alpha[y - y0 : y - y0 + a.shape[0], x - x0 : x - x0 + a.shape[1]]
-        np.maximum(roi, a, out=roi)
+    x0 = min(r.x0 for r in eye_regions)
+    y0 = min(r.y0 for r in eye_regions)
+    x1 = max(r.x0 + r.alpha.shape[1] for r in eye_regions)
+    y1 = max(r.y0 + r.alpha.shape[0] for r in eye_regions)
+    H = y1 - y0
+    W = x1 - x0
+
+    alpha_np = np.zeros((H, W), dtype=np.float32)
+    r_norm_np = np.full((H, W), 0.65, dtype=np.float32)
+    illuminant_np = np.ones((3, H, W), dtype=np.float32)
+    l_white_np = np.full((H, W), 0.85, dtype=np.float32)
+    l_iris_cur_np = np.full((H, W), 0.50, dtype=np.float32)
+    sclera_conf_np = np.zeros((H, W), dtype=np.float32)
+
+    light_w = float(np.clip(lighting_match, 0, 100)) / 100.0
+
+    for reg in eye_regions:
+        rh, rw = reg.alpha.shape
+        ry0 = reg.y0 - y0
+        rx0 = reg.x0 - x0
+        roi_alpha = alpha_np[ry0 : ry0 + rh, rx0 : rx0 + rw]
+        take = reg.alpha > roi_alpha
+        np.maximum(roi_alpha, reg.alpha, out=roi_alpha)
+
+        r_slice = r_norm_np[ry0 : ry0 + rh, rx0 : rx0 + rw]
+        r_slice[take] = reg.r_norm[take]
+
+        # Local scene illuminant gain derived from each eye's sclera.
+        s_luma_lin = max(1e-5, float(reg.sclera_lin_rgb @ LUMA_WEIGHTS))
+        w_norm = np.clip(reg.sclera_lin_rgb / s_luma_lin, 0.65, 1.45)
+        s_conf = float(np.clip(reg.sclera_confidence, 0.0, 1.0))
+        w_adapt = light_w * s_conf
+        i_scene = (1.0 + w_adapt * (w_norm - 1.0)).astype(np.float32)
+        for ch in range(3):
+            ill_slice = illuminant_np[ch, ry0 : ry0 + rh, rx0 : rx0 + rw]
+            ill_slice[take] = i_scene[ch]
+
+        lw_eff = 0.85 + s_conf * (max(0.58, float(reg.sclera_luma)) - 0.85)
+        lw_slice = l_white_np[ry0 : ry0 + rh, rx0 : rx0 + rw]
+        lw_slice[take] = lw_eff
+
+        li_slice = l_iris_cur_np[ry0 : ry0 + rh, rx0 : rx0 + rw]
+        li_slice[take] = float(np.clip(reg.iris_oklab_median[0], 0.12, 0.86))
+
+        sc_slice = sclera_conf_np[ry0 : ry0 + rh, rx0 : rx0 + rw]
+        sc_slice[take] = s_conf
+
+    # Pack all 8 per-pixel maps into one compact [8, H, W] host->device transfer.
+    packed_np = np.concatenate(
+        (
+            alpha_np[None, ...],
+            r_norm_np[None, ...],
+            illuminant_np,
+            l_white_np[None, ...],
+            l_iris_cur_np[None, ...],
+            sclera_conf_np[None, ...],
+        ),
+        axis=0,
+    )
+    packed = torch.from_numpy(np.ascontiguousarray(packed_np)).to(
+        rgb.device, non_blocking=True
+    )
+    alpha_t = packed[0:1]
+    r_norm_t = packed[1:2]
+    illuminant_t = packed[2:5]
+    l_white_t = packed[5:6]
+    l_iris_cur_t = packed[6:7]
+    sclera_conf_t = packed[7:8]
 
     src = rgb[:, y0:y1, x0:x1]
     pixel = src.float()
-    luma = (pixel[0] * 0.2126 + pixel[1] * 0.7152 + pixel[2] * 0.0722).unsqueeze(0)
+    pixel_01 = pixel.div(255.0).clamp_(0.0, 1.0)
+    luma_srgb = pixel_01[0:1] * 0.2126 + pixel_01[1:2] * 0.7152 + pixel_01[2:3] * 0.0722
 
-    # Preserve dark pupil, white sclera, specular highlights, and catchlights.
-    gate = ((luma - 11.0) / 21.0).clamp_(0.0, 1.0) * (
-        (192.0 - luma) / 58.0
-    ).clamp_(0.0, 1.0)
-    gate *= ((239.0 - pixel.amax(0, keepdim=True)) / 38.0).clamp_(0.0, 1.0)
+    pixel_lin = _srgb_to_linear_torch(pixel_01)
+    L, a_orig, b_orig = _linear_rgb_to_oklab_torch(pixel_lin)
+    C_orig = torch.hypot(a_orig, b_orig)
 
-    color_arr = np.array(color, dtype=np.float32)
-    chroma = color_arr / max(1e-6, float(color_arr @ LUMA_WEIGHTS)) - 1.0
-
-    # Pack the tiny color delta and opacity mask into a single host->device transfer.
-    packed = torch.from_numpy(np.concatenate((chroma, alpha.ravel()))).to(
-        rgb.device, non_blocking=True
+    # Pupil darkness guard + relative & absolute corneal catchlight preservation.
+    dark_gate = ((luma_srgb * 255.0 - 10.0) / 18.0).clamp(0.0, 1.0)
+    l_spec_lo = torch.minimum(
+        l_white_t * 0.90,
+        torch.maximum(l_iris_cur_t + 0.22, torch.full_like(L, 0.72)),
     )
-    amount = gate * packed[3:].view(1, *alpha.shape)
+    l_spec_hi = (l_spec_lo + 0.14).clamp_max(0.97)
+    rel_spec = _ramp_t(l_spec_lo, l_spec_hi, L) * (1.0 - _ramp_t(0.045, 0.13, C_orig))
+    abs_glint = _ramp_t(
+        224.0 / 255.0, 244.0 / 255.0, pixel_01.amax(dim=0, keepdim=True)
+    )
+    spec_protect = 1.0 - torch.maximum(rel_spec, abs_glint)
+    gate = dark_gate * spec_protect
+
+    amount = alpha_t * gate
 
     if preview:
         adjusted = torch.cat(
             (
-                torch.zeros_like(luma),
-                torch.full_like(luma, 255.0),
-                torch.full_like(luma, 232.0),
-            )
+                torch.zeros_like(L),
+                torch.full_like(L, 255.0),
+                torch.full_like(L, 232.0),
+            ),
+            dim=0,
         )
     else:
-        delta = packed[:3].view(3, 1, 1)
-        light = luma + float(lift)
+        prof = sanitize_profile(iris_profile) if iris_profile is not None else None
+        if prof is not None:
+            tgt_lin_np = np.asarray(prof["linear_rgb"], dtype=np.float32)
+        else:
+            tgt_lin_np = _color_tuple_to_linear_np(color)
+
+        tgt_lin = torch.from_numpy(tgt_lin_np).to(rgb.device).view(3, 1, 1)
+        tgt_adapted_lin = (tgt_lin * illuminant_t).clamp(0.0, 1.0)
+        L_tgt, a_tgt, b_tgt = _linear_rgb_to_oklab_torch(tgt_adapted_lin)
+
+        # Optional 2-zone radial color (inner collarette vs. outer stroma) from sampled profile.
+        if auto_tone and prof is not None:
+            in_lin_np = _srgb_to_linear_np(
+                np.asarray(prof["inner_rgb"], dtype=np.float32) / 255.0
+            )
+            out_lin_np = _srgb_to_linear_np(
+                np.asarray(prof["outer_rgb"], dtype=np.float32) / 255.0
+            )
+            if float(np.linalg.norm(in_lin_np - out_lin_np)) > 0.015:
+                in_lin = torch.from_numpy(in_lin_np).to(rgb.device).view(3, 1, 1)
+                out_lin = torch.from_numpy(out_lin_np).to(rgb.device).view(3, 1, 1)
+                L_in, a_in, b_in = _linear_rgb_to_oklab_torch(
+                    (in_lin * illuminant_t).clamp(0.0, 1.0)
+                )
+                L_out, a_out, b_out = _linear_rgb_to_oklab_torch(
+                    (out_lin * illuminant_t).clamp(0.0, 1.0)
+                )
+                w_outer = _ramp_t(0.45, 0.72, r_norm_t)
+                L_tgt = torch.lerp(L_in, L_out, w_outer)
+                a_tgt = torch.lerp(a_in, a_out, w_outer)
+                b_tgt = torch.lerp(b_in, b_out, w_outer)
+
+        # Tone / brightness grading.
+        if auto_tone:
+            l_anchor = l_white_t.clamp_min(0.58)
+            if prof is not None:
+                cur_r = (l_iris_cur_t / l_white_t.clamp_min(0.50)).clamp(0.18, 0.85)
+                tgt_r = float(np.clip(prof["lightness_ratio"], 0.18, 0.78))
+                raw_gamma = math.log(tgt_r) / torch.log(cur_r)
+                # Asymmetric damping: keep brightening subtle so eyes stay grounded in
+                # scene shadows, while allowing firmer darkening toward dark brown eyes.
+                bright_gamma = (1.0 + 0.35 * (raw_gamma.clamp(0.55, 1.0) - 1.0)).clamp(
+                    0.84, 1.0
+                )
+                dark_gamma = (1.0 + 0.55 * (raw_gamma.clamp(1.0, 1.85) - 1.0)).clamp(
+                    1.0, 1.45
+                )
+                damped_gamma = torch.where(raw_gamma < 1.0, bright_gamma, dark_gamma)
+                wb_weight = 1.0 if prof.get("sclera_wb_applied") else 0.5
+                tone_conf = (sclera_conf_t * wb_weight).clamp(0.0, 1.0)
+                gamma_auto = 1.0 + tone_conf * (damped_gamma - 1.0)
+            else:
+                gamma_auto = 1.0
+            gamma_user = 2.0 ** (-float(lift) / 85.0)
+            gamma_total = gamma_auto * gamma_user
+            if isinstance(gamma_total, torch.Tensor):
+                gamma_total = gamma_total.clamp(0.60, 2.10)
+            else:
+                gamma_total = max(0.60, min(2.10, gamma_total))
+            u = (L / l_anchor).clamp(1e-5, 1.0)
+            L_curved = (l_anchor * u.pow(gamma_total)).clamp(0.0, 1.0)
+            L_new = torch.where(L <= l_anchor, L_curved, L)
+        else:
+            L_new = (L + (float(lift) / 255.0) * 0.65).clamp(0.0, 1.0)
+
         if detail:
-            # Boost high frequencies already inside the iris annulus using a masked
-            # average so sclera, glints, and the pupil cannot create dark halos.
+            # Masked high-pass detail enhancement inside the iris stroma (no sclera/glint halos).
             weight = amount.clamp(0.0, 1.0)
-            pair = torch.cat((luma * weight, weight), 0)
+            pair = torch.cat((L_new * weight, weight), dim=0)
             means = torch.nn.functional.avg_pool2d(pair, 5, stride=1, padding=2)
             base = means[0:1] / means[1:2].clamp_min(1e-5)
-            high = (luma - base).clamp(-14.0, 14.0)
-            light = (
-                light
+            high = (L_new - base).clamp(-0.075, 0.075)
+            L_new = (
+                L_new
                 + high * (float(detail) / 100.0) * means[1:2].mul(2.0).clamp_max(1.0)
-            )
-        if lift < 0 or detail:
-            light = light.clamp(0.0, 255.0)
-        # Compress chromaticity uniformly at the gamut boundary instead of hard-clipping.
-        amplitude = torch.minimum(
-            light,
-            (255.0 - light).clamp_min(0.0) / delta.amax().clamp_min(0.001),
-        )
-        adjusted = light + amplitude * delta
+            ).clamp(0.0, 1.0)
+
+        # Illumination-scaled chromaticity grading with soft limbal taper & stroma texture.
+        chroma_gain = (L_new / L_tgt.clamp_min(0.32)).clamp(0.35, 1.05)
+        # Taper chroma gently as lightness approaches specular white.
+        hi_desat = 1.0 - 0.5 * _ramp_t(0.84, 0.98, L_new)
+        chroma_gain = chroma_gain * hi_desat
+
+        if auto_tone:
+            limbal_taper = 1.0 - 0.35 * _ramp_t(0.80, 0.98, r_norm_t)
+            w_m = amount.clamp(0.0, 1.0)
+            w_sum = w_m.sum().clamp_min(1e-5)
+            a_med = (a_orig * w_m).sum() / w_sum
+            b_med = (b_orig * w_m).sum() / w_sum
+            a_micro = (a_orig - a_med).clamp(-0.04, 0.04) * 0.15
+            b_micro = (b_orig - b_med).clamp(-0.04, 0.04) * 0.15
+            a_new = a_tgt * chroma_gain * limbal_taper + a_micro
+            b_new = b_tgt * chroma_gain * limbal_taper + b_micro
+        else:
+            a_new = a_tgt * chroma_gain
+            b_new = b_tgt * chroma_gain
+
+        graded_lin = _compress_oklab_to_srgb_gamut_torch(L_new, a_new, b_new)
+        adjusted = _linear_to_srgb_torch(graded_lin) * 255.0
         amount = amount * (float(strength) / 100.0)
 
     mixed = torch.lerp(pixel, adjusted, amount).clamp_(0.0, 255.0)
@@ -558,29 +2113,40 @@ def tint(
 def prepare_parameters(
     params: dict[str, Any], target: Any, worker: Any
 ) -> dict[str, Any]:
-    """Attach sampled input iris chromaticity to a shallow copy of ``params`` for this swap."""
-    if (
-        not params.get("IrisColorEnableToggle", False)
-        or params.get("IrisColorSelection") != SOURCE
-    ):
+    """Attach sampled input iris profile and temporal state to a shallow copy of ``params``."""
+    if not params.get("IrisColorEnableToggle", False):
         return params
+
+    prepared: dict[str, Any] | None = None
+
+    temporal_state = getattr(target, "iris_color_state", None)
+    if isinstance(temporal_state, IrisTemporalState):
+        prepared = params.copy()
+        prepared["_iris_temporal_state"] = temporal_state
+
+    if params.get("IrisColorSelection") != SOURCE:
+        return prepared if prepared is not None else params
+
     try:
-        color = source_color(worker, target)
-        if color is None:
+        profile = resolve_target_iris_profile(worker, target, include_thumbnail=True)
+        if profile is None:
             _log_once(
                 "missing",
                 "Input iris sample unavailable. Choose a preset or custom color for this face.",
             )
-            return params
-        prepared = params.copy()
-        prepared["_iris_sample_rgb"] = color
+            return prepared if prepared is not None else params
+        if prepared is None:
+            prepared = params.copy()
+        prepared["_iris_profile"] = profile
+        rgb = profile["rgb"]
+        prepared["_iris_sample_rgb"] = (float(rgb[0]), float(rgb[1]), float(rgb[2]))
         return prepared
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         _log_once(
             "source-error",
             f"Input eye sample skipped ({type(exc).__name__}). Select a fixed color.",
         )
-        return params
+        return prepared if prepared is not None else params
 
 
 @torch.no_grad()
@@ -607,26 +2173,74 @@ def apply(rgb: torch.Tensor, params: dict[str, Any], worker: Any) -> torch.Tenso
             .contiguous()
         )
         points = _detect_from_worker(worker, small_256)
-        masks = regions(
-            points, _bounded(params, "IrisColorSizeSlider", 70, 115) / 100.0
+        if points is None:
+            return rgb
+
+        scale = _bounded(params, "IrisColorSizeSlider", 70, 115) / 100.0
+        auto_fit = bool(
+            params.get("IrisColorAutoFitToggle", DEFAULTS["IrisColorAutoFitToggle"])
+        )
+        auto_tone = bool(
+            params.get("IrisColorAutoToneToggle", DEFAULTS["IrisColorAutoToneToggle"])
+        )
+        lighting_match = _bounded(params, "IrisColorLightingMatchSlider", 0, 100)
+        is_single_frame = bool(getattr(worker, "is_single_frame", False))
+        is_recording = bool(
+            getattr(getattr(worker, "video_processor", None), "recording", False)
         )
         preview = bool(
             params.get("IrisColorPreviewToggle", False)
-            and getattr(worker, "is_single_frame", False)
-            and not getattr(
-                getattr(worker, "video_processor", None), "recording", False
-            )
+            and is_single_frame
+            and not is_recording
         )
+        temporal_state = params.get("_iris_temporal_state")
+        if not isinstance(temporal_state, IrisTemporalState):
+            temporal_state = None
+
+        if auto_fit:
+            rgb_np = (
+                rgb.detach()
+                .clamp(0.0, 255.0)
+                .to(torch.uint8)
+                .permute(1, 2, 0)
+                .cpu()
+                .numpy()
+            )
+            eye_regions = analyze_eyes(
+                rgb_np,
+                points,
+                scale=scale,
+                auto_fit=True,
+                temporal_state=temporal_state,
+                update_temporal=not is_single_frame,
+            )
+        else:
+            eye_regions = analyze_eyes(
+                None,
+                points,
+                scale=scale,
+                auto_fit=False,
+            )
+
+        iris_profile = (
+            params.get("_iris_profile")
+            if params.get("IrisColorSelection") == SOURCE
+            else None
+        )
+
         return tint(
             rgb,
-            masks,
+            eye_regions,
             color,
             strength,
             _bounded(params, "IrisColorLiftSlider", -40, 40),
             preview=preview,
             detail=_bounded(params, "IrisColorDetailSlider", 0, 100),
+            auto_tone=auto_tone,
+            lighting_match=lighting_match,
+            iris_profile=iris_profile,
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         _log_once(
             "model-error",
             f"Correction skipped ({type(exc).__name__}: {str(exc)[:150]}). Check FaceLandmark478.",

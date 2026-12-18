@@ -77,11 +77,7 @@ class FaceDetectors:
         threshold. Adding ~25% replicate border padding keeps large faces inside
         the optimal anchor range across detectors without altering input size.
         """
-        if (
-            pad_frac <= 0.0
-            or not isinstance(img, torch.Tensor)
-            or img.ndim != 3
-        ):
+        if pad_frac <= 0.0 or not isinstance(img, torch.Tensor) or img.ndim != 3:
             return img, 0, 0
         h, w = int(img.shape[1]), int(img.shape[2])
         if h < 2 or w < 2:

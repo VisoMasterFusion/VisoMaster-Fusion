@@ -3,6 +3,7 @@ import sys
 import argparse
 import traceback
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 import uuid
 
@@ -105,11 +106,7 @@ def _run_supervised() -> int:
         has_active_recovery,
     )
 
-    root = (
-        Path(__file__).resolve().parent
-        / "temp_files"
-        / "recording_recovery"
-    )
+    root = Path(__file__).resolve().parent / "temp_files" / "recording_recovery"
     environment = os.environ.copy()
     environment["VISOMASTER_WATCHDOG_CHILD"] = "1"
     command = [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]]
@@ -119,8 +116,11 @@ def _run_supervised() -> int:
                 continue
             environment["VISOMASTER_RECOVERY_DIR"] = str(directory)
             result = supervise(
-                command, environment, directory,
-                lambda _d=directory: has_active_recovery(_d), resume_on_start=True,
+                command,
+                environment,
+                directory,
+                partial(has_active_recovery, directory),
+                resume_on_start=True,
             )
             if result != RECOVERY_DEFERRED_EXIT_CODE:
                 return result
@@ -134,7 +134,10 @@ def _run_supervised() -> int:
             environment["VISOMASTER_RECOVERY_DIR"] = str(directory)
             try:
                 result = supervise(
-                    command, environment, directory, lambda _d=directory: has_active_recovery(_d)
+                    command,
+                    environment,
+                    directory,
+                    partial(has_active_recovery, directory),
                 )
                 if result != RECOVERY_DEFERRED_EXIT_CODE:
                     return result

@@ -31,6 +31,7 @@ from app.helpers.miscellaneous import ParametersDict
 # Fixtures
 # ---------------------------------------------------------------------------
 
+
 def test_batch_cancel_can_leave_recording_running_for_finalization():
     script = textwrap.dedent(
         """
@@ -60,7 +61,9 @@ def test_batch_cancel_can_leave_recording_running_for_finalization():
         assert processor.cancel_teardown_complete.is_set()
         """
     )
-    subprocess.run([sys.executable, "-c", script], check=True, capture_output=True, text=True)
+    subprocess.run(
+        [sys.executable, "-c", script], check=True, capture_output=True, text=True
+    )
 
 
 @pytest.fixture
@@ -178,18 +181,31 @@ def test_job_convert_markers_does_not_mutate_original(mock_main_window, sample_m
     assert type(sample_markers[50]["parameters"]["face_1"]) is original_type
 
 
-def test_job_marker_controls_apply_without_overwriting_global_settings(mock_main_window):
-    from app.ui.widgets.actions import job_manager_actions, save_load_actions, video_control_actions
+def test_job_marker_controls_apply_without_overwriting_global_settings(
+    mock_main_window,
+):
+    from app.ui.widgets.actions import (
+        job_manager_actions,
+        save_load_actions,
+        video_control_actions,
+    )
 
     base = {
-        "ForceSwapToggle": False, "ConfirmRecordingRecoveryToggle": True,
-        "OutputMediaFolder": "current", "OutputMaxFpsSlider": 30,
+        "ForceSwapToggle": False,
+        "ConfirmRecordingRecoveryToggle": True,
+        "OutputMediaFolder": "current",
+        "OutputMaxFpsSlider": 30,
     }
     mock_main_window.control = base
-    marker = {10: {"control": {
-        "ForceSwapToggle": True, "ConfirmRecordingRecoveryToggle": False,
-        "OutputMaxFpsSlider": 15,
-    }}}
+    marker = {
+        10: {
+            "control": {
+                "ForceSwapToggle": True,
+                "ConfirmRecordingRecoveryToggle": False,
+                "OutputMaxFpsSlider": 15,
+            }
+        }
+    }
     sanitized = save_load_actions.sanitize_markers_dictionary(mock_main_window, marker)
     loaded = job_manager_actions.convert_markers_to_job_type(
         mock_main_window, sanitized, ParametersDict
@@ -451,14 +467,20 @@ def test_job_controls_preserve_current_recording_policy(is_batch_load):
 
     window = MagicMock()
     window.control = {
-        "ForceFragmentedRecordingToggle": True, "AutoSwapToggle": True,
-        "KeepFoundFacesToggle": True, "ThemeSelection": "current",
+        "ForceFragmentedRecordingToggle": True,
+        "AutoSwapToggle": True,
+        "KeepFoundFacesToggle": True,
+        "ThemeSelection": "current",
     }
     jma._load_job_controls_and_state(
-        window, {"control": {
-            "ForceFragmentedRecordingToggle": False, "KeepFoundFacesToggle": False,
-            "ThemeSelection": "old",
-        }},
+        window,
+        {
+            "control": {
+                "ForceFragmentedRecordingToggle": False,
+                "KeepFoundFacesToggle": False,
+                "ThemeSelection": "old",
+            }
+        },
         is_batch_load=is_batch_load,
     )
     assert window.control["ForceFragmentedRecordingToggle"] is True
@@ -466,7 +488,9 @@ def test_job_controls_preserve_current_recording_policy(is_batch_load):
     assert window.control["ThemeSelection"] == "current"
 
 
-def test_batch_job_displays_saved_swapper_resolution_without_writing_parameters(monkeypatch):
+def test_batch_job_displays_saved_swapper_resolution_without_writing_parameters(
+    monkeypatch,
+):
     import app.ui.widgets.actions.job_manager_actions as jma
 
     window = MagicMock()
@@ -479,10 +503,14 @@ def test_batch_job_displays_saved_swapper_resolution_without_writing_parameters(
 
     def sync_widgets(main_window, face_id):
         displayed.append(main_window.parameters[face_id]["SwapperResSelection"])
-        jma.common_widget_actions.update_parameter(main_window, "SwapperResSelection", "128")
+        jma.common_widget_actions.update_parameter(
+            main_window, "SwapperResSelection", "128"
+        )
 
     monkeypatch.setattr(
-        jma.common_widget_actions, "set_widgets_values_using_face_id_parameters", sync_widgets
+        jma.common_widget_actions,
+        "set_widgets_values_using_face_id_parameters",
+        sync_widgets,
     )
     jma._load_job_controls_and_state(window, {}, is_batch_load=True)
 
@@ -503,13 +531,16 @@ def test_loading_legacy_job_markers_keeps_current_panel_layout(monkeypatch):
     monkeypatch.setattr(actions, "set_issue_frames_by_face", MagicMock())
     monkeypatch.setattr(actions, "update_drop_frame_button_label", MagicMock())
 
-    jma._load_job_markers(window, {
-        "scan_tools_expanded": False,
-        "parameter_section_states": {"swapper": True},
-        "issue_frames_by_face": {},
-        "dropped_frames": [12],
-        "job_marker_pairs": [[0, 50]],
-    })
+    jma._load_job_markers(
+        window,
+        {
+            "scan_tools_expanded": False,
+            "parameter_section_states": {"swapper": True},
+            "issue_frames_by_face": {},
+            "dropped_frames": [12],
+            "job_marker_pairs": [[0, 50]],
+        },
+    )
 
     set_scan_tools.assert_not_called()
     window.apply_parameter_section_states.assert_not_called()
@@ -577,6 +608,7 @@ def test_job_processor_always_emits_done_and_aborts_on_load_error(qapp, tmp_path
     stop_calls: list[bool] = []
     proc.all_jobs_done_signal.connect(lambda: done_calls.append(True))
     proc.job_failed_signal.connect(lambda j, m: failed_calls.append((j, m)))
+
     def acknowledge_stop(untoggle):
         stop_calls.append(untoggle)
         proc.handle_processing_stopped()
@@ -672,12 +704,19 @@ def test_job_embeddings_preserve_kv_map_list_and_tabs(tmp_path, monkeypatch):
     assert torch.equal(payload[0]["layer0"], torch.tensor([1.0]))
 
     mw.parameters = {}
-    mw.target_faces = {"face": SimpleNamespace(
-        cropped_face=np.array([]), embedding_store={}, assigned_input_faces={},
-        assigned_merged_embeddings={"e0": emb_tab0}, assigned_input_embedding={},
-    )}
+    mw.target_faces = {
+        "face": SimpleNamespace(
+            cropped_face=np.array([]),
+            embedding_store={},
+            assigned_input_faces={},
+            assigned_merged_embeddings={"e0": emb_tab0},
+            assigned_input_embedding={},
+        )
+    }
     recording = job_manager_actions._serialize_job_data(
-        mw, recovery_kv_dir=tmp_path / "recording", assigned_kv_only=True,
+        mw,
+        recovery_kv_dir=tmp_path / "recording",
+        assigned_kv_only=True,
     )
     assert recording["embeddings_data"]["e0"]["kv_map"]
     assert recording["embeddings_data"]["e1"]["kv_map"] is None
@@ -873,13 +912,17 @@ def test_resume_current_job_restores_effective_recording_controls(monkeypatch):
     window.selected_video_button = media
     window.job_processor.recovery_state = {
         "current_recording": {
-            "status": "active", "job_name": "job", "strategy": "resume",
+            "status": "active",
+            "job_name": "job",
+            "strategy": "resume",
             "snapshot": {"path": "snapshot"},
         },
     }
     recorded_controls = {
-        "OutputFpsCapEnableToggle": True, "AutoSwapToggle": False,
-        "PyNvVideoCodecDecodeToggle": False, "ProvidersPrioritySelection": "CPU",
+        "OutputFpsCapEnableToggle": True,
+        "AutoSwapToggle": False,
+        "PyNvVideoCodecDecodeToggle": False,
+        "ProvidersPrioritySelection": "CPU",
     }
     window.models_processor = SimpleNamespace(provider_name="CUDA")
 
@@ -890,12 +933,12 @@ def test_resume_current_job_restores_effective_recording_controls(monkeypatch):
         assert window.models_processor.provider_name == "CPU"
         assert window.control["PyNvVideoCodecDecodeToggle"] is False
 
-    monkeypatch.setattr(jma.control_actions, "change_execution_provider", switch_provider)
+    monkeypatch.setattr(
+        jma.control_actions, "change_execution_provider", switch_provider
+    )
     media.click.side_effect = open_media
     recorded_snapshot = {"control": recorded_controls, "job_marker_pairs": [[11, 14]]}
-    monkeypatch.setattr(
-        recovery_session, "load_snapshot", lambda *_: recorded_snapshot
-    )
+    monkeypatch.setattr(recovery_session, "load_snapshot", lambda *_: recorded_snapshot)
     monkeypatch.setattr(jma, "_load_job_target_faces_and_params", MagicMock())
     load_controls = MagicMock()
     monkeypatch.setattr(jma, "_load_job_controls_and_state", load_controls)
@@ -903,7 +946,8 @@ def test_resume_current_job_restores_effective_recording_controls(monkeypatch):
     monkeypatch.setattr(jma, "_load_job_markers", load_markers)
     monkeypatch.setattr(jma, "_restore_state_and_refresh", MagicMock())
     job = {
-        "job_name_internal": "job", "selected_media_id": "media",
+        "job_name_internal": "job",
+        "selected_media_id": "media",
         "control": {"OutputFpsCapEnableToggle": False},
     }
 
@@ -916,7 +960,8 @@ def test_resume_current_job_restores_effective_recording_controls(monkeypatch):
     assert load_markers.call_args.args[1]["job_marker_pairs"] == [[11, 14]]
     assert job["control"]["OutputFpsCapEnableToggle"] is False
     assert window.job_processor.restored_recording_snapshot == (
-        {"path": "snapshot"}, recorded_snapshot
+        {"path": "snapshot"},
+        recorded_snapshot,
     )
 
 
@@ -925,7 +970,8 @@ def test_job_settings_missing_media_never_uses_another_jobs_video(restoring):
     import app.ui.widgets.actions.job_manager_actions as jma
 
     processor = SimpleNamespace(
-        job_settings_load_error=None, job_settings_loaded_event=threading.Event(),
+        job_settings_load_error=None,
+        job_settings_loaded_event=threading.Event(),
         recovery_state={} if restoring else None,
     )
     other_video = MagicMock()
@@ -946,7 +992,8 @@ def test_job_settings_rejects_missing_face_assignment(monkeypatch):
     import app.ui.widgets.actions.job_manager_actions as jma
 
     processor = SimpleNamespace(
-        job_settings_load_error=None, job_settings_loaded_event=threading.Event(),
+        job_settings_load_error=None,
+        job_settings_loaded_event=threading.Event(),
         recovery_state={},
     )
     mw = MagicMock()
@@ -954,12 +1001,13 @@ def test_job_settings_rejects_missing_face_assignment(monkeypatch):
     mw.target_videos = {"media": MagicMock()}
     mw.selected_video_button = SimpleNamespace(media_id="media")
     mw.target_faces = {
-        "face": SimpleNamespace(
-            assigned_input_faces={}, assigned_merged_embeddings={}
-        )
+        "face": SimpleNamespace(assigned_input_faces={}, assigned_merged_embeddings={})
     }
     monkeypatch.setattr(
-        jma.card_actions, "clear_target_faces", lambda *_args, **_kw: None, raising=False
+        jma.card_actions,
+        "clear_target_faces",
+        lambda *_args, **_kw: None,
+        raising=False,
     )
     monkeypatch.setattr(jma, "_load_job_target_faces_and_params", lambda *_args: None)
     data = {
@@ -988,10 +1036,15 @@ def test_batch_keeps_each_jobs_assets_when_saved_ids_overlap(tmp_path):
             "selected_media_id": "video",
             "target_medias_data": [{"media_id": "video", "media_path": str(video)}],
             "input_faces_data": {"input": {"media_path": str(face)}},
-            "embeddings_data": {"embed": {"embedding_store": {"arc": [1]}, "kv_map": str(kv)}},
-            "target_faces_data": {"target": {
-                "assigned_input_faces": ["input"], "assigned_merged_embeddings": ["embed"],
-            }},
+            "embeddings_data": {
+                "embed": {"embedding_store": {"arc": [1]}, "kv_map": str(kv)}
+            },
+            "target_faces_data": {
+                "target": {
+                    "assigned_input_faces": ["input"],
+                    "assigned_merged_embeddings": ["embed"],
+                }
+            },
         }
 
     jobs = {"one": make_job(1), "two": make_job(2)}
@@ -999,7 +1052,9 @@ def test_batch_keeps_each_jobs_assets_when_saved_ids_overlap(tmp_path):
     jobs["three"]["target_medias_data"][0]["folder_key"] = str(tmp_path)
     jobs["three"]["input_faces_data"]["input"]["folder_key"] = str(tmp_path)
     processor = SimpleNamespace(
-        jobs=list(jobs), skipped_jobs=[], _read_job_file=jobs.get,
+        jobs=list(jobs),
+        skipped_jobs=[],
+        _read_job_file=jobs.get,
         _embedding_signature=jma.JobProcessor._embedding_signature,
     )
 
@@ -1013,7 +1068,7 @@ def test_batch_keeps_each_jobs_assets_when_saved_ids_overlap(tmp_path):
         ("assigned_input_faces", "input_faces_data"),
         ("assigned_merged_embeddings", "embeddings_data"),
     ):
-        asset_id, = second["target_faces_data"]["target"][assignment]
+        (asset_id,) = second["target_faces_data"]["target"][assignment]
         assert asset_id not in first["target_faces_data"]["target"][assignment]
         assert repeated["target_faces_data"]["target"][assignment] == [asset_id]
         if section in master:
@@ -1027,9 +1082,12 @@ def test_recovered_batch_loads_only_assets_needed_by_remaining_jobs(legacy_asset
 
     jobs = [
         {
-            "job_name_internal": name, "selected_media_id": name,
+            "job_name_internal": name,
+            "selected_media_id": name,
             "target_medias_data": [{"media_id": name}],
-            "embeddings_data": {name: {"kv_map": "offline.pt"} if name == "completed" else {}},
+            "embeddings_data": {
+                name: {"kv_map": "offline.pt"} if name == "completed" else {}
+            },
             "target_faces_data": {"face": {"assigned_merged_embeddings": [name]}},
         }
         for name in ("completed", "pending")
@@ -1038,16 +1096,28 @@ def test_recovered_batch_loads_only_assets_needed_by_remaining_jobs(legacy_asset
     expected_embedding = "pending"
     if legacy_assets:
         expected_embedding = "canonical"
-        jobs[1]["target_faces_data"]["face"]["assigned_merged_embeddings"] = [expected_embedding]
+        jobs[1]["target_faces_data"]["face"]["assigned_merged_embeddings"] = [
+            expected_embedding
+        ]
         snapshot["master_data"] = {
-            "target_medias_data": [{"media_id": name} for name in ("completed", "pending")],
-            "embeddings_data": {"completed": {"kv_map": "offline.pt"}, expected_embedding: {}},
+            "target_medias_data": [
+                {"media_id": name} for name in ("completed", "pending")
+            ],
+            "embeddings_data": {
+                "completed": {"kv_map": "offline.pt"},
+                expected_embedding: {},
+            },
         }
     processor = SimpleNamespace(
         jobs=["pending"],
-        recovery_state={"jobs": [{"name": name, "sha256": name} for name in ("completed", "pending")]},
+        recovery_state={
+            "jobs": [
+                {"name": name, "sha256": name} for name in ("completed", "pending")
+            ]
+        },
         cancel_requested_event=threading.Event(),
-        master_assets_loaded_event=threading.Event(), load_master_assets_signal=MagicMock(),
+        master_assets_loaded_event=threading.Event(),
+        load_master_assets_signal=MagicMock(),
         MASTER_ASSETS_LOAD_TIMEOUT=1,
         recovered_batch=snapshot,
     )
@@ -1059,7 +1129,7 @@ def test_recovered_batch_loads_only_assets_needed_by_remaining_jobs(legacy_asset
     processor.load_master_assets_signal.emit.side_effect = stop_after_load
     JobProcessor._run_batch(processor)
 
-    assets, = processor.load_master_assets_signal.emit.call_args.args
+    (assets,) = processor.load_master_assets_signal.emit.call_args.args
     assert assets["target_medias_data"] == [{"media_id": "pending"}]
     assert assets["embeddings_data"] == {expected_embedding: {}}
 
@@ -1078,11 +1148,17 @@ def test_batch_loads_faces_after_applying_saved_backend_and_reuses_them(monkeypa
         win.models_processor.provider_name = provider
 
     def load_faces(win, data):
-        observed.append((win.models_processor.provider_name, win.control["DetectorScoreSlider"]))
+        observed.append(
+            (win.models_processor.provider_name, win.control["DetectorScoreSlider"])
+        )
         win.input_faces.update(data["input_faces_data"])
 
-    monkeypatch.setattr(jma.control_actions, "change_execution_provider", switch_provider)
-    monkeypatch.setattr(jma.card_actions, "clear_input_faces", lambda win: win.input_faces.clear())
+    monkeypatch.setattr(
+        jma.control_actions, "change_execution_provider", switch_provider
+    )
+    monkeypatch.setattr(
+        jma.card_actions, "clear_input_faces", lambda win: win.input_faces.clear()
+    )
     monkeypatch.setattr(jma, "_load_job_input_faces", load_faces)
     monkeypatch.setattr(jma, "_wait_for_input_faces_loader", lambda *_a, **_k: None)
     job = {
@@ -1092,7 +1168,9 @@ def test_batch_loads_faces_after_applying_saved_backend_and_reuses_them(monkeypa
     }
 
     for provider, score in (("CUDA", 60), ("CUDA", 60), ("CPU", 70)):
-        job["control"].update(ProvidersPrioritySelection=provider, DetectorScoreSlider=score)
+        job["control"].update(
+            ProvidersPrioritySelection=provider, DetectorScoreSlider=score
+        )
         jma._apply_job_input_settings(window, job)
         jma._load_batch_input_faces(window, job)
 
@@ -1105,10 +1183,14 @@ def test_recoverable_recording_locks_live_settings_and_timeline(recording, segme
 
     window = SimpleNamespace(
         video_processor=SimpleNamespace(
-            recovery_state={"strategy": "resume"}, recording=recording, is_processing_segments=segments,
+            recovery_state={"strategy": "resume"},
+            recording=recording,
+            is_processing_segments=segments,
         ),
-        control={"setting": True}, parameters={"face": {"strength": 50}},
-        markers={}, dropped_frames={10},
+        control={"setting": True},
+        parameters={"face": {"strength": 50}},
+        markers={},
+        dropped_frames={10},
     )
     callback = MagicMock()
     common_actions.update_control(window, "setting", False, exec_function=callback)
@@ -1168,7 +1250,9 @@ def test_failed_recording_start_wakes_job_processor():
 
     processor = SimpleNamespace(
         main_window=SimpleNamespace(
-            video_processor=SimpleNamespace(last_processing_error="Cannot start encoder")
+            video_processor=SimpleNamespace(
+                last_processing_error="Cannot start encoder"
+            )
         ),
         processing_started_event=threading.Event(),
         processing_stopped_event=threading.Event(),
@@ -1179,8 +1263,13 @@ def test_failed_recording_start_wakes_job_processor():
     assert processor.processing_stopped_event.is_set()
 
 
-@pytest.mark.parametrize("failure", ["incomplete", "encoder", "settings", "edited", "assets", "asset_timeout"])
-def test_job_processor_continues_without_archiving_failed_or_edited_jobs(tmp_path, failure):
+@pytest.mark.parametrize(
+    "failure",
+    ["incomplete", "encoder", "settings", "edited", "assets", "asset_timeout"],
+)
+def test_job_processor_continues_without_archiving_failed_or_edited_jobs(
+    tmp_path, failure
+):
     from app.ui.widgets.actions.job_manager_actions import JobProcessor
 
     jobs = ["first", "second"]
@@ -1191,25 +1280,36 @@ def test_job_processor_continues_without_archiving_failed_or_edited_jobs(tmp_pat
     second.touch()
     vp = SimpleNamespace(last_recording_incomplete=False)
     state = SimpleNamespace(
-        jobs=jobs, jobs_dir=tmp_path, completed_dir=completed_dir,
+        jobs=jobs,
+        jobs_dir=tmp_path,
+        completed_dir=completed_dir,
         main_window=SimpleNamespace(video_processor=vp),
         job_data_list=[{"job_name_internal": name} for name in jobs],
         job_file_hashes=dict.fromkeys(jobs, hashlib.sha256(b"").hexdigest()),
-        skipped_jobs=[], cancel_requested_event=threading.Event(),
+        skipped_jobs=[],
+        cancel_requested_event=threading.Event(),
         master_assets_loaded_event=threading.Event(),
         job_settings_loaded_event=threading.Event(),
         job_settings_cleared_event=threading.Event(),
-        load_master_assets_signal=MagicMock(), load_job_settings_signal=MagicMock(),
-        clear_job_settings_signal=MagicMock(), job_failed_signal=MagicMock(),
-        job_completed_signal=MagicMock(), all_jobs_done_signal=MagicMock(),
-        _analyze_job_batch=MagicMock(return_value={}), _finish_recovery_batch=MagicMock(),
-        MASTER_ASSETS_LOAD_TIMEOUT=0, JOB_SETTINGS_LOAD_TIMEOUT=0,
-        JOB_SETTINGS_CLEAR_TIMEOUT=0, msleep=lambda _: None,
+        load_master_assets_signal=MagicMock(),
+        load_job_settings_signal=MagicMock(),
+        clear_job_settings_signal=MagicMock(),
+        job_failed_signal=MagicMock(),
+        job_completed_signal=MagicMock(),
+        all_jobs_done_signal=MagicMock(),
+        _analyze_job_batch=MagicMock(return_value={}),
+        _finish_recovery_batch=MagicMock(),
+        MASTER_ASSETS_LOAD_TIMEOUT=0,
+        JOB_SETTINGS_LOAD_TIMEOUT=0,
+        JOB_SETTINGS_CLEAR_TIMEOUT=0,
+        msleep=lambda _: None,
     )
 
     def load_assets(_data):
         if failure != "asset_timeout":
-            state.master_assets_load_error = "asset load failed" if failure == "assets" else None
+            state.master_assets_load_error = (
+                "asset load failed" if failure == "assets" else None
+            )
             state.master_assets_loaded_event.set()
 
     def load_settings(data):
@@ -1232,28 +1332,43 @@ def test_job_processor_continues_without_archiving_failed_or_edited_jobs(tmp_pat
 
     state.load_master_assets_signal.emit.side_effect = load_assets
     state.load_job_settings_signal.emit.side_effect = load_settings
-    state.clear_job_settings_signal.emit.side_effect = state.job_settings_cleared_event.set
+    state.clear_job_settings_signal.emit.side_effect = (
+        state.job_settings_cleared_event.set
+    )
     state._trigger_and_wait_for_processing = record
     state._run_batch = lambda: JobProcessor._run_batch(state)
     JobProcessor.run(state)
 
     state.all_jobs_done_signal.emit.assert_called_once()
     if failure in {"assets", "asset_timeout"}:
-        expected = "asset load failed" if failure == "assets" else "Timeout waiting for master assets to load."
+        expected = (
+            "asset load failed"
+            if failure == "assets"
+            else "Timeout waiting for master assets to load."
+        )
         state.job_failed_signal.emit.assert_called_once_with("Batch Load", expected)
         state.load_job_settings_signal.emit.assert_not_called()
         assert not processed and not state.batch_succeeded
         return
     state.job_failed_signal.emit.assert_not_called()
     assert processed == (["second"] if failure == "settings" else jobs)
-    assert state.batch_succeeded and first.is_file() and (completed_dir / second.name).is_file()
+    assert (
+        state.batch_succeeded
+        and first.is_file()
+        and (completed_dir / second.name).is_file()
+    )
     if failure == "edited":
         assert not state.skipped_jobs
         assert first.read_bytes() == b"new revision"
         assert not (completed_dir / first.name).exists()
     else:
-        reason = {"incomplete": "incomplete video", "encoder": "encoder failed", "settings": "invalid settings"}
+        reason = {
+            "incomplete": "incomplete video",
+            "encoder": "encoder failed",
+            "settings": "invalid settings",
+        }
         assert state.skipped_jobs == ["first: " + reason[failure]]
+
 
 @pytest.mark.parametrize("strategy", ["restart", "resume"])
 def test_timeout_marks_error_before_waiting_for_teardown(strategy):
@@ -1317,14 +1432,18 @@ def test_job_processor_combines_analysis_and_workspace_snapshot(tmp_path, monkey
     (jobs_dir / "first.json").write_bytes(b"{}")
     jobs = [{"job_name_internal": "first"}]
     processor = SimpleNamespace(
-        jobs_dir=jobs_dir, pending_recovery_snapshot={"selected_media_id": None},
-        cancel_requested_event=threading.Event(), job_data_list=jobs,
+        jobs_dir=jobs_dir,
+        pending_recovery_snapshot={"selected_media_id": None},
+        cancel_requested_event=threading.Event(),
+        job_data_list=jobs,
         job_file_hashes={"first": hashlib.sha256(b"{}").hexdigest()},
     )
 
     JobProcessor._prepare_recovery_queue(processor)
 
-    snapshot = recovery_session.load_snapshot(tmp_path, processor.recovery_state["snapshot"])
+    snapshot = recovery_session.load_snapshot(
+        tmp_path, processor.recovery_state["snapshot"]
+    )
     assert snapshot["selected_media_id"] is None
     assert snapshot["batch"] == {"jobs": jobs}
     assert recovery_session.load_session(tmp_path)["jobs"][0]["name"] == "first"

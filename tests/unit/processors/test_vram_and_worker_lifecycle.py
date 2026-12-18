@@ -2694,7 +2694,9 @@ def test_media_pipeline_recording_writer_thread_orders_frames_and_drains(checkpo
         tail_pending_stall_start_sec=0.0,
         tail_force_finalize_due_to_stall=False,
         encoder=encoder,
-        rolling_recording=SimpleNamespace(write=write_checkpointed) if checkpointed else None,
+        rolling_recording=SimpleNamespace(write=write_checkpointed)
+        if checkpointed
+        else None,
         virtcam=None,
         gpu_memory_update_timer=MagicMock(),
         processing_started_signal=MagicMock(),

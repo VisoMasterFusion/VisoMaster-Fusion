@@ -79,13 +79,24 @@ def export_checkpoint(manifest: Path, output_directory: Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("checkpoint", help="path to the checkpoint JSON, or its 32-character ID")
-    parser.add_argument("output_directory", type=Path, help="existing directory for the VM-named MP4")
+    parser.add_argument(
+        "checkpoint", help="path to the checkpoint JSON, or its 32-character ID"
+    )
+    parser.add_argument(
+        "output_directory", type=Path, help="existing directory for the VM-named MP4"
+    )
     args = parser.parse_args()
     try:
         manifest = find_checkpoint(args.checkpoint)
         export_checkpoint(manifest, args.output_directory.resolve())
-    except (CheckpointError, OSError, ValueError, TypeError, KeyError, IndexError) as error:
+    except (
+        CheckpointError,
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        IndexError,
+    ) as error:
         parser.exit(1, f"Export failed: {error}\n")
     return 0
 

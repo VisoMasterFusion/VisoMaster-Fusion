@@ -30,7 +30,12 @@ def test_mux_reports_advancing_progress_and_terminates_if_stalled(monkeypatch):
 
     def start(_command, **kwargs):
         return popen(
-            [sys.executable, "-u", "-c", "print('out_time_us=1000000'); import time; time.sleep(60)"],
+            [
+                sys.executable,
+                "-u",
+                "-c",
+                "print('out_time_us=1000000'); import time; time.sleep(60)",
+            ],
             **kwargs,
         )
 
@@ -43,13 +48,20 @@ def test_mux_reports_advancing_progress_and_terminates_if_stalled(monkeypatch):
 
 def _create_checkpoint(directory, media, workspace, segments, **options):
     return RecordingCheckpoint.create(
-        directory / "checkpoint.json", media, workspace, segments,
-        work_directory=directory, **options,
+        directory / "checkpoint.json",
+        media,
+        workspace,
+        segments,
+        work_directory=directory,
+        **options,
     )
 
 
 def _part(checkpoint, index):
-    return checkpoint.work_directory / f"recovery-{checkpoint.manifest.stem}-{index:06d}.mp4"
+    return (
+        checkpoint.work_directory
+        / f"recovery-{checkpoint.manifest.stem}-{index:06d}.mp4"
+    )
 
 
 def test_checkpoint_creation_reuses_verified_source_identity(tmp_path, monkeypatch):
@@ -70,7 +82,11 @@ def test_checkpoint_creation_reuses_verified_source_identity(tmp_path, monkeypat
     fingerprint = MagicMock(side_effect=AssertionError("Source already verified"))
     monkeypatch.setattr(module, "_source_fingerprint", fingerprint)
     checkpoint = _create_checkpoint(
-        tmp_path / "recording", media, workspace, [(0, 3)], verified_dependencies=verified,
+        tmp_path / "recording",
+        media,
+        workspace,
+        [(0, 3)],
+        verified_dependencies=verified,
     )
     assert checkpoint.data["media"] == verified[0]
 
@@ -117,12 +133,14 @@ def test_finalized_probe_without_sample_index_counts_packets(monkeypatch, tmp_pa
         commands.append(args)
         count = {"nb_read_packets": "12"} if "-count_packets" in args else {}
         return SimpleNamespace(
-            stderr="", stdout=json.dumps({"streams": [{"codec_type": "video", **count}]})
+            stderr="",
+            stdout=json.dumps({"streams": [{"codec_type": "video", **count}]}),
         )
 
     monkeypatch.setattr(subprocess, "run", run)
     assert _probe_segment(tmp_path / "output.mp4", finalized=True) == (
-        12, [{"codec_type": "video"}]
+        12,
+        [{"codec_type": "video"}],
     )
     assert len(commands) == 2
     assert "-count_packets" not in commands[0]
@@ -140,7 +158,9 @@ def test_commits_only_valid_finalized_segments_and_reloads(checkpoint, monkeypat
     checkpoint.commit_segment(second)
 
     probe = MagicMock(side_effect=AssertionError("Re-probed a committed segment"))
-    monkeypatch.setattr("app.processors.video_utils.recording_checkpoint._probe_segment", probe)
+    monkeypatch.setattr(
+        "app.processors.video_utils.recording_checkpoint._probe_segment", probe
+    )
     loaded = RecordingCheckpoint.load(checkpoint.manifest)
     assert [item["file"] for item in loaded.data["completed"]] == [
         first.name,
@@ -163,8 +183,10 @@ def test_recovers_complete_fragments_and_maps_skipped_frames(checkpoint):
         pytest.skip("FFmpeg is required")
     directory = checkpoint.directory.parent / "interrupted"
     journal = _create_checkpoint(
-        directory, Path(checkpoint.data["media"]["path"]),
-        Path(checkpoint.data["workspace"]["path"]), [(10, 25)],
+        directory,
+        Path(checkpoint.data["media"]["path"]),
+        Path(checkpoint.data["workspace"]["path"]),
+        [(10, 25)],
     )
     path = journal.prepare_work_file()
     journal.record_gap(10, 11)
@@ -173,17 +195,30 @@ def test_recovers_complete_fragments_and_maps_skipped_frames(checkpoint):
     journal.record_gap(20, 20)
     subprocess.run(
         [
-            "ffmpeg", "-v", "error", "-f", "lavfi", "-i",
-            "testsrc=size=32x32:rate=5", "-frames:v", "6", "-c:v", "mpeg4",
-            "-g", "2", "-movflags", "+empty_moov+default_base_moof+frag_keyframe",
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=32x32:rate=5",
+            "-frames:v",
+            "6",
+            "-c:v",
+            "mpeg4",
+            "-g",
+            "2",
+            "-movflags",
+            "+empty_moov+default_base_moof+frag_keyframe",
             str(path),
         ],
-        check=True, capture_output=True,
+        check=True,
+        capture_output=True,
     )
     complete_bytes = path.read_bytes()
     # Leave the last fragment's mdat incomplete, without a file trailer.
     trailer = complete_bytes.index(b"mfra") - 4
-    path.write_bytes(complete_bytes[:trailer - 1])
+    path.write_bytes(complete_bytes[: trailer - 1])
 
     with pytest.raises(CheckpointError, match="extends past the input end"):
         journal.recover_fragment(last_input_frame=17)
@@ -203,8 +238,12 @@ def test_shared_work_directory_keeps_recordings_isolated(checkpoint, tmp_path):
     second_manifest = first_manifest.with_name("second.json")
     media = Path(checkpoint.data["media"]["path"])
     workspace = Path(checkpoint.data["workspace"]["path"])
-    first = RecordingCheckpoint.create(first_manifest, media, workspace, [(0, 3)], work_directory=work)
-    second = RecordingCheckpoint.create(second_manifest, media, workspace, [(0, 3)], work_directory=work)
+    first = RecordingCheckpoint.create(
+        first_manifest, media, workspace, [(0, 3)], work_directory=work
+    )
+    second = RecordingCheckpoint.create(
+        second_manifest, media, workspace, [(0, 3)], work_directory=work
+    )
     first_file = first.prepare_work_file()
     second_file = second.prepare_work_file()
     first_file.write_bytes(b"first")
@@ -221,17 +260,22 @@ def test_shared_work_directory_keeps_recordings_isolated(checkpoint, tmp_path):
 
 
 def test_selected_recording_preserves_ranges_and_reuses_committed_files(
-    checkpoint, monkeypatch,
+    checkpoint,
+    monkeypatch,
 ):
     monkeypatch.setattr(recovery_bridge, "update_recording", lambda _state: None)
     monkeypatch.chdir(checkpoint.directory.parent)
     ranges = [(0, 4), (20, 23), (30, 34)]
     state = {
-        "checkpoint_path": str(checkpoint.directory.parent / "session" / "selected.json"),
+        "checkpoint_path": str(
+            checkpoint.directory.parent / "session" / "selected.json"
+        ),
         "snapshot": checkpoint.data["workspace"],
     }
     vp = SimpleNamespace(
-        segments_to_process=ranges, fps=5, max_frame_number=34,
+        segments_to_process=ranges,
+        fps=5,
+        max_frame_number=34,
         media_path=checkpoint.data["media"]["path"],
     )
     VideoProcessor._prepare_selected_segment_checkpoint(vp, state)
@@ -334,9 +378,7 @@ def test_rejects_noncontiguous_segment_plan(tmp_path):
     media.write_bytes(b"source")
     workspace.write_text("{}", encoding="utf-8")
     with pytest.raises(CheckpointError, match="contiguous"):
-        _create_checkpoint(
-            tmp_path / "recording", media, workspace, [(0, 3), (5, 7)]
-        )
+        _create_checkpoint(tmp_path / "recording", media, workspace, [(0, 3), (5, 7)])
 
 
 def test_duplicate_completed_segment_in_manifest_is_rejected(checkpoint):
@@ -354,8 +396,16 @@ def test_duplicate_completed_segment_in_manifest_is_rejected(checkpoint):
 def _video_hashes(path: Path) -> list[str]:
     result = subprocess.run(
         [
-            "ffmpeg", "-v", "error", "-i", str(path), "-map", "0:v:0",
-            "-f", "framemd5", "-",
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            str(path),
+            "-map",
+            "0:v:0",
+            "-f",
+            "framemd5",
+            "-",
         ],
         check=True,
         capture_output=True,
@@ -377,15 +427,33 @@ def test_finalize_rebuilds_audio_when_checkpoint_has_skipped_frames(tmp_path, se
     workspace.write_text("{}", encoding="utf-8")
     subprocess.run(
         [
-            "ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
             "testsrc=size=32x32:rate=5:duration=1.6",
-            "-f", "lavfi", "-i", "aevalsrc=0.5*sin(2*PI*(200*t+150*t*t)):s=48000",
-            "-t", "1.6", "-c:v", "mpeg4", "-c:a", "aac", "-y", str(media),
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.5*sin(2*PI*(200*t+150*t*t)):s=48000",
+            "-t",
+            "1.6",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+            "-y",
+            str(media),
         ],
-        check=True, capture_output=True,
+        check=True,
+        capture_output=True,
     )
     checkpoint = _create_checkpoint(
-        tmp_path / "parts", media, workspace,
+        tmp_path / "parts",
+        media,
+        workspace,
         [(0, 2), (5, 7)] if selected else [(0, 3), (4, 7)],
         selected_ranges=selected,
     )
@@ -405,20 +473,41 @@ def test_finalize_rebuilds_audio_when_checkpoint_has_skipped_frames(tmp_path, se
     assert _video_hashes(output) == expected
     audio_duration = subprocess.run(
         [
-            "ffprobe", "-v", "error", "-select_streams", "a:0",
-            "-show_entries", "stream=duration",
-            "-of", "default=nokey=1:noprint_wrappers=1", str(output),
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=duration",
+            "-of",
+            "default=nokey=1:noprint_wrappers=1",
+            str(output),
         ],
-        check=True, capture_output=True, text=True,
+        check=True,
+        capture_output=True,
+        text=True,
     ).stdout.strip()
     kept = [0, 1, 6, 7] if selected else [0, 1, 3, 4, 6, 7]
     assert float(audio_duration) == pytest.approx(len(kept) / 5, abs=0.002)
 
     def audio_samples(path):
-        raw = subprocess.check_output([
-            "ffmpeg", "-v", "error", "-i", str(path), "-map", "0:a:0",
-            "-c:a", "pcm_s16le", "-f", "s16le", "-",
-        ])
+        raw = subprocess.check_output(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-i",
+                str(path),
+                "-map",
+                "0:a:0",
+                "-c:a",
+                "pcm_s16le",
+                "-f",
+                "s16le",
+                "-",
+            ]
+        )
         return np.frombuffer(raw, dtype="<i2")
 
     source_samples = audio_samples(media)
@@ -427,8 +516,12 @@ def test_finalize_rebuilds_audio_when_checkpoint_has_skipped_frames(tmp_path, se
     for output_frame, source_frame in enumerate(kept):
         source_start = source_frame * samples_per_frame
         output_start = output_frame * samples_per_frame
-        source_slice = source_samples[source_start + 1024:source_start + samples_per_frame - 1024]
-        output_slice = exported_samples[output_start + 1024:output_start + samples_per_frame - 1024]
+        source_slice = source_samples[
+            source_start + 1024 : source_start + samples_per_frame - 1024
+        ]
+        output_slice = exported_samples[
+            output_start + 1024 : output_start + samples_per_frame - 1024
+        ]
         assert np.corrcoef(source_slice, output_slice)[0, 1] > 0.98
 
 
@@ -440,16 +533,35 @@ def test_finalize_partial_recording_preserves_written_frames_and_audio(tmp_path)
     workspace.write_text("{}", encoding="utf-8")
     subprocess.run(
         [
-            "ffmpeg", "-v", "error", "-f", "lavfi", "-i",
-            "testsrc=size=32x32:rate=5", "-f", "lavfi", "-i",
-            "sine=frequency=440:sample_rate=48000", "-t", "2",
-            "-c:v", "mpeg4", "-c:a", "aac", "-y", str(media),
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=32x32:rate=5",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000",
+            "-t",
+            "2",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+            "-y",
+            str(media),
         ],
         check=True,
         capture_output=True,
     )
     checkpoint = _create_checkpoint(
-        tmp_path / "parts", media, workspace, [(0, 3), (4, 9)], full_video_end=9,
+        tmp_path / "parts",
+        media,
+        workspace,
+        [(0, 3), (4, 9)],
+        full_video_end=9,
     )
     first = _part(checkpoint, 0)
     partial = _part(checkpoint, 1)
@@ -465,8 +577,15 @@ def test_finalize_partial_recording_preserves_written_frames_and_audio(tmp_path)
     assert _video_hashes(output) == expected_hashes
     probe = subprocess.run(
         [
-            "ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
-            "stream=duration", "-of", "default=nokey=1:noprint_wrappers=1",
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=duration",
+            "-of",
+            "default=nokey=1:noprint_wrappers=1",
             str(output),
         ],
         check=True,
@@ -484,17 +603,34 @@ def test_finalize_preserves_frames_and_adds_audio(tmp_path, capsys):
     workspace.write_text("{}", encoding="utf-8")
     subprocess.run(
         [
-            "ffmpeg", "-v", "error", "-f", "lavfi", "-i",
-            "testsrc=size=32x32:rate=5:duration=1.6", "-f", "lavfi", "-i",
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=32x32:rate=5:duration=1.6",
+            "-f",
+            "lavfi",
+            "-i",
             "sine=frequency=440:sample_rate=48000:duration=1.733",
-            "-c:v", "mpeg4", "-c:a", "aac", "-y", str(media),
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+            "-y",
+            str(media),
         ],
         check=True,
         capture_output=True,
     )
     directory = tmp_path / "recording's parts"
     checkpoint = _create_checkpoint(
-        directory, media, workspace, [(0, 3), (4, 7)], full_video_end=7,
+        directory,
+        media,
+        workspace,
+        [(0, 3), (4, 7)],
+        full_video_end=7,
     )
     first = _part(checkpoint, 0)
     second = _part(checkpoint, 1)
@@ -508,12 +644,25 @@ def test_finalize_preserves_frames_and_adds_audio(tmp_path, capsys):
     checkpoint.finalize(output, 5)
 
     assert _video_hashes(output) == _video_hashes(first) + _video_hashes(second)
+
     def audio_packet_hashes(path):
-        return subprocess.check_output([
-            "ffprobe", "-v", "error", "-select_streams", "a:0", "-show_packets",
-            "-show_data_hash", "sha256", "-show_entries", "packet=data_hash",
-            "-of", "json", str(path),
-        ])
+        return subprocess.check_output(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "a:0",
+                "-show_packets",
+                "-show_data_hash",
+                "sha256",
+                "-show_entries",
+                "packet=data_hash",
+                "-of",
+                "json",
+                str(path),
+            ]
+        )
 
     assert audio_packet_hashes(output) == audio_packet_hashes(media)
     checkpoint.discard_work_files()
@@ -545,11 +694,18 @@ def test_failed_finalization_preserves_existing_output(checkpoint, tmp_path):
     ("error", "codecs"),
     [
         ("No space left on device", ["copy"]),
-        ("Could not find tag for codec in stream #1, codec not currently supported in container", ["copy", "aac"]),
+        (
+            "Could not find tag for codec in stream #1, codec not currently supported in container",
+            ["copy", "aac"],
+        ),
     ],
 )
 def test_full_audio_export_retries_only_incompatible_audio(
-    checkpoint, tmp_path, monkeypatch, error, codecs,
+    checkpoint,
+    tmp_path,
+    monkeypatch,
+    error,
+    codecs,
 ):
     from app.processors.video_utils import recording_checkpoint as module
 
@@ -581,26 +737,69 @@ def test_skipped_frame_preserves_delayed_source_audio(tmp_path):
     source = tmp_path / "source.mp4"
     output = tmp_path / "output.mp4"
     subprocess.run(
-        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=64x64:r=10:d=1",
-         "-itsoffset", "0.4", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.6",
-         "-c:v", "mpeg4", "-c:a", "aac", str(source)],
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=s=64x64:r=10:d=1",
+            "-itsoffset",
+            "0.4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=0.6",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+            str(source),
+        ],
         check=True,
     )
     checkpoint = _create_checkpoint(work, source, workspace, [[0, 9]])
     fragment = checkpoint.prepare_work_file()
     subprocess.run(
-        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=64x64:r=10:d=0.9",
-         "-c:v", "mpeg4", "-g", "3", "-movflags", "+empty_moov+default_base_moof+frag_keyframe",
-         str(fragment)],
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=s=64x64:r=10:d=0.9",
+            "-c:v",
+            "mpeg4",
+            "-g",
+            "3",
+            "-movflags",
+            "+empty_moov+default_base_moof+frag_keyframe",
+            str(fragment),
+        ],
         check=True,
     )
     checkpoint.commit_segment(fragment, [2])
 
     assert checkpoint.finalize(output, 10) == 9
     audio = subprocess.run(
-        ["ffmpeg", "-hide_banner", "-i", str(output), "-map", "0:a:0",
-         "-af", "silencedetect=n=-45dB:d=0.05", "-f", "null", "-"],
-        capture_output=True, text=True, check=True,
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-i",
+            str(output),
+            "-map",
+            "0:a:0",
+            "-af",
+            "silencedetect=n=-45dB:d=0.05",
+            "-f",
+            "null",
+            "-",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
     )
     onset = re.search(r"silence_end: ([\d.]+)", audio.stderr)
     assert onset is not None
@@ -623,8 +822,16 @@ def test_finalize_video_without_audio(tmp_path):
     checkpoint.finalize(output, 5, overwrite=False)
     result = subprocess.run(
         [
-            "ffprobe", "-v", "error", "-select_streams", "a",
-            "-show_entries", "stream=codec_type", "-of", "json", str(output),
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream=codec_type",
+            "-of",
+            "json",
+            str(output),
         ],
         check=True,
         capture_output=True,
@@ -643,9 +850,7 @@ def test_finalize_refuses_to_overwrite_source(tmp_path):
     workspace = tmp_path / "workspace.json"
     _make_segment(media, 4)
     workspace.write_text("{}", encoding="utf-8")
-    checkpoint = _create_checkpoint(
-        tmp_path / "parts", media, workspace, [(0, 3)]
-    )
+    checkpoint = _create_checkpoint(tmp_path / "parts", media, workspace, [(0, 3)])
     segment = _part(checkpoint, 0)
     _make_segment(segment, 4)
     checkpoint.commit_segment(segment)
@@ -666,11 +871,27 @@ def test_finalize_uses_original_audio_offset(tmp_path, video_offset):
     workspace.write_text("{}", encoding="utf-8")
     subprocess.run(
         [
-            "ffmpeg", "-v", "error", "-itsoffset", str(video_offset), "-f", "lavfi", "-i",
+            "ffmpeg",
+            "-v",
+            "error",
+            "-itsoffset",
+            str(video_offset),
+            "-f",
+            "lavfi",
+            "-i",
             f"testsrc=size=32x32:rate=5:duration={1.6 if video_offset else 2.4}",
-            "-f", "lavfi", "-i",
+            "-f",
+            "lavfi",
+            "-i",
             "aevalsrc=0.5*sin(2*PI*(200*t+150*t*t)):s=48000:d=2.4",
-            "-t", "2.4", "-c:v", "mpeg4", "-c:a", "aac", "-y", str(media),
+            "-t",
+            "2.4",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+            "-y",
+            str(media),
         ],
         check=True,
         capture_output=True,
@@ -679,7 +900,9 @@ def test_finalize_uses_original_audio_offset(tmp_path, video_offset):
     assert expected_frames == (4 if video_offset else 6)
     assert actual_offset == pytest.approx(video_offset)
     checkpoint = _create_checkpoint(
-        tmp_path / "parts", media, workspace,
+        tmp_path / "parts",
+        media,
+        workspace,
         [(0, 3), (4, 7)] if video_offset else [(4, 7), (8, 11)],
         full_video_end=7 if video_offset else None,
     )
@@ -693,9 +916,22 @@ def test_finalize_uses_original_audio_offset(tmp_path, video_offset):
     def decode_audio(path: Path, start: float) -> np.ndarray:
         result = subprocess.run(
             [
-                "ffmpeg", "-v", "error", "-ss", str(start), "-i", str(path),
-                "-t", "1.5", "-map", "0:a:0", "-f", "s16le", "-acodec",
-                "pcm_s16le", "-",
+                "ffmpeg",
+                "-v",
+                "error",
+                "-ss",
+                str(start),
+                "-i",
+                str(path),
+                "-t",
+                "1.5",
+                "-map",
+                "0:a:0",
+                "-f",
+                "s16le",
+                "-acodec",
+                "pcm_s16le",
+                "-",
             ],
             check=True,
             capture_output=True,
@@ -728,9 +964,19 @@ class RecordingEncoderStub:
             return
         subprocess.run(
             [
-                "ffmpeg", "-v", "error", "-f", "lavfi", "-i",
-                "testsrc=size=32x32:rate=5", "-frames:v", str(self.frames_written),
-                "-c:v", "mpeg4", "-y", self.output,
+                "ffmpeg",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=32x32:rate=5",
+                "-frames:v",
+                str(self.frames_written),
+                "-c:v",
+                "mpeg4",
+                "-y",
+                self.output,
             ],
             check=True,
             capture_output=True,
@@ -745,9 +991,7 @@ def recording(tmp_path):
     media.write_bytes(b"source")
     workspace = tmp_path / "workspace.json"
     workspace.write_text("{}", encoding="utf-8")
-    checkpoint = _create_checkpoint(
-        tmp_path / "parts", media, workspace, [(2, 9)]
-    )
+    checkpoint = _create_checkpoint(tmp_path / "parts", media, workspace, [(2, 9)])
     return RollingRecording(checkpoint, RecordingEncoderStub(), 32, 32, 5, {}, None)
 
 
@@ -760,9 +1004,9 @@ def test_tracks_skipped_frame_and_validates_shorter_output(recording):
     recording.finish_partial(video_end=9)
     assert recording.completed_frames == 7
     assert recording.checkpoint.data["completed"][0]["skipped_frames"] == [3]
-    assert RecordingCheckpoint.load(recording.checkpoint.manifest).data[
-        "completed"
-    ][0]["skipped_frames"] == [3]
+    assert RecordingCheckpoint.load(recording.checkpoint.manifest).data["completed"][0][
+        "skipped_frames"
+    ] == [3]
 
 
 def test_manual_stop_commits_only_written_partial_segment(recording):
@@ -832,7 +1076,9 @@ def test_refuses_to_delete_media_named_as_next_segment(tmp_path):
     workspace = tmp_path / "workspace.json"
     workspace.write_text("{}", encoding="utf-8")
     checkpoint = _create_checkpoint(directory, media, workspace, [(0, 3)])
-    recording = RollingRecording(checkpoint, RecordingEncoderStub(), 32, 32, 5, {}, None)
+    recording = RollingRecording(
+        checkpoint, RecordingEncoderStub(), 32, 32, 5, {}, None
+    )
     with pytest.raises(CheckpointError, match="recording dependency"):
         recording.start()
     assert media.read_bytes() == b"source"
@@ -854,9 +1100,19 @@ def test_ffmpeg_nvenc_fragmented_recording_finalizes(tmp_path, interrupt):
     width, height = 320, 180
     subprocess.run(
         [
-            "ffmpeg", "-v", "error", "-f", "lavfi", "-i",
-            f"testsrc=size={width}x{height}:rate={fps}", "-frames:v", str(frame_count),
-            "-c:v", "mpeg4", "-y", str(media),
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            f"testsrc=size={width}x{height}:rate={fps}",
+            "-frames:v",
+            str(frame_count),
+            "-c:v",
+            "mpeg4",
+            "-y",
+            str(media),
         ],
         check=True,
         capture_output=True,
@@ -919,9 +1175,16 @@ def test_ffmpeg_nvenc_fragmented_recording_finalizes(tmp_path, interrupt):
     checkpoint.finalize(final, fps)
     probe = subprocess.run(
         [
-            "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
             "stream=codec_tag_string,pix_fmt,color_space,color_transfer,color_primaries",
-            "-of", "json", str(final),
+            "-of",
+            "json",
+            str(final),
         ],
         check=True,
         capture_output=True,
@@ -935,27 +1198,46 @@ def test_ffmpeg_nvenc_fragmented_recording_finalizes(tmp_path, interrupt):
     assert stream["color_primaries"] == "bt709"
     timestamps = subprocess.check_output(
         [
-            "ffprobe", "-v", "error", "-select_streams", "v:0",
-            "-show_entries", "frame=best_effort_timestamp_time", "-of", "json", str(final),
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "frame=best_effort_timestamp_time",
+            "-of",
+            "json",
+            str(final),
         ],
         text=True,
     )
     np.testing.assert_allclose(
-        [float(frame["best_effort_timestamp_time"]) for frame in json.loads(timestamps)["frames"]],
+        [
+            float(frame["best_effort_timestamp_time"])
+            for frame in json.loads(timestamps)["frames"]
+        ],
         np.arange(len(kept_frames)) / fps,
         atol=0.0001,
     )
 
 
-def test_source_audio_probe_uses_stream_metadata_despite_diagnostics(monkeypatch, tmp_path, capsys):
+def test_source_audio_probe_uses_stream_metadata_despite_diagnostics(
+    monkeypatch, tmp_path, capsys
+):
     from app.processors.video_utils import recording_checkpoint as module
 
     result = subprocess.CompletedProcess(
-        [], 0,
-        json.dumps({"streams": [
-            {"codec_type": "video", "start_time": "2"},
-            {"codec_type": "audio"},
-        ], "format": {"start_time": "1"}}),
+        [],
+        0,
+        json.dumps(
+            {
+                "streams": [
+                    {"codec_type": "video", "start_time": "2"},
+                    {"codec_type": "audio"},
+                ],
+                "format": {"start_time": "1"},
+            }
+        ),
         "Referenced QT chapter track not found\nOther container metadata diagnostic",
     )
     monkeypatch.setattr(module.subprocess, "run", lambda *args, **kwargs: result)

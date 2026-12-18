@@ -430,11 +430,13 @@ def find_target_faces(main_window: "MainWindow", clear_removed_faces: bool = Fal
 
                 for face_kps in kpss_5:
                     try:
-                        face_emb, cropped_img = main_window.function_worker.run_recognize_direct(
-                            img,
-                            face_kps,
-                            similarity_type,
-                            recognition_model,
+                        face_emb, cropped_img = (
+                            main_window.function_worker.run_recognize_direct(
+                                img,
+                                face_kps,
+                                similarity_type,
+                                recognition_model,
+                            )
                         )
                     except FaceAlignmentError:
                         continue

@@ -81,11 +81,20 @@ def exit_on_cuda_error(error: Exception) -> None:
     # Configuration, allocation and provider setup failures can affect just one
     # job. Restart only for errors that indicate a poisoned CUDA context.
     fatal = any(
-        signature in message for signature in (
-            "illegal memory access", "illegal address", "illegal instruction",
-            "device-side assert", "unspecified launch failure", "launch timed out",
-            "context is destroyed", "context has been destroyed",
-            "cuda failure 700", "cuda failure 710", "cuda failure 715", "cuda failure 719",
+        signature in message
+        for signature in (
+            "illegal memory access",
+            "illegal address",
+            "illegal instruction",
+            "device-side assert",
+            "unspecified launch failure",
+            "launch timed out",
+            "context is destroyed",
+            "context has been destroyed",
+            "cuda failure 700",
+            "cuda failure 710",
+            "cuda failure 715",
+            "cuda failure 719",
         )
     )
     if not fatal or os.environ.get("VISOMASTER_WATCHDOG_CHILD") != "1":
@@ -96,8 +105,10 @@ def exit_on_cuda_error(error: Exception) -> None:
     except CheckpointError as exc:
         print(f"[WARN] Recording recovery state is unavailable: {exc}", flush=True)
         return
-    if session and session["status"] == "active" and (
-        session.get("kind") != "batch" or session.get("current_recording")
+    if (
+        session
+        and session["status"] == "active"
+        and (session.get("kind") != "batch" or session.get("current_recording"))
     ):
         print(f"[FATAL] Recoverable recording hit a CUDA error: {error}", flush=True)
         traceback.print_exception(type(error), error, error.__traceback__)
@@ -107,7 +118,7 @@ def exit_on_cuda_error(error: Exception) -> None:
 
 
 def _snapshot_dependencies(snapshot: dict):
-    dependencies = set()
+    dependencies: set[str] = set()
     selected_media = None
     if "batch" in snapshot:
         return dependencies, selected_media
@@ -126,7 +137,9 @@ def _snapshot_dependencies(snapshot: dict):
     ):
         assets = snapshot.get(section, {})
         dependencies.update(
-            path for face in faces for asset in face.get(assignment, ())
+            path
+            for face in faces
+            for asset in face.get(assignment, ())
             if (path := assets.get(asset, {}).get(path_key))
         )
     return dependencies, selected_media
@@ -148,7 +161,9 @@ def save_snapshot(directory: Path, snapshot: dict) -> dict:
             stamp = _file_stamp(path)
             digest = _file_hash(path)
             if stamp != _file_stamp(path):
-                raise CheckpointError(f"Recovery dependency changed during validation: {path}")
+                raise CheckpointError(
+                    f"Recovery dependency changed during validation: {path}"
+                )
             files.append({"saved_path": value, "path": str(path), "sha256": digest})
         path = directory / f"snapshot-{uuid.uuid4().hex}.json"
         _write_json_atomic(path, snapshot)
@@ -165,8 +180,13 @@ def load_snapshot(directory: Path, reference: dict) -> dict:
     directory = Path(directory).resolve(strict=True)
     try:
         path = Path(reference["path"]).resolve(strict=True)
-        if not path.is_relative_to(directory) or _file_hash(path) != reference["sha256"]:
-            raise CheckpointError("Recovery snapshot changed or is outside its directory")
+        if (
+            not path.is_relative_to(directory)
+            or _file_hash(path) != reference["sha256"]
+        ):
+            raise CheckpointError(
+                "Recovery snapshot changed or is outside its directory"
+            )
         with path.open(encoding="utf-8") as stream:
             data = json.load(stream)
         if not isinstance(data, dict):
@@ -175,10 +195,14 @@ def load_snapshot(directory: Path, reference: dict) -> dict:
             return data
         dependencies, _ = _snapshot_dependencies(data)
         saved_paths = {
-            item["saved_path"]: item for item in reference["dependencies"] if "saved_path" in item
+            item["saved_path"]: item
+            for item in reference["dependencies"]
+            if "saved_path" in item
         }
         legacy_paths = {
-            Path(item["path"]): item for item in reference["dependencies"] if "saved_path" not in item
+            Path(item["path"]): item
+            for item in reference["dependencies"]
+            if "saved_path" not in item
         }
         for saved_path in sorted(dependencies):
             try:

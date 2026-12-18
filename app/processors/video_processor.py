@@ -60,6 +60,8 @@ from app.helpers.typing_helper import (
 )
 
 if TYPE_CHECKING:
+    from app.processors.video_utils.recording_checkpoint import RecordingCheckpoint
+    from app.processors.video_utils.rolling_recording import RollingRecording
     from app.ui.main_ui import MainWindow
 
 
@@ -157,8 +159,8 @@ class VideoProcessor(QObject):
         self.last_recording_incomplete = False
         self.active_output_folder: str = ""
         self.recovery_state: dict | None = None
-        self.rolling_recording = None
-        self.segment_checkpoint = None
+        self.rolling_recording: Optional["RollingRecording"] = None
+        self.segment_checkpoint: Optional["RecordingCheckpoint"] = None
 
         # --- Subprocesses ---
         self.virtcam: pyvirtualcam.Camera | None = None
@@ -629,21 +631,33 @@ class VideoProcessor(QObject):
 
         recovery_checkpoint = None
         loading_checkpoint = False
-        if self.recording and self.recovery_state and self.recovery_state["strategy"] == "resume":
-            from app.processors.video_utils.recording_checkpoint import RecordingCheckpoint
+        if (
+            self.recording
+            and self.recovery_state
+            and self.recovery_state["strategy"] == "resume"
+        ):
+            from app.processors.video_utils.recording_checkpoint import (
+                RecordingCheckpoint,
+            )
 
             checkpoint_path = Path(self.recovery_state["checkpoint_path"])
             if checkpoint_path.exists():
                 loading_checkpoint = True
                 checkpoint_started = time.perf_counter()
-                print("[INFO] Recovery: validating the video and saved checkpoint before resuming.", flush=True)
+                print(
+                    "[INFO] Recovery: validating the video and saved checkpoint before resuming.",
+                    flush=True,
+                )
                 checkpoint = RecordingCheckpoint.load(checkpoint_path)
                 print(
                     f"[INFO] Recovery: checkpoint verified in {time.perf_counter() - checkpoint_started:.2f}s, "
-                    f"committed parts={len(checkpoint.data['completed'])}.", flush=True,
+                    f"committed parts={len(checkpoint.data['completed'])}.",
+                    flush=True,
                 )
                 recovery_checkpoint = checkpoint
-                if len(checkpoint.data["completed"]) == len(checkpoint.data["segments"]):
+                if len(checkpoint.data["completed"]) == len(
+                    checkpoint.data["segments"]
+                ):
                     self._finalize_recovered_checkpoint(checkpoint)
                     return
 
@@ -683,17 +697,24 @@ class VideoProcessor(QObject):
                     if self.recording_source_fps > 0
                     else 0
                 )
-                output_frames = max(1, round(duration_sec * self.fps)) if duration_sec > 0 else None
+                output_frames = (
+                    max(1, round(duration_sec * self.fps)) if duration_sec > 0 else None
+                )
                 if self.recovery_state and self.recovery_state["strategy"] == "resume":
-                    from app.processors.video_utils.recording_checkpoint import probe_capped_video_timing
+                    from app.processors.video_utils.recording_checkpoint import (
+                        probe_capped_video_timing,
+                    )
 
                     if output_frames is not None:
-                        output_frames = max(1, math.floor(duration_sec * self.fps + 0.5))
+                        output_frames = max(
+                            1, math.floor(duration_sec * self.fps + 0.5)
+                        )
                     timestamp_frames, video_offset = probe_capped_video_timing(
                         Path(self.media_path), self.fps
                     )
                     capped_video_offset = self.recovery_state.get(
-                        "capped_video_offset", video_offset if recovery_checkpoint is None else 0.0
+                        "capped_video_offset",
+                        video_offset if recovery_checkpoint is None else 0.0,
                     )
                     if timestamp_frames is not None:
                         print(
@@ -702,7 +723,9 @@ class VideoProcessor(QObject):
                         )
                         output_frames = timestamp_frames
                     elif recovery_checkpoint is not None:
-                        output_frames = self.recovery_state.get("capped_expected_frames", output_frames)
+                        output_frames = self.recovery_state.get(
+                            "capped_expected_frames", output_frames
+                        )
                 if output_frames is not None:
                     self.max_frame_number = output_frames - 1
                     # Slider stays in source frame space (approach 2); no setMaximum needed.
@@ -772,10 +795,9 @@ class VideoProcessor(QObject):
             )
             self.active_output_folder = output_folder
             # Disable UI elements
-            if (
-                not self.main_window.control["KeepControlsToggle"]
-                or common_widget_actions.recording_parameters_locked(self.main_window)
-            ):
+            if not self.main_window.control[
+                "KeepControlsToggle"
+            ] or common_widget_actions.recording_parameters_locked(self.main_window):
                 layout_actions.disable_all_parameters_and_control_widget(
                     self.main_window
                 )
@@ -802,12 +824,20 @@ class VideoProcessor(QObject):
             if self._used_ffmpeg_cap
             else actual_start_frame
         )
-        if self.recording and self.recovery_state and self.recovery_state["strategy"] == "resume":
-            from app.processors.video_utils.recording_checkpoint import RecordingCheckpoint
+        if (
+            self.recording
+            and self.recovery_state
+            and self.recovery_state["strategy"] == "resume"
+        ):
+            from app.processors.video_utils.recording_checkpoint import (
+                RecordingCheckpoint,
+            )
 
             if recovery_checkpoint is not None:
                 if abs(float(self.recovery_state["fps"]) - float(self.fps)) > 1e-5:
-                    raise RuntimeError("Source frame rate changed since recording started")
+                    raise RuntimeError(
+                        "Source frame rate changed since recording started"
+                    )
             else:
                 source_start = self.recovery_state["start_frame"]
                 start = (
@@ -834,19 +864,29 @@ class VideoProcessor(QObject):
                     Path(self.recovery_state["snapshot"]["path"]),
                     ranges,
                     work_directory=Path.cwd() / "temp_files" / "default",
-                    verified_dependencies=self.recovery_state["snapshot"].get("dependencies", ()),
+                    verified_dependencies=self.recovery_state["snapshot"].get(
+                        "dependencies", ()
+                    ),
                 )
             index = len(recovery_checkpoint.data["completed"])
             if index >= len(recovery_checkpoint.data["segments"]):
-                raise RuntimeError("Completed recovery checkpoint must be finalized before starting")
+                raise RuntimeError(
+                    "Completed recovery checkpoint must be finalized before starting"
+                )
             output_start_frame = recovery_checkpoint.data["segments"][index][0]
             actual_start_frame = (
                 self.output_to_source_frame(output_start_frame)
                 if self._used_ffmpeg_cap
                 else output_start_frame
             )
-            mode = "resuming from checkpoint" if index else (
-                "retrying original start" if loading_checkpoint else "starting new recording"
+            mode = (
+                "resuming from checkpoint"
+                if index
+                else (
+                    "retrying original start"
+                    if loading_checkpoint
+                    else "starting new recording"
+                )
             )
             print(
                 f"[INFO] Recovery: {mode}, source timeline frame={actual_start_frame}, "
@@ -973,10 +1013,15 @@ class VideoProcessor(QObject):
         if self._used_ffmpeg_cap:
             origin = (
                 recovery_checkpoint.data["segments"][0][0]
-                if recovery_checkpoint is not None else None
+                if recovery_checkpoint is not None
+                else None
             )
             ret, frame_bgr = False, None
-            if recovery_checkpoint is not None and origin == 0 and capped_video_offset == 0:
+            if (
+                recovery_checkpoint is not None
+                and origin == 0
+                and capped_video_offset == 0
+            ):
                 ret, frame_bgr = self._try_fast_capped_resume(
                     recovery_checkpoint, output_start_frame, target_height
                 )
@@ -987,16 +1032,22 @@ class VideoProcessor(QObject):
                 checkpoint_origin=origin,
                 video_offset=capped_video_offset,
             ):
-                self.last_processing_error = "Failed to start FFmpeg recording input stream."
+                self.last_processing_error = (
+                    "Failed to start FFmpeg recording input stream."
+                )
                 print(f"[ERROR] {self.last_processing_error}")
                 self.stop_processing()
                 return
 
             if not ret:
-                print("[INFO] Sync: Reading first frame from FFmpeg recording input stream...")
+                print(
+                    "[INFO] Sync: Reading first frame from FFmpeg recording input stream..."
+                )
                 wait = nullcontext()
                 if origin is not None and output_start_frame > origin:
-                    from app.processors.video_utils.recording_checkpoint import report_recovery_wait
+                    from app.processors.video_utils.recording_checkpoint import (
+                        report_recovery_wait,
+                    )
 
                     wait = report_recovery_wait(
                         f"decoding the original FPS grid up to output frame {output_start_frame} "
@@ -1004,7 +1055,9 @@ class VideoProcessor(QObject):
                     )
                 with wait:
                     ret, frame_bgr = self._read_frame_from_ffmpeg_input_stream()
-                print(f"[INFO] Sync: Initial FFmpeg stream read complete (Result: {ret}).")
+                print(
+                    f"[INFO] Sync: Initial FFmpeg stream read complete (Result: {ret})."
+                )
 
             if not ret or frame_bgr is None:
                 if (
@@ -1025,7 +1078,9 @@ class VideoProcessor(QObject):
                         )
                         self._finalize_recovered_checkpoint(recovery_checkpoint)
                         return
-                self.last_processing_error = "FFmpeg recording input stream produced no first frame."
+                self.last_processing_error = (
+                    "FFmpeg recording input stream produced no first frame."
+                )
                 print(f"[ERROR] {self.last_processing_error}")
                 self._skip_batch_input_failure(preserve=recovery_checkpoint is not None)
                 self.stop_processing()
@@ -1067,17 +1122,25 @@ class VideoProcessor(QObject):
                 past_estimate = actual_start_frame > self.max_frame_number
                 ret, frame_bgr = self._probe_readable_recording_frame(
                     actual_start_frame,
-                    actual_start_frame + TAIL_READ_ATTEMPTS - 1 if past_estimate else self.max_frame_number,
+                    actual_start_frame + TAIL_READ_ATTEMPTS - 1
+                    if past_estimate
+                    else self.max_frame_number,
                     target_height,
                     bounded=True,
                 )
                 if not ret:
-                    if past_estimate and seek_ok and recovery_checkpoint.data["completed"]:
+                    if (
+                        past_estimate
+                        and seek_ok
+                        and recovery_checkpoint.data["completed"]
+                    ):
                         self.join_and_clear_threads(clear_module_caches=False)
                         recovery_checkpoint.finish_at_boundary(video_eof=True)
                         self._finalize_recovered_checkpoint(recovery_checkpoint)
                         return
-                    self.last_processing_error = f"Cannot read recovery frame {actual_start_frame}"
+                    self.last_processing_error = (
+                        f"Cannot read recovery frame {actual_start_frame}"
+                    )
                     self._skip_batch_input_failure(preserve=True)
                     self.stop_processing()
                     return
@@ -1089,7 +1152,9 @@ class VideoProcessor(QObject):
                 )
                 if fallback_frame_to_try == actual_start_frame:
                     print("[ERROR] Fallback frame is the same. Cannot proceed.")
-                    self.last_processing_error = f"Cannot read video frame {actual_start_frame}"
+                    self.last_processing_error = (
+                        f"Cannot read video frame {actual_start_frame}"
+                    )
                     self._skip_batch_input_failure()
                     self.stop_processing()
                     return
@@ -1107,7 +1172,9 @@ class VideoProcessor(QObject):
                     print(
                         f"[ERROR] Capture failed definitively near frame {actual_start_frame}."
                     )
-                    self.last_processing_error = f"Cannot read video frame {actual_start_frame}"
+                    self.last_processing_error = (
+                        f"Cannot read video frame {actual_start_frame}"
+                    )
                     self._skip_batch_input_failure()
                     self.stop_processing()
                     return
@@ -1118,7 +1185,9 @@ class VideoProcessor(QObject):
         self.current_frame = frame_rgb  # Store for FFmpeg dimensions
         if recovery_checkpoint is not None and not self.ffmpeg_input_sp:
             if not self._seek_to_checkpoint_frame(actual_start_frame):
-                self.last_processing_error = f"Cannot seek to recovery frame {actual_start_frame}"
+                self.last_processing_error = (
+                    f"Cannot seek to recovery frame {actual_start_frame}"
+                )
                 print(f"[ERROR] {self.last_processing_error}")
                 self.stop_processing()
                 return
@@ -1130,12 +1199,19 @@ class VideoProcessor(QObject):
             mp = getattr(self.main_window, "models_processor", None)
             gpu_id = getattr(mp, "gpu_id", None) if mp is not None else None
             if recovery_checkpoint is not None:
-                from app.processors.video_utils.rolling_recording import RollingRecording
+                from app.processors.video_utils.rolling_recording import (
+                    RollingRecording,
+                )
 
                 self.temp_file = ""
                 self.rolling_recording = RollingRecording(
-                    recovery_checkpoint, self.encoder, frame_width, frame_height,
-                    self.fps, self.main_window.control, gpu_id,
+                    recovery_checkpoint,
+                    self.encoder,
+                    frame_width,
+                    frame_height,
+                    self.fps,
+                    self.main_window.control,
+                    gpu_id,
                 )
                 self.frames_written = self.rolling_recording.completed_frames
                 success = self.rolling_recording.start()
@@ -1190,7 +1266,8 @@ class VideoProcessor(QObject):
                 output_start_frame / self.fps
                 if self._used_ffmpeg_cap and recovery_checkpoint is not None
                 else actual_start_frame / self.recording_source_fps
-                if self.recording_source_fps > 0 else 0.0
+                if self.recording_source_fps > 0
+                else 0.0
             )
         else:
             self.play_start_time = (
@@ -1292,7 +1369,11 @@ class VideoProcessor(QObject):
     ):
         """Facade: Forwards single-frame UI processing to the WorkerPoolManager."""
         return self.worker_pool_manager.start_single_frame_worker(
-            frame_number, frame, is_single_frame, synchronous, fit_on_complete,
+            frame_number,
+            frame,
+            is_single_frame,
+            synchronous,
+            fit_on_complete,
             debounce=debounce,
         )
 
@@ -1303,7 +1384,8 @@ class VideoProcessor(QObject):
         version = misc_helpers.media_file_version(path)
         checked = time.perf_counter() if timing else None
         if (
-            version is None or version != self._cached_raw_image_version
+            version is None
+            or version != self._cached_raw_image_version
             or self._cached_raw_image_bgr is None
         ):
             frame = misc_helpers.read_image_file(path)
@@ -1314,16 +1396,21 @@ class VideoProcessor(QObject):
             if timing:
                 stat_ms = (checked - started) * 1000
                 read_decode_ms = (time.perf_counter() - checked) * 1000
-                print(f"[TIMING] target_image.cache_miss stat_ms={stat_ms:.1f} read_decode_ms={read_decode_ms:.1f}")
+                print(
+                    f"[TIMING] target_image.cache_miss stat_ms={stat_ms:.1f} read_decode_ms={read_decode_ms:.1f}"
+                )
         elif timing:
-            print(f"[TIMING] target_image.cache_hit stat_ms={(checked - started) * 1000:.1f}")
+            print(
+                f"[TIMING] target_image.cache_hit stat_ms={(checked - started) * 1000:.1f}"
+            )
         frame = self._cached_raw_image_bgr
         if frame is None or target_height is None or frame.shape[0] <= target_height:
             return frame
         if self._cached_raw_image_target_height != target_height:
             height, width = frame.shape[:2]
             self._cached_resized_image_bgr = cv2.resize(
-                frame, (max(1, int(width * (target_height / height))), target_height),
+                frame,
+                (max(1, int(width * (target_height / height))), target_height),
                 interpolation=cv2.INTER_AREA,
             )
             self._cached_raw_image_target_height = target_height
@@ -1545,19 +1632,32 @@ class VideoProcessor(QObject):
             return
         self.stop_processing(refresh_current_frame=False, _from_fatal_error=True)
 
-    def _export_checkpoint(self, checkpoint, output, fps: float, *, allow_partial=False) -> int:
+    def _export_checkpoint(
+        self, checkpoint, output, fps: float, *, allow_partial=False
+    ) -> int:
         try:
             return VideoProcessor._run_blocking_off_gui(
                 lambda: checkpoint.finalize(
-                    Path(output), fps, allow_partial=allow_partial,
+                    Path(output),
+                    fps,
+                    allow_partial=allow_partial,
                     progress=self.processing_heartbeat_signal.emit,
                 ),
                 owner=self,
             )
         except Exception:
-            script = Path(__file__).resolve().parents[2] / "tools" / "export_recording_checkpoint.py"
+            script = (
+                Path(__file__).resolve().parents[2]
+                / "tools"
+                / "export_recording_checkpoint.py"
+            )
             command = subprocess.list2cmdline(
-                [sys.executable, str(script), str(checkpoint.manifest), str(Path(output).parent)]
+                [
+                    sys.executable,
+                    str(script),
+                    str(checkpoint.manifest),
+                    str(Path(output).parent),
+                ]
             )
             print(
                 f"[INFO] Retry checkpoint export in Command Prompt: {command}",
@@ -1570,19 +1670,28 @@ class VideoProcessor(QObject):
         published_frames = None
         self.processing_started_signal.emit()
         try:
-            output = Path(self.recovery_state["output"])
+            state = self.recovery_state
+            if state is None:
+                raise RuntimeError("Missing recovery state for checkpoint finalization")
+            output = Path(state["output"])
             output.parent.mkdir(parents=True, exist_ok=True)
-            fps = float(self.recovery_state["fps"])
-            published_frames = VideoProcessor._export_checkpoint(self, checkpoint, output, fps)
+            fps = float(state["fps"])
+            published_frames = VideoProcessor._export_checkpoint(
+                self, checkpoint, output, fps
+            )
             self._auto_save_workspace_for_output(str(output))
         except Exception as exc:
             self.last_processing_error = f"Recording finalization failed: {exc}"
             print(f"[ERROR] {self.last_processing_error}")
         finally:
             VideoProcessor._close_recording_journal(
-                self, cancelled=published_frames is None, preserve=published_frames is None,
+                self,
+                cancelled=published_frames is None,
+                preserve=published_frames is None,
                 published_frames=published_frames,
-                discard_checkpoint=checkpoint if published_frames is not None and not self.last_processing_error else None,
+                discard_checkpoint=checkpoint
+                if published_frames is not None and not self.last_processing_error
+                else None,
             )
             self.recording = False
             self.processing = False
@@ -1592,7 +1701,11 @@ class VideoProcessor(QObject):
             self.processing_stopped_signal.emit()
 
     def _skip_batch_input_failure(
-        self, *, recording_context: bool = False, preserve: bool = False, discard_checkpoint=None,
+        self,
+        *,
+        recording_context: bool = False,
+        preserve: bool = False,
+        discard_checkpoint=None,
     ) -> bool:
         if not (self.recording or recording_context):
             return False
@@ -1603,17 +1716,30 @@ class VideoProcessor(QObject):
             return False
         self.last_recording_incomplete = True
         VideoProcessor._close_recording_journal(
-            self, cancelled=True, incomplete=True, preserve=preserve, discard_checkpoint=discard_checkpoint,
+            self,
+            cancelled=True,
+            incomplete=True,
+            preserve=preserve,
+            discard_checkpoint=discard_checkpoint,
         )
         return self.last_recording_incomplete
 
     def _close_recording_journal(
-        self, *, cancelled: bool, incomplete: bool = False, preserve: bool = False,
-        published_frames: int | None = None, discard_checkpoint=None,
+        self,
+        *,
+        cancelled: bool,
+        incomplete: bool = False,
+        preserve: bool = False,
+        published_frames: int | None = None,
+        discard_checkpoint=None,
     ) -> None:
-        if not getattr(self, "recovery_state", None):
+        recovery_state: dict | None = getattr(self, "recovery_state", None)
+        if not recovery_state:
             return
-        from app.processors.video_utils.recovery_bridge import cancel_recovery, end_recording
+        from app.processors.video_utils.recovery_bridge import (
+            cancel_recovery,
+            end_recording,
+        )
 
         try:
             if incomplete:
@@ -1622,15 +1748,15 @@ class VideoProcessor(QObject):
                 else:
                     end_recording(cancelled=True, incomplete=True)
             elif not cancelled:
-                if self.recovery_state.get("strategy") == "restart":
-                    published_frames = (
-                        getattr(self, "segment_frames_written_total", 0)
-                        + getattr(self, "frames_written", 0)
-                    )
+                if recovery_state.get("strategy") == "restart":
+                    published_frames = getattr(
+                        self, "segment_frames_written_total", 0
+                    ) + getattr(self, "frames_written", 0)
                 end_recording(published_frames=published_frames)
             else:
                 end_recording(
-                    cancelled=True, preserve=preserve or bool(self.last_processing_error)
+                    cancelled=True,
+                    preserve=preserve or bool(self.last_processing_error),
                 )
         except Exception as exc:
             self.last_processing_error = f"Could not close recording journal: {exc}"
@@ -1640,7 +1766,10 @@ class VideoProcessor(QObject):
                 try:
                     cancel_recovery(preserve=True)
                 except Exception as cancel_error:
-                    print(f"[ERROR] Recovery: could not mark session failed: {cancel_error}", flush=True)
+                    print(
+                        f"[ERROR] Recovery: could not mark session failed: {cancel_error}",
+                        flush=True,
+                    )
         else:
             if discard_checkpoint is not None:
                 discard_checkpoint.discard_work_files()
@@ -1711,7 +1840,8 @@ class VideoProcessor(QObject):
         was_recording_default_style = self.recording
         was_processing_segments = self.is_processing_segments
         preserve_failed_recording = bool(
-            getattr(self, "recovery_state", None) and getattr(self, "last_processing_error", None)
+            getattr(self, "recovery_state", None)
+            and getattr(self, "last_processing_error", None)
         )
         if was_recording_default_style or was_processing_segments:
             VideoProcessor._close_recording_journal(self, cancelled=True)
@@ -1865,7 +1995,9 @@ class VideoProcessor(QObject):
                 try:
                     models_processor.execute_all_deferred_unloads()
                 except Exception as exc:
-                    from app.processors.video_utils.recovery_session import exit_on_cuda_error
+                    from app.processors.video_utils.recovery_session import (
+                        exit_on_cuda_error,
+                    )
 
                     exit_on_cuda_error(exc)
                     print(f"[WARN] Deferred model unload failed during stop: {exc}")
@@ -2008,7 +2140,9 @@ class VideoProcessor(QObject):
             except ImportError:
                 pass
             except Exception as e:
-                from app.processors.video_utils.recovery_session import exit_on_cuda_error
+                from app.processors.video_utils.recovery_session import (
+                    exit_on_cuda_error,
+                )
 
                 exit_on_cuda_error(e)
                 print(f"[WARN] Error clearing Torch cache: {e}")
@@ -2211,8 +2345,12 @@ class VideoProcessor(QObject):
         )
 
     def _probe_readable_recording_frame(
-        self, start_frame: int, end_frame: int, target_height: Optional[int],
-        *, bounded: bool = False,
+        self,
+        start_frame: int,
+        end_frame: int,
+        target_height: Optional[int],
+        *,
+        bounded: bool = False,
     ):
         """Find encoder dimensions while leaving bad-frame accounting to the feeder."""
         probe_end = min(end_frame, start_frame + MAX_CONSECUTIVE_ERRORS)
@@ -2225,7 +2363,8 @@ class VideoProcessor(QObject):
             if not misc_helpers.seek_frame(self.media_capture, frame):
                 continue
             ret, frame_bgr = misc_helpers.read_frame(
-                self.media_capture, self.media_rotation,
+                self.media_capture,
+                self.media_rotation,
                 preview_target_height=target_height,
             )
             if ret:
@@ -2246,7 +2385,10 @@ class VideoProcessor(QObject):
         if not seek_frame:
             return False, None
         started = time.perf_counter()
-        print(f"[INFO] Recovery: verifying a short overlap before output frame {resume_frame}.", flush=True)
+        print(
+            f"[INFO] Recovery: verifying a short overlap before output frame {resume_frame}.",
+            flush=True,
+        )
         if not self._start_recording_ffmpeg_input_stream(
             first, fps, target_height, checkpoint_origin=0, fast_seek_frame=seek_frame
         ):
@@ -2270,7 +2412,10 @@ class VideoProcessor(QObject):
                 ok, frame = self._read_frame_from_ffmpeg_input_stream()
                 if not ok or frame is None:
                     break
-                if index in anchors and hashlib.sha256(frame).hexdigest() != anchors[index]:
+                if (
+                    index in anchors
+                    and hashlib.sha256(frame).hexdigest() != anchors[index]
+                ):
                     break
             else:
                 verified = True
@@ -2286,7 +2431,10 @@ class VideoProcessor(QObject):
                 flush=True,
             )
             return True, frame
-        print("[WARN] Recovery: short overlap could not be verified; replaying the original FPS grid.", flush=True)
+        print(
+            "[WARN] Recovery: short overlap could not be verified; replaying the original FPS grid.",
+            flush=True,
+        )
         return False, None
 
     def _start_recording_ffmpeg_input_stream(
@@ -2330,7 +2478,8 @@ class VideoProcessor(QObject):
 
         out_w, out_h = src_w, src_h
         vf_filters = [
-            f"fps={target_fps:.6f}" + (":start_time=0" if fast_seek_frame is not None else "")
+            f"fps={target_fps:.6f}"
+            + (":start_time=0" if fast_seek_frame is not None else "")
         ]
         origin = fast_seek_frame if fast_seek_frame is not None else checkpoint_origin
         seek_seconds = (start_frame if origin is None else origin) / target_fps
@@ -2338,10 +2487,12 @@ class VideoProcessor(QObject):
             seek_seconds += video_offset
         if origin is not None and start_frame > origin:
             # Reuse the FPS grid established at the original seek, including for offset inputs.
-            vf_filters.extend([
-                f"trim=start_frame={start_frame - origin}",
-                "setpts=PTS-STARTPTS",
-            ])
+            vf_filters.extend(
+                [
+                    f"trim=start_frame={start_frame - origin}",
+                    "setpts=PTS-STARTPTS",
+                ]
+            )
 
         if target_height and target_height > 0:
             out_w, out_h = self._scaled_dimensions_for_height(
@@ -2388,7 +2539,9 @@ class VideoProcessor(QObject):
             self.ffmpeg_input_sp = subprocess.Popen(
                 args,
                 stdout=subprocess.PIPE,
-                stderr=None if state.get("strategy") == "resume" or checkpoint_origin is not None else subprocess.DEVNULL,
+                stderr=None
+                if state.get("strategy") == "resume" or checkpoint_origin is not None
+                else subprocess.DEVNULL,
                 bufsize=10**7,
             )
             self.ffmpeg_input_width = out_w
@@ -2519,7 +2672,9 @@ class VideoProcessor(QObject):
         if src <= 0 or out <= 0:
             return sf
         converted = float(sf) * out / src
-        return max(0, math.floor(converted + 0.5) if ffmpeg_rounding else round(converted))
+        return max(
+            0, math.floor(converted + 0.5) if ffmpeg_rounding else round(converted)
+        )
 
     def output_to_source_frame(
         self,
@@ -2924,7 +3079,9 @@ class VideoProcessor(QObject):
             return True
 
         video_control_actions.report_recording_error(
-            self.main_window, "Recording Error", failure_message,
+            self.main_window,
+            "Recording Error",
+            failure_message,
         )
         return False
 
@@ -3162,9 +3319,13 @@ class VideoProcessor(QObject):
                 f"Output will be saved with '_incomplete' suffix. Total skipped frames: {self.total_skipped_frames}."
             )
             if self.read_error_skip_count or self.consecutive_read_errors:
-                self.last_processing_error = "Recording stopped after video read errors."
+                self.last_processing_error = (
+                    "Recording stopped after video read errors."
+                )
         if self.tail_force_finalize_due_to_stall and not self.last_processing_error:
-            self.last_processing_error = "Recording ended after the processing pipeline stalled."
+            self.last_processing_error = (
+                "Recording ended after the processing pipeline stalled."
+            )
 
         try:
             self.processing = False  # Stop metronome
@@ -3266,14 +3427,17 @@ class VideoProcessor(QObject):
                     self.stopped_by_error_limit or self.read_error_skip_count
                 )
                 clean_input_eof = self.media_pipeline.recording_input_eof is True
-                tail_shortfall = getattr(self.media_pipeline, "recording_tail_shortfall", 0)
+                tail_shortfall = getattr(
+                    self.media_pipeline, "recording_tail_shortfall", 0
+                )
                 try:
                     if self.last_processing_error and not recoverable_skip:
                         raise RuntimeError(self.last_processing_error)
                     # An accepted short tail may still be genuinely missing frames.
                     video_end = (
                         self.max_frame_number
-                        if clean_input_eof and not tail_shortfall else None
+                        if clean_input_eof and not tail_shortfall
+                        else None
                     )
                     VideoProcessor._run_blocking_off_gui(
                         lambda: rolling.finish_partial(
@@ -3282,7 +3446,9 @@ class VideoProcessor(QObject):
                         owner=self,
                     )
                 except Exception as exc:
-                    from app.processors.video_utils.recovery_session import exit_on_cuda_error
+                    from app.processors.video_utils.recovery_session import (
+                        exit_on_cuda_error,
+                    )
 
                     exit_on_cuda_error(exc)
                     if not clean_input_eof:
@@ -3305,7 +3471,9 @@ class VideoProcessor(QObject):
                         raise
                     last_frame = rolling.checkpoint.data["segments"][completed - 1][1]
                     if last_frame > self.max_frame_number:
-                        raise RuntimeError("Committed recording frames extend past the input end")
+                        raise RuntimeError(
+                            "Committed recording frames extend past the input end"
+                        )
                     print(
                         f"[WARN] Recovery: last verified timeline frame={last_frame}, "
                         f"input end={self.max_frame_number}. Exporting incomplete recording.",
@@ -3322,11 +3490,16 @@ class VideoProcessor(QObject):
                         )
                     final_file_path = str(incomplete_output)
                     if not tail_export:
-                        self.last_processing_error = "Recording stopped after video read errors."
+                        self.last_processing_error = (
+                            "Recording stopped after video read errors."
+                        )
                 Path(final_file_path).parent.mkdir(parents=True, exist_ok=True)
                 retain_recording_checkpoint = True
                 published_frames = VideoProcessor._export_checkpoint(
-                    self, rolling.checkpoint, final_file_path, self.fps,
+                    self,
+                    rolling.checkpoint,
+                    final_file_path,
+                    self.fps,
                     allow_partial=incomplete_input or tail_export,
                 )
                 output_committed = True
@@ -3389,7 +3562,9 @@ class VideoProcessor(QObject):
             if self._used_ffmpeg_cap and self.recording_source_fps > 0 and self.fps > 0:
                 source_end_frame = self.output_to_source_frame(end_frame_for_calc)
                 source_span_duration = max(
-                    0.0, (source_end_frame - processing_start_src) / self.recording_source_fps,
+                    0.0,
+                    (source_end_frame - processing_start_src)
+                    / self.recording_source_fps,
                 )
             else:
                 source_span_duration = (
@@ -3509,7 +3684,10 @@ class VideoProcessor(QObject):
                     os.makedirs(output_dir, exist_ok=True)
 
                 final_path = Path(final_file_path).resolve()
-                if final_path in (Path(self.media_path).resolve(), Path(self.temp_file).resolve()):
+                if final_path in (
+                    Path(self.media_path).resolve(),
+                    Path(self.temp_file).resolve(),
+                ):
                     raise ValueError("Recording output would overwrite an input")
                 if final_path.is_file():
                     try:
@@ -3553,7 +3731,9 @@ class VideoProcessor(QObject):
                             raise RuntimeError(
                                 f"invalid frame boundaries: start={start_frame_for_calc}, end={actual_end_frame}"
                             )
-                        segments = self._identify_frame_segments(actual_end_frame, start_frame=start_frame_for_calc)
+                        segments = self._identify_frame_segments(
+                            actual_end_frame, start_frame=start_frame_for_calc
+                        )
                         audio_fps = (
                             self.fps
                             if (self._used_ffmpeg_cap and self.fps > 0)
@@ -3708,7 +3888,9 @@ class VideoProcessor(QObject):
                         f"Saved video to file: {final_file_path}",
                     )
                 except Exception as e:
-                    from app.processors.video_utils.recovery_session import exit_on_cuda_error
+                    from app.processors.video_utils.recovery_session import (
+                        exit_on_cuda_error,
+                    )
 
                     exit_on_cuda_error(e)
                     print(f"[ERROR] Audio merge failed: {e}")
@@ -3752,7 +3934,8 @@ class VideoProcessor(QObject):
                             )
                         else:
                             video_control_actions.report_recording_error(
-                                self.main_window, "Recording Error",
+                                self.main_window,
+                                "Recording Error",
                                 f"Audio merge failed and video-only fallback also failed:\n{e}",
                             )
                 finally:
@@ -3770,7 +3953,9 @@ class VideoProcessor(QObject):
                     temp_audio_dir = None
 
             if not output_committed and not self.last_processing_error:
-                self.last_processing_error = "Recording output file is missing or empty."
+                self.last_processing_error = (
+                    "Recording output file is missing or empty."
+                )
 
             # 8a. Final Timing and Logging
             self.end_time = time.perf_counter()
@@ -3829,8 +4014,12 @@ class VideoProcessor(QObject):
             )
             rolling = getattr(self, "rolling_recording", None)
             discard_checkpoint = (
-                rolling.checkpoint if rolling is not None and output_committed
-                and not tail_export and not retain_recording_checkpoint else None
+                rolling.checkpoint
+                if rolling is not None
+                and output_committed
+                and not tail_export
+                and not retain_recording_checkpoint
+                else None
             )
             if tail_export:
                 VideoProcessor._close_recording_journal(
@@ -3839,16 +4028,27 @@ class VideoProcessor(QObject):
             elif not (
                 known_read_stop
                 and VideoProcessor._skip_batch_input_failure(
-                    self, recording_context=True, preserve=retain_recording_checkpoint,
+                    self,
+                    recording_context=True,
+                    preserve=retain_recording_checkpoint,
                     discard_checkpoint=discard_checkpoint,
                 )
             ):
                 VideoProcessor._close_recording_journal(
-                    self, cancelled=retain_recording_checkpoint or not output_committed or bool(self.last_processing_error),
-                    preserve=retain_recording_checkpoint, published_frames=published_frames,
+                    self,
+                    cancelled=retain_recording_checkpoint
+                    or not output_committed
+                    or bool(self.last_processing_error),
+                    preserve=retain_recording_checkpoint,
+                    published_frames=published_frames,
                     discard_checkpoint=(
-                        discard_checkpoint if discard_checkpoint is not None
-                        and (self.last_recording_incomplete or not self.last_processing_error) else None
+                        discard_checkpoint
+                        if discard_checkpoint is not None
+                        and (
+                            self.last_recording_incomplete
+                            or not self.last_processing_error
+                        )
+                        else None
                     ),
                 )
             self.rolling_recording = None
@@ -4067,28 +4267,31 @@ class VideoProcessor(QObject):
         self.active_output_folder = output_folder
 
         # 3. Disable UI
-        if (
-            not self.main_window.control["KeepControlsToggle"]
-            or common_widget_actions.recording_parameters_locked(self.main_window)
-        ):
+        if not self.main_window.control[
+            "KeepControlsToggle"
+        ] or common_widget_actions.recording_parameters_locked(self.main_window):
             layout_actions.disable_all_parameters_and_control_widget(self.main_window)
 
         # 4. Create Temp Directory
         try:
             state = self.recovery_state
+            work_directory: str | Path
             if state and state["strategy"] == "resume":
-                self._prepare_selected_segment_checkpoint(state)
-                work_directory = self.segment_checkpoint.work_directory
+                checkpoint = self._prepare_selected_segment_checkpoint(state)
+                work_directory = checkpoint.work_directory
             else:
                 base_temp_dir = os.path.join(os.getcwd(), "temp_files", "segments")
-                self.segment_temp_dir = os.path.join(base_temp_dir, f"run_{uuid.uuid4()}")
+                self.segment_temp_dir = os.path.join(
+                    base_temp_dir, f"run_{uuid.uuid4()}"
+                )
                 os.makedirs(self.segment_temp_dir, exist_ok=True)
                 work_directory = self.segment_temp_dir
             print(f"[INFO] Segment work directory: {work_directory}")
         except Exception as e:
             print(f"[ERROR] Failed to create temporary directory: {e}")
             video_control_actions.report_recording_error(
-                self.main_window, "File System Error",
+                self.main_window,
+                "File System Error",
                 f"Failed to create temporary directory:\n{e}",
             )
             self.stop_processing()
@@ -4102,7 +4305,9 @@ class VideoProcessor(QObject):
             self.processing_started_signal.emit()
         self.process_next_segment(first_in_run=True)
 
-    def _prepare_selected_segment_checkpoint(self, state: dict) -> None:
+    def _prepare_selected_segment_checkpoint(
+        self, state: dict
+    ) -> "RecordingCheckpoint":
         from app.processors.video_utils.recording_checkpoint import RecordingCheckpoint
         from app.processors.video_utils.recovery_bridge import update_recording
 
@@ -4111,25 +4316,37 @@ class VideoProcessor(QObject):
         if checkpoint_path.exists():
             checkpoint = RecordingCheckpoint.load(checkpoint_path)
             if not checkpoint.data.get("selected_ranges"):
-                raise RuntimeError("Selected recording ranges changed since recording started")
+                raise RuntimeError(
+                    "Selected recording ranges changed since recording started"
+                )
             self.fps = float(state["fps"])
         else:
+            if not self.media_path:
+                raise RuntimeError("No media path configured for segment checkpoint")
             state["fps"] = float(self.fps)
             update_recording(state)
             checkpoint = RecordingCheckpoint.create(
-                checkpoint_path, Path(self.media_path), Path(state["snapshot"]["path"]),
-                ranges, selected_ranges=True,
+                checkpoint_path,
+                Path(self.media_path),
+                Path(state["snapshot"]["path"]),
+                ranges,
+                selected_ranges=True,
                 full_video_end=self.max_frame_number,
                 work_directory=Path.cwd() / "temp_files" / "segments",
                 verified_dependencies=state["snapshot"].get("dependencies", ()),
             )
         self.segment_checkpoint = checkpoint
-        self.segments_to_process = [tuple(chunk) for chunk in checkpoint.data["segments"]]
+        self.segments_to_process = [
+            tuple(chunk) for chunk in checkpoint.data["segments"]
+        ]
         completed = checkpoint.data["completed"]
         self.current_segment_index = len(completed) - 1
         self.temp_segment_files = [
-            str(checkpoint.work_directory / item["file"]) for item in completed if "file" in item
+            str(checkpoint.work_directory / item["file"])
+            for item in completed
+            if "file" in item
         ]
+        return checkpoint
 
     def process_next_segment(self, *, first_in_run: bool = False):
         """
@@ -4155,7 +4372,9 @@ class VideoProcessor(QObject):
         self.current_segment_end_frame = end_frame
 
         if not self.media_capture or not self.media_capture.isOpened():
-            self.last_processing_error = f"Cannot open the video capture for segment {segment_num}."
+            self.last_processing_error = (
+                f"Cannot open the video capture for segment {segment_num}."
+            )
             print(
                 f"[ERROR] Media capture not available for seeking to segment {segment_num}."
             )
@@ -4186,14 +4405,19 @@ class VideoProcessor(QObject):
             ret, frame_bgr = self._probe_readable_recording_frame(
                 start_frame, end_frame, target_height
             )
-        if ret:
+        if ret and frame_bgr is not None:
             self.current_frame = numpy.ascontiguousarray(
                 frame_bgr[..., ::-1]
             )  # BGR to RGB
             # C-01: Do NOT rewind media_capture back to start_frame; read_frame()
             # has already positioned it at start_frame + 1 for the feeder thread.
-            if self.segment_checkpoint is not None and not self._seek_to_checkpoint_frame(start_frame):
-                self.last_processing_error = f"Cannot seek to recovery segment frame {start_frame}"
+            if (
+                self.segment_checkpoint is not None
+                and not self._seek_to_checkpoint_frame(start_frame)
+            ):
+                self.last_processing_error = (
+                    f"Cannot seek to recovery segment frame {start_frame}"
+                )
                 print(f"[ERROR] {self.last_processing_error}")
                 self.stop_processing()
                 return
@@ -4212,7 +4436,9 @@ class VideoProcessor(QObject):
                 self.media_pipeline._mark_skipped_frame(start_frame, "read_error")
                 self.finalize_segment_concatenation()
             else:
-                self.last_processing_error = f"Cannot read segment start frame {start_frame}"
+                self.last_processing_error = (
+                    f"Cannot read segment start frame {start_frame}"
+                )
                 self._skip_batch_input_failure(recording_context=True)
                 self.stop_processing()
             return
@@ -4242,11 +4468,16 @@ class VideoProcessor(QObject):
         self.worker_pool_manager.start_persistent_pool(self.num_threads)
 
         # 6. Setup FFmpeg subprocess for this segment
-        fragmented = self.segment_checkpoint is not None
-        if fragmented:
-            temp_segment_path = str(self.segment_checkpoint.prepare_work_file())
+        checkpoint = self.segment_checkpoint
+        fragmented = checkpoint is not None
+        if checkpoint is not None:
+            temp_segment_path = str(checkpoint.prepare_work_file())
         else:
-            temp_segment_path = os.path.join(self.segment_temp_dir, f"segment_{self.current_segment_index:03d}.mp4")
+            if self.segment_temp_dir is None:
+                raise RuntimeError("Segment temporary directory is not initialized")
+            temp_segment_path = os.path.join(
+                self.segment_temp_dir, f"segment_{self.current_segment_index:03d}.mp4"
+            )
         self.temp_segment_files.append(temp_segment_path)
 
         frame_height, frame_width, _ = self.current_frame.shape
@@ -4273,7 +4504,9 @@ class VideoProcessor(QObject):
         )
 
         if not success:
-            self.last_processing_error = f"Failed to start FFmpeg encoder for segment {segment_num}."
+            self.last_processing_error = (
+                f"Failed to start FFmpeg encoder for segment {segment_num}."
+            )
             print(
                 f"[ERROR] Failed to create ffmpeg subprocess for segment {segment_num}. Aborting."
             )
@@ -4519,7 +4752,9 @@ class VideoProcessor(QObject):
                     )
                     mux_warn = getattr(self.encoder, "last_audio_mux_warning", None)
                     if mux_warn:
-                        print(f"[WARN] Segment {segment_num} audio mux warning: {mux_warn}")
+                        print(
+                            f"[WARN] Segment {segment_num} audio mux warning: {mux_warn}"
+                        )
                         try:
                             common_widget_actions.create_and_show_toast_message(
                                 self.main_window,
@@ -4537,7 +4772,9 @@ class VideoProcessor(QObject):
             from app.processors.video_utils.recovery_session import exit_on_cuda_error
 
             exit_on_cuda_error(exc)
-            self.last_processing_error = f"Could not finish segment {segment_num}: {exc}"
+            self.last_processing_error = (
+                f"Could not finish segment {segment_num}: {exc}"
+            )
             print(f"[ERROR] {self.last_processing_error}")
             self.segment_temp_dir = None
             self.stop_processing()
@@ -4608,11 +4845,16 @@ class VideoProcessor(QObject):
 
     def _finish_selected_video_checkpoint(self) -> None:
         checkpoint = self.segment_checkpoint
+        if checkpoint is None:
+            return
         path = Path(self.temp_segment_files[-1])
         if self.encoder.frames_written:
             last_frame = self.last_displayed_frame
+            if last_frame is None:
+                raise RuntimeError("No displayed frame recorded for partial checkpoint")
             checkpoint.finish_partial(
-                path, last_frame,
+                path,
+                last_frame,
                 sorted(frame for frame in self.skipped_frames if frame <= last_frame),
             )
         else:
@@ -4777,7 +5019,8 @@ class VideoProcessor(QObject):
         output_dir = ""
         ran_concat_stage = False
         has_real_read_errors = bool(
-            getattr(self, "read_error_skip_count", 0) or getattr(self, "consecutive_read_errors", 0)
+            getattr(self, "read_error_skip_count", 0)
+            or getattr(self, "consecutive_read_errors", 0)
         )
 
         try:
@@ -4789,9 +5032,12 @@ class VideoProcessor(QObject):
             ]
 
             if not valid_segment_files or (
-                checkpoint is not None and len(valid_segment_files) != len(self.temp_segment_files)
+                checkpoint is not None
+                and len(valid_segment_files) != len(self.temp_segment_files)
             ):
-                self.last_processing_error = "One or more recorded segments are missing or empty."
+                self.last_processing_error = (
+                    "One or more recorded segments are missing or empty."
+                )
                 print("[WARN] No valid temporary segment files found to concatenate.")
                 common_widget_actions.create_and_show_toast_message(
                     self.main_window,
@@ -4844,7 +5090,9 @@ class VideoProcessor(QObject):
                 or bool(getattr(self, "_multi_segment_had_real_read_errors", False))
             )
             if self.stopped_by_error_limit and has_real_read_errors:
-                self.last_processing_error = "Segment recording stopped after video read errors."
+                self.last_processing_error = (
+                    "Segment recording stopped after video read errors."
+                )
                 path_obj = Path(final_file_path)
                 final_file_path = str(
                     path_obj.parent / f"{path_obj.stem}_incomplete{path_obj.suffix}"
@@ -4873,9 +5121,13 @@ class VideoProcessor(QObject):
                     return
 
             if checkpoint is not None:
-                if self.stopped_by_error_limit and len(checkpoint.data["completed"]) < len(checkpoint.data["segments"]):
+                if self.stopped_by_error_limit and len(
+                    checkpoint.data["completed"]
+                ) < len(checkpoint.data["segments"]):
                     checkpoint.finish_at_boundary()
-                published_frames = VideoProcessor._export_checkpoint(self, checkpoint, final_file_path, self.fps)
+                published_frames = VideoProcessor._export_checkpoint(
+                    self, checkpoint, final_file_path, self.fps
+                )
                 concatenation_successful = True
                 return
 
@@ -4971,17 +5223,29 @@ class VideoProcessor(QObject):
             self.last_processing_error = f"Segment finalization failed: {exc}"
             print(f"[ERROR] {self.last_processing_error}")
         finally:
-            if not concatenation_successful and not getattr(self, "last_processing_error", None):
+            if not concatenation_successful and not getattr(
+                self, "last_processing_error", None
+            ):
                 self.last_processing_error = "Segment output was not created."
             self.last_recording_incomplete = bool(
-                concatenation_successful and self.stopped_by_error_limit and has_real_read_errors
-                and (was_triggered_by_job or getattr(self.main_window, "is_batch_processing", False))
+                concatenation_successful
+                and self.stopped_by_error_limit
+                and has_real_read_errors
+                and (
+                    was_triggered_by_job
+                    or getattr(self.main_window, "is_batch_processing", False)
+                )
             )
             VideoProcessor._close_recording_journal(
-                self, cancelled=not concatenation_successful or self.last_recording_incomplete,
-                incomplete=self.last_recording_incomplete, preserve=self.last_recording_incomplete,
+                self,
+                cancelled=not concatenation_successful
+                or self.last_recording_incomplete,
+                incomplete=self.last_recording_incomplete,
+                preserve=self.last_recording_incomplete,
                 published_frames=published_frames,
-                discard_checkpoint=checkpoint if concatenation_successful and not self.last_recording_incomplete else None,
+                discard_checkpoint=checkpoint
+                if concatenation_successful and not self.last_recording_incomplete
+                else None,
             )
             if checkpoint is None:
                 self._cleanup_temp_dir()

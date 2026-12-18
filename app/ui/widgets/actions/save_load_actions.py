@@ -1,31 +1,32 @@
-import os
-import json
+import copy
 import hashlib
 import io
+import json
+import os
 import tempfile
 import threading
-from pathlib import Path
 import uuid
-import copy
 from functools import partial
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, TypeGuard, Union, cast
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, TypeGuard, cast
 
-from PySide6 import QtWidgets, QtCore
-from shiboken6 import isValid
 import numpy as np
 import torch
+from PySide6 import QtCore, QtWidgets
+from shiboken6 import isValid
 
-from app.ui.widgets import widget_components
-from app.ui.widgets.actions import common_actions as common_widget_actions
-from app.ui.widgets.actions import card_actions
-from app.ui.widgets.actions import list_view_actions
-from app.ui.widgets.actions import video_control_actions
-from app.ui.widgets.actions import control_actions
-from app.ui.widgets.actions import layout_actions
-from app.ui.widgets.actions import filter_actions
-from app.ui.widgets import ui_workers
-from app.helpers.typing_helper import ParametersTypes, MarkerTypes
 import app.helpers.miscellaneous as misc_helpers
+from app.helpers.typing_helper import MarkerTypes, ParametersTypes
+from app.ui.widgets import ui_workers, widget_components
+from app.ui.widgets.actions import (
+    card_actions,
+    control_actions,
+    filter_actions,
+    layout_actions,
+    list_view_actions,
+    video_control_actions,
+)
+from app.ui.widgets.actions import common_actions as common_widget_actions
 
 if TYPE_CHECKING:
     from app.ui.main_ui import MainWindow
@@ -34,7 +35,7 @@ if TYPE_CHECKING:
 _KV_REGISTRY_LOCK = threading.Lock()
 
 
-def _load_registry(registry_path: Path) -> Dict[str, List[str]]:
+def _load_registry(registry_path: Path) -> dict[str, list[str]]:
     """
     Loads the KV map registry safely.
     Returns an empty dictionary if the file is missing or corrupted.
@@ -44,7 +45,7 @@ def _load_registry(registry_path: Path) -> Dict[str, List[str]]:
     try:
         with open(registry_path, "r", encoding="utf-8") as f:
             return json.load(f)
-    except (json.JSONDecodeError, IOError) as e:
+    except (OSError, json.JSONDecodeError) as e:
         print(f"[WARN] Failed to read KV registry (might be corrupted), resetting: {e}")
         return {}
 
@@ -52,7 +53,7 @@ def _load_registry(registry_path: Path) -> Dict[str, List[str]]:
 def _update_registry(
     main_window: "MainWindow",
     kv_filename: str,
-    parent_file_paths: Union[str, List[str]],
+    parent_file_paths: str | list[str],
     sub_folder: str = "reference_kv_data",
 ) -> None:
     """
@@ -92,7 +93,7 @@ def _update_registry(
             try:
                 with open(registry_path, "w", encoding="utf-8") as f:
                     json.dump(registry, f, indent=4)
-            except IOError as e:
+            except OSError as e:
                 print(f"[ERROR] Failed to write KV registry to {registry_path}: {e}")
 
 
@@ -124,7 +125,7 @@ def unregister_parent_from_kv_registry(
             try:
                 with open(registry_path, "w", encoding="utf-8") as f:
                     json.dump(registry, f, indent=4)
-            except IOError as e:
+            except OSError as e:
                 print(f"[ERROR] Failed to update KV registry at {registry_path}: {e}")
         return modified
 
@@ -133,8 +134,8 @@ def _save_hashed_kv_payload(
     main_window: "MainWindow",
     payload: dict,
     sub_folder: str = "reference_kv_data",
-    parent_file_paths: Optional[Union[str, List[str]]] = None,
-) -> Optional[str]:
+    parent_file_paths: str | list[str] | None = None,
+) -> str | None:
     """
     Serializes a K/V map payload, computes its SHA-256 hash, and saves it to disk.
     Prevents duplicates by only saving if the hash-based file doesn't exist.
@@ -157,7 +158,9 @@ def _save_hashed_kv_payload(
 
         # 4. Only write to disk if the file doesn't already exist (Deduplication)
         if not kv_map_file.exists():
-            f = tempfile.NamedTemporaryFile(dir=kv_data_dir, suffix=".tmp", delete=False)
+            f = tempfile.NamedTemporaryFile(
+                dir=kv_data_dir, suffix=".tmp", delete=False
+            )
             temporary_path = Path(f.name)
             try:
                 with f:
@@ -209,7 +212,8 @@ def sanitize_markers_dictionary(
             marker_control = marker_control.data
         if isinstance(marker_control, dict):
             marker_payload["control"] = {
-                key: value for key, value in marker_control.items()
+                key: value
+                for key, value in marker_control.items()
                 if key in default_control
                 and key not in video_control_actions.PROTECTED_MARKER_CONTROL_KEYS
             }
@@ -400,7 +404,8 @@ def _restore_workspace_dock_layout(
             main_window.schedule_dock_state_restore(
                 state,
                 expect_maximized=maximized,
-                expect_fullscreen=bool(window_state.get("isFullScreen", False)) and not maximized,
+                expect_fullscreen=bool(window_state.get("isFullScreen", False))
+                and not maximized,
                 expected_width=window_state.get("width"),
             )
         else:
@@ -430,9 +435,12 @@ def load_last_workspace_appearance(
     control = data.get("control")
     control = control if isinstance(control, dict) else {}
     theme_setting = SETTINGS_LAYOUT_DATA["Appearance"]["ThemeSelection"]
-    theme = control.get("ThemeSelection")
-    if theme not in theme_setting["options"]:
-        theme = theme_setting["default"]
+    raw_theme = control.get("ThemeSelection")
+    theme = (
+        raw_theme
+        if isinstance(raw_theme, str) and raw_theme in theme_setting["options"]
+        else str(theme_setting["default"])
+    )
     main_window.control["ThemeSelection"] = theme
     widget = main_window.parameter_widgets.get("ThemeSelection")
     if widget is not None:
@@ -463,7 +471,9 @@ def _restore_last_workspace_layout(main_window: "MainWindow", data: dict) -> Non
                     0, partial(_clamp_window_frame_to_available_geometry, main_window)
                 )
             _restore_workspace_dock_layout(main_window, window_state, dock_state)
-        if "scan_tools_expanded" in window_state and hasattr(main_window, "scanToolsToggleButton"):
+        if "scan_tools_expanded" in window_state and hasattr(
+            main_window, "scanToolsToggleButton"
+        ):
             video_control_actions.set_scan_tools_expanded(
                 main_window, window_state["scan_tools_expanded"]
             )
@@ -513,9 +523,15 @@ def open_embeddings_from_file(main_window: "MainWindow"):
                         embedding_id=embedding_id,
                     )
 
-                    # Restore KV map if it exists
+                    # Restore KV map and optional iris profile if they exist
                     if embedding_id in main_window.merged_embeddings:
                         embed_button = main_window.merged_embeddings[embedding_id]
+                        if "iris_profile" in embed_data:
+                            from app.processors import iris_color
+
+                            embed_button.iris_profile = iris_color.sanitize_profile(
+                                embed_data.get("iris_profile")
+                            )
                         kv_map_path = embed_data.get("kv_map")
                         if kv_map_path and os.path.exists(kv_map_path):
                             try:
@@ -635,15 +651,17 @@ def save_embeddings_to_file(main_window: "MainWindow", save_as=False):
                     f"[ERROR] Error saving hashed K/V map for embedding {embedding_id}: {e}"
                 )
 
-        embeddings_list.append(
-            {
-                "name": embed_button.embedding_name,
-                "embedding_store": {
-                    k: v.tolist() for k, v in embed_button.embedding_store.items()
-                },  # Convert embeddings to lists
-                "kv_map": kv_map_path,  # Save the path to JSON file
-            }
-        )
+        embed_entry = {
+            "name": embed_button.embedding_name,
+            "embedding_store": {
+                k: v.tolist() for k, v in embed_button.embedding_store.items()
+            },  # Convert embeddings to lists
+            "kv_map": kv_map_path,  # Save the path to JSON file
+        }
+        iris_prof = getattr(embed_button, "iris_profile", None)
+        if iris_prof is not None:
+            embed_entry["iris_profile"] = iris_prof
+        embeddings_list.append(embed_entry)
 
     # Save to file
     if embedding_filename:
@@ -675,7 +693,7 @@ def save_embeddings_to_file(main_window: "MainWindow", save_as=False):
 # Parameters are converted to ParametersDict when reading from JSON
 def convert_parameters_to_supported_type(
     main_window: "MainWindow",
-    parameters: Union[dict, ParametersTypes],
+    parameters: dict | ParametersTypes,
     convert_type: type,
 ):
     if convert_type is dict:
@@ -834,7 +852,7 @@ def load_parameters_and_settings(
 
 def load_saved_workspace(
     main_window: "MainWindow",
-    data_filename: Union[str, bool] = False,
+    data_filename: str | bool = False,
     *,
     is_startup: bool = False,
 ):
@@ -1131,6 +1149,12 @@ def load_saved_workspace(
 
                 if embedding_id in main_window.merged_embeddings:
                     embed_button = main_window.merged_embeddings[embedding_id]
+                    if "iris_profile" in embedding_data:
+                        from app.processors import iris_color
+
+                        embed_button.iris_profile = iris_color.sanitize_profile(
+                            embedding_data.get("iris_profile")
+                        )
                     kv_map_path = embedding_data.get("kv_map")
                     if kv_map_path and os.path.exists(kv_map_path):
                         try:
@@ -1177,7 +1201,7 @@ def load_saved_workspace(
                 pixmap = common_widget_actions.get_pixmap_from_frame(
                     main_window, cropped_face
                 )
-                embedding_store: Dict[str, np.ndarray] = {
+                embedding_store: dict[str, np.ndarray] = {
                     embed_model: np.array(embedding)
                     for embed_model, embedding in target_face_data[
                         "embedding_store"
@@ -1731,7 +1755,9 @@ def load_saved_workspace(
                 )
 
             _restore_workspace_dock_layout(
-                main_window, window_state, window_state.get("dock_state", data.get("dock_state", ""))
+                main_window,
+                window_state,
+                window_state.get("dock_state", data.get("dock_state", "")),
             )
             _workspace_load_succeeded = True
         except (json.JSONDecodeError, KeyError, TypeError) as e:
@@ -1749,6 +1775,8 @@ def load_saved_workspace(
                     and not _previous_batch_flag
                     and getattr(main_window, "video_processor", None) is not None
                 ):
+                    if hasattr(main_window, "refresh_iris_source_preview"):
+                        main_window.refresh_iris_source_preview()
                     common_widget_actions.refresh_frame(main_window)
 
 
@@ -1818,6 +1846,7 @@ def save_current_workspace(
         dock_state_data = dock_state_source.toBase64().data().decode("utf-8")
     except Exception:
         dock_state_data = ""
+
     def _widget_alive(obj: Any) -> TypeGuard[Any]:
         return obj is not None and (not isinstance(obj, QtCore.QObject) or isValid(obj))
 
@@ -1948,7 +1977,7 @@ def save_current_workspace(
         or control.get("DenoiserAfterRestorersToggle", False)
     )
 
-    def _safe_card_folder_key(card_obj) -> Optional[str]:
+    def _safe_card_folder_key(card_obj) -> str | None:
         li = getattr(card_obj, "list_item", None)
         if li is not None and hasattr(li, "folderPath"):
             try:
@@ -2059,7 +2088,7 @@ def save_current_workspace(
                     f"[ERROR] Error saving hashed K/V map for embedding {embedding_id}: {e}"
                 )
 
-        embeddings_data[embedding_id] = {
+        ws_embed_entry = {
             "embedding_name": embedding_button.embedding_name,
             "embedding_store": {
                 model: emb.tolist()
@@ -2067,6 +2096,10 @@ def save_current_workspace(
             },
             "kv_map": kv_map_path,
         }
+        iris_prof = getattr(embedding_button, "iris_profile", None)
+        if iris_prof is not None:
+            ws_embed_entry["iris_profile"] = iris_prof
+        embeddings_data[embedding_id] = ws_embed_entry
 
     # --- Serialize Markers ---
     # Convert Parameters inside the markers from ParametersDict to dict before saving
@@ -2310,7 +2343,7 @@ def purge_unused_kv_maps(main_window: "MainWindow"):
             try:
                 with open(registry_path, "w", encoding="utf-8") as f:
                     json.dump(registry, f, indent=4)
-            except IOError as e:
+            except OSError as e:
                 print(f"[ERROR] Failed to write updated KV registry: {e}")
 
     # 7. Final Notification

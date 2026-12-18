@@ -1800,8 +1800,10 @@ def detect_img_color(img):
 
 def get_face_orientation(face_size, lmk):
     if (
-        not np.isfinite(face_size) or face_size <= 0
-        or lmk.shape != (5, 2) or not np.isfinite(lmk).all()
+        not np.isfinite(face_size)
+        or face_size <= 0
+        or lmk.shape != (5, 2)
+        or not np.isfinite(lmk).all()
     ):
         return None
     try:

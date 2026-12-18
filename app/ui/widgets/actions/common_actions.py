@@ -99,8 +99,12 @@ def recording_parameters_locked(main_window: "MainWindow") -> bool:
     processor = getattr(main_window, "video_processor", None)
     state = getattr(processor, "recovery_state", None)
     return (
-        isinstance(state, dict) and state.get("strategy") == "resume"
-        and bool(getattr(processor, "recording", False) or getattr(processor, "is_processing_segments", False))
+        isinstance(state, dict)
+        and state.get("strategy") == "resume"
+        and bool(
+            getattr(processor, "recording", False)
+            or getattr(processor, "is_processing_segments", False)
+        )
     )
 
 
@@ -112,7 +116,9 @@ def update_control(
     exec_function_args: Optional[list] = None,
     enable_refresh_frame: bool = True,
 ):
-    if getattr(main_window, "_syncing_marker_widgets", False) or recording_parameters_locked(main_window):
+    if getattr(
+        main_window, "_syncing_marker_widgets", False
+    ) or recording_parameters_locked(main_window):
         return
     exec_function_args = exec_function_args or []
     current_position = main_window.videoSeekSlider.value()
@@ -181,7 +187,9 @@ def update_parameter(
     exec_function: Optional[Callable] = None,
     exec_function_args: Optional[list] = None,
 ):
-    if getattr(main_window, "_syncing_marker_widgets", False) or recording_parameters_locked(main_window):
+    if getattr(
+        main_window, "_syncing_marker_widgets", False
+    ) or recording_parameters_locked(main_window):
         return
     exec_function_args = exec_function_args or []
     current_position = main_window.videoSeekSlider.value()
@@ -288,8 +296,11 @@ def update_parameter(
 
 
 def refresh_frame(
-    main_window: "MainWindow", synchronous: bool = False, *,
-    debounce: bool = True, fit_on_complete: bool = False,
+    main_window: "MainWindow",
+    synchronous: bool = False,
+    *,
+    debounce: bool = True,
+    fit_on_complete: bool = False,
 ):
     # PERF-05: Skip frame refresh if a batch update or marker widget sync is in progress
     if getattr(main_window, "_batch_update_in_progress", False) or getattr(
@@ -302,7 +313,9 @@ def refresh_frame(
             video_processor.process_current_frame(synchronous=synchronous)
         else:
             video_processor.process_current_frame(
-                synchronous=synchronous, debounce=debounce, fit_on_complete=fit_on_complete,
+                synchronous=synchronous,
+                debounce=debounce,
+                fit_on_complete=fit_on_complete,
             )
 
 
@@ -847,7 +860,8 @@ def extract_frame_as_image(
                 # Series without metadata use the thumbnail file's timestamp.
                 try:
                     source_mtime = (
-                        source_stat.st_mtime if source_stat is not None
+                        source_stat.st_mtime
+                        if source_stat is not None
                         else os.path.getmtime(media_file_path)
                     )
                     fresh = os.path.getmtime(thumbnail_path) >= source_mtime
@@ -864,13 +878,18 @@ def extract_frame_as_image(
     frame = None
     metadata = None
     if file_type == "image":
-        if scale is not None and Path(media_file_path).suffix.lower() in (".jpg", ".jpeg"):
+        if scale is not None and Path(media_file_path).suffix.lower() in (
+            ".jpg",
+            ".jpeg",
+        ):
             metadata = misc_helpers.probe_media_metadata(media_file_path, file_type)
             decode_bounds = (
                 max(scale[0], misc_helpers.DEFAULT_THUMB_MAX_WIDTH),
                 max(scale[1], misc_helpers.DEFAULT_THUMB_MAX_HEIGHT),
             )
-            frame = misc_helpers.read_image_thumbnail(media_file_path, metadata, decode_bounds)
+            frame = misc_helpers.read_image_thumbnail(
+                media_file_path, metadata, decode_bounds
+            )
         else:
             frame = misc_helpers.read_image_file(media_file_path)
         if metadata is None and isinstance(frame, np.ndarray):
@@ -892,7 +911,8 @@ def extract_frame_as_image(
         attempts = 1 if network_media else 3
         for _attempt in range(attempts):
             cap = open_opencv_video_capture(
-                media_file_path, open_timeout_ms=5000 if network_media else None,
+                media_file_path,
+                open_timeout_ms=5000 if network_media else None,
                 thumbnail=network_media,
             )
             ret = False
@@ -916,7 +936,9 @@ def extract_frame_as_image(
                         bitrate_kbits=max(0.0, bitrate_kbits),
                     )
                     if network_media:
-                        ret, frame = _read_network_video_thumbnail_frame(cap, rotation_angle)
+                        ret, frame = _read_network_video_thumbnail_frame(
+                            cap, rotation_angle
+                        )
                     elif total_frames > 0:
                         cap.set(cv2.CAP_PROP_POS_FRAMES, total_frames // 2)
                         ret, frame = misc_helpers.read_frame(cap, rotation_angle)
@@ -1026,7 +1048,9 @@ def set_widgets_values_using_face_id_parameters(
 
 
 def set_control_widgets_values(
-    main_window: "MainWindow", enable_exec_func=True, *,
+    main_window: "MainWindow",
+    enable_exec_func=True,
+    *,
     skip_keys: frozenset[str] = frozenset(),
     skip_exec_keys: frozenset[str] = frozenset(),
 ):
