@@ -1778,8 +1778,24 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                     kv_payload = torch.load(
                         kv_file_path, map_location="cpu", weights_only=True
                     )
-                    new_kv_tensors_map = kv_payload.get("kv_map")
+                    new_kv_tensors_map = (
+                        kv_payload.get("kv_map")
+                        if isinstance(kv_payload, dict)
+                        else None
+                    )
                     if new_kv_tensors_map:
+                        from app.processors.face_denoiser import (
+                            KV_ALIGNMENT_KEY,
+                            KV_ALIGNMENT_VERSION,
+                        )
+
+                        kv_align = kv_payload.get(KV_ALIGNMENT_KEY)
+                        if kv_align != KV_ALIGNMENT_VERSION:
+                            print(
+                                f"[WARN] Loaded legacy K/V tensor file '{new_kv_file_name}' "
+                                f"(missing '{KV_ALIGNMENT_VERSION}' alignment tag). "
+                                "Re-extract from source photos for optimal FFHQ ReF-LDM alignment."
+                            )
                         print(
                             f"[INFO] Successfully loaded K/V map from {new_kv_file_name} for {len(new_kv_tensors_map)} layers."
                         )

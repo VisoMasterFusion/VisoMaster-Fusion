@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import torch
-import torch.nn.functional as F
 import numpy as np
 from torchvision.transforms import v2
 from skimage import transform as trans
@@ -16,6 +15,7 @@ from app.helpers.miscellaneous import (
     resolve_detector_input_size,
     resolve_kps5_detector_mode,
 )
+from app.processors.utils import faceutil
 
 if TYPE_CHECKING:
     from app.processors.models_processor import ModelsProcessor
@@ -557,29 +557,19 @@ class FaceRestorers:
                 align_corners=True,
             ).squeeze(0)
 
-            ones_valid = torch.zeros(
-                (1, 1, out_b.shape[-2], out_b.shape[-1]),
-                dtype=torch.float32,
-                device=outpred.device,
-            )
-            ones_valid[:, :, 2:-2, 2:-2] = 1.0
-            valid_mask = kgm.warp_affine(
-                ones_valid,
+            valid_mask = faceutil.build_feathered_warp_valid_mask(
+                int(out_b.shape[-2]),
+                int(out_b.shape[-1]),
                 M_inv_tensor,
-                dsize=(dsize[0], dsize[1]),
-                mode="bilinear",
-                padding_mode="zeros",
-                align_corners=True,
-            )
-            valid_mask = (
-                (-F.max_pool2d(-valid_mask, kernel_size=3, stride=1, padding=1))
-                .squeeze(0)
-                .clamp_(0.0, 1.0)
+                (dsize[0], dsize[1]),
+                inset=2,
+                feather=8,
             )
             orig_f = swapped_face_upscaled.to(
                 device=outpred.device, dtype=outpred.dtype, non_blocking=True
             )
             outpred = torch.lerp(orig_f, outpred, valid_mask)
+            del valid_mask, orig_f
 
         elif (outpred.shape[-2], outpred.shape[-1]) != (
             swapped_face_upscaled.shape[-2],

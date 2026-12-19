@@ -7,7 +7,6 @@ from contextlib import nullcontext
 from collections import OrderedDict
 
 import torch
-import torch.nn.functional as F
 import numpy as np
 import kornia.geometry.transform as kgm
 from torchvision.transforms import v2
@@ -21,6 +20,9 @@ from app.processors.utils import faceutil
 from app.helpers.miscellaneous import is_file_exists
 from app.helpers.downloader import download_file
 from app.processors.utils.ref_ldm_kv_embedding import KVExtractor
+
+KV_ALIGNMENT_KEY = "kv_alignment"
+KV_ALIGNMENT_VERSION = "ffhq_512_v2"
 
 
 class FaceDenoiser:
@@ -547,6 +549,7 @@ class FaceDenoiser:
 
         did_ffhq_warp = False
         ffhq_tform = None
+        fwd_valid_mask: Optional[torch.Tensor] = None
         image_to_process_cxhxw_uint8: torch.Tensor = orig_512_u8
         if (
             blend_dst is not None
@@ -559,7 +562,7 @@ class FaceDenoiser:
                 from app.processors.models_data import FFHQ_KPS
 
                 ffhq_kps = FFHQ_KPS
-            ffhq_tform = faceutil.estimate_face_similarity(blend_dst, ffhq_kps)
+            ffhq_tform = faceutil.estimate_safe_ffhq_similarity(blend_dst, ffhq_kps)
             if ffhq_tform is not None:
                 is_identity_512 = np.allclose(
                     ffhq_tform.params[0:2],
@@ -589,27 +592,27 @@ class FaceDenoiser:
                     image_to_process_cxhxw_uint8 = (
                         warped_in.round_().clamp_(0.0, 255.0).to(orig_512_u8.dtype)
                     )
-                    if color_mask is not None:
-                        cm = color_mask.to(
-                            device=orig_512_u8.device, dtype=torch.float32
+                    if ENABLE_COLOR_MATCH:
+                        ones_fwd = torch.zeros(
+                            (1, 1, target_proc_dim, target_proc_dim),
+                            dtype=torch.float32,
+                            device=m_fwd.device,
                         )
-                        if cm.dim() == 2:
-                            cm = cm.unsqueeze(0)
-                        if cm.shape[-2:] != (target_proc_dim, target_proc_dim):
-                            cm = v2.functional.resize(
-                                cm,
-                                [target_proc_dim, target_proc_dim],
-                                interpolation=v2.InterpolationMode.BILINEAR,
-                                antialias=False,
+                        ones_fwd[:, :, 1:-1, 1:-1] = 1.0
+                        fwd_valid_mask = (
+                            kgm.warp_affine(
+                                ones_fwd,
+                                m_fwd,
+                                dsize=(target_proc_dim, target_proc_dim),
+                                mode="bilinear",
+                                padding_mode="zeros",
+                                align_corners=True,
                             )
-                        color_mask = kgm.warp_affine(
-                            cm.unsqueeze(0),
-                            m_fwd,
-                            dsize=(target_proc_dim, target_proc_dim),
-                            mode="bilinear",
-                            padding_mode="zeros",
-                            align_corners=True,
-                        ).squeeze(0)
+                            .squeeze(0)
+                            .clamp_(0.0, 1.0)
+                        )
+                        del ones_fwd
+                    del warped_in, m_fwd
                     did_ffhq_warp = True
 
         h_proc: int = image_to_process_cxhxw_uint8.shape[1]
@@ -1387,7 +1390,11 @@ class FaceDenoiser:
         # Cavity Hot-Spot Neutralization:
         # Replaces any runaway pixel blowout where output is bright (>0.75) but original input
         # is deep cavity shadow (<0.20), such as nostril interiors or dark tear ducts.
-        input_ref_float_0_1: torch.Tensor = image_to_process_cxhxw_uint8.float() / 255.0
+        input_ref_float_0_1: torch.Tensor = image_to_process_cxhxw_uint8.to(
+            device=image_after_postproc_float_0_1.device,
+            dtype=torch.float32,
+            non_blocking=True,
+        ) * (1.0 / 255.0)
         input_luma: torch.Tensor = (
             0.299 * input_ref_float_0_1[0:1]
             + 0.587 * input_ref_float_0_1[1:2]
@@ -1406,12 +1413,15 @@ class FaceDenoiser:
             image_after_postproc_float_0_1,
         )
 
-        # --- COLOR MATCHING BLOCK ---
+        # --- COLOR MATCHING BLOCK (in FFHQ space, masked against border stripes) ---
         if ENABLE_COLOR_MATCH:
             # Spatial low-frequency LAB color anchor for pixel-aligned denoising:
             # preserves the denoiser's high-frequency detail while locking local
             # chroma (eyes, lips, skin) and broad luminance to the input face.
-            ref_tensor: torch.Tensor = image_to_process_cxhxw_uint8
+            ref_tensor: torch.Tensor = image_to_process_cxhxw_uint8.to(
+                device=image_after_postproc_float_0_1.device,
+                non_blocking=True,
+            )
             res_tensor: torch.Tensor = image_after_postproc_float_0_1 * 255.0
 
             try:
@@ -1422,13 +1432,55 @@ class FaceDenoiser:
                         100.0,
                         chroma_sigma=10.0,
                         luma_sigma=40.0,
+                        valid_mask=fwd_valid_mask,
                     )
                 )
                 image_after_postproc_float_0_1 = matched_result / 255.0
             except Exception as e:
                 print(f"[WARN] Denoiser Color matching execution failed: {e}")
 
-        # --- PIXEL SHARPENING (With Controllable Amplitude Coring) ---
+        if fwd_valid_mask is not None:
+            del fwd_valid_mask
+            fwd_valid_mask = None
+
+        # --- INVERSE FFHQ UNWARP IN FLOAT32 [0, 1] (BEFORE SHARPENING & MICRO-GRAIN) ---
+        if did_ffhq_warp and ffhq_tform is not None:
+            m_inv = (
+                torch.from_numpy(ffhq_tform.inverse.params[0:2])
+                .to(
+                    device=image_after_postproc_float_0_1.device,
+                    dtype=torch.float32,
+                    non_blocking=True,
+                )
+                .unsqueeze(0)
+            )
+            unwarped_f = kgm.warp_affine(
+                image_after_postproc_float_0_1.unsqueeze(0),
+                m_inv,
+                dsize=(target_proc_dim, target_proc_dim),
+                mode="bilinear",
+                padding_mode="border",
+                align_corners=True,
+            ).squeeze(0)
+            valid_mask = faceutil.build_feathered_warp_valid_mask(
+                target_proc_dim,
+                target_proc_dim,
+                m_inv,
+                (target_proc_dim, target_proc_dim),
+                inset=2,
+                feather=8,
+            )
+            orig_512_f01 = orig_512_u8.to(
+                device=unwarped_f.device,
+                dtype=torch.float32,
+                non_blocking=True,
+            ) * (1.0 / 255.0)
+            image_after_postproc_float_0_1 = torch.lerp(
+                orig_512_f01, unwarped_f, valid_mask
+            ).clamp_(0.0, 1.0)
+            del unwarped_f, valid_mask, orig_512_f01, m_inv
+
+        # --- PIXEL SHARPENING (Crop Space, With Controllable Amplitude Coring) ---
         if ENABLE_PIXEL_SHARPENING:
             blurred: torch.Tensor = v2.functional.gaussian_blur(
                 image_after_postproc_float_0_1.unsqueeze(0), [3, 3], [0.8, 0.8]
@@ -1451,12 +1503,12 @@ class FaceDenoiser:
                 + effective_detail * PIXEL_SHARPEN_STRENGTH
             ).clamp_(0.0, 1.0)
 
-        # --- POST-VAE SUB-PIXEL MICRO-GRAIN SYNTHESIS FILTER ---
+        # --- POST-VAE SUB-PIXEL MICRO-GRAIN SYNTHESIS FILTER (Crop Space) ---
         if MICRO_GRAIN_STRENGTH > 0.0:
             # Monochromatic sub-pixel noise on GPU
             grain_noise: torch.Tensor = torch.randn(
                 (1, 1, h_proc, w_proc),
-                device=self.models_processor.device,
+                device=image_after_postproc_float_0_1.device,
                 dtype=torch.float32,
                 generator=rng,
             )
@@ -1479,7 +1531,11 @@ class FaceDenoiser:
 
             # If a facial mask is provided, confine grain strictly within the face boundary
             if color_mask is not None:
-                g_mask: torch.Tensor = color_mask.clone()
+                g_mask: torch.Tensor = color_mask.to(
+                    device=image_after_postproc_float_0_1.device,
+                    dtype=torch.float32,
+                    copy=True,
+                )
                 if g_mask.dim() == 2:
                     g_mask = g_mask.unsqueeze(0)
                 if g_mask.shape[-1] != w_proc or g_mask.shape[-2] != h_proc:
@@ -1497,52 +1553,6 @@ class FaceDenoiser:
         final_image_uint8: torch.Tensor = (
             (image_after_postproc_float_0_1 * 255.0).round_().clamp_(0.0, 255.0).byte()
         )
-
-        if did_ffhq_warp and ffhq_tform is not None:
-            m_inv = (
-                torch.from_numpy(ffhq_tform.inverse.params[0:2])
-                .to(
-                    device=final_image_uint8.device,
-                    dtype=torch.float32,
-                    non_blocking=True,
-                )
-                .unsqueeze(0)
-            )
-            unwarped_f = kgm.warp_affine(
-                final_image_uint8.unsqueeze(0).to(
-                    dtype=torch.float32, non_blocking=True
-                ),
-                m_inv,
-                dsize=(target_proc_dim, target_proc_dim),
-                mode="bilinear",
-                padding_mode="border",
-                align_corners=True,
-            ).squeeze(0)
-            ones_512 = torch.zeros(
-                (1, 1, target_proc_dim, target_proc_dim),
-                dtype=torch.float32,
-                device=unwarped_f.device,
-            )
-            ones_512[:, :, 2:-2, 2:-2] = 1.0
-            valid_mask = kgm.warp_affine(
-                ones_512,
-                m_inv,
-                dsize=(target_proc_dim, target_proc_dim),
-                mode="bilinear",
-                padding_mode="zeros",
-                align_corners=True,
-            )
-            valid_mask = (
-                (-F.max_pool2d(-valid_mask, kernel_size=3, stride=1, padding=1))
-                .squeeze(0)
-                .clamp_(0.0, 1.0)
-            )
-            final_image_uint8 = (
-                torch.lerp(orig_512_u8.float(), unwarped_f, valid_mask)
-                .round_()
-                .clamp_(0.0, 255.0)
-                .byte()
-            )
 
         if h_proc != h_input or w_proc != w_input:
             output_image_cxhxw_uint8: torch.Tensor = v2.functional.resize(

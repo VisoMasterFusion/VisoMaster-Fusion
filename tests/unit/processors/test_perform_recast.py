@@ -321,6 +321,16 @@ class TestComposeDrivenKeypoints:
         assert torch.allclose(x_d[:, non_eye, :], info["x_s"][:, non_eye, :], atol=1e-5)
         assert not torch.allclose(x_d[:, eye, :], info["x_s"][:, eye, :], atol=1e-4)
 
+    def test_default_mode_matches_replacement_ui_default(self):
+        recast = _make_recast()
+        info = recast.build_source_info(_torch_motion(17))
+        exp_d = _torch_motion(61)["exp"]
+        x_default = recast.compose_driven_keypoints(info, exp_d, factor=1.0)
+        x_rep = recast.compose_driven_keypoints(
+            info, exp_d, mode=MODE_REPLACEMENT, factor=1.0
+        )
+        assert torch.allclose(x_default, x_rep, atol=1e-6)
+
 
 # ---------------------------------------------------------------------------
 # Model-level API

@@ -22,6 +22,7 @@ from shiboken6 import isValid
 import app.helpers.miscellaneous as misc_helpers
 import app.ui.widgets.actions.common_actions as common_widget_actions
 from app.helpers.miscellaneous import get_video_rotation
+from app.processors.face_denoiser import KV_ALIGNMENT_VERSION
 from app.ui.widgets.actions import (
     card_actions,
     graphics_view_actions,
@@ -1272,6 +1273,53 @@ def _infer_crop_is_ffhq_aligned(embedding_store: Mapping[str, Any] | None) -> bo
     )
 
 
+def _kps5_within_frame(kps: Any, frame_w: int, frame_h: int) -> np.ndarray | None:
+    """Validate 5-pt landmarks lie within [0, frame_w] x [0, frame_h] with usable eye span."""
+    if kps is None or getattr(kps, "size", 0) == 0:
+        return None
+    try:
+        arr = np.asarray(kps, dtype=np.float32)
+    except Exception:
+        return None
+    if arr.shape != (5, 2) or not np.all(np.isfinite(arr)):
+        return None
+    if not (
+        np.all((arr[:, 0] >= 0.0) & (arr[:, 0] <= float(frame_w)))
+        and np.all((arr[:, 1] >= 0.0) & (arr[:, 1] <= float(frame_h)))
+    ):
+        return None
+    if float(np.linalg.norm(arr[1] - arr[0])) < 2.0:
+        return None
+    return arr
+
+
+def _has_valid_cached_input_kv(btn: Any) -> bool:
+    """Return True if an input face button has a usable cached K/V map."""
+    kv = getattr(btn, "kv_map", None)
+    if not (isinstance(kv, dict) and len(kv) > 0):
+        return False
+    if getattr(btn, "kv_alignment", None) == KV_ALIGNMENT_VERSION:
+        return True
+    media_path = getattr(btn, "media_path", None)
+    if media_path and os.path.exists(media_path):
+        return False
+    return True
+
+
+def _needs_input_kv_extraction(btn: Any) -> bool:
+    """Return True if an input face button should trigger K/V extraction."""
+    if _has_valid_cached_input_kv(btn):
+        return False
+    kv = getattr(btn, "kv_map", None)
+    if (
+        isinstance(kv, dict)
+        and len(kv) == 0
+        and getattr(btn, "kv_alignment", None) == KV_ALIGNMENT_VERSION
+    ):
+        return False
+    return True
+
+
 def prepare_input_face_pil_512_ffhq(
     input_face_button: Any,
     main_window: Any = None,
@@ -1295,20 +1343,19 @@ def prepare_input_face_pil_512_ffhq(
         try:
             frame_bgr = misc_helpers.read_image_file(media_path)
             if frame_bgr is not None and getattr(frame_bgr, "size", 0) > 0:
-                kps_5 = (
+                frame_h, frame_w = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
+                raw_kps_5 = (
                     emb_store.get("kps_5") if isinstance(emb_store, Mapping) else None
                 )
-                if (
-                    kps_5 is None
-                    or getattr(kps_5, "size", 0) == 0
-                    or np.asarray(kps_5).shape != (5, 2)
-                ) and main_window is not None:
+                kps_arr = _kps5_within_frame(raw_kps_5, frame_w, frame_h)
+                if kps_arr is None and main_window is not None:
                     fw = getattr(main_window, "function_worker", None)
                     mp = getattr(main_window, "models_processor", None)
                     if fw is not None and mp is not None:
                         control = getattr(main_window, "control", {}) or {}
-                        detect_mode = str(
-                            control.get("DetectorModelSelection", "RetinaFace")
+                        detect_mode = (
+                            misc_helpers.resolve_kps5_detector_mode(control)
+                            or "RetinaFace"
                         )
                         detector_input_size = misc_helpers.resolve_detector_input_size(
                             control, detect_mode
@@ -1337,31 +1384,59 @@ def prepare_input_face_pil_512_ffhq(
                             rotation_angles=detect_rot_angles,
                             bypass_bytetrack=True,
                         )
+                        del img_chw
                         if det_kpss_5 is not None and len(det_kpss_5) > 0:
-                            kps_5 = det_kpss_5[0]
-                            if isinstance(emb_store, dict):
-                                emb_store["kps_5"] = kps_5
+                            kps_arr = _kps5_within_frame(
+                                det_kpss_5[0], frame_w, frame_h
+                            )
+                            if kps_arr is not None and isinstance(emb_store, dict):
+                                emb_store["kps_5"] = kps_arr
 
-                if kps_5 is not None:
-                    kps_arr = np.asarray(kps_5, dtype=np.float32)
-                    if kps_arr.shape == (5, 2) and np.all(np.isfinite(kps_arr)):
-                        tform = faceutil.estimate_face_similarity(kps_arr, FFHQ_KPS)
-                        if tform is not None:
-                            frame_rgb = np.ascontiguousarray(frame_bgr[..., ::-1])
-                            m_mat = np.asarray(tform.params[0:2], dtype=np.float32)
-                            interp = (
-                                cv2.INTER_AREA
-                                if float(tform.scale) < 1.0
-                                else cv2.INTER_CUBIC
-                            )
-                            warped_rgb = cv2.warpAffine(
-                                frame_rgb,
-                                m_mat,
-                                (512, 512),
-                                flags=interp,
-                                borderMode=cv2.BORDER_REPLICATE,
-                            )
-                            return Image.fromarray(warped_rgb)
+                if kps_arr is not None:
+                    tform = faceutil.estimate_face_similarity(kps_arr, FFHQ_KPS)
+                    if (
+                        tform is not None
+                        and np.isfinite(float(tform.scale))
+                        and float(tform.scale) > 0.0
+                    ):
+                        frame_rgb = np.ascontiguousarray(frame_bgr[..., ::-1])
+                        scale = float(tform.scale)
+                        if scale < 0.49:
+                            # cv2.warpAffine maps INTER_AREA to INTER_LINEAR internally;
+                            # pre-downscale with true INTER_AREA for crisp anti-aliasing.
+                            ds = min(0.75, scale * 1.25)
+                            new_w = max(64, int(round(frame_w * ds)))
+                            new_h = max(64, int(round(frame_h * ds)))
+                            if new_w < frame_w and new_h < frame_h:
+                                frame_rgb = cv2.resize(
+                                    frame_rgb,
+                                    (new_w, new_h),
+                                    interpolation=cv2.INTER_AREA,
+                                )
+                                sx = new_w / float(frame_w)
+                                sy = new_h / float(frame_h)
+                                kps_ds = np.empty_like(kps_arr)
+                                kps_ds[:, 0] = (kps_arr[:, 0] + 0.5) * sx - 0.5
+                                kps_ds[:, 1] = (kps_arr[:, 1] + 0.5) * sy - 0.5
+                                tform_ds = faceutil.estimate_face_similarity(
+                                    kps_ds, FFHQ_KPS
+                                )
+                                if tform_ds is not None:
+                                    tform = tform_ds
+                            interp = cv2.INTER_CUBIC
+                        elif scale < 1.0:
+                            interp = cv2.INTER_LINEAR
+                        else:
+                            interp = cv2.INTER_CUBIC
+                        m_mat = np.asarray(tform.params[0:2], dtype=np.float32)
+                        warped_rgb = cv2.warpAffine(
+                            frame_rgb,
+                            m_mat,
+                            (512, 512),
+                            flags=interp,
+                            borderMode=cv2.BORDER_REPLICATE,
+                        )
+                        return Image.fromarray(warped_rgb)
         except Exception as exc:
             print(
                 f"[WARN] Full-res FFHQ crop failed for '{media_path}', falling back to cropped_face: {exc}"
@@ -1862,6 +1937,13 @@ class TargetFaceCardButton(CardButton):
         new_kv_map: dict[str, dict[str, Any]] | None = None
         self.kv_data_color_transferred = False
 
+        app_inst = QtCore.QCoreApplication.instance()
+        on_gui_thread = (
+            app_inst is not None and QtCore.QThread.currentThread() == app_inst.thread()
+        )
+        if on_gui_thread:
+            self._kv_bg_gen = getattr(self, "_kv_bg_gen", 0) + 1
+
         if denoiser_on and (
             self.assigned_input_faces or self.assigned_merged_embeddings
         ):
@@ -1889,28 +1971,158 @@ class TargetFaceCardButton(CardButton):
 
             # 2. Fallback to Input Faces
             if len(all_kv_maps) == 0:
+                assigned_btns = [
+                    btn
+                    for input_face_id in self.assigned_input_faces.keys()
+                    if (btn := main_window.input_faces.get(input_face_id)) is not None
+                ]
+                missing_btns = [
+                    btn for btn in assigned_btns if _needs_input_kv_extraction(btn)
+                ]
+                fw_obj = getattr(main_window, "function_worker", None)
+
+                if on_gui_thread and missing_btns and fw_obj is not None:
+                    # Offload disk decode, detector inference, and KV extraction to a
+                    # daemon thread so the Qt GUI event loop is never blocked.
+                    gen = getattr(self, "_kv_bg_gen", 0)
+                    control_snap = control.copy()
+                    btns_snap = list(missing_btns)
+
+                    self._kv_absent_sig = None
+                    self._assigned_kv_average_mode = None
+                    self._assigned_kv_merge_sig = None
+                    self.assigned_kv_map = None
+                    self._kv_state = (None, None)
+                    if getattr(main_window, "selected_target_face_id", None) == getattr(
+                        self, "face_id", None
+                    ):
+                        main_window.current_kv_tensors_map = None
+
+                    if (
+                        control_override is None
+                        and hasattr(self.main_window, "video_processor")
+                        and self.main_window.video_processor
+                    ):
+                        self.main_window.video_processor.ui_state_is_dirty = True
+
+                    if (
+                        control_override is None
+                        and self
+                        is getattr(main_window, "cur_selected_target_face_button", None)
+                        and not getattr(main_window, "_batch_update_in_progress", False)
+                        and hasattr(main_window, "refresh_iris_source_preview")
+                    ):
+                        main_window.refresh_iris_source_preview()
+
+                    def _bg_extract_and_publish() -> None:
+                        extracted_any = False
+                        kv_lock = getattr(fw_obj, "denoiser_kv_extraction_lock", None)
+                        try:
+                            for btn in btns_snap:
+                                if getattr(self, "_kv_bg_gen", 0) != gen:
+                                    break
+                                if not _needs_input_kv_extraction(btn):
+                                    continue
+                                print(
+                                    f"[INFO] Generating K/V map for input face: {getattr(btn, 'media_path', '')}"
+                                )
+                                try:
+                                    # Prepare 512x512 FFHQ crop OUTSIDE denoiser_kv_extraction_lock
+                                    pil_img = prepare_input_face_pil_512_ffhq(
+                                        btn, main_window
+                                    )
+                                    if getattr(self, "_kv_bg_gen", 0) != gen:
+                                        break
+                                    if kv_lock is not None:
+                                        with kv_lock:
+                                            if not _needs_input_kv_extraction(btn):
+                                                continue
+                                            kv_map = fw_obj.get_kv_map_for_face(
+                                                pil_img, unload_after=False
+                                            )
+                                            if kv_map:
+                                                btn.kv_map = kv_map
+                                                btn.kv_alignment = KV_ALIGNMENT_VERSION
+                                                extracted_any = True
+                                                print(
+                                                    "[INFO] Generated and cached K/V map."
+                                                )
+                                            else:
+                                                btn.kv_map = {}
+                                                btn.kv_alignment = KV_ALIGNMENT_VERSION
+                                    else:
+                                        kv_map = fw_obj.get_kv_map_for_face(
+                                            pil_img, unload_after=False
+                                        )
+                                        if kv_map:
+                                            btn.kv_map = kv_map
+                                            btn.kv_alignment = KV_ALIGNMENT_VERSION
+                                            extracted_any = True
+                                        else:
+                                            btn.kv_map = {}
+                                            btn.kv_alignment = KV_ALIGNMENT_VERSION
+                                except Exception as e:
+                                    print(f"[ERROR] Error generating K/V map: {e}")
+                                    traceback.print_exc()
+                                    btn.kv_map = {}
+                                    btn.kv_alignment = KV_ALIGNMENT_VERSION
+                        finally:
+                            if extracted_any:
+                                try:
+                                    fw_obj.unload_denoiser_kv_extractor()
+                                except Exception:
+                                    pass
+
+                        if getattr(self, "_kv_bg_gen", 0) != gen:
+                            return
+                        try:
+                            self.calculate_assigned_input_embedding(
+                                control_override=control_snap
+                            )
+                        except Exception as e:
+                            print(f"[ERROR] Failed publishing background K/V map: {e}")
+                            return
+
+                        def _refresh_on_gui() -> None:
+                            if isinstance(self, QtCore.QObject) and not isValid(self):
+                                return
+                            if getattr(self, "_kv_bg_gen", 0) != gen:
+                                return
+                            if getattr(main_window, "_closing", False):
+                                return
+                            common_widget_actions.refresh_frame(main_window)
+
+                        if QtCore.QCoreApplication.instance() is not None:
+                            QtCore.QTimer.singleShot(0, _refresh_on_gui)
+
+                    bg_thread = threading.Thread(
+                        target=_bg_extract_and_publish,
+                        name=f"kv-extract-{getattr(self, 'face_id', 'face')}",
+                        daemon=True,
+                    )
+                    bg_thread.start()
+                    return
+
                 extracted_new_kv = False
-                for input_face_id in self.assigned_input_faces.keys():
-                    input_face_button = main_window.input_faces.get(input_face_id)
-                    if not input_face_button:
+                for input_face_button in assigned_btns:
+                    if _has_valid_cached_input_kv(input_face_button):
+                        all_kv_maps.append(input_face_button.kv_map)
+                        continue
+                    if not _needs_input_kv_extraction(input_face_button):
                         continue
 
-                    with main_window.function_worker.denoiser_kv_extraction_lock:
-                        if (
-                            hasattr(input_face_button, "kv_map")
-                            and input_face_button.kv_map is not None
-                            and len(input_face_button.kv_map) > 0
-                        ):
-                            all_kv_maps.append(input_face_button.kv_map)
-                        else:
-                            print(
-                                f"[INFO] Generating K/V map for input face: {input_face_button.media_path}"
-                            )
-                            try:
-                                pil_img = prepare_input_face_pil_512_ffhq(
-                                    input_face_button, main_window
-                                )
-
+                    print(
+                        f"[INFO] Generating K/V map for input face: {input_face_button.media_path}"
+                    )
+                    try:
+                        # Prepare 512x512 FFHQ crop OUTSIDE denoiser_kv_extraction_lock
+                        pil_img = prepare_input_face_pil_512_ffhq(
+                            input_face_button, main_window
+                        )
+                        with main_window.function_worker.denoiser_kv_extraction_lock:
+                            if _has_valid_cached_input_kv(input_face_button):
+                                all_kv_maps.append(input_face_button.kv_map)
+                            else:
                                 # Batch processing: Keep the extractor loaded for the duration of the loop
                                 kv_map = (
                                     main_window.function_worker.get_kv_map_for_face(
@@ -1921,17 +2133,22 @@ class TargetFaceCardButton(CardButton):
 
                                 if kv_map:
                                     input_face_button.kv_map = kv_map
+                                    input_face_button.kv_alignment = (
+                                        KV_ALIGNMENT_VERSION
+                                    )
                                     all_kv_maps.append(kv_map)
                                     extracted_new_kv = True
                                     print("[INFO] Generated and cached K/V map.")
                                 else:
                                     input_face_button.kv_map = {}
-                            except Exception as e:
-                                print(f"[ERROR] Error generating K/V map: {e}")
-                                import traceback
-
-                                traceback.print_exc()
-                                input_face_button.kv_map = {}
+                                    input_face_button.kv_alignment = (
+                                        KV_ALIGNMENT_VERSION
+                                    )
+                    except Exception as e:
+                        print(f"[ERROR] Error generating K/V map: {e}")
+                        traceback.print_exc()
+                        input_face_button.kv_map = {}
+                        input_face_button.kv_alignment = KV_ALIGNMENT_VERSION
 
                 # Cleanup: Unload the extractor once the batch is fully processed
                 if extracted_new_kv:
@@ -2300,6 +2517,7 @@ class InputFaceCardButton(CardButton):
         self.media_path = media_path
         self.folder_key: str = ""
         self.kv_map: dict | None = None
+        self.kv_alignment: str | None = None
 
         self.setCheckable(True)
         self.setToolTip(media_path)
@@ -2333,13 +2551,17 @@ class InputFaceCardButton(CardButton):
             if self.media_path and os.path.exists(self.media_path):
                 frame_bgr = misc_helpers.read_image_file(self.media_path)
                 if frame_bgr is not None and getattr(frame_bgr, "size", 0) > 0:
+                    frame_h, frame_w = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
                     frame_rgb = np.ascontiguousarray(frame_bgr[..., ::-1])
                     img_chw = torch.from_numpy(frame_rgb).to(mp.device).permute(2, 0, 1)
-                    kps_5 = self.embedding_store.get("kps_5")
-                    if kps_5 is None or getattr(kps_5, "size", 0) == 0:
+                    kps_5 = _kps5_within_frame(
+                        self.embedding_store.get("kps_5"), frame_w, frame_h
+                    )
+                    if kps_5 is None:
                         control = getattr(self.main_window, "control", {}) or {}
-                        detect_mode = str(
-                            control.get("DetectorModelSelection", "RetinaFace")
+                        detect_mode = (
+                            misc_helpers.resolve_kps5_detector_mode(control)
+                            or "RetinaFace"
                         )
                         detector_input_size = misc_helpers.resolve_detector_input_size(
                             control, detect_mode
@@ -2363,15 +2585,19 @@ class InputFaceCardButton(CardButton):
                             bypass_bytetrack=True,
                         )
                         if det_kpss_5 is not None and len(det_kpss_5) > 0:
-                            kps_5 = det_kpss_5[0]
-                            self.embedding_store["kps_5"] = kps_5
+                            kps_5 = _kps5_within_frame(det_kpss_5[0], frame_w, frame_h)
+                            if kps_5 is not None:
+                                self.embedding_store["kps_5"] = kps_5
                     if kps_5 is not None and getattr(kps_5, "size", 0) > 0:
                         new_emb, _ = fw.run_recognize_direct(
                             img_chw, kps_5, "Auto", embedding_swap_model
                         )
+                        del img_chw
                         if new_emb is not None and getattr(new_emb, "size", 0) > 0:
                             self.embedding_store[embedding_swap_model] = new_emb
                             return new_emb
+                    else:
+                        del img_chw
 
             # Path 2: Fallback to cropped_face when source file is missing
             if (
@@ -2630,6 +2856,7 @@ class InputFaceCardButton(CardButton):
                     self.face_id
                 )
             self.kv_map = None
+            self.kv_alignment = None
             self.cropped_face = None
             if hasattr(self, "embedding_store") and isinstance(
                 self.embedding_store, dict
@@ -2893,6 +3120,7 @@ class EmbeddingCardButton(CardButton):
         # Support both legacy dictionary maps and new batched list maps
         self._kv_map: dict | None = None
         self._kv_map_list: list[dict] | None = None
+        self.kv_alignment: str | None = None
         self.iris_profile: dict[str, Any] | None = None
         self._iris_sampling_in_progress: bool = False
         self._iris_sample_finished.connect(self._on_iris_sample_finished)
@@ -2947,6 +3175,7 @@ class EmbeddingCardButton(CardButton):
             self.setToolTip(f"{self.embedding_name} (Includes K/V Maps)")
         else:
             # Reset to default UI style
+            self.kv_alignment = None
             self.setStyleSheet("")
             self.setToolTip(self.embedding_name)
 
@@ -3180,6 +3409,7 @@ class EmbeddingCardButton(CardButton):
         common_widget_actions.refresh_frame(self.main_window)
         self._kv_map = None
         self._kv_map_list = None
+        self.kv_alignment = None
         if hasattr(self, "embedding_store") and isinstance(self.embedding_store, dict):
             self.embedding_store.clear()
         self.deleteLater()
@@ -3297,33 +3527,45 @@ class CreateEmbeddingDialog(QtWidgets.QDialog):
 
         # 2. Extract and Collect RAW K/V Maps (Deferred Merging)
         final_kv_map_list = []
+        all_sources_ffhq_v2 = True
         if self.include_kv_checkbox.isChecked():
             all_kv_maps = []
-            import traceback
 
             QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
 
             try:
                 extracted_new_kv = False
                 for input_face in self.selected_faces:
-                    with self.main_window.function_worker.denoiser_kv_extraction_lock:
-                        # Check Cache first
+                    if _has_valid_cached_input_kv(input_face):
+                        all_kv_maps.append(input_face.kv_map)
                         if (
-                            hasattr(input_face, "kv_map")
-                            and input_face.kv_map is not None
-                            and len(input_face.kv_map) > 0
+                            getattr(input_face, "kv_alignment", None)
+                            != KV_ALIGNMENT_VERSION
                         ):
-                            all_kv_maps.append(input_face.kv_map)
-                        else:
-                            # Generate Cache
-                            print(
-                                f"[INFO] Dialog: Generating K/V map for {input_face.media_path}"
-                            )
-                            try:
-                                pil_img = prepare_input_face_pil_512_ffhq(
-                                    input_face, self.main_window
-                                )
+                            all_sources_ffhq_v2 = False
+                        continue
+                    if not _needs_input_kv_extraction(input_face):
+                        continue
 
+                    # Generate Cache: prepare 512x512 FFHQ crop OUTSIDE denoiser_kv_extraction_lock
+                    print(
+                        f"[INFO] Dialog: Generating K/V map for {input_face.media_path}"
+                    )
+                    try:
+                        pil_img = prepare_input_face_pil_512_ffhq(
+                            input_face, self.main_window
+                        )
+                        with (
+                            self.main_window.function_worker.denoiser_kv_extraction_lock
+                        ):
+                            if _has_valid_cached_input_kv(input_face):
+                                all_kv_maps.append(input_face.kv_map)
+                                if (
+                                    getattr(input_face, "kv_alignment", None)
+                                    != KV_ALIGNMENT_VERSION
+                                ):
+                                    all_sources_ffhq_v2 = False
+                            else:
                                 # Batch processing: Keep the extractor loaded for the duration of the loop
                                 # average_refs has no mathematical impact here because we process 1 image at a time
                                 kv_map = self.main_window.function_worker.get_kv_map_for_face(
@@ -3333,11 +3575,15 @@ class CreateEmbeddingDialog(QtWidgets.QDialog):
 
                                 if kv_map:
                                     input_face.kv_map = kv_map
+                                    input_face.kv_alignment = KV_ALIGNMENT_VERSION
                                     all_kv_maps.append(kv_map)
                                     extracted_new_kv = True
-                            except Exception as e:
-                                print(f"[ERROR] Error generating K/V map: {e}")
-                                traceback.print_exc()
+                                else:
+                                    input_face.kv_map = {}
+                                    input_face.kv_alignment = KV_ALIGNMENT_VERSION
+                    except Exception as e:
+                        print(f"[ERROR] Error generating K/V map: {e}")
+                        traceback.print_exc()
 
                 # Cleanup: Unload the extractor once the batch is fully processed
                 if extracted_new_kv:
@@ -3346,8 +3592,6 @@ class CreateEmbeddingDialog(QtWidgets.QDialog):
                 # Two-tier KV residency (MEM-02): keep unmerged embedding source K/V
                 # maps on CPU with independent per-layer dicts (no GPU VRAM pin, no aliasing).
                 if all_kv_maps:
-                    import torch
-
                     final_kv_map_list = [
                         {
                             layer_key: {
@@ -3385,6 +3629,8 @@ class CreateEmbeddingDialog(QtWidgets.QDialog):
             if final_kv_map_list:
                 # Store the unmerged list so calculate_assigned_input_embedding can merge it dynamically
                 new_embed_btn.kv_map_list = final_kv_map_list
+                if all_sources_ffhq_v2:
+                    new_embed_btn.kv_alignment = KV_ALIGNMENT_VERSION
                 print(
                     f"[INFO] Successfully linked {len(final_kv_map_list)} raw K/V maps to embedding '{self.embedding_name}'."
                 )

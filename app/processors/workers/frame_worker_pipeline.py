@@ -415,6 +415,7 @@ class PipelineProcessor:
         color_mask: torch.Tensor | None = None,
         blend_mask: torch.Tensor | None = None,
         blend_dst: np.ndarray | None = None,
+        fallback_blend_dst: np.ndarray | None = None,
     ) -> torch.Tensor:
         """Helper to run the diffusion-based denoiser (Ref-LDM).
 
@@ -464,6 +465,22 @@ class PipelineProcessor:
         if not kv_map and use_exclusive_path:
             return image_tensor_cxhxw_uint8
 
+        effective_blend_dst: np.ndarray | None = None
+        if blend_dst is not None or fallback_blend_dst is not None:
+            ffhq_kps = getattr(self.worker.models_processor, "FFHQ_kps", None)
+            if ffhq_kps is None:
+                from app.processors.models_data import FFHQ_KPS
+
+                ffhq_kps = FFHQ_KPS
+            for cand_dst in (blend_dst, fallback_blend_dst):
+                if (
+                    cand_dst is not None
+                    and faceutil.estimate_safe_ffhq_similarity(cand_dst, ffhq_kps)
+                    is not None
+                ):
+                    effective_blend_dst = cand_dst
+                    break
+
         denoised_image = self.worker.function_worker.apply_denoiser_unet(
             image_tensor_cxhxw_uint8,
             reference_kv_map=kv_map,
@@ -480,7 +497,7 @@ class PipelineProcessor:
             micro_grain_strength=micro_grain_val,
             limited_cfg_enabled=limited_cfg_enabled_val,
             cfg_interval_end=cfg_interval_end_val,
-            blend_dst=blend_dst,
+            blend_dst=effective_blend_dst,
         )
 
         denoised_image = torch.clamp(denoised_image, 0, 255)
@@ -3167,30 +3184,97 @@ class PipelineProcessor:
         ones_column_ref = np.ones((kps_5.shape[0], 1), dtype=np.float32)
         kps_ref = np.hstack([kps_5, ones_column_ref]) @ M_ref.T
 
+        _blend_dst_fn = getattr(self.worker, "get_swapper_canonical_template", None)
+        _frontal_dst_raw = (
+            _blend_dst_fn(swapper_model) if callable(_blend_dst_fn) else None
+        )
+        frontal_blend_dst: np.ndarray | None = (
+            _frontal_dst_raw.astype(np.float32, copy=True)
+            if isinstance(_frontal_dst_raw, np.ndarray)
+            and _frontal_dst_raw.shape == (5, 2)
+            else None
+        )
         _tform_dst = getattr(tform_original, "_swapper_template_dst", None)
         if isinstance(_tform_dst, np.ndarray) and _tform_dst.shape == (5, 2):
             swapper_blend_dst: np.ndarray | None = _tform_dst.astype(
                 np.float32, copy=True
             )
         else:
-            _blend_dst_fn = getattr(self.worker, "get_swapper_canonical_template", None)
-            _blend_dst_raw = (
-                _blend_dst_fn(swapper_model) if callable(_blend_dst_fn) else None
-            )
             swapper_blend_dst = (
-                _blend_dst_raw.astype(np.float32, copy=True)
-                if isinstance(_blend_dst_raw, np.ndarray)
-                and _blend_dst_raw.shape == (5, 2)
-                else None
+                frontal_blend_dst.copy() if frontal_blend_dst is not None else None
             )
-        if swapper_blend_dst is not None and crop_scale_matrix is not None:
+        if crop_scale_matrix is not None:
             ones_blend: np.ndarray = np.ones((5, 1), dtype=np.float32)
-            swapper_blend_dst = (
-                np.hstack([swapper_blend_dst, ones_blend]) @ crop_scale_matrix[:2].T
-            ).astype(np.float32, copy=False)
+            if swapper_blend_dst is not None:
+                swapper_blend_dst = (
+                    np.hstack([swapper_blend_dst, ones_blend]) @ crop_scale_matrix[:2].T
+                ).astype(np.float32, copy=False)
+            if frontal_blend_dst is not None:
+                frontal_blend_dst = (
+                    np.hstack([frontal_blend_dst, ones_blend]) @ crop_scale_matrix[:2].T
+                ).astype(np.float32, copy=False)
 
         swap = torch.clamp(swap, 0.0, 255.0)
         geometry_modified = bool(apply_pre_swap_shaping)
+        geometry_version: int = 1 if geometry_modified else 0
+        denoiser_redetected_kps: np.ndarray | None = None
+        denoiser_redetected_version: int = 0
+
+        def _resolve_denoiser_blend_dst(
+            cur_swap: torch.Tensor,
+        ) -> np.ndarray | None:
+            nonlocal denoiser_redetected_kps, denoiser_redetected_version
+            if geometry_modified and denoiser_redetected_version != geometry_version:
+                from app.helpers.miscellaneous import (
+                    resolve_detector_input_size,
+                    resolve_kps5_detector_mode,
+                )
+
+                denoiser_redetected_kps = None
+                det_mode = resolve_kps5_detector_mode(control, bbox_only_fallback=None)
+                if det_mode is not None:
+                    try:
+                        det_score = (
+                            float(control.get("DetectorScoreSlider", 50)) / 100.0
+                        )
+                        det_size = resolve_detector_input_size(control, det_mode)
+                        _, det_kpss_5, _ = self.worker.function_worker.run_detect(
+                            cur_swap,
+                            detect_mode=det_mode,
+                            max_num=1,
+                            score=det_score,
+                            input_size=det_size,
+                            use_landmark_detection=False,
+                            bypass_bytetrack=True,
+                            pad_frac=0.25,
+                        )
+                        if det_kpss_5 is not None and len(det_kpss_5) > 0:
+                            cand_kps = np.asarray(det_kpss_5[0], dtype=np.float32)
+                            if cand_kps.shape == (5, 2) and np.all(
+                                np.isfinite(cand_kps)
+                            ):
+                                denoiser_redetected_kps = cand_kps
+                    except Exception:
+                        denoiser_redetected_kps = None
+                denoiser_redetected_version = geometry_version
+            ffhq_kps = getattr(self.worker.models_processor, "FFHQ_kps", None)
+            if ffhq_kps is None:
+                from app.processors.models_data import FFHQ_KPS
+
+                ffhq_kps = FFHQ_KPS
+            candidates = (
+                (denoiser_redetected_kps, swapper_blend_dst, frontal_blend_dst)
+                if geometry_modified
+                else (swapper_blend_dst, frontal_blend_dst)
+            )
+            for cand_dst in candidates:
+                if (
+                    cand_dst is not None
+                    and faceutil.estimate_safe_ffhq_similarity(cand_dst, ffhq_kps)
+                    is not None
+                ):
+                    return cand_dst
+            return None
 
         # --- FACE EDITING (Beginning) ---
         # Expression Restorer beginning
@@ -3224,6 +3308,7 @@ class PipelineProcessor:
                     driving_kps=kps_all_crop,
                 )
                 geometry_modified = True
+                geometry_version += 1
 
         # Face editor beginning
         if (
@@ -3255,6 +3340,7 @@ class PipelineProcessor:
                 swap, swap, parameters, control
             )
             geometry_modified = True
+            geometry_version += 1
 
         # --- Face Shaping (Beginning) ---
         if (
@@ -3268,6 +3354,7 @@ class PipelineProcessor:
                 swap, kps_ref, parameters
             )
             geometry_modified = True
+            geometry_version += 1
 
         # First Denoiser pass - Before Restorers
         # Pre-compute target-only Occluder / XSeg masks once (cached via stage flags)
@@ -3301,7 +3388,7 @@ class PipelineProcessor:
                 kv_map,
                 color_mask=mask_forcalc_512,
                 blend_mask=before_blend_mask,
-                blend_dst=swapper_blend_dst,
+                blend_dst=_resolve_denoiser_blend_dst(swap),
             )
 
         # --- MOUTH ENHANCEMENT & ALIGNMENT (PRE-RESTORER) ---
@@ -3671,6 +3758,7 @@ class PipelineProcessor:
                     driving_kps=kps_all_crop,
                 )
                 geometry_modified = True
+                geometry_version += 1
 
         # Face Editor (After First)
         if (
@@ -3698,6 +3786,7 @@ class PipelineProcessor:
                 swap, swap_restorecalc, parameters, control
             )
             geometry_modified = True
+            geometry_version += 1
             if swap_mask_noFP is not None:
                 if swap_mask_noFP.shape[-1] != swap.shape[-1]:
                     swap_mask = _resize_func(
@@ -3722,6 +3811,7 @@ class PipelineProcessor:
                 swap, kps_ref, parameters
             )
             geometry_modified = True
+            geometry_version += 1
 
         # Second Denoiser pass - After First Restorer
         if control.get("DenoiserAfterFirstRestorerToggle", False):
@@ -3732,7 +3822,7 @@ class PipelineProcessor:
                 kv_map,
                 color_mask=mask_forcalc_512,
                 blend_mask=swap_mask,
-                blend_dst=swapper_blend_dst,
+                blend_dst=_resolve_denoiser_blend_dst(swap),
             )
 
         # --- RESTORATION 2 ---
@@ -3807,6 +3897,7 @@ class PipelineProcessor:
                     driving_kps=kps_all_crop,
                 )
                 geometry_modified = True
+                geometry_version += 1
 
         # Editor (After Second)
         if (
@@ -3830,6 +3921,7 @@ class PipelineProcessor:
                 swap, swap, parameters, control
             )
             geometry_modified = True
+            geometry_version += 1
             if swap_mask_noFP is not None:
                 if swap_mask_noFP.shape[-1] != swap.shape[-1]:
                     swap_mask = _resize_func(
@@ -3850,6 +3942,7 @@ class PipelineProcessor:
                 swap, kps_ref, parameters
             )
             geometry_modified = True
+            geometry_version += 1
 
         # --- AUTO COLOR (Mask 512) ---
         # FW-QUAL-12: AutoColorEnableToggle runs here — BEFORE FaceParser mask is applied
@@ -4227,6 +4320,7 @@ class PipelineProcessor:
                 swap, swap, parameters, control
             )
             geometry_modified = True
+            geometry_version += 1
             if swap_mask_noFP is not None:
                 if swap_mask_noFP.shape[-1] != swap.shape[-1]:
                     swap_mask = _resize_func(
@@ -4247,6 +4341,7 @@ class PipelineProcessor:
                 swap, kps_ref, parameters
             )
             geometry_modified = True
+            geometry_version += 1
 
         # --- COLOR CORRECTIONS ---
         if parameters["ColorEnableToggle"]:
@@ -4481,7 +4576,7 @@ class PipelineProcessor:
                 kv_map,
                 color_mask=mask_autocolor_end,
                 blend_mask=swap_mask,
-                blend_dst=swapper_blend_dst,
+                blend_dst=_resolve_denoiser_blend_dst(swap),
             )
 
         # Release final pre-paste reference buffers no longer needed (MEM-07)
@@ -5131,28 +5226,48 @@ class PipelineProcessor:
         _tenengrad_thresh = 0.05
         _comb_weight = 0.5
 
-        gray_orig_face = (
-            (original_face_512.float() / 255.0).mean(dim=0, keepdim=True).unsqueeze(0)
-        )
         gray_swap_orig = (
             (swap_original.float() / 255.0).mean(dim=0, keepdim=True).unsqueeze(0)
         )
-        gray_swap = (swap.float() / 255.0).mean(dim=0, keepdim=True).unsqueeze(0)
+        target_hw = gray_swap_orig.shape[-2:]
+        target_dev = gray_swap_orig.device
+        target_dtype = gray_swap_orig.dtype
 
-        k_fused = self.kernel_lap_sobel.to(
-            device=gray_orig_face.device, dtype=gray_orig_face.dtype
+        gray_orig_face = (
+            (original_face_512.to(device=target_dev, dtype=target_dtype) / 255.0)
+            .mean(dim=0, keepdim=True)
+            .unsqueeze(0)
         )
-        if gray_orig_face.shape == gray_swap_orig.shape == gray_swap.shape:
-            feats = F.conv2d(
-                torch.cat([gray_orig_face, gray_swap_orig, gray_swap], dim=0),
-                k_fused,
-                padding=1,
+        if gray_orig_face.shape[-2:] != target_hw:
+            gray_orig_face = F.interpolate(
+                gray_orig_face,
+                size=target_hw,
+                mode="bilinear",
+                align_corners=False,
+                antialias=True,
             )
-            f_orig_face, f_swap_orig, f_swap = feats[0], feats[1], feats[2]
-        else:
-            f_orig_face = F.conv2d(gray_orig_face, k_fused, padding=1)[0]
-            f_swap_orig = F.conv2d(gray_swap_orig, k_fused, padding=1)[0]
-            f_swap = F.conv2d(gray_swap, k_fused, padding=1)[0]
+
+        gray_swap = (
+            (swap.to(device=target_dev, dtype=target_dtype) / 255.0)
+            .mean(dim=0, keepdim=True)
+            .unsqueeze(0)
+        )
+        if gray_swap.shape[-2:] != target_hw:
+            gray_swap = F.interpolate(
+                gray_swap,
+                size=target_hw,
+                mode="bilinear",
+                align_corners=False,
+                antialias=True,
+            )
+
+        k_fused = self.kernel_lap_sobel.to(device=target_dev, dtype=target_dtype)
+        feats = F.conv2d(
+            torch.cat([gray_orig_face, gray_swap_orig, gray_swap], dim=0),
+            k_fused,
+            padding=1,
+        )
+        f_orig_face, f_swap_orig, f_swap = feats[0], feats[1], feats[2]
 
         m_sharp: torch.Tensor | None = None
         m_sum: torch.Tensor | None = None
@@ -5169,11 +5284,21 @@ class PipelineProcessor:
                     mode="bilinear",
                     align_corners=False,
                 )
-            m_bin = (m_tmp[0, 0] > 0.5).to(dtype=f_orig_face.dtype)
-            m_bin_sum = m_bin.sum()
-            if float(m_bin_sum.item()) >= 16.0:
-                m_sharp = m_bin
-                m_sum = m_bin_sum
+            m_bin_4d = (m_tmp[:, 0:1] > 0.5).to(dtype=f_orig_face.dtype)
+            # Erode by 1 px so the 3x3 Laplacian/Sobel stencil never reads outside-mask contrast.
+            m_eroded = (
+                1.0 - F.max_pool2d(1.0 - m_bin_4d, kernel_size=3, stride=1, padding=1)
+            )[0, 0]
+            m_eroded_sum = m_eroded.sum()
+            if float(m_eroded_sum.item()) >= 16.0:
+                m_sharp = m_eroded
+                m_sum = m_eroded_sum
+            else:
+                m_bin = m_bin_4d[0, 0]
+                m_bin_sum = m_bin.sum()
+                if float(m_bin_sum.item()) >= 16.0:
+                    m_sharp = m_bin
+                    m_sum = m_bin_sum
 
         def _combined_from_lg(
             L: torch.Tensor, Gx: torch.Tensor, Gy: torch.Tensor
@@ -5286,7 +5411,22 @@ class PipelineProcessor:
         # Per-pixel alpha map, derived from sharpness distribution
         if alpha_map_enable and (prev_alpha > 0.0):
             # Build the *final* composite (for a stable map), then sharpness map of it
-            swap_final = swap * prev_alpha + swap_original * (1 - prev_alpha)
+            swap_for_map = swap.to(
+                device=swap_original.device, dtype=swap_original.dtype
+            )
+            if swap_for_map.shape[-2:] != swap_original.shape[-2:]:
+                swap_for_map = (
+                    F.interpolate(
+                        swap_for_map.unsqueeze(0).float(),
+                        size=swap_original.shape[-2:],
+                        mode="bilinear",
+                        align_corners=False,
+                        antialias=True,
+                    )
+                    .squeeze(0)
+                    .to(dtype=swap_original.dtype)
+                )
+            swap_final = swap_for_map * prev_alpha + swap_original * (1 - prev_alpha)
 
             s_map = self.sharpness_map(
                 swap_final,
@@ -5307,6 +5447,13 @@ class PipelineProcessor:
                     .float()
                     .to(s_map.device)
                 )
+                if m.shape[-2:] != s_map.shape[-2:]:
+                    m = F.interpolate(
+                        m.unsqueeze(0).unsqueeze(0),
+                        size=s_map.shape[-2:],
+                        mode="bilinear",
+                        align_corners=False,
+                    )[0, 0]
                 denom = m.sum().clamp_min(1.0)
                 mu = (s_map * m).sum() / denom
             else:
@@ -5319,11 +5466,6 @@ class PipelineProcessor:
 
             # Keep outside-face area at scalar prev_alpha (if a mask is provided)
             if swap_mask is not None:
-                m = (
-                    (swap_mask if swap_mask.dim() == 2 else swap_mask.squeeze(0))
-                    .float()
-                    .to(alpha_map.device)
-                )
                 alpha_map = alpha_map * m + prev_alpha * (1.0 - m)
 
             return alpha_map.unsqueeze(0), iteration_blur

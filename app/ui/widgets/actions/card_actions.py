@@ -104,6 +104,8 @@ def clear_input_faces(main_window: "MainWindow"):
             input_face.cropped_face = None
         if hasattr(input_face, "kv_map"):
             input_face.kv_map = None
+        if hasattr(input_face, "kv_alignment"):
+            input_face.kv_alignment = None
         input_face.deleteLater()
 
     main_window.input_faces.clear()
@@ -145,6 +147,8 @@ def clear_merged_embeddings(main_window: "MainWindow"):
             embed_button._kv_map = None
         if hasattr(embed_button, "_kv_map_list"):
             embed_button._kv_map_list = None
+        if hasattr(embed_button, "kv_alignment"):
+            embed_button.kv_alignment = None
         embed_button.deleteLater()
 
     removed_ids = set(main_window.merged_embeddings)

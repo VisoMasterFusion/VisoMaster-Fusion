@@ -458,16 +458,23 @@ def _load_job_input_faces(main_window: "MainWindow", data: dict):
     worker.start()
 
 
-def _load_embedding_kv(path):
+def _load_embedding_kv_with_meta(path):
     import torch
+    from app.processors.face_denoiser import KV_ALIGNMENT_KEY
 
     payload = torch.load(path, map_location="cpu", weights_only=True)
     if isinstance(payload, dict):
+        kv_align = payload.get(KV_ALIGNMENT_KEY)
         if "kv_map_list" in payload:
-            return "kv_map_list", payload["kv_map_list"]
+            return "kv_map_list", payload["kv_map_list"], kv_align
         if "kv_map" in payload:
-            return "kv_map", payload["kv_map"]
-    return "kv_map", payload
+            return "kv_map", payload["kv_map"], kv_align
+    return "kv_map", payload, None
+
+
+def _load_embedding_kv(path):
+    field, payload, _kv_align = _load_embedding_kv_with_meta(path)
+    return field, payload
 
 
 def _load_job_embeddings(main_window: "MainWindow", data: dict):
@@ -501,8 +508,17 @@ def _load_job_embeddings(main_window: "MainWindow", data: dict):
             kv_map_path = embedding_data.get("kv_map")
             if kv_map_path and os.path.exists(kv_map_path):
                 try:
-                    field, payload = _load_embedding_kv(kv_map_path)
+                    from app.processors.face_denoiser import KV_ALIGNMENT_VERSION
+
+                    field, payload, kv_align = _load_embedding_kv_with_meta(kv_map_path)
                     setattr(embed_button, field, payload)
+                    embed_button.kv_alignment = kv_align
+                    if kv_align != KV_ALIGNMENT_VERSION:
+                        print(
+                            f"[WARN] Loaded legacy K/V map for job embedding '{embedding_data['embedding_name']}' "
+                            f"(missing '{KV_ALIGNMENT_VERSION}' alignment tag). "
+                            "Re-create this embedding from source photos for optimal FFHQ ReF-LDM alignment."
+                        )
                     print(
                         f"[INFO] Restored K/V map for job embedding: {embedding_data['embedding_name']}"
                     )
@@ -1556,11 +1572,16 @@ def _serialize_job_data(
             and kv_payload_to_save is not None
             and (assigned_embeddings is None or embedding_id in assigned_embeddings)
         ):
-            payload = (
+            from app.processors.face_denoiser import KV_ALIGNMENT_KEY
+
+            payload: dict[str, Any] = (
                 {"kv_map_list": kv_payload_to_save}
                 if kv_map_list
                 else {"kv_map": kv_payload_to_save}
             )
+            kv_align = getattr(embed_button, "kv_alignment", None)
+            if kv_align:
+                payload[KV_ALIGNMENT_KEY] = kv_align
             if recovery_kv_dir is None:
                 kv_map_path = save_load_actions._save_hashed_kv_payload(
                     main_window, payload

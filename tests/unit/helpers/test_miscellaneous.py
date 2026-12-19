@@ -979,3 +979,79 @@ def test_draw_bounding_boxes_friendly_names_no_uuid_and_compact_pill():
     assert len(pill_rows) > 0 and int(pill_rows[-1] - pill_rows[0] + 1) <= 24
     assert len(pill_cols) > 0 and int(pill_cols[-1] - pill_cols[0] + 1) < 220
     assert int(out_1080p[:, 70:99, 1780:1850].sum().item()) > 0
+
+
+def test_merge_embeddings_median_preserves_50_percent_breakdown_against_sharp_outliers():
+    """Unweighted Stage 1 Weiszfeld median preserves the 50% breakdown point even when
+    minority wrong-person faces have ~2x larger raw ArcFace norms."""
+    from app.helpers.miscellaneous import merge_embeddings
+
+    rng = np.random.default_rng(42)
+    dim = 512
+    clean_dir = _unit_vec(rng.normal(size=dim))
+    wrong_dir = rng.normal(size=dim)
+    wrong_dir -= np.dot(wrong_dir, clean_dir) * clean_dir
+    wrong_dir = _unit_vec(wrong_dir)
+
+    def _cluster(base: np.ndarray, count: int, norm_val: float) -> list[np.ndarray]:
+        out: list[np.ndarray] = []
+        for _ in range(count):
+            c = float(rng.uniform(0.82, 0.88))
+            u = rng.normal(size=dim)
+            u -= np.dot(u, base) * base
+            u = _unit_vec(u)
+            out.append(
+                ((c * base + np.sqrt(1.0 - c * c) * u) * norm_val).astype(np.float32)
+            )
+        return out
+
+    cases = [
+        (2, 14.0, 1, 29.5),
+        (3, 15.0, 2, 27.0),
+        (6, 16.0, 4, 27.0),
+    ]
+    for n_clean, norm_clean, n_wrong, norm_wrong in cases:
+        vecs = _cluster(clean_dir, n_clean, norm_clean) + _cluster(
+            wrong_dir, n_wrong, norm_wrong
+        )
+        mean_vec = merge_embeddings(vecs, merge_type="Mean")
+        med_vec = merge_embeddings(vecs, merge_type="Median")
+        dot_med_clean = float(np.dot(_unit_vec(med_vec), clean_dir))
+        dot_med_wrong = float(np.dot(_unit_vec(med_vec), wrong_dir))
+        dot_mean_clean = float(np.dot(_unit_vec(mean_vec), clean_dir))
+        assert dot_med_clean > 0.85, (n_clean, n_wrong, dot_med_clean)
+        assert dot_med_wrong < 0.15, (n_clean, n_wrong, dot_med_wrong)
+        assert dot_med_clean > dot_mean_clean + 0.15
+
+
+def test_merge_embeddings_raw_threshold_and_preserve_norm_median_weighting():
+    """is_raw > 1.5 avoids a 4x weight jump at norm 2.5, and preserve_norm + Median
+    weights norms by Tukey inlier weights so outliers do not skew CSCS norm."""
+    from app.helpers.miscellaneous import merge_embeddings
+
+    # Blurry raw embedding at norm 2.0 vs sharp 20.0 -> clipped weight 0.25 (not 1.0)
+    sharp = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32) * 20.0
+    blurry = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32) * 2.0
+    mean_pair = merge_embeddings([sharp, blurry], merge_type="Mean")
+    # weights = [1.818, 0.25] -> x/y ratio > 5 (old >2.5 threshold gave weight=1.0, ratio ~1)
+    assert float(mean_pair[0] / mean_pair[1]) > 5.0
+
+    # preserve_norm=True + Median: 4 clean faces at norm 1.6 + 1 distant outlier at norm 8.0
+    inliers = [
+        np.array([1.6, 0.02 * i, 0.0, 0.0], dtype=np.float32) for i in range(-1, 3)
+    ]
+    outlier = np.array([0.0, 8.0, 0.0, 0.0], dtype=np.float32)
+    res = merge_embeddings(inliers + [outlier], merge_type="Median", preserve_norm=True)
+    # Outlier is rejected so preserved norm stays near ~1.6 (not unweighted mean ~2.88)
+    assert abs(float(np.linalg.norm(res)) - 1.6) < 0.1
+
+
+def test_get_scaling_transforms_accepts_boolean_antialias_and_shares_cache():
+    _transform_cache.clear()
+    res_str = get_scaling_transforms(_make_control(AntialiasTypeSelection="True"))
+    res_bool = get_scaling_transforms(_make_control(AntialiasTypeSelection=True))
+    res_false = get_scaling_transforms(_make_control(AntialiasTypeSelection=False))
+    assert res_bool is res_str
+    assert res_bool[0].antialias is True
+    assert res_false[0].antialias is False
+    assert len(_transform_cache) == 2

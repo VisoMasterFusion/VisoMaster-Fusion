@@ -423,6 +423,7 @@ class StandardProcessor:
                     # to avoid a redundant neural network forward pass.
                     if (
                         landmark_mode == "203"
+                        and from_points
                         and kpss_203 is not None
                         and len(kpss_203) > idx
                     ):

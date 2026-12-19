@@ -521,3 +521,85 @@ def test_prepare_input_face_pil_512_ffhq_fullres_and_fallback(tmp_path):
     assert arr_fallback.shape == (512, 512, 3)
     # Border-replicated uniform 150 image has no black zero-padded corners
     assert int(arr_fallback.min()) >= 145
+
+
+def test_prepare_input_face_pil_512_ffhq_vr180_bounds_and_inter_area_predownscale(
+    tmp_path, monkeypatch
+):
+    """prepare_input_face_pil_512_ffhq resolves VR180 bbox-only detectors to RetinaFace,
+    rejects out-of-bounds cached kps_5, and pre-downscales with cv2.INTER_AREA when scale < 0.5."""
+    from unittest.mock import patch
+    import cv2
+    from app.processors.models_data import FFHQ_KPS
+    from app.ui.widgets.widget_components import prepare_input_face_pil_512_ffhq
+
+    # 1. VR180 detector mode + out-of-bounds cached kps_5 triggers RetinaFace re-detect
+    img_path = tmp_path / "vr_test.png"
+    cv2.imwrite(str(img_path), np.full((512, 512, 3), 130, dtype=np.uint8))
+
+    seen_detect_modes: list[str] = []
+
+    def _fake_detect(_img, detect_mode, *_a, **_kw):
+        seen_detect_modes.append(detect_mode)
+        return (
+            np.array([[100.0, 100.0, 412.0, 412.0]], dtype=np.float32),
+            np.array([FFHQ_KPS.copy()], dtype=np.float32),
+            None,
+        )
+
+    mw = SimpleNamespace(
+        control={"DetectorModelSelection": "Yolov12 VR180", "DetectorScoreSlider": 50},
+        function_worker=SimpleNamespace(run_detect=_fake_detect),
+        models_processor=SimpleNamespace(device="cpu"),
+    )
+    # Out-of-bounds cached kps_5 (from a larger image before resize)
+    oob_kps = FFHQ_KPS.copy() * 4.0
+    btn = SimpleNamespace(
+        media_path=str(img_path),
+        cropped_face=np.full((112, 112, 3), 90, dtype=np.uint8),
+        embedding_store={"kps_5": oob_kps},
+    )
+    pil_vr = prepare_input_face_pil_512_ffhq(btn, mw)
+    assert pil_vr.size == (512, 512)
+    assert seen_detect_modes == ["RetinaFace"]
+    assert np.allclose(btn.embedding_store["kps_5"], FFHQ_KPS, atol=1e-4)
+
+    # 2. Out-of-bounds kps_5 with no main_window falls back cleanly to cropped_face
+    btn_oob_no_mw = SimpleNamespace(
+        media_path=str(img_path),
+        cropped_face=np.full((112, 112, 3), 210, dtype=np.uint8),
+        embedding_store={"kps_5": oob_kps},
+    )
+    pil_fb = prepare_input_face_pil_512_ffhq(btn_oob_no_mw, None)
+    assert abs(float(np.asarray(pil_fb).mean()) - 210.0) < 5.0
+
+    # 3. High-res photo (scale = 0.25 < 0.5) calls cv2.resize(..., INTER_AREA) before warpAffine
+    hi_path = tmp_path / "hi_res.png"
+    cv2.imwrite(str(hi_path), np.full((2048, 2048, 3), 140, dtype=np.uint8))
+    btn_hi = SimpleNamespace(
+        media_path=str(hi_path),
+        cropped_face=np.full((112, 112, 3), 90, dtype=np.uint8),
+        embedding_store={"kps_5": FFHQ_KPS.copy() * 4.0},
+    )
+    resize_interps: list[int] = []
+    warp_flags: list[int] = []
+    orig_resize = cv2.resize
+    orig_warp = cv2.warpAffine
+
+    def _spy_resize(*args, **kwargs):
+        interp = kwargs.get("interpolation", args[2] if len(args) > 2 else None)
+        resize_interps.append(int(interp))
+        return orig_resize(*args, **kwargs)
+
+    def _spy_warp(*args, **kwargs):
+        warp_flags.append(int(kwargs.get("flags", cv2.INTER_LINEAR)))
+        return orig_warp(*args, **kwargs)
+
+    with (
+        patch.object(cv2, "resize", side_effect=_spy_resize),
+        patch.object(cv2, "warpAffine", side_effect=_spy_warp),
+    ):
+        pil_hi = prepare_input_face_pil_512_ffhq(btn_hi, None)
+    assert pil_hi.size == (512, 512)
+    assert cv2.INTER_AREA in resize_interps
+    assert warp_flags == [cv2.INTER_CUBIC]

@@ -876,6 +876,13 @@ def get_scaling_transforms(control_params: dict) -> tuple:
                objects and interpolation mode enums for different parts of the image
                processing pipeline.
     """
+    raw_antialias = control_params.get("AntialiasTypeSelection", "True")
+    antialias_method = (
+        raw_antialias
+        if isinstance(raw_antialias, bool)
+        else str(raw_antialias).strip().lower() == "true"
+    )
+
     # A unique key is created from all relevant control parameters.
     # This key represents a specific combination of user settings.
     config_key = (
@@ -887,7 +894,7 @@ def get_scaling_transforms(control_params: dict) -> tuple:
         control_params.get("expression_faceeditor_t256TypeSelection", "BILINEAR"),
         control_params.get("expression_faceeditor_backTypeSelection", "BILINEAR"),
         control_params.get("block_shiftTypeSelection", "NEAREST"),
-        control_params.get("AntialiasTypeSelection", "True"),
+        antialias_method,
     )
 
     # Performance check: If this exact configuration is already in the cache, return it immediately.
@@ -943,8 +950,6 @@ def get_scaling_transforms(control_params: dict) -> tuple:
         control_params.get("block_shiftTypeSelection", "NEAREST"),
         "nearest",
     )
-
-    antialias_method = control_params.get("AntialiasTypeSelection", "True") == "True"
 
     # Create the specific Resize transform objects with the selected settings.
     t256_face = v2.Resize(
@@ -2508,7 +2513,7 @@ def merge_embeddings(
 
     stacked = np.stack(unit_vecs, axis=0)
     orig_norms_arr = np.asarray(orig_norms, dtype=np.float64)
-    is_raw = orig_norms_arr > 2.5
+    is_raw = orig_norms_arr > 1.5
 
     if preserve_norm or not np.any(is_raw):
         weights = np.ones(len(unit_vecs), dtype=np.float64)
@@ -2518,23 +2523,28 @@ def merge_embeddings(
         weights = np.ones(len(unit_vecs), dtype=np.float64)
         weights[is_raw] = np.clip(orig_norms_arr[is_raw] / med_denom, 0.25, 2.5)
 
+    norm_weights = weights
     if merge_type == "Median":
         if len(unit_vecs) == 2:
             merged = np.sum(stacked * weights[:, None], axis=0)
         else:
-            m = np.sum(stacked * weights[:, None], axis=0)
+            # Stage 1: Unweighted L1 Weiszfeld geometric median anchor on the unit
+            # sphere so sharp minority outliers cannot reduce the 50% breakdown point.
+            m = np.sum(stacked, axis=0)
             m_norm = float(np.linalg.norm(m))
             if np.isfinite(m_norm) and m_norm > 1e-12:
                 m = m / m_norm
             else:
-                m = stacked[int(np.argmax(weights))].copy()
+                pair_dists = np.linalg.norm(
+                    stacked[:, None, :] - stacked[None, :, :], axis=2
+                )
+                m = stacked[int(np.argmin(np.sum(pair_dists, axis=1)))].copy()
 
-            # Stage 1: L1 Weiszfeld geometric median anchor on the unit sphere.
             for _ in range(20):
                 # Chord distance on the unit sphere: ||u_i - m||_2
                 diffs = stacked - m[None, :]
                 dists = np.linalg.norm(diffs, axis=1)
-                inv_d = weights / np.maximum(dists, 1e-6)
+                inv_d = 1.0 / np.maximum(dists, 1e-6)
                 cand = np.sum(stacked * inv_d[:, None], axis=0)
                 cand_norm = float(np.linalg.norm(cand))
                 if not np.isfinite(cand_norm) or cand_norm <= 1e-12:
@@ -2545,9 +2555,8 @@ def merge_embeddings(
                     break
                 m = cand
 
-            # Stage 2: One-sided MAD/Tukey biweight refinement so distant outliers
-            # on the 512-D unit sphere are strongly suppressed (or dropped to 0),
-            # while at least 50% of inputs (dists <= med_d) keep full weight 1.0.
+            # Stage 2: One-sided MAD/Tukey biweight refinement with raw-norm quality
+            # weighting applied only after outliers are suppressed/rejected.
             for _ in range(15):
                 dists = np.linalg.norm(stacked - m[None, :], axis=1)
                 med_d = float(np.median(dists))
@@ -2560,6 +2569,7 @@ def merge_embeddings(
                 cand_norm = float(np.linalg.norm(cand))
                 if not np.isfinite(cand_norm) or cand_norm <= 1e-12:
                     break
+                norm_weights = eff_w
                 cand = cand / cand_norm
                 if float(np.linalg.norm(cand - m)) < 1e-7:
                     m = cand
@@ -2573,7 +2583,12 @@ def merge_embeddings(
     if np.isfinite(final_norm) and final_norm > 1e-12:
         merged = merged / final_norm
         if preserve_norm:
-            merged = merged * float(np.mean(orig_norms))
+            w_sum = float(np.sum(norm_weights))
+            if np.isfinite(w_sum) and w_sum > 1e-12:
+                target_norm = float(np.sum(orig_norms_arr * norm_weights) / w_sum)
+            else:
+                target_norm = float(np.mean(orig_norms_arr))
+            merged = merged * target_norm
     else:
         merged = np.zeros_like(merged)
 

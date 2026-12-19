@@ -246,6 +246,8 @@ def _remove_input_face_buttons(
             btn.remove_kv_data_file()
             if hasattr(btn, "kv_map"):
                 btn.kv_map = None
+            if hasattr(btn, "kv_alignment"):
+                btn.kv_alignment = None
             if hasattr(btn, "cropped_face"):
                 btn.cropped_face = None
             if hasattr(btn, "embedding_store") and isinstance(
@@ -320,6 +322,8 @@ def _remove_input_face_buttons(
             btn.remove_kv_data_file()
             if hasattr(btn, "kv_map"):
                 btn.kv_map = None
+            if hasattr(btn, "kv_alignment"):
+                btn.kv_alignment = None
             if hasattr(btn, "cropped_face"):
                 btn.cropped_face = None
             if hasattr(btn, "embedding_store") and isinstance(

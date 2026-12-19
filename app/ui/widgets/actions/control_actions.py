@@ -384,7 +384,7 @@ def handle_denoiser_state_change(
     )
     old_after_enabled = main_window.control.get("DenoiserAfterRestorersToggle", False)
     old_exclusive_path_enabled = main_window.control.get(
-        "UseReferenceExclusivePathToggle", False
+        "UseReferenceExclusivePathToggle", True
     )
 
     # 2. Determine the *new* state of all toggles by applying the incoming change.
@@ -1212,9 +1212,16 @@ def apply_face_reaging(main_window: "MainWindow", *_args) -> None:
         print("[WARN] apply_face_reaging: Input face button not found.")
         return
 
-    cropped_face_bgr = input_face_button.cropped_face
-    if cropped_face_bgr is None or cropped_face_bgr.size == 0:
-        print("[WARN] apply_face_reaging: Input face has no cropped image.")
+    cropped_face_bgr = getattr(input_face_button, "cropped_face", None)
+    has_cropped_face = (
+        cropped_face_bgr is not None and getattr(cropped_face_bgr, "size", 0) > 0
+    )
+    media_path = getattr(input_face_button, "media_path", None)
+    has_media_file = bool(media_path and os.path.exists(media_path))
+    if not has_cropped_face and not has_media_file:
+        print(
+            "[WARN] apply_face_reaging: Input face has neither a readable source image nor cropped image."
+        )
         return
 
     try:
@@ -1226,7 +1233,7 @@ def apply_face_reaging(main_window: "MainWindow", *_args) -> None:
         from app.ui.widgets.widget_components import prepare_input_face_pil_512_ffhq
 
         pil_512 = prepare_input_face_pil_512_ffhq(input_face_button, main_window)
-        face_rgb_np = np.ascontiguousarray(np.asarray(pil_512, dtype=np.uint8))
+        face_rgb_np = np.ascontiguousarray(np.array(pil_512, dtype=np.uint8, copy=True))
         face_chw = torch.from_numpy(face_rgb_np).permute(2, 0, 1)  # CHW uint8
 
         # Run re-aging

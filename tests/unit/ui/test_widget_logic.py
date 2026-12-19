@@ -1539,3 +1539,200 @@ def test_target_and_input_face_lazy_embedding_avoids_double_warp(tmp_path):
     assert emb_direct.shape == (512,)
     assert det_calls == [((3, 100, 100), 0.0)]
     assert np.allclose(inp_direct.embedding_store["kps_5"], kps_5, atol=1e-4)
+
+
+def test_handle_denoiser_state_change_exclusive_default_true_and_reaging_media_path(
+    tmp_path, monkeypatch
+):
+    """Missing UseReferenceExclusivePathToggle defaults to True (does not unload KV
+    extractor), and apply_face_reaging proceeds with empty cropped_face when media_path exists."""
+    import threading
+    from types import SimpleNamespace
+    from typing import Any, cast
+    from unittest.mock import MagicMock, patch
+    import cv2
+    import numpy as np
+    import torch
+    from app.processors.models_data import FFHQ_KPS
+    from app.ui.widgets.actions import control_actions
+
+    unload_kv_spy = MagicMock()
+    mw = SimpleNamespace(
+        control={
+            "DenoiserUNetEnableBeforeRestorersToggle": False,
+            "DenoiserAfterFirstRestorerToggle": False,
+            "DenoiserAfterRestorersToggle": False,
+        },
+        target_faces={},
+        selected_target_face_id=None,
+        current_kv_tensors_map=None,
+        function_worker=SimpleNamespace(
+            denoiser_kv_extraction_lock=threading.RLock(),
+            unload_denoiser_models=MagicMock(),
+            unload_denoiser_kv_extractor=unload_kv_spy,
+        ),
+        parameter_widgets={},
+    )
+    with patch.object(control_actions, "common_widget_actions"):
+        control_actions.handle_denoiser_state_change(
+            cast(Any, mw), True, "DenoiserUNetEnableBeforeRestorersToggle"
+        )
+    # Must NOT unload KV extractor when UseReferenceExclusivePathToggle is omitted
+    unload_kv_spy.assert_not_called()
+
+    # apply_face_reaging with empty cropped_face + valid media_path on disk
+    img_path = tmp_path / "source_reage.png"
+    cv2.imwrite(str(img_path), np.full((512, 512, 3), 130, dtype=np.uint8))
+
+    in_btn = SimpleNamespace(
+        media_path=str(img_path),
+        cropped_face=np.array([], dtype=np.uint8),
+        embedding_store={"kps_5": FFHQ_KPS.copy()},
+    )
+    tgt_btn = SimpleNamespace(
+        face_id="t1",
+        assigned_input_faces={"i1": {"Inswapper128ArcFace": np.ones(512)}},
+        assigned_input_embedding={"Inswapper128ArcFace": np.ones(512)},
+        aged_input_embedding={},
+        aged_kv_map=None,
+    )
+    fw_reage = SimpleNamespace(
+        apply_reaging=MagicMock(
+            return_value=torch.full((3, 512, 512), 140, dtype=torch.uint8)
+        ),
+        run_detect=MagicMock(
+            return_value=(
+                np.array([[100.0, 100.0, 412.0, 412.0]], dtype=np.float32),
+                np.array([FFHQ_KPS.copy()], dtype=np.float32),
+                None,
+            )
+        ),
+        run_recognize_direct=MagicMock(
+            return_value=(np.ones(512, dtype=np.float32), None)
+        ),
+        denoiser_kv_extraction_lock=threading.RLock(),
+    )
+    mw_reage = SimpleNamespace(
+        swapfacesButton=SimpleNamespace(isChecked=lambda: True),
+        cur_selected_target_face_button=tgt_btn,
+        parameters={
+            "t1": {
+                "FaceReagingEnableToggle": True,
+                "FaceReagingSourceAgeSlider": 25,
+                "FaceReagingTargetAgeSlider": 65,
+            }
+        },
+        input_faces={"i1": in_btn},
+        control={"DetectorModelSelection": "RetinaFace"},
+        models_processor=SimpleNamespace(device="cpu"),
+        function_worker=fw_reage,
+    )
+    monkeypatch.setattr(
+        control_actions, "_is_valid_target_face_button", lambda _b: True
+    )
+    with patch.object(control_actions.common_widget_actions, "refresh_frame"):
+        control_actions.apply_face_reaging(cast(Any, mw_reage))
+    fw_reage.apply_reaging.assert_called_once()
+    assert "Inswapper128ArcFace" in tgt_btn.aged_input_embedding
+
+
+def test_calculate_assigned_input_embedding_gui_thread_offloads_kv_extraction(
+    tmp_path, monkeypatch
+):
+    """On the Qt GUI thread, calculate_assigned_input_embedding offloads uncached
+    input-face K/V extraction to a daemon thread without holding denoiser_kv_extraction_lock
+    during prepare_input_face_pil_512_ffhq."""
+    import threading
+    from types import SimpleNamespace
+    from typing import Any, cast
+    from PIL import Image
+    import numpy as np
+    import torch
+    from PySide6 import QtCore, QtWidgets
+    from app.processors.face_denoiser import KV_ALIGNMENT_VERSION
+    from app.ui.widgets import widget_components as wc
+
+    _app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+    gui_thread_id = threading.get_ident()
+    prep_done = threading.Event()
+    publish_done = threading.Event()
+    prep_thread_ids: list[int] = []
+    lock_held_during_prep: list[bool] = []
+
+    kv_lock = threading.Lock()
+
+    def _fake_prep(_btn, _mw=None):
+        prep_thread_ids.append(threading.get_ident())
+        # Verify denoiser_kv_extraction_lock is NOT held during disk decode / warp
+        acquired = kv_lock.acquire(blocking=False)
+        lock_held_during_prep.append(not acquired)
+        if acquired:
+            kv_lock.release()
+        prep_done.set()
+        return Image.new("RGB", (512, 512), (128, 128, 128))
+
+    def _fake_get_kv(_pil, unload_after=False):
+        return {"l0": {"k": torch.ones((1, 2)), "v": torch.ones((1, 2))}}
+
+    monkeypatch.setattr(wc, "prepare_input_face_pil_512_ffhq", _fake_prep)
+    monkeypatch.setattr(
+        wc.common_widget_actions,
+        "refresh_frame",
+        lambda _mw: publish_done.set(),
+    )
+
+    img_path = tmp_path / "async_face.png"
+    img_path.write_bytes(b"placeholder")
+    in_btn = SimpleNamespace(
+        face_id="in1",
+        media_path=str(img_path),
+        kv_map=None,
+        kv_alignment=None,
+        embedding_store={"Inswapper128ArcFace": np.ones(4, dtype=np.float32)},
+    )
+    mw = SimpleNamespace(
+        control={
+            "EmbMergeMethodSelection": "Mean",
+            "DenoiserUNetEnableBeforeRestorersToggle": True,
+            "AverageKVToggle": False,
+        },
+        input_faces={"in1": in_btn},
+        merged_embeddings={},
+        embedding_tab_states=[],
+        selected_target_face_id="tf1",
+        current_kv_tensors_map=None,
+        models_processor=SimpleNamespace(device="cpu"),
+        function_worker=SimpleNamespace(
+            denoiser_kv_extraction_lock=kv_lock,
+            get_kv_map_for_face=_fake_get_kv,
+            unload_denoiser_kv_extractor=lambda: None,
+        ),
+        video_processor=SimpleNamespace(ui_state_is_dirty=False),
+    )
+
+    tf = wc.TargetFaceCardButton.__new__(wc.TargetFaceCardButton)
+    tf.face_id = "tf1"
+    tf.main_window = cast(Any, mw)
+    tf.assigned_input_faces = {"in1": in_btn.embedding_store}
+    tf.assigned_merged_embeddings = {}
+    tf.assigned_input_embedding = {}
+    tf.assigned_kv_map = None
+    tf._assigned_kv_average_mode = None
+    tf.kv_data_color_transferred = False
+
+    tf.calculate_assigned_input_embedding()
+    assert prep_done.wait(timeout=5.0)
+    # Wait for background thread to publish assigned_kv_map
+    deadline = QtCore.QElapsedTimer()
+    deadline.start()
+    while tf.assigned_kv_map is None and deadline.elapsed() < 5000:
+        _app.processEvents()
+        threading.Event().wait(0.01)
+
+    assert len(prep_thread_ids) == 1
+    assert prep_thread_ids[0] != gui_thread_id
+    assert lock_held_during_prep == [False]
+    assert in_btn.kv_alignment == KV_ALIGNMENT_VERSION
+    assert tf.assigned_kv_map is not None
+    assert mw.current_kv_tensors_map is tf.assigned_kv_map
