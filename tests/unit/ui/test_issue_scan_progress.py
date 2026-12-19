@@ -1737,9 +1737,16 @@ def test_scan_guard_restores_target_media_card_checked_state(monkeypatch):
 @pytest.mark.parametrize("keep_faces", [False, True])
 @pytest.mark.parametrize(
     "file_type,network_media,auto_swap",
-    [("video", False, False), ("video", True, False), ("image", False, False), ("image", False, True)],
+    [
+        ("video", False, False),
+        ("video", True, False),
+        ("image", False, False),
+        ("image", False, True),
+    ],
 )
-def test_target_media_load_resets_media_state(monkeypatch, keep_faces, file_type, network_media, auto_swap):
+def test_target_media_load_resets_media_state(
+    monkeypatch, keep_faces, file_type, network_media, auto_swap
+):
     class _Capture:
         def __init__(self):
             self.released = False
@@ -1816,14 +1823,15 @@ def test_target_media_load_resets_media_state(monkeypatch, keep_faces, file_type
         _restore_pre_click_checked_state=lambda: None,
         _toggle_timeline_visibility=lambda *_args, **_kwargs: None,
     )
-    card.reset_related_widgets_and_values = (
-        widget_components.TargetMediaCardButton.reset_related_widgets_and_values.__get__(card)
+    card.reset_related_widgets_and_values = widget_components.TargetMediaCardButton.reset_related_widgets_and_values.__get__(
+        card
     )
 
     monkeypatch.setattr(card_actions, "find_target_faces", lambda _: None)
     video_actions = widget_components.video_control_actions
     monkeypatch.setattr(video_actions, "set_up_video_seek_line_edit", lambda _: None)
     monkeypatch.setattr(video_actions, "reset_media_buttons", lambda _: None)
+
     def remove_all_markers(window):
         assert window.video_processor.media_path == card.media_path
         assert window.video_processor.file_type == card.file_type
@@ -1833,7 +1841,9 @@ def test_target_media_load_resets_media_state(monkeypatch, keep_faces, file_type
     monkeypatch.setattr(card_actions, "uncheck_all_input_faces", input_resets.append)
     monkeypatch.setattr(card_actions, "uncheck_all_merged_embeddings", lambda _: None)
     monkeypatch.setattr(
-        card_actions, "clear_target_faces", lambda window, **_: window.target_faces.clear()
+        card_actions,
+        "clear_target_faces",
+        lambda window, **_: window.target_faces.clear(),
     )
     monkeypatch.setattr(
         "app.ui.widgets.widget_components.get_video_rotation", lambda *_args: 0
@@ -1841,8 +1851,12 @@ def test_target_media_load_resets_media_state(monkeypatch, keep_faces, file_type
     events = []
     helpers = widget_components.misc_helpers
     monkeypatch.setattr(helpers, "is_network_media_path", lambda _path: network_media)
-    monkeypatch.setattr(helpers, "check_and_warn_vfr", lambda _path: events.append("vfr"))
-    open_capture = MagicMock(side_effect=lambda *_a, **_kw: events.append("open") or capture)
+    monkeypatch.setattr(
+        helpers, "check_and_warn_vfr", lambda _path: events.append("vfr")
+    )
+    open_capture = MagicMock(
+        side_effect=lambda *_a, **_kw: events.append("open") or capture
+    )
     monkeypatch.setattr(helpers, "open_video_capture", open_capture)
 
     def read_first_frame(*_args, **_kwargs):
@@ -1873,17 +1887,29 @@ def test_target_media_load_resets_media_state(monkeypatch, keep_faces, file_type
     widget_components.TargetMediaCardButton.load_media(card)
 
     if file_type == "video":
-        assert events == (["open", "read", "vfr"] if network_media else ["vfr", "open", "read"])
-        assert open_capture.call_args.kwargs["opencv_open_timeout_ms"] == (15000 if network_media else None)
-        assert capture.set_calls.count((widget_components.cv2.CAP_PROP_POS_FRAMES, 0)) == (1 if network_media else 2)
+        assert events == (
+            ["open", "read", "vfr"] if network_media else ["vfr", "open", "read"]
+        )
+        assert open_capture.call_args.kwargs["opencv_open_timeout_ms"] == (
+            15000 if network_media else None
+        )
+        assert capture.set_calls.count(
+            (widget_components.cv2.CAP_PROP_POS_FRAMES, 0)
+        ) == (1 if network_media else 2)
     else:
         open_capture.assert_not_called()
         assert not main_window.loading_new_media
     assert toggled == [True]
     assert clear_calls == [True]
-    assert refresh_calls == ([{"debounce": False, "fit_on_complete": True}] if file_type == "image" else [{"synchronous": True}])
+    assert refresh_calls == (
+        [{"debounce": False, "fit_on_complete": True}]
+        if file_type == "image"
+        else [{"synchronous": True}]
+    )
     assert main_window.video_processor.current_frame == "frame0"
-    assert main_window.video_processor.media_capture is (capture if file_type == "video" else None)
+    assert main_window.video_processor.media_capture is (
+        capture if file_type == "video" else None
+    )
     assert main_window.selected_video_button is card
     assert marker_resets == [main_window]
     assert input_resets == ([] if keep_faces or auto_swap else [main_window])
@@ -2044,7 +2070,10 @@ def test_target_face_context_menu_disables_mutating_actions_while_scan_is_active
     target_face_button.create_context_menu = create_context_menu
     target_face_button._exec_context_menu = exec_context_menu
     target_face_button._release_context_menu = release_context_menu
-    target_face_button.main_window.target_faces = {"first": object(), "second": object()}
+    target_face_button.main_window.target_faces = {
+        "first": object(),
+        "second": object(),
+    }
     target_face_button.main_window.scan_issue_worker = object()
 
     widget_components.TargetFaceCardButton.on_context_menu(target_face_button, 12)

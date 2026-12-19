@@ -212,7 +212,9 @@ def on_target_subfolders_toggled(main_window: "MainWindow", checked: bool) -> No
     loaded_folders = getattr(main_window, "_loaded_target_folder_paths", None)
     if main_window.control.get("AutoLoadTargetFolderToggle", False):
         list_view_actions.set_target_folder_auto_watch(
-            main_window, True, scan_on_bind=not loaded_folders,
+            main_window,
+            True,
+            scan_on_bind=not loaded_folders,
         )
     if loaded_folders:
         list_view_actions.reload_loaded_target_folders(main_window)

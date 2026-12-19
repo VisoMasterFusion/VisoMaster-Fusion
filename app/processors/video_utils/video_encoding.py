@@ -430,7 +430,11 @@ class FFmpegEncoder:
                 .strip()
                 .lower()
             )
-            sdr_preset = str(control.get("FFPresetsSDRSelection", "p5" if native_sdr_settings else "p4"))
+            sdr_preset = str(
+                control.get(
+                    "FFPresetsSDRSelection", "p5" if native_sdr_settings else "p4"
+                )
+            )
             sdr_pixel_format = "yuv420p" if native_sdr_settings else "yuv420p10le"
             use_nvenc = (
                 torch.cuda.is_available()
@@ -681,9 +685,7 @@ class FFmpegEncoder:
         if fragmented:
             gop_seconds = 10
             gop_frames = max(1, round(fps * gop_seconds))
-            resolved_vcodec = (
-                args[args.index("-c:v") + 1] if "-c:v" in args else ""
-            )
+            resolved_vcodec = args[args.index("-c:v") + 1] if "-c:v" in args else ""
             is_nvenc_codec = resolved_vcodec.endswith("_nvenc")
             if native_sdr_settings and is_nvenc_codec:
                 tuning = {
@@ -691,7 +693,7 @@ class FFmpegEncoder:
                     "low_latency": "ll",
                     "ultra_low_latency": "ull",
                     "lossless": "lossless",
-                }.get(control.get("NvEncTuningSelection"), "hq")
+                }.get(str(control.get("NvEncTuningSelection") or ""), "hq")
                 if sdr_codec == "av1" and (tuning == "lossless" or ffquality == 0):
                     args.extend(["-tune", "hq", "-rc", "constqp", "-qp", "1"])
                 else:
@@ -726,8 +728,11 @@ class FFmpegEncoder:
             self.frames_written = 0
             if fragmented:
                 backend = args[args.index("-c:v") + 1]
-                print(f"[INFO] Recovery: FFmpeg fMP4 encoder {backend}, "
-                      f"{fps:.3f} fps, GOP {gop_frames} frame(s).", flush=True)
+                print(
+                    f"[INFO] Recovery: FFmpeg fMP4 encoder {backend}, "
+                    f"{fps:.3f} fps, GOP {gop_frames} frame(s).",
+                    flush=True,
+                )
             return True
         except FileNotFoundError:
             print(
@@ -843,7 +848,9 @@ class FFmpegEncoder:
             fragmented = self._fragmented_output
             self._fragmented_output = False
             if fragmented and not abort and exit_code != 0:
-                raise RuntimeError(f"FFmpeg fMP4 encoder did not finish cleanly (exit code {exit_code})")
+                raise RuntimeError(
+                    f"FFmpeg fMP4 encoder did not finish cleanly (exit code {exit_code})"
+                )
         finally:
             if lock is not None:
                 lock.release()

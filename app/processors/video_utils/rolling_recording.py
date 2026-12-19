@@ -31,7 +31,7 @@ class RollingRecording:
         self.current_path: Path | None = None
         self._last_frame: int | None = None
         self._started_at = 0.0
-        self._skipped_frames = []
+        self._skipped_frames: list[int] = []
 
     @property
     def next_frame(self) -> int | None:
@@ -98,9 +98,11 @@ class RollingRecording:
         if expected == start:
             print(
                 f"[INFO] Recording: first frame submitted to encoder, output frame={frame_number}, "
-                f"elapsed since encoder start={perf_counter() - self._started_at:.2f}s.", flush=True,
+                f"elapsed since encoder start={perf_counter() - self._started_at:.2f}s.",
+                flush=True,
             )
         self._last_frame = frame_number
+
     def finish_partial(
         self, *, video_end: int | None = None, keep_tail: bool = False
     ) -> None:
@@ -112,8 +114,12 @@ class RollingRecording:
         path = self.current_path
         if self.encoder.frames_written:
             self.encoder.close_process()
+            if self._last_frame is None:
+                raise CheckpointError("Recording segment session is not initialized")
             self.checkpoint.finish_partial(
-                path, self._last_frame, self._skipped_frames,
+                path,
+                self._last_frame,
+                self._skipped_frames,
                 keep_tail=keep_tail,
                 video_eof=video_end == self._last_frame,
             )

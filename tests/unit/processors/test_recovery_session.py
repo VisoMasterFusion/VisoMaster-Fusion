@@ -16,12 +16,16 @@ from app.processors.video_utils.recording_checkpoint import (
 
 @pytest.mark.parametrize(
     ("message", "fatal"),
-    [("CUDA error: an illegal memory access was encountered", True),
-     ("CUDA failure 715: an illegal instruction was encountered", True),
-     ("CUDA out of memory", False),
-     ("TensorRT engine could not be built", False)],
+    [
+        ("CUDA error: an illegal memory access was encountered", True),
+        ("CUDA failure 715: an illegal instruction was encountered", True),
+        ("CUDA out of memory", False),
+        ("TensorRT engine could not be built", False),
+    ],
 )
-def test_watchdog_only_restarts_on_fatal_cuda_context_errors(monkeypatch, tmp_path, message, fatal):
+def test_watchdog_only_restarts_on_fatal_cuda_context_errors(
+    monkeypatch, tmp_path, message, fatal
+):
     monkeypatch.setenv("VISOMASTER_WATCHDOG_CHILD", "1")
     monkeypatch.setenv("VISOMASTER_RECOVERY_DIR", str(tmp_path))
     recovery_session.save_session(tmp_path, {"version": 1, "status": "active"})
@@ -52,12 +56,19 @@ def _window(tmp_path, monkeypatch):
         "dropped_frames": [],
         "selected_media_id": "video",
     }
-    monkeypatch.setattr(job_manager_actions, "_serialize_job_data", lambda *_a, **_kw: snapshot)
     monkeypatch.setattr(
-        video_control_actions, "resolve_output_folder", lambda *_a: str(tmp_path), raising=False
+        job_manager_actions, "_serialize_job_data", lambda *_a, **_kw: snapshot
     )
     monkeypatch.setattr(
-        recovery_bridge.misc_helpers, "get_output_file_path", lambda *_a, **_kw: str(tmp_path / "output.mp4")
+        video_control_actions,
+        "resolve_output_folder",
+        lambda *_a: str(tmp_path),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        recovery_bridge.misc_helpers,
+        "get_output_file_path",
+        lambda *_a, **_kw: str(tmp_path / "output.mp4"),
     )
     monkeypatch.setattr(recovery_bridge.shutil, "which", lambda name: name)
     vp = SimpleNamespace(
@@ -72,8 +83,10 @@ def _window(tmp_path, monkeypatch):
         job_marker_pairs=[],
         markers={},
         dropped_frames=[],
-        videoSeekSlider=SimpleNamespace(value=lambda: 0), current_job_name="first",
-        use_job_name_for_output=False, output_file_name=None,
+        videoSeekSlider=SimpleNamespace(value=lambda: 0),
+        current_job_name="first",
+        use_job_name_for_output=False,
+        output_file_name=None,
     )
     return window, snapshot
 
@@ -84,9 +97,15 @@ def test_restore_preserves_files_when_checkpoint_path_is_missing(tmp_path, monke
     monkeypatch.setenv("VISOMASTER_RECOVERY_DIR", str(tmp_path))
     dialog = MagicMock()
     monkeypatch.setattr(QMessageBox, "critical", dialog)
-    recovery_session.save_session(tmp_path, {
-        "version": 1, "kind": "recording", "status": "active", "strategy": "resume",
-    })
+    recovery_session.save_session(
+        tmp_path,
+        {
+            "version": 1,
+            "kind": "recording",
+            "status": "active",
+            "strategy": "resume",
+        },
+    )
 
     recovery_bridge.restore_recording(SimpleNamespace())
 
@@ -106,10 +125,17 @@ def test_unavailable_source_defers_recovery_without_cancelling(tmp_path, monkeyp
     }
     directory = tmp_path / "recovery"
     reference = recovery_session.save_snapshot(directory, snapshot)
-    recovery_session.save_session(directory, {
-        "version": 1, "status": "active", "kind": "recording",
-        "strategy": "resume", "checkpoint_path": "checkpoint.json", "snapshot": reference,
-    })
+    recovery_session.save_session(
+        directory,
+        {
+            "version": 1,
+            "status": "active",
+            "kind": "recording",
+            "strategy": "resume",
+            "checkpoint_path": "checkpoint.json",
+            "snapshot": reference,
+        },
+    )
     source.rename(tmp_path / "offline.mp4")
     monkeypatch.setenv("VISOMASTER_RECOVERY_DIR", str(directory))
     close = MagicMock()
@@ -175,11 +201,17 @@ def test_snapshot_validates_only_recording_dependencies(tmp_path):
         "embeddings_data": {"unused": {"kv_map": str(tmp_path / "missing.pt")}},
     }
     recording = recovery_session.save_snapshot(directory, workspace)
-    batch = recovery_session.save_snapshot(directory, {**workspace, "batch": {"jobs": []}})
-    assert [entry["path"] for entry in recording["dependencies"]] == [str(face.resolve())]
+    batch = recovery_session.save_snapshot(
+        directory, {**workspace, "batch": {"jobs": []}}
+    )
+    assert [entry["path"] for entry in recording["dependencies"]] == [
+        str(face.resolve())
+    ]
     assert not batch["dependencies"]
     # Older snapshots could list unassigned assets that disappeared after recording started.
-    recording["dependencies"].append({"path": str(tmp_path / "missing.pt"), "sha256": "old"})
+    recording["dependencies"].append(
+        {"path": str(tmp_path / "missing.pt"), "sha256": "old"}
+    )
     assert recovery_session.load_snapshot(directory, recording) == workspace
     face.write_bytes(b"changed")
     with pytest.raises(CheckpointError, match="dependency changed"):
@@ -199,10 +231,13 @@ def test_snapshot_rejects_retargeted_assigned_path(tmp_path, monkeypatch):
         return resolved if path == alias else resolve(path, **kwargs)
 
     monkeypatch.setattr(recovery_session, "_resolve_path", resolve_alias)
-    reference = recovery_session.save_snapshot(tmp_path, {
-        "target_faces_data": {"target": {"assigned_input_faces": ["face"]}},
-        "input_faces_data": {"face": {"media_path": alias}},
-    })
+    reference = recovery_session.save_snapshot(
+        tmp_path,
+        {
+            "target_faces_data": {"target": {"assigned_input_faces": ["face"]}},
+            "input_faces_data": {"face": {"media_path": alias}},
+        },
+    )
     resolved = replacement
     with pytest.raises(CheckpointError, match="dependency changed"):
         recovery_session.load_snapshot(tmp_path, reference)
@@ -247,7 +282,9 @@ def test_recording_snapshot_samples_source_without_full_hash(tmp_path, monkeypat
 
     monkeypatch.setattr(recovery_session, "_file_hash", hash_without_source)
     reference = recovery_session.save_snapshot(tmp_path, snapshot)
-    assert [item["path"] for item in reference["dependencies"]] == [str(source.resolve())]
+    assert [item["path"] for item in reference["dependencies"]] == [
+        str(source.resolve())
+    ]
     assert recovery_session.load_snapshot(tmp_path, reference) == snapshot
     with source.open("ab") as stream:
         stream.write(b"changed")
@@ -259,7 +296,9 @@ def test_recording_state_is_committed_and_cancelled(tmp_path, monkeypatch):
     directory = tmp_path / "recovery"
     monkeypatch.setenv("VISOMASTER_RECOVERY_DIR", str(directory))
     window, _ = _window(tmp_path, monkeypatch)
-    state = recovery_bridge.begin_recording(window, job_context=False, batch_processing=False)
+    state = recovery_bridge.begin_recording(
+        window, job_context=False, batch_processing=False
+    )
     assert state["strategy"] == "resume"
     state["fps"] = 5
     recovery_bridge.update_recording(state)
@@ -278,21 +317,37 @@ def test_batch_advances_after_failed_job_with_or_without_recording(
     jobs.mkdir()
     for name in ("first", "second"):
         (jobs / f"{name}.json").write_text("{}", encoding="utf-8")
-    queue = JobRecoveryQueue.create(directory, jobs, ["first", "second"], {"path": str(tmp_path / "workspace.json")})
+    queue = JobRecoveryQueue.create(
+        directory, jobs, ["first", "second"], {"path": str(tmp_path / "workspace.json")}
+    )
     if started:
-        queue.begin({"job_name": "first", "output": str(tmp_path / "first.mp4"), "strategy": "resume"})
+        queue.begin(
+            {
+                "job_name": "first",
+                "output": str(tmp_path / "first.mp4"),
+                "strategy": "resume",
+            }
+        )
         recovery_bridge.end_recording(cancelled=True)
     assert recovery_bridge.finish_batch_item("first") is False
 
     recovered = JobRecoveryQueue.load(directory)
     assert recovered.data["completed"] == [{"name": "first", "incomplete": True}]
-    recovered.begin({"job_name": "second", "output": str(tmp_path / "second.mp4"), "strategy": "resume"})
+    recovered.begin(
+        {
+            "job_name": "second",
+            "output": str(tmp_path / "second.mp4"),
+            "strategy": "resume",
+        }
+    )
     assert recovered.data["current_recording"]["job_name"] == "second"
 
 
 @pytest.mark.parametrize("saved_setting", [None, False])
 def test_missing_ffprobe_does_not_block_original_recording_path(
-    tmp_path, monkeypatch, saved_setting,
+    tmp_path,
+    monkeypatch,
+    saved_setting,
 ):
     directory = tmp_path / "recovery"
     monkeypatch.setenv("VISOMASTER_RECOVERY_DIR", str(directory))
@@ -308,19 +363,28 @@ def test_missing_ffprobe_does_not_block_original_recording_path(
     assert state["strategy"] == "restart"
 
 
-@pytest.mark.parametrize(("fragmented", "batch"), [(False, True), (True, False), (True, True)])
-def test_recording_fragmentation_follows_setting(tmp_path, monkeypatch, fragmented, batch):
+@pytest.mark.parametrize(
+    ("fragmented", "batch"), [(False, True), (True, False), (True, True)]
+)
+def test_recording_fragmentation_follows_setting(
+    tmp_path, monkeypatch, fragmented, batch
+):
     monkeypatch.setenv("VISOMASTER_RECOVERY_DIR", str(tmp_path / "recovery"))
     window, _ = _window(tmp_path, monkeypatch)
-    window.control.update({
-        "ForceFragmentedRecordingToggle": fragmented, "OutputFpsCapEnableToggle": True,
-        "KeepControlsToggle": True,
-    })
+    window.control.update(
+        {
+            "ForceFragmentedRecordingToggle": fragmented,
+            "OutputFpsCapEnableToggle": True,
+            "KeepControlsToggle": True,
+        }
+    )
     window.markers = {1: {}}
     window.job_marker_pairs = [(1, 3)]
     window.dropped_frames = [2]
 
-    state = recovery_bridge.begin_recording(window, job_context=batch, batch_processing=batch)
+    state = recovery_bridge.begin_recording(
+        window, job_context=batch, batch_processing=batch
+    )
     assert state["strategy"] == ("resume" if fragmented else "restart")
 
 
@@ -329,7 +393,9 @@ def test_standalone_recovery_is_bound_to_the_selected_recording(tmp_path, monkey
     monkeypatch.setenv("VISOMASTER_RECOVERY_DIR", str(directory))
     monkeypatch.setenv("VISOMASTER_RESUME_RECORDING", "1")
     window, _ = _window(tmp_path, monkeypatch)
-    state = recovery_bridge.begin_recording(window, job_context=False, batch_processing=True)
+    state = recovery_bridge.begin_recording(
+        window, job_context=False, batch_processing=True
+    )
     checkpoint = Path(state["checkpoint_path"])
     checkpoint.write_text("{}", encoding="utf-8")
     original_media = window.video_processor.media_path
@@ -337,19 +403,32 @@ def test_standalone_recovery_is_bound_to_the_selected_recording(tmp_path, monkey
     window.video_processor.media_path = str(tmp_path / "other.mp4")
 
     with pytest.raises(CheckpointError, match="does not match"):
-        recovery_bridge.begin_recording(window, job_context=False, batch_processing=True)
+        recovery_bridge.begin_recording(
+            window, job_context=False, batch_processing=True
+        )
     with pytest.raises(CheckpointError, match="already active"):
-        recovery_bridge.begin_recording(window, job_context=False, batch_processing=True)
+        recovery_bridge.begin_recording(
+            window, job_context=False, batch_processing=True
+        )
 
     window.video_processor.media_path = original_media
     window._standalone_recording_to_restore = state
-    assert recovery_bridge.begin_recording(window, job_context=False, batch_processing=True) == state
+    assert (
+        recovery_bridge.begin_recording(
+            window, job_context=False, batch_processing=True
+        )
+        == state
+    )
     assert window._standalone_recording_to_restore is None
 
     recovery_bridge.end_recording(cancelled=True, preserve=True)
-    archived = json.loads((directory / f"failed-{checkpoint.stem}.json").read_text(encoding="utf-8"))
+    archived = json.loads(
+        (directory / f"failed-{checkpoint.stem}.json").read_text(encoding="utf-8")
+    )
     assert archived["output"] == state["output"]
-    next_state = recovery_bridge.begin_recording(window, job_context=False, batch_processing=True)
+    next_state = recovery_bridge.begin_recording(
+        window, job_context=False, batch_processing=True
+    )
     assert next_state["checkpoint_path"] != state["checkpoint_path"]
     assert checkpoint.is_file()
 
@@ -357,22 +436,35 @@ def test_standalone_recovery_is_bound_to_the_selected_recording(tmp_path, monkey
 def test_enabled_fragmentation_reports_missing_ffprobe(tmp_path, monkeypatch):
     monkeypatch.setenv("VISOMASTER_RECOVERY_DIR", str(tmp_path / "recovery"))
     window, _ = _window(tmp_path, monkeypatch)
-    monkeypatch.setattr(recovery_bridge.shutil, "which", lambda name: name if name == "ffmpeg" else None)
+    monkeypatch.setattr(
+        recovery_bridge.shutil, "which", lambda name: name if name == "ffmpeg" else None
+    )
     with pytest.raises(CheckpointError, match="requires FFmpeg and FFprobe"):
-        recovery_bridge.begin_recording(window, job_context=False, batch_processing=False)
+        recovery_bridge.begin_recording(
+            window, job_context=False, batch_processing=False
+        )
 
-def test_recording_output_must_not_overwrite_other_snapshot_media(tmp_path, monkeypatch):
+
+def test_recording_output_must_not_overwrite_other_snapshot_media(
+    tmp_path, monkeypatch
+):
     directory = tmp_path / "recovery"
     monkeypatch.setenv("VISOMASTER_RECOVERY_DIR", str(directory))
     window, snapshot = _window(tmp_path, monkeypatch)
     other = tmp_path / "other.mp4"
     other.write_bytes(b"other media")
-    snapshot["target_medias_data"].append({"media_id": "other", "media_path": str(other)})
+    snapshot["target_medias_data"].append(
+        {"media_id": "other", "media_path": str(other)}
+    )
     monkeypatch.setattr(
-        recovery_bridge.misc_helpers, "get_output_file_path", lambda *_a, **_kw: str(other)
+        recovery_bridge.misc_helpers,
+        "get_output_file_path",
+        lambda *_a, **_kw: str(other),
     )
     with pytest.raises(CheckpointError, match="overwrite"):
-        recovery_bridge.begin_recording(window, job_context=False, batch_processing=False)
+        recovery_bridge.begin_recording(
+            window, job_context=False, batch_processing=False
+        )
     assert recovery_session.load_session(directory) is None
 
 
@@ -385,7 +477,9 @@ def test_batch_recording_update_does_not_replace_batch_journal(tmp_path, monkeyp
     jobs.mkdir()
     (jobs / "first.json").write_text("{}", encoding="utf-8")
     JobRecoveryQueue.create(directory, jobs, ["first"], reference)
-    state = recovery_bridge.begin_recording(window, job_context=True, batch_processing=False)
+    state = recovery_bridge.begin_recording(
+        window, job_context=True, batch_processing=False
+    )
     state["fps"] = 5
     recovery_bridge.update_recording(state)
     journal = recovery_session.load_session(directory)
@@ -399,7 +493,11 @@ def test_batch_recording_update_does_not_replace_batch_journal(tmp_path, monkeyp
     journal = recovery_session.load_session(directory)
     assert journal["status"] == "active"
     assert journal["current_recording"] is None
-    assert journal["completed"][0] == {"name": "first", "output": str(output), "frames": 5}
+    assert journal["completed"][0] == {
+        "name": "first",
+        "output": str(output),
+        "frames": 5,
+    }
     assert not list(directory.rglob("jobs.json"))
 
 
@@ -415,23 +513,36 @@ def test_resume_checks_recording_controls_and_reports_changed_keys(
     serializer = MagicMock(return_value=snapshot)
     monkeypatch.setattr(job_manager_actions, "_serialize_job_data", serializer)
     snapshot["control"] = {
-        "ForceFragmentedRecordingToggle": True, "OutputFpsCapEnableToggle": True,
+        "ForceFragmentedRecordingToggle": True,
+        "OutputFpsCapEnableToggle": True,
         "ThemeSelection": "saved",
     }
     from app.helpers.miscellaneous import ParametersDict
 
     window.default_parameters = ParametersDict({}, {})
-    snapshot["markers"] = {12: {"control": {
-        "ForceFragmentedRecordingToggle": True, "OutputFpsCapEnableToggle": False,
-    }}}
+    snapshot["markers"] = {
+        12: {
+            "control": {
+                "ForceFragmentedRecordingToggle": True,
+                "OutputFpsCapEnableToggle": False,
+            }
+        }
+    }
     recorded = {
-        "status": "active", "job_name": "first", "strategy": "resume",
+        "status": "active",
+        "job_name": "first",
+        "strategy": "resume",
         "snapshot": recovery_session.save_snapshot(directory, snapshot),
     }
-    recovery_session.save_session(directory, {
-        "version": recovery_session.BATCH_VERSION,
-        "status": "active", "kind": "batch", "current_recording": recorded,
-    })
+    recovery_session.save_session(
+        directory,
+        {
+            "version": recovery_session.BATCH_VERSION,
+            "status": "active",
+            "kind": "batch",
+            "current_recording": recorded,
+        },
+    )
     load_snapshot = MagicMock(wraps=recovery_session.load_snapshot)
     monkeypatch.setattr(recovery_bridge, "load_snapshot", load_snapshot)
     if reuse_snapshot:
@@ -442,14 +553,17 @@ def test_resume_checks_recording_controls_and_reports_changed_keys(
     snapshot["control"].update(
         {
             "ForceFragmentedRecordingToggle": False,
-            "ConfirmRecordingRecoveryToggle": True, "KeepFoundFacesToggle": False,
-            "ThemeSelection": "current", "NewOptionToggle": True,
+            "ConfirmRecordingRecoveryToggle": True,
+            "KeepFoundFacesToggle": False,
+            "ThemeSelection": "current",
+            "NewOptionToggle": True,
         }
     )
     snapshot["markers"][12]["control"] = {}
-    assert recovery_bridge.begin_recording(
-        window, job_context=True, batch_processing=True
-    ) == recorded
+    assert (
+        recovery_bridge.begin_recording(window, job_context=True, batch_processing=True)
+        == recorded
+    )
     serializer.assert_called_once_with(window, save_kv_maps=False)
     if reuse_snapshot:
         load_snapshot.assert_not_called()
@@ -488,7 +602,9 @@ def test_recovery_validates_loaded_kv_payload_across_embedding_tabs(tmp_path):
 def test_restored_file_batch_flag_is_scoped_to_recording(outcome):
     signal = MagicMock()
     processor = SimpleNamespace(
-        processing_stopped_signal=signal, recording=False, processing=False,
+        processing_stopped_signal=signal,
+        recording=False,
+        processing=False,
         is_processing_segments=False,
     )
     window = SimpleNamespace(is_batch_processing=False, video_processor=processor)
@@ -529,7 +645,9 @@ def test_batch_restore_moves_committed_job_and_resumes_remaining(
     jobs.mkdir()
     for name in ("first", "second", "third"):
         (jobs / f"{name}.json").write_text(json.dumps({"name": name}), encoding="utf-8")
-    queue = JobRecoveryQueue.create(directory, jobs, ["first", "second", "third"], reference)
+    queue = JobRecoveryQueue.create(
+        directory, jobs, ["first", "second", "third"], reference
+    )
     output = tmp_path / "first.mp4"
     output.write_bytes(b"finished")
     queue.begin({"job_name": "first", "strategy": "restart", "output": str(output)})
@@ -539,7 +657,8 @@ def test_batch_restore_moves_committed_job_and_resumes_remaining(
         queue.complete("first", published_frames=5)
     calls = []
     monkeypatch.setattr(
-        job_manager_actions, "start_job_processor",
+        job_manager_actions,
+        "start_job_processor",
         lambda _window, **kwargs: calls.append(kwargs),
     )
 
@@ -551,4 +670,10 @@ def test_batch_restore_moves_committed_job_and_resumes_remaining(
     assert (jobs / "first.json").is_file() is incomplete
     assert calls[0]["jobs_to_process"] == ["second", "third"]
     assert recovery_session.load_session(directory)["current_recording"] is None
-    restored.begin({"job_name": "second", "strategy": "restart", "output": str(tmp_path / "second.mp4")})
+    restored.begin(
+        {
+            "job_name": "second",
+            "strategy": "restart",
+            "output": str(tmp_path / "second.mp4"),
+        }
+    )

@@ -33,19 +33,26 @@ def _same_kv_payload(actual, expected) -> bool:
 
     if isinstance(actual, torch.Tensor) or isinstance(expected, torch.Tensor):
         return (
-            isinstance(actual, torch.Tensor) and isinstance(expected, torch.Tensor)
+            isinstance(actual, torch.Tensor)
+            and isinstance(expected, torch.Tensor)
             and actual.dtype == expected.dtype
             and torch.equal(actual.detach().cpu(), expected)
         )
     if isinstance(expected, Mapping):
         return (
-            isinstance(actual, Mapping) and actual.keys() == expected.keys()
-            and all(_same_kv_payload(actual[key], value) for key, value in expected.items())
+            isinstance(actual, Mapping)
+            and actual.keys() == expected.keys()
+            and all(
+                _same_kv_payload(actual[key], value) for key, value in expected.items()
+            )
         )
     if isinstance(expected, (list, tuple)):
         return (
-            isinstance(actual, type(expected)) and len(actual) == len(expected)
-            and all(_same_kv_payload(left, right) for left, right in zip(actual, expected))
+            isinstance(actual, type(expected))
+            and len(actual) == len(expected)
+            and all(
+                _same_kv_payload(left, right) for left, right in zip(actual, expected)
+            )
         )
     return actual == expected
 
@@ -54,18 +61,26 @@ def _verify_recovery_assets(main_window, restored: dict, expected: dict) -> None
     from app.ui.widgets.actions import job_manager_actions, list_view_actions
 
     faces = expected.get("target_faces_data") or {}
-    input_ids = {asset for face in faces.values() for asset in face.get("assigned_input_faces", [])}
+    input_ids = {
+        asset
+        for face in faces.values()
+        for asset in face.get("assigned_input_faces", [])
+    }
     for face_id in input_ids:
         current_face = restored.get("input_faces_data", {}).get(face_id)
         saved_face = expected.get("input_faces_data", {}).get(face_id)
         if (
-            not current_face or not saved_face
-            or _resolve_path(current_face["media_path"]) != _resolve_path(saved_face["media_path"])
+            not current_face
+            or not saved_face
+            or _resolve_path(current_face["media_path"])
+            != _resolve_path(saved_face["media_path"])
         ):
             raise CheckpointError(f"Recovery input face changed: {face_id}")
 
     embedding_ids = {
-        asset for face in faces.values() for asset in face.get("assigned_merged_embeddings", [])
+        asset
+        for face in faces.values()
+        for asset in face.get("assigned_merged_embeddings", [])
     }
     if not embedding_ids:
         return
@@ -74,21 +89,32 @@ def _verify_recovery_assets(main_window, restored: dict, expected: dict) -> None
         embed = loaded.get(embedding_id)
         saved = expected.get("embeddings_data", {}).get(embedding_id)
         actual = restored.get("embeddings_data", {}).get(embedding_id)
-        if embed is None or not saved or not actual or actual["embedding_store"] != saved["embedding_store"]:
+        if (
+            embed is None
+            or not saved
+            or not actual
+            or actual["embedding_store"] != saved["embedding_store"]
+        ):
             raise CheckpointError(f"Recovery embedding changed: {embedding_id}")
         live_field = "kv_map_list" if getattr(embed, "kv_map_list", None) else "kv_map"
         live_payload = getattr(embed, live_field, None)
         if not saved.get("kv_map"):
             if live_payload:
-                raise CheckpointError(f"Recovery embedding K/V data changed: {embedding_id}")
+                raise CheckpointError(
+                    f"Recovery embedding K/V data changed: {embedding_id}"
+                )
             continue
         field, payload = job_manager_actions._load_embedding_kv(saved["kv_map"])
         if field != live_field or not _same_kv_payload(live_payload, payload):
-            raise CheckpointError(f"Recovery embedding K/V data changed: {embedding_id}")
+            raise CheckpointError(
+                f"Recovery embedding K/V data changed: {embedding_id}"
+            )
 
 
 @synchronized
-def begin_recording(main_window, *, job_context: bool, batch_processing: bool) -> dict | None:
+def begin_recording(
+    main_window, *, job_context: bool, batch_processing: bool
+) -> dict | None:
     requested = getattr(main_window, "_standalone_recording_to_restore", None)
     if requested is not None:
         main_window._standalone_recording_to_restore = None
@@ -104,49 +130,79 @@ def begin_recording(main_window, *, job_context: bool, batch_processing: bool) -
             or requested["job_context"] != job_context
             or requested["batch_processing"] != batch_processing
             or requested["job_name"] != getattr(main_window, "current_job_name", None)
-            or _resolve_path(requested["media"]) != _resolve_path(main_window.video_processor.media_path)
+            or _resolve_path(requested["media"])
+            != _resolve_path(main_window.video_processor.media_path)
         ):
-            raise CheckpointError("The selected recording does not match the saved recovery task")
+            raise CheckpointError(
+                "The selected recording does not match the saved recovery task"
+            )
         return existing
-    batch = existing if existing and existing.get("kind") == "batch" and existing["status"] == "active" else None
+    batch = (
+        existing
+        if existing
+        and existing.get("kind") == "batch"
+        and existing["status"] == "active"
+        else None
+    )
     if batch is not None:
         if not job_context:
             raise CheckpointError("A batch is already active")
         previous = batch.get("current_recording")
         if previous is not None:
-            if previous.get("job_name") != getattr(main_window, "current_job_name", None):
+            if previous.get("job_name") != getattr(
+                main_window, "current_job_name", None
+            ):
                 raise CheckpointError("Recovery batch has a different active job")
             if previous.get("status") != "active":
                 raise CheckpointError("Recovery batch job was already finalized")
             restore_started = time.perf_counter()
-            print(f"[INFO] Recovery: checking saved settings for job '{previous['job_name']}'.", flush=True)
+            print(
+                f"[INFO] Recovery: checking saved settings for job '{previous['job_name']}'.",
+                flush=True,
+            )
             processor = getattr(main_window, "job_processor", None)
             cached = getattr(processor, "restored_recording_snapshot", None)
-            if isinstance(cached, tuple) and cached[0] == previous["snapshot"]:
+            if (
+                processor is not None
+                and isinstance(cached, tuple)
+                and cached[0] == previous["snapshot"]
+            ):
                 expected = cached[1]
                 processor.restored_recording_snapshot = None
             else:
                 expected = load_snapshot(directory, previous["snapshot"])
-            from app.ui.widgets.actions import job_manager_actions, save_load_actions, video_control_actions
+            from app.ui.widgets.actions import (
+                job_manager_actions,
+                save_load_actions,
+                video_control_actions,
+            )
 
             restored = job_manager_actions._serialize_job_data(
                 main_window, save_kv_maps=False
             )
             if previous.get("media") and (
-                _resolve_path(main_window.video_processor.media_path) != _resolve_path(previous["media"])
+                _resolve_path(main_window.video_processor.media_path)
+                != _resolve_path(previous["media"])
             ):
                 raise CheckpointError("Recovery job source video changed")
             for key in (
-                "selected_media_id", "selected_target_face_id", "target_faces_data",
-                "control", "markers", "job_marker_pairs", "dropped_frames",
-                "swap_faces_enabled", "edit_faces_enabled",
+                "selected_media_id",
+                "selected_target_face_id",
+                "target_faces_data",
+                "control",
+                "markers",
+                "job_marker_pairs",
+                "dropped_frames",
+                "swap_faces_enabled",
+                "edit_faces_enabled",
             ):
                 actual_value, expected_value = restored.get(key), expected.get(key)
                 if key == "control":
                     actual_value = actual_value or {}
                     expected_value = expected_value or {}
                     changed = sorted(
-                        option for option in actual_value.keys() & expected_value.keys()
+                        option
+                        for option in actual_value.keys() & expected_value.keys()
                         if option not in video_control_actions.APPLICATION_CONTROL_KEYS
                         # The interrupted recording already carries its own strategy.
                         and option != "ForceFragmentedRecordingToggle"
@@ -159,12 +215,16 @@ def begin_recording(main_window, *, job_context: bool, batch_processing: bool) -
                     continue
                 if key == "markers":
                     actual_value = {
-                        str(position): marker for position, marker in
-                        save_load_actions.sanitize_markers_dictionary(main_window, actual_value).items()
+                        str(position): marker
+                        for position, marker in save_load_actions.sanitize_markers_dictionary(
+                            main_window, actual_value
+                        ).items()
                     }
                     expected_value = {
-                        str(position): marker for position, marker in
-                        save_load_actions.sanitize_markers_dictionary(main_window, expected_value).items()
+                        str(position): marker
+                        for position, marker in save_load_actions.sanitize_markers_dictionary(
+                            main_window, expected_value
+                        ).items()
                     }
                 if actual_value != expected_value:
                     raise CheckpointError(f"Recovery job settings changed: {key}")
@@ -182,10 +242,17 @@ def begin_recording(main_window, *, job_context: bool, batch_processing: bool) -
 
     preparation_started = time.perf_counter()
     vp = main_window.video_processor
-    fragmented = vp.file_type == "video" and bool(main_window.control.get("ForceFragmentedRecordingToggle", False))
+    fragmented = vp.file_type == "video" and bool(
+        main_window.control.get("ForceFragmentedRecordingToggle", False)
+    )
     if fragmented and (not shutil.which("ffmpeg") or not shutil.which("ffprobe")):
-        raise CheckpointError("Recording recovery for all videos requires FFmpeg and FFprobe")
-    print("[INFO] Recovery: saving the workspace and validating source dependencies.", flush=True)
+        raise CheckpointError(
+            "Recording recovery for all videos requires FFmpeg and FFprobe"
+        )
+    print(
+        "[INFO] Recovery: saving the workspace and validating source dependencies.",
+        flush=True,
+    )
     snapshot = job_manager_actions._serialize_job_data(
         main_window, recovery_kv_dir=directory / "kv", assigned_kv_only=True
     )
@@ -194,8 +261,14 @@ def begin_recording(main_window, *, job_context: bool, batch_processing: bool) -
     media = _resolve_path(vp.media_path, strict=True)
     folder = video_control_actions.resolve_output_folder(main_window, str(media))
     job_name = getattr(main_window, "current_job_name", None) if job_context else None
-    use_job_name = bool(getattr(main_window, "use_job_name_for_output", False)) if job_context else False
-    output_name = getattr(main_window, "output_file_name", None) if job_context else None
+    use_job_name = (
+        bool(getattr(main_window, "use_job_name_for_output", False))
+        if job_context
+        else False
+    )
+    output_name = (
+        getattr(main_window, "output_file_name", None) if job_context else None
+    )
     job_name, output_name = vp._apply_job_timestamp_to_output_name(
         job_context, job_name, use_job_name, output_name
     )
@@ -226,7 +299,9 @@ def begin_recording(main_window, *, job_context: bool, batch_processing: bool) -
         "snapshot": reference,
         "media": str(media),
         "output": str(output),
-        "start_frame": 0 if batch_processing else int(main_window.videoSeekSlider.value()),
+        "start_frame": 0
+        if batch_processing
+        else int(main_window.videoSeekSlider.value()),
         "job_context": bool(job_context),
         "batch_processing": bool(batch_processing),
         "checkpoint_path": str(directory / f"{uuid.uuid4().hex}.json"),
@@ -251,7 +326,10 @@ def begin_recording(main_window, *, job_context: bool, batch_processing: bool) -
 
 @synchronized
 def end_recording(
-    *, cancelled: bool = False, preserve: bool = False, incomplete: bool = False,
+    *,
+    cancelled: bool = False,
+    preserve: bool = False,
+    incomplete: bool = False,
     published_frames: int | None = None,
 ) -> None:
     directory = recovery_directory()
@@ -259,7 +337,10 @@ def end_recording(
         return
     if preserve:
         (directory / KEEP_RECOVERY_FILES).touch(exist_ok=True)
-        print("[INFO] Recovery: preserving available checkpoint files for troubleshooting.", flush=True)
+        print(
+            "[INFO] Recovery: preserving available checkpoint files for troubleshooting.",
+            flush=True,
+        )
     state = load_session(directory)
     if state is None or state["status"] != "active":
         return
@@ -274,7 +355,12 @@ def end_recording(
             queue.complete(current["job_name"], published_frames=published_frames)
         return
     closed = {**state, "status": "cancelled" if cancelled else "completed"}
-    if cancelled and preserve and state.get("strategy") == "resume" and state.get("checkpoint_path"):
+    if (
+        cancelled
+        and preserve
+        and state.get("strategy") == "resume"
+        and state.get("checkpoint_path")
+    ):
         checkpoint = Path(state["checkpoint_path"])
         if checkpoint.is_file():
             _write_json_atomic(directory / f"failed-{checkpoint.stem}.json", closed)
@@ -285,7 +371,11 @@ def end_recording(
 def finish_batch_item(job_name: str) -> bool:
     """Return whether the job committed an output, advancing past a failed item."""
     directory = recovery_directory()
+    if directory is None:
+        raise CheckpointError("Recovery directory disappeared")
     journal = load_session(directory)
+    if journal is None:
+        raise CheckpointError("Recording recovery journal is not active")
     completed = journal["completed"]
     if completed and completed[-1]["name"] == job_name:
         return completed[-1].get("incomplete") is not True
@@ -301,7 +391,9 @@ def update_recording(state: dict) -> None:
     journal = load_session(directory)
     if journal is None or journal["status"] != "active":
         raise CheckpointError("Recording recovery journal is not active")
-    current = journal.get("current_recording") if journal.get("kind") == "batch" else journal
+    current = (
+        journal.get("current_recording") if journal.get("kind") == "batch" else journal
+    )
     if current is None or current.get("checkpoint_path") != state["checkpoint_path"]:
         raise CheckpointError("Recovery journal contains a different recording")
     if journal.get("kind") == "batch":
@@ -336,10 +428,14 @@ def snapshot_for_restore() -> tuple[dict, dict]:
     state = load_session(directory)
     if state is None or state["status"] != "active":
         raise CheckpointError("No active recording is available for recovery")
-    recording = state.get("current_recording") if state.get("kind") == "batch" else state
+    recording = (
+        state.get("current_recording") if state.get("kind") == "batch" else state
+    )
     if (
-        recording and recording.get("status") == "active"
-        and recording.get("strategy") == "resume" and "checkpoint_path" not in recording
+        recording
+        and recording.get("status") == "active"
+        and recording.get("strategy") == "resume"
+        and "checkpoint_path" not in recording
     ):
         raise CheckpointError("Recording recovery is missing its checkpoint path")
     return state, load_snapshot(directory, state["snapshot"])
@@ -355,18 +451,26 @@ def restore_recording(main_window) -> None:
             "ConfirmRecordingRecoveryToggle", True
         )
         if os.environ.get(MANUAL_RECOVERY_ENV) == "1" and confirm_recovery:
-            if QMessageBox.question(
-                main_window,
-                "Resume Interrupted Task",
-                "An interrupted task is available. Continue processing it now?\n\n"
-                "Choose No to open VisoMaster and keep the task for a later launch.",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.Yes,
-            ) != QMessageBox.StandardButton.Yes:
-                print("[INFO] Recovery: user deferred the interrupted task.", flush=True)
+            if (
+                QMessageBox.question(
+                    main_window,
+                    "Resume Interrupted Task",
+                    "An interrupted task is available. Continue processing it now?\n\n"
+                    "Choose No to open VisoMaster and keep the task for a later launch.",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes,
+                )
+                != QMessageBox.StandardButton.Yes
+            ):
+                print(
+                    "[INFO] Recovery: user deferred the interrupted task.", flush=True
+                )
                 QApplication.exit(RECOVERY_DEFERRED_EXIT_CODE)
                 return
-        print(f"[INFO] Recovery: restoring {state['kind']} from the saved workspace.", flush=True)
+        print(
+            f"[INFO] Recovery: restoring {state['kind']} from the saved workspace.",
+            flush=True,
+        )
         key = "ForceFragmentedRecordingToggle"
         main_window.control[key] = bool(snapshot.get("control", {}).get(key))
         main_window.control["ConfirmRecordingRecoveryToggle"] = bool(confirm_recovery)
@@ -375,7 +479,9 @@ def restore_recording(main_window) -> None:
             return
         if state.get("kind") != "recording":
             raise CheckpointError("Unsupported recovery task")
-        job_manager_actions._restore_workspace_from_snapshot(main_window, snapshot, strict=True)
+        job_manager_actions._restore_workspace_from_snapshot(
+            main_window, snapshot, strict=True
+        )
         main_window.current_job_name = state["job_name"]
         main_window.use_job_name_for_output = state["use_job_name"]
         main_window.output_file_name = state["output_name"]
@@ -409,7 +515,10 @@ def restore_recording(main_window) -> None:
         try:
             cancel_recovery(preserve=True)
         except (OSError, CheckpointError) as journal_error:
-            print(f"[ERROR] Recovery: could not close the failed session: {journal_error}", flush=True)
+            print(
+                f"[ERROR] Recovery: could not close the failed session: {journal_error}",
+                flush=True,
+            )
         QMessageBox.critical(
             main_window,
             "Recording Recovery Failed",
@@ -437,7 +546,9 @@ def _start_restored_batch_video(main_window) -> None:
     except Exception:
         restore_batch_flag()
         raise
-    if not (processor.recording or processor.processing or processor.is_processing_segments):
+    if not (
+        processor.recording or processor.processing or processor.is_processing_segments
+    ):
         restore_batch_flag()
 
 
@@ -459,18 +570,26 @@ def restore_batch(main_window, snapshot: dict) -> None:
         try:
             archive_completed_job(source, target, job["sha256"])
         except OSError as exc:
-            print(f"[WARN] Recovery: could not archive completed job {source.name}: {exc}", flush=True)
-    remaining = [entry["name"] for entry in queue.data["jobs"][len(queue.data["completed"]):]]
+            print(
+                f"[WARN] Recovery: could not archive completed job {source.name}: {exc}",
+                flush=True,
+            )
+    remaining = [
+        entry["name"] for entry in queue.data["jobs"][len(queue.data["completed"]) :]
+    ]
     skipped = sum(item.get("incomplete") is True for item in queue.data["completed"])
     completed = len(queue.data["completed"]) - skipped
     print(
         f"[INFO] Recovery: batch has {completed} completed, {skipped} incomplete "
-        f"and {len(remaining)} pending job(s).", flush=True,
+        f"and {len(remaining)} pending job(s).",
+        flush=True,
     )
     if not remaining:
         if queue.data["status"] == "active":
             queue.finish()
-        job_manager_actions._restore_workspace_from_snapshot(main_window, snapshot, strict=True)
+        job_manager_actions._restore_workspace_from_snapshot(
+            main_window, snapshot, strict=True
+        )
         return
     job_manager_actions.start_job_processor(
         main_window,

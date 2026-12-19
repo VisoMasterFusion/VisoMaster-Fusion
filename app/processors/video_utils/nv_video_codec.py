@@ -1128,12 +1128,17 @@ class NvVideoCapture:
 
 
 def open_opencv_video_capture(
-    media_path: str, *, open_timeout_ms: int | None = None, thumbnail: bool = False,
+    media_path: str,
+    *,
+    open_timeout_ms: int | None = None,
+    thumbnail: bool = False,
 ) -> cv2.VideoCapture:
     open_timeout = getattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC", None)
     registry = getattr(cv2, "videoio_registry", None)
-    if open_timeout_ms is None or open_timeout is None or not (
-        registry and registry.hasBackend(cv2.CAP_FFMPEG)
+    if (
+        open_timeout_ms is None
+        or open_timeout is None
+        or not (registry and registry.hasBackend(cv2.CAP_FFMPEG))
     ):
         return cv2.VideoCapture(media_path)
 
@@ -1191,7 +1196,9 @@ def open_video_capture(
                         f"after {perf_counter() - start:.3f}s ({e}); falling back to OpenCV VideoCapture."
                     )
 
-    cap_cv = open_opencv_video_capture(media_path, open_timeout_ms=opencv_open_timeout_ms)
+    cap_cv = open_opencv_video_capture(
+        media_path, open_timeout_ms=opencv_open_timeout_ms
+    )
     if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
         cap_cv.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
     return cap_cv

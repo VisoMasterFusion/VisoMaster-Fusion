@@ -13,19 +13,22 @@ import torch
 from app.processors.external.yolox.tracker.byte_tracker import BYTETracker, STrack
 from app.processors.face_detectors import FaceDetectors
 
+
 def test_face_orientation_rejects_invalid_landmarks_without_raising():
     from app.processors.utils import faceutil
 
     template = faceutil.arcface_src[0]
     rotated = template @ np.array([[0, 1], [-1, 0]], dtype=np.float32)
-    np.testing.assert_allclose(faceutil.get_face_orientation(112, rotated), -90, atol=1e-5)
+    np.testing.assert_allclose(
+        faceutil.get_face_orientation(112, rotated), -90, atol=1e-5
+    )
 
     with np.errstate(all="raise"):
         assert faceutil.get_face_orientation(112, np.zeros_like(template)) is None
-        assert faceutil.get_face_orientation(112, np.full_like(template, np.nan)) is None
+        assert (
+            faceutil.get_face_orientation(112, np.full_like(template, np.nan)) is None
+        )
         assert faceutil.get_face_orientation(112, template * np.float32(3e36)) is None
-
-
 
 
 def test_face_detectors_center_cache_lock_and_single_landmark_refinement():
@@ -744,17 +747,39 @@ def test_large_face_replicate_padding_fallback_unshifts_all_outputs():
     square_img = torch.zeros((3, 512, 512), dtype=torch.uint8)
     landscape_16x9 = torch.zeros((3, 1080, 1920), dtype=torch.uint8)
 
-    assert FaceDetectors._should_retry_with_padding(portrait_img, "RetinaFace", (640, 640)) is True
-    assert FaceDetectors._should_retry_with_padding(square_img, "SCRFD", (640, 640)) is True
-    assert FaceDetectors._should_retry_with_padding(landscape_16x9, "RetinaFace", (640, 640)) is False
-    assert FaceDetectors._should_retry_with_padding(portrait_img, "Yolov8", (640, 640)) is False
+    assert (
+        FaceDetectors._should_retry_with_padding(portrait_img, "RetinaFace", (640, 640))
+        is True
+    )
+    assert (
+        FaceDetectors._should_retry_with_padding(square_img, "SCRFD", (640, 640))
+        is True
+    )
+    assert (
+        FaceDetectors._should_retry_with_padding(
+            landscape_16x9, "RetinaFace", (640, 640)
+        )
+        is False
+    )
+    assert (
+        FaceDetectors._should_retry_with_padding(portrait_img, "Yolov8", (640, 640))
+        is False
+    )
 
     # 2. Automatic 25% replicate fallback retry unshifts det, kpss_5, object-array dense kpss,
     #    and preserves return_scores=True
     seen_imgs: list[torch.Tensor] = []
     base_bbox = np.array([[50.0, 60.0, 350.0, 460.0]], dtype=np.float32)
     base_kps5 = np.array(
-        [[[140.0, 200.0], [260.0, 200.0], [200.0, 280.0], [155.0, 360.0], [245.0, 360.0]]],
+        [
+            [
+                [140.0, 200.0],
+                [260.0, 200.0],
+                [200.0, 280.0],
+                [155.0, 360.0],
+                [245.0, 360.0],
+            ]
+        ],
         dtype=np.float32,
     )
     base_dense = np.linspace(100.0, 300.0, 203 * 2, dtype=np.float32).reshape(203, 2)

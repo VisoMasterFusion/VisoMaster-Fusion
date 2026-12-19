@@ -1210,9 +1210,7 @@ class FaceLandmarkDetectors:
 
         pred = faceutil.trans_points(pred, IM)
         pred_5 = (
-            faceutil.convert_face_landmark_106_to_5(
-                pred, use_mean_eyes=use_mean_eyes
-            )
+            faceutil.convert_face_landmark_106_to_5(pred, use_mean_eyes=use_mean_eyes)
             if pred is not None
             else []
         )

@@ -755,6 +755,7 @@ class StandardProcessor:
                         face_bbox=fface["bbox"],
                         bbox_frame_size=(int(img.shape[2]), int(img.shape[1])),
                         source_frame_chw=_rot_src_opt,
+                        enable_iris=bool(_has_input),
                     )
                     _yawnet_deg: float | None = fface.get("yawnet_deg")
                     nearby_neighbors = self._collect_nearby_neighbor_kps5(
@@ -1827,6 +1828,7 @@ class StandardProcessor:
                 cast(dict, params),
                 target_face,
                 face_bbox=fface["bbox"],
+                enable_iris=bool(_has_input),
             )
 
             raw_kps_203 = fface.get("kps_203")

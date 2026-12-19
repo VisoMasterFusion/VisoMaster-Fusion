@@ -2,7 +2,10 @@ import json
 
 import pytest
 
-from app.processors.video_utils.job_recovery_queue import JobRecoveryQueue, archive_completed_job
+from app.processors.video_utils.job_recovery_queue import (
+    JobRecoveryQueue,
+    archive_completed_job,
+)
 from app.processors.video_utils.recording_checkpoint import CheckpointError
 
 
@@ -64,7 +67,13 @@ def test_each_job_has_its_own_strategy_and_preserves_order(queue, tmp_path):
 
 def test_rejects_reordering_and_invalid_output(queue, tmp_path):
     with pytest.raises(CheckpointError, match="queue order"):
-        queue.begin({"job_name": "second", "strategy": "restart", "output": str(tmp_path / "second.mp4")})
+        queue.begin(
+            {
+                "job_name": "second",
+                "strategy": "restart",
+                "output": str(tmp_path / "second.mp4"),
+            }
+        )
     output = tmp_path / "first.mp4"
     queue.begin({"job_name": "first", "strategy": "resume", "output": str(output)})
     with pytest.raises(CheckpointError, match="missing"):
@@ -94,9 +103,13 @@ def test_rejects_changed_pending_job(queue, tmp_path):
     (tmp_path / "jobs" / "second.json").write_text('{"job": 3}')
     loaded = JobRecoveryQueue.load(queue.directory)
     with pytest.raises(CheckpointError, match="Job file changed"):
-        loaded.begin({
-            "job_name": "second", "strategy": "resume", "output": str(tmp_path / "second.mp4"),
-        })
+        loaded.begin(
+            {
+                "job_name": "second",
+                "strategy": "resume",
+                "output": str(tmp_path / "second.mp4"),
+            }
+        )
 
 
 def test_resume_does_not_access_completed_output(queue, tmp_path, monkeypatch):
@@ -114,9 +127,13 @@ def test_resume_does_not_access_completed_output(queue, tmp_path, monkeypatch):
     monkeypatch.setattr(type(output), "stat", stat_without_completed_output)
 
     resumed = JobRecoveryQueue.load(queue.directory)
-    resumed.begin({
-        "job_name": "second", "strategy": "resume", "output": str(tmp_path / "second.mp4"),
-    })
+    resumed.begin(
+        {
+            "job_name": "second",
+            "strategy": "resume",
+            "output": str(tmp_path / "second.mp4"),
+        }
+    )
     assert resumed.data["completed"][0]["name"] == "first"
     assert resumed.data["current_recording"]["job_name"] == "second"
 
@@ -129,13 +146,21 @@ def test_failed_persist_does_not_change_queue(queue, tmp_path, monkeypatch):
         "app.processors.video_utils.recovery_session._write_json_atomic", fail
     )
     with pytest.raises(OSError, match="disk full"):
-        queue.begin({"job_name": "first", "strategy": "restart", "output": str(tmp_path / "first.mp4")})
+        queue.begin(
+            {
+                "job_name": "first",
+                "strategy": "restart",
+                "output": str(tmp_path / "first.mp4"),
+            }
+        )
     assert queue.data["current_recording"] is None
     manifest = json.loads((queue.directory / "session.json").read_text())
     assert manifest["current_recording"] is None
 
 
-def test_failed_completion_keeps_recording_and_queue_position(queue, tmp_path, monkeypatch):
+def test_failed_completion_keeps_recording_and_queue_position(
+    queue, tmp_path, monkeypatch
+):
     output = tmp_path / "first.mp4"
     queue.begin({"job_name": "first", "strategy": "resume", "output": str(output)})
     output.write_bytes(b"finished")
@@ -143,7 +168,9 @@ def test_failed_completion_keeps_recording_and_queue_position(queue, tmp_path, m
     def fail(_path, _data):
         raise OSError("disk full")
 
-    monkeypatch.setattr("app.processors.video_utils.recovery_session._write_json_atomic", fail)
+    monkeypatch.setattr(
+        "app.processors.video_utils.recovery_session._write_json_atomic", fail
+    )
     with pytest.raises(OSError, match="disk full"):
         queue.complete("first", published_frames=2)
 
@@ -153,7 +180,13 @@ def test_failed_completion_keeps_recording_and_queue_position(queue, tmp_path, m
 
 
 def test_cancel_is_not_resumable(queue, tmp_path):
-    queue.begin({"job_name": "first", "strategy": "restart", "output": str(tmp_path / "first.mp4")})
+    queue.begin(
+        {
+            "job_name": "first",
+            "strategy": "restart",
+            "output": str(tmp_path / "first.mp4"),
+        }
+    )
     queue.finish(cancelled=True)
     loaded = JobRecoveryQueue.load(queue.directory)
     assert loaded.data["status"] == "cancelled"
@@ -195,7 +228,13 @@ def test_recovery_after_completed_job_file_moves(queue, tmp_path, keep_archive):
 
     loaded = JobRecoveryQueue.load(queue.directory)
     assert [entry["name"] for entry in loaded.data["completed"]] == ["first"]
-    loaded.begin({"job_name": "second", "strategy": "restart", "output": str(tmp_path / "second.mp4")})
+    loaded.begin(
+        {
+            "job_name": "second",
+            "strategy": "restart",
+            "output": str(tmp_path / "second.mp4"),
+        }
+    )
 
 
 def test_second_job_start_cannot_replace_current_recording(queue, tmp_path):
@@ -205,11 +244,29 @@ def test_second_job_start_cannot_replace_current_recording(queue, tmp_path):
     with pytest.raises(CheckpointError, match="different job"):
         loaded.begin({"job_name": "first", "strategy": "resume", "output": str(output)})
     with pytest.raises(CheckpointError, match="different job"):
-        loaded.begin({"job_name": "first", "strategy": "restart", "output": str(tmp_path / "other.mp4")})
+        loaded.begin(
+            {
+                "job_name": "first",
+                "strategy": "restart",
+                "output": str(tmp_path / "other.mp4"),
+            }
+        )
 
 
 def test_job_output_cannot_overwrite_recovery_files(queue, tmp_path):
     with pytest.raises(CheckpointError, match="overwrite"):
-        queue.begin({"job_name": "first", "strategy": "restart", "output": str(queue.directory / "session.json")})
+        queue.begin(
+            {
+                "job_name": "first",
+                "strategy": "restart",
+                "output": str(queue.directory / "session.json"),
+            }
+        )
     with pytest.raises(CheckpointError, match="overwrite"):
-        queue.begin({"job_name": "first", "strategy": "restart", "output": str(tmp_path / "jobs" / "first.json")})
+        queue.begin(
+            {
+                "job_name": "first",
+                "strategy": "restart",
+                "output": str(tmp_path / "jobs" / "first.json"),
+            }
+        )

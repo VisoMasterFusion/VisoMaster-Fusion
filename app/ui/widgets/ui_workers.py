@@ -1,7 +1,7 @@
 import copy
 import uuid
 from collections import deque
-from typing import TYPE_CHECKING, Dict, List, Tuple, Optional, Set
+from typing import TYPE_CHECKING, Any, Dict, List, Tuple, Optional, Set
 import traceback
 import os
 import threading
@@ -145,7 +145,9 @@ class TargetMediaLoaderWorker(qtc.QThread):
         finally:
             if started is not None:
                 elapsed_ms = (time.perf_counter() - started) * 1000
-                print(f"[TIMING] media_list.worker_done ms={elapsed_ms:.1f} cancelled={not self._running}")
+                print(
+                    f"[TIMING] media_list.worker_done ms={elapsed_ms:.1f} cancelled={not self._running}"
+                )
             self.load_finished.emit()
 
     def _iter_sorted_recursive_media_files(self, folder_name: str):
@@ -272,7 +274,9 @@ class TargetMediaLoaderWorker(qtc.QThread):
         started = getattr(self, "media_timing_started_at", None)
         if started is not None:
             elapsed_ms = (time.perf_counter() - started) * 1000
-            print(f"[TIMING] media_list.scan_done ms={elapsed_ms:.1f} files={len(paired_entries)}")
+            print(
+                f"[TIMING] media_list.scan_done ms={elapsed_ms:.1f} files={len(paired_entries)}"
+            )
 
         if self._running and paired_entries:
             self._process_media_concurrently(paired_entries)
@@ -288,7 +292,9 @@ class TargetMediaLoaderWorker(qtc.QThread):
         Preserves input order while bounding queued work.
         """
 
-        samples = [] if os.getenv("VMF_MEDIA_TIMING") == "1" else None
+        samples: list[tuple[bool, float, float]] | None = (
+            [] if os.getenv("VMF_MEDIA_TIMING") == "1" else None
+        )
 
         def _make_error_result(
             media_file_path: str, media_id: str, folder_key: str
@@ -312,7 +318,7 @@ class TargetMediaLoaderWorker(qtc.QThread):
                 return _make_error_result(media_file_path, media_id, folder_key)
 
             stat_finished = time.perf_counter() if stat_started is not None else None
-            timing = {} if samples is not None else None
+            timing: dict[str, Any] | None = {} if samples is not None else None
             thumbnail_result = common_widget_actions.extract_frame_as_image(
                 self.main_window,
                 media_file_path,
@@ -322,12 +328,19 @@ class TargetMediaLoaderWorker(qtc.QThread):
                 source_stat=source_stat,
                 timing=timing,
             )
-            if samples is not None:
-                samples.append((
-                    timing.get("cache_hit", False),
-                    (stat_finished - stat_started) * 1000,
-                    (time.perf_counter() - stat_finished) * 1000,
-                ))
+            if (
+                samples is not None
+                and timing is not None
+                and stat_started is not None
+                and stat_finished is not None
+            ):
+                samples.append(
+                    (
+                        bool(timing.get("cache_hit", False)),
+                        (stat_finished - stat_started) * 1000,
+                        (time.perf_counter() - stat_finished) * 1000,
+                    )
+                )
 
             if self.metadata_enabled:
                 q_image, metadata = thumbnail_result
@@ -335,7 +348,8 @@ class TargetMediaLoaderWorker(qtc.QThread):
                 q_image, metadata = thumbnail_result, None
 
             if (
-                (q_image is None or q_image.isNull()) and file_type == "video"
+                (q_image is None or q_image.isNull())
+                and file_type == "video"
                 and misc_helpers.is_network_media_path(media_file_path)
             ):
                 # Keep the file selectable if the network preview could not be read.
@@ -357,7 +371,9 @@ class TargetMediaLoaderWorker(qtc.QThread):
 
         # Determine thread count safely, capping at 16 to avoid OS resource exhaustion
         max_workers = min(16, (os.cpu_count() or 1) + 4)
-        if any(misc_helpers.is_network_media_path(path) for path, _, _ in paired_entries):
+        if any(
+            misc_helpers.is_network_media_path(path) for path, _, _ in paired_entries
+        ):
             max_workers = min(max_workers, 4)
 
         executor = ThreadPoolExecutor(max_workers=max_workers)

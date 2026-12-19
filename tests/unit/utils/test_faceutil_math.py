@@ -857,7 +857,9 @@ def test_inswapper128_template_is_centered_symmetric_and_scaled():
     assert np.isclose(ed_128, 140.95, atol=0.1)
 
     # estimate_norm must share get_arcface_template so mode='inswapper128' matches 0.8877x
-    kps = faceutil.arcface_src[0].copy() * 4.0 + np.array([120.0, 80.0], dtype=np.float32)
+    kps = faceutil.arcface_src[0].copy() * 4.0 + np.array(
+        [120.0, 80.0], dtype=np.float32
+    )
     M_ins, _ = faceutil.estimate_norm(kps, image_size=512, mode="inswapper128")
     scale_ins = float(np.hypot(M_ins[0, 0], M_ins[0, 1]))
     assert np.isclose(scale_ins, 0.8877, atol=1e-3)

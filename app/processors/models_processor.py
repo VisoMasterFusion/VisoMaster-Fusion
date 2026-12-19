@@ -1087,7 +1087,9 @@ class ModelsProcessor(QtCore.QObject):
         If ``'bf16'`` is requested on a CUDA GPU that lacks native BF16 Tensor
         Core support (compute capability < 8.0), falls back safely to ``'fp32'``.
         """
-        is_cuda = getattr(self, "device_type", "") == "cuda" and torch.cuda.is_available()
+        is_cuda = (
+            getattr(self, "device_type", "") == "cuda" and torch.cuda.is_available()
+        )
         bf16_supported = (
             platform_support.supports_trt_bf16(getattr(self, "gpu_id", 0))
             if is_cuda

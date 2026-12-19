@@ -1233,11 +1233,13 @@ class IssueScanner:
                                     continue
                                 if frame_tensor is not None:
                                     try:
-                                        face_emb, _ = self.main_window.function_worker.run_recognize_direct(
-                                            frame_tensor,
-                                            face_kps,
-                                            similarity_type,
-                                            recognition_model,
+                                        face_emb, _ = (
+                                            self.main_window.function_worker.run_recognize_direct(
+                                                frame_tensor,
+                                                face_kps,
+                                                similarity_type,
+                                                recognition_model,
+                                            )
                                         )
                                     except faceutil.FaceAlignmentError:
                                         continue

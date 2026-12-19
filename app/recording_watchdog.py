@@ -24,6 +24,7 @@ from app.processors.video_utils.recovery_session import (
     has_active_recovery,
     load_session,
 )
+
 _READY_ENV = "VISOMASTER_WATCHDOG_READY"
 
 
@@ -162,7 +163,9 @@ class _WindowsJob:
             raise ctypes.WinError(error)
 
     def assign(self, process: subprocess.Popen) -> None:
-        if not self._kernel.AssignProcessToJobObject(self._handle, process._handle):
+        if not self._kernel.AssignProcessToJobObject(
+            self._handle, getattr(process, "_handle")
+        ):
             raise ctypes.WinError(ctypes.get_last_error())
 
     def terminate_and_wait(self) -> None:
@@ -182,6 +185,7 @@ class _WindowsJob:
         try:
             capacity = 32
             while True:
+
                 class ProcessIds(ctypes.Structure):
                     _fields_ = [
                         ("assigned", wintypes.DWORD),
@@ -191,7 +195,11 @@ class _WindowsJob:
 
                 processes = ProcessIds()
                 if self._kernel.QueryInformationJobObject(
-                    self._handle, 3, ctypes.byref(processes), ctypes.sizeof(processes), None
+                    self._handle,
+                    3,
+                    ctypes.byref(processes),
+                    ctypes.sizeof(processes),
+                    None,
                 ):
                     break
                 error = ctypes.get_last_error()
@@ -319,7 +327,10 @@ def supervise(
     restarts = 0
     stalled_restarts = 0
     last_position = None
-    print(f"[INFO] Recording watchdog started; recovery directory: {directory}", flush=True)
+    print(
+        f"[INFO] Recording watchdog started; recovery directory: {directory}",
+        flush=True,
+    )
     while True:
         exit_code = run_child(command, child_env, directory)
         if (
@@ -332,10 +343,16 @@ def supervise(
                 shutil.rmtree(directory, ignore_errors=True)
             return exit_code
         if not can_resume():
-            print(f"[INFO] Recording watchdog: child exited with code {exit_code} without an active recovery session.", flush=True)
+            print(
+                f"[INFO] Recording watchdog: child exited with code {exit_code} without an active recovery session.",
+                flush=True,
+            )
             return exit_code
         if restarts >= max_restarts:
-            print(f"[ERROR] Recording watchdog restart limit reached; kept recovery files in {directory}.", flush=True)
+            print(
+                f"[ERROR] Recording watchdog restart limit reached; kept recovery files in {directory}.",
+                flush=True,
+            )
             return exit_code
         position = _recovery_position(directory)
         if last_position is None or position > last_position:

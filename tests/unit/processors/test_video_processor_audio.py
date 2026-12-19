@@ -22,12 +22,18 @@ def test_failed_checkpoint_export_prints_retry_command(monkeypatch, tmp_path, ca
     manifest = tmp_path / "recording checkpoint.json"
     output_dir = tmp_path / "output videos"
     failure = RuntimeError("mux failed")
-    checkpoint = SimpleNamespace(manifest=manifest, finalize=MagicMock(side_effect=failure))
+    checkpoint = SimpleNamespace(
+        manifest=manifest, finalize=MagicMock(side_effect=failure)
+    )
     processor = SimpleNamespace(processing_heartbeat_signal=MagicMock())
-    monkeypatch.setattr(VideoProcessor, "_run_blocking_off_gui", lambda operation, **_: operation())
+    monkeypatch.setattr(
+        VideoProcessor, "_run_blocking_off_gui", lambda operation, **_: operation()
+    )
 
     with pytest.raises(RuntimeError) as error:
-        VideoProcessor._export_checkpoint(processor, checkpoint, output_dir / "output.mp4", 30)
+        VideoProcessor._export_checkpoint(
+            processor, checkpoint, output_dir / "output.mp4", 30
+        )
 
     assert error.value is failure
     hint = capsys.readouterr().out
@@ -40,7 +46,9 @@ def test_failed_checkpoint_export_prints_retry_command(monkeypatch, tmp_path, ca
     ("seek_ok", "reported_frame", "expected"),
     [(True, 347, True), (True, 346, False), (False, 347, False)],
 )
-def test_checkpoint_seek_requires_matching_capture_position(seek_ok, reported_frame, expected):
+def test_checkpoint_seek_requires_matching_capture_position(
+    seek_ok, reported_frame, expected
+):
     capture = SimpleNamespace(set=lambda *_: seek_ok, get=lambda _: reported_frame)
     vp = SimpleNamespace(media_capture=capture)
     assert VideoProcessor._seek_to_checkpoint_frame(vp, 347) is expected
@@ -50,16 +58,30 @@ def test_checkpoint_seek_requires_matching_capture_position(seek_ok, reported_fr
     ("container", "origin", "target_fps"),
     [("mp4", 0, 17), ("mp4", 3, 12.5), ("mpegts", 0, 12.5), ("mpegts", 3, 17)],
 )
-def test_capped_recording_resume_uses_original_sampling_grid(tmp_path, origin, target_fps, container):
+def test_capped_recording_resume_uses_original_sampling_grid(
+    tmp_path, origin, target_fps, container
+):
     if not shutil.which("ffmpeg"):
         pytest.skip("ffmpeg is required")
     media = tmp_path / "source.mp4"
     subprocess.run(
         [
-            "ffmpeg", "-v", "error", "-f", "lavfi", "-i",
-            "testsrc2=size=32x32:rate=25:duration=5", "-c:v",
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=32x32:rate=25:duration=5",
+            "-c:v",
             "mpeg4" if container == "mp4" else "mpeg2video",
-            "-g", "50", "-bf", "2", "-f", container, str(media),
+            "-g",
+            "50",
+            "-bf",
+            "2",
+            "-f",
+            container,
+            str(media),
         ],
         check=True,
         capture_output=True,
@@ -76,7 +98,10 @@ def test_capped_recording_resume_uses_original_sampling_grid(tmp_path, origin, t
 
     def read_frames(start_frame, checkpoint_origin=None):
         assert vp._start_recording_ffmpeg_input_stream(
-            start_frame, target_fps, None, checkpoint_origin=checkpoint_origin,
+            start_frame,
+            target_fps,
+            None,
+            checkpoint_origin=checkpoint_origin,
         )
         try:
             frames = []
@@ -94,7 +119,7 @@ def test_capped_recording_resume_uses_original_sampling_grid(tmp_path, origin, t
     np.testing.assert_array_equal(read_frames(origin, origin), uninterrupted)
     for boundary in (7, 53):
         resumed = read_frames(boundary, origin)
-        np.testing.assert_array_equal(resumed, uninterrupted[boundary - origin:])
+        np.testing.assert_array_equal(resumed, uninterrupted[boundary - origin :])
 
 
 @pytest.mark.parametrize(("source_rate", "fps"), [("60", 30), ("30000/1001", 17)])
@@ -106,16 +131,31 @@ def test_fast_capped_resume_matches_uninterrupted_output(tmp_path, source_rate, 
     media = tmp_path / "source.mp4"
     subprocess.run(
         [
-            "ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
             f"testsrc=size=96x64:rate={source_rate}:duration=10",
-            "-c:v", "mpeg4", "-g", "90", "-bf", "2", str(media),
+            "-c:v",
+            "mpeg4",
+            "-g",
+            "90",
+            "-bf",
+            "2",
+            str(media),
         ],
-        check=True, capture_output=True,
+        check=True,
+        capture_output=True,
     )
     workspace = tmp_path / "workspace.json"
     workspace.write_text("{}", encoding="utf-8")
     checkpoint = RecordingCheckpoint.create(
-        tmp_path / "recording.json", media, workspace, [(0, 10 * fps - 1)],
+        tmp_path / "recording.json",
+        media,
+        workspace,
+        [(0, 10 * fps - 1)],
         work_directory=tmp_path / "parts",
     )
     vp = VideoProcessor.__new__(VideoProcessor)
@@ -123,7 +163,8 @@ def test_fast_capped_resume_matches_uninterrupted_output(tmp_path, source_rate, 
     vp.media_path = str(media)
     vp.media_capture = MagicMock()
     vp.media_capture.get.side_effect = {
-        cv2.CAP_PROP_FRAME_WIDTH: 96, cv2.CAP_PROP_FRAME_HEIGHT: 64,
+        cv2.CAP_PROP_FRAME_WIDTH: 96,
+        cv2.CAP_PROP_FRAME_HEIGHT: 64,
     }.__getitem__
     vp.ffmpeg_input_sp = None
     resume_frame = 7 * fps + 3
@@ -137,7 +178,9 @@ def test_fast_capped_resume_matches_uninterrupted_output(tmp_path, source_rate, 
             frames.append(frame)
 
     try:
-        assert vp._start_recording_ffmpeg_input_stream(0, fps, None, checkpoint_origin=0)
+        assert vp._start_recording_ffmpeg_input_stream(
+            0, fps, None, checkpoint_origin=0
+        )
         full = read_tail()
         assert len(full) > resume_frame
         for number in range(0, resume_frame, fps):
@@ -147,7 +190,10 @@ def test_fast_capped_resume_matches_uninterrupted_output(tmp_path, source_rate, 
         np.testing.assert_array_equal([first, *read_tail()], full[resume_frame:])
 
         checkpoint.remember_fps_frame(7 * fps, np.zeros_like(first))
-        assert vp._try_fast_capped_resume(checkpoint, resume_frame, None) == (False, None)
+        assert vp._try_fast_capped_resume(checkpoint, resume_frame, None) == (
+            False,
+            None,
+        )
         assert vp.ffmpeg_input_sp is None
     finally:
         vp._stop_recording_ffmpeg_input_stream()
@@ -158,11 +204,20 @@ def test_fast_capped_resume_matches_uninterrupted_output(tmp_path, source_rate, 
     [(60, 24, 17, 7, 18), (25, 12.5, 1, 1, 2), (30, 30, 37, 37, 37)],
 )
 def test_frame_space_conversion_uses_rates_and_ffmpeg_half_tick_rounding(
-    source_fps, output_fps, source_frame, output_frame, mapped_back,
+    source_fps,
+    output_fps,
+    source_frame,
+    output_frame,
+    mapped_back,
 ):
     vp = SimpleNamespace(recording_source_fps=source_fps, fps=output_fps)
-    assert VideoProcessor.source_to_output_frame(vp, source_frame, ffmpeg_rounding=True) == output_frame
-    assert VideoProcessor.source_to_output_frame(vp, source_frame) == round(source_frame * output_fps / source_fps)
+    assert (
+        VideoProcessor.source_to_output_frame(vp, source_frame, ffmpeg_rounding=True)
+        == output_frame
+    )
+    assert VideoProcessor.source_to_output_frame(vp, source_frame) == round(
+        source_frame * output_fps / source_fps
+    )
     assert VideoProcessor.output_to_source_frame(vp, output_frame) == mapped_back
 
 
@@ -233,7 +288,9 @@ def test_selected_recording_journals_gap_before_encoding():
     assert MediaPipeline._write_recording_frame(pipe, frame, 12)
 
     assert [call[0] for call in calls.mock_calls][:3] == [
-        "checkpoint.record_gap", "encoder.is_running", "encoder.write_frame",
+        "checkpoint.record_gap",
+        "encoder.is_running",
+        "encoder.write_frame",
     ]
     checkpoint.record_gap.assert_called_once_with(10, 11)
     encoder.write_frame.assert_called_once_with(frame)
@@ -659,15 +716,20 @@ def test_finalize_reports_unexpected_error(tmp_path, monkeypatch):
 
     VideoProcessor._finalize_default_style_recording(dummy)
 
-    assert dummy.last_processing_error == "Recording finalization failed: cleanup failed"
+    assert (
+        dummy.last_processing_error == "Recording finalization failed: cleanup failed"
+    )
 
 
 def test_batch_input_failure_can_be_skipped_before_any_output(monkeypatch):
     from app.processors.video_utils import recovery_bridge
 
     processor = SimpleNamespace(
-        recording=True, triggered_by_job_manager=True, main_window=SimpleNamespace(),
-        recovery_state={"strategy": "resume"}, last_processing_error="Cannot read first frame",
+        recording=True,
+        triggered_by_job_manager=True,
+        main_window=SimpleNamespace(),
+        recovery_state={"strategy": "resume"},
+        last_processing_error="Cannot read first frame",
     )
     end = MagicMock()
     monkeypatch.setattr(recovery_bridge, "end_recording", end)
@@ -681,7 +743,9 @@ def test_batch_input_failure_can_be_skipped_before_any_output(monkeypatch):
 def test_failed_journal_close_releases_recording_state(monkeypatch, cancelled):
     from app.processors.video_utils import recovery_bridge
 
-    processor = SimpleNamespace(recovery_state={"strategy": "resume"}, last_processing_error=None)
+    processor = SimpleNamespace(
+        recovery_state={"strategy": "resume"}, last_processing_error=None
+    )
     close = MagicMock(side_effect=OSError("journal write failed"))
     cancel = MagicMock()
     monkeypatch.setattr(recovery_bridge, "end_recording", close)
@@ -715,7 +779,9 @@ def test_finalize_marks_stalled_recording_as_failed(tmp_path, monkeypatch):
     )
 
 
-@pytest.mark.parametrize("failure", ["close", "stall", "before_eof", "no_frames", "mux"])
+@pytest.mark.parametrize(
+    "failure", ["close", "stall", "before_eof", "no_frames", "mux"]
+)
 def test_fragmented_tail_fallback(tmp_path, monkeypatch, failure):
     from app.processors.video_utils import recovery_bridge
 
@@ -742,10 +808,14 @@ def test_fragmented_tail_fallback(tmp_path, monkeypatch, failure):
     if failure == "before_eof":
         rolling.checkpoint.recover_fragment.assert_not_called()
     else:
-        rolling.checkpoint.recover_fragment.assert_called_once_with(last_input_frame=100)
+        rolling.checkpoint.recover_fragment.assert_called_once_with(
+            last_input_frame=100
+        )
     if failure in {"close", "stall", "mux"}:
         rolling.checkpoint.finalize.assert_called_once_with(
-            tmp_path / "final_incomplete.mp4", 30.0, allow_partial=True,
+            tmp_path / "final_incomplete.mp4",
+            30.0,
+            allow_partial=True,
             progress=dummy.processing_heartbeat_signal.emit,
         )
     else:
@@ -784,16 +854,23 @@ def test_readable_tail_exports_with_correct_status(tmp_path, monkeypatch, short_
 
     VideoProcessor._finalize_default_style_recording(dummy)
 
-    rolling.finish_partial.assert_called_once_with(video_end=None, keep_tail=not short_tail)
+    rolling.finish_partial.assert_called_once_with(
+        video_end=None, keep_tail=not short_tail
+    )
     if short_tail:
         rolling.checkpoint.finalize.assert_called_once_with(
-            output, 30.0, allow_partial=False, progress=dummy.processing_heartbeat_signal.emit
+            output,
+            30.0,
+            allow_partial=False,
+            progress=dummy.processing_heartbeat_signal.emit,
         )
         rolling.checkpoint.discard_work_files.assert_called_once()
         close.assert_called_once_with(published_frames=30)
     else:
         rolling.checkpoint.finalize.assert_called_once_with(
-            tmp_path / "final_incomplete.mp4", 30.0, allow_partial=True,
+            tmp_path / "final_incomplete.mp4",
+            30.0,
+            allow_partial=True,
             progress=dummy.processing_heartbeat_signal.emit,
         )
         rolling.checkpoint.discard_work_files.assert_not_called()
@@ -910,7 +987,9 @@ def test_finalize_default_style_recording_uses_active_output_folder_for_output_a
         resolved_output_folder,
     ]
     assert Path(ffmpeg_calls[-1][-1]).parent == Path(resolved_output_folder)
-    assert (Path(resolved_output_folder) / "resolved_output.mp4").read_bytes() == b"muxed-video"
+    assert (
+        Path(resolved_output_folder) / "resolved_output.mp4"
+    ).read_bytes() == b"muxed-video"
     assert saved_workspaces == [
         str(Path(resolved_output_folder) / "resolved_output.mp4.json")
     ]
@@ -1103,7 +1182,9 @@ def test_finalize_segment_concatenation_skips_autosave_when_concat_fails(
     assert saved_workspaces == []
 
 
-def test_finalize_segments_rejects_missing_segment_and_emits_stop(tmp_path, monkeypatch):
+def test_finalize_segments_rejects_missing_segment_and_emits_stop(
+    tmp_path, monkeypatch
+):
     dummy = _make_finalize_segment_concatenation_dummy(tmp_path, auto_save=False)
     dummy.segment_checkpoint = object()
     segment_file = Path(dummy.temp_segment_files[0])
@@ -1123,7 +1204,9 @@ def test_finalize_segments_rejects_missing_segment_and_emits_stop(tmp_path, monk
 
 
 @pytest.mark.parametrize("journal_failure", [False, True])
-def test_finalize_checkpointed_segments_keeps_batch_session(tmp_path, monkeypatch, journal_failure):
+def test_finalize_checkpointed_segments_keeps_batch_session(
+    tmp_path, monkeypatch, journal_failure
+):
     from app.processors.video_utils import recovery_bridge
 
     dummy = _make_finalize_segment_concatenation_dummy(tmp_path)
@@ -1131,7 +1214,7 @@ def test_finalize_checkpointed_segments_keeps_batch_session(tmp_path, monkeypatc
     session = tmp_path / "recovery"
     session.mkdir()
     manifest = session / "session.json"
-    manifest.write_text('{}', encoding="utf-8")
+    manifest.write_text("{}", encoding="utf-8")
     output = tmp_path / "result.mp4"
     dummy.segment_temp_dir = str(session)
     dummy._cleanup_temp_dir = lambda: VideoProcessor._cleanup_temp_dir(dummy)
@@ -1141,7 +1224,9 @@ def test_finalize_checkpointed_segments_keeps_batch_session(tmp_path, monkeypatc
     checkpoint = dummy.segment_checkpoint = MagicMock()
     checkpoint.finalize.return_value = 11
     checkpoint.discard_work_files.side_effect = segment.unlink
-    close = MagicMock(side_effect=OSError("cannot save journal") if journal_failure else None)
+    close = MagicMock(
+        side_effect=OSError("cannot save journal") if journal_failure else None
+    )
     monkeypatch.setattr(recovery_bridge, "end_recording", close)
     _patch_segment_finalize_dependencies(monkeypatch, [])
 
@@ -1152,16 +1237,28 @@ def test_finalize_checkpointed_segments_keeps_batch_session(tmp_path, monkeypatc
     assert segment.is_file() is journal_failure
 
 
-def test_finalize_segments_publishes_valid_video_with_real_ffmpeg(tmp_path, monkeypatch):
+def test_finalize_segments_publishes_valid_video_with_real_ffmpeg(
+    tmp_path, monkeypatch
+):
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         pytest.skip("ffmpeg and ffprobe are required")
     dummy = _make_finalize_segment_concatenation_dummy(tmp_path, auto_save=False)
     segment_file = Path(dummy.temp_segment_files[0])
     subprocess.run(
         [
-            "ffmpeg", "-v", "error", "-f", "lavfi", "-i",
-            "testsrc2=size=32x32:rate=5", "-frames:v", "5",
-            "-c:v", "mpeg4", "-y", str(segment_file),
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=32x32:rate=5",
+            "-frames:v",
+            "5",
+            "-c:v",
+            "mpeg4",
+            "-y",
+            str(segment_file),
         ],
         check=True,
         capture_output=True,
@@ -1177,9 +1274,17 @@ def test_finalize_segments_publishes_valid_video_with_real_ffmpeg(tmp_path, monk
 
     probe = subprocess.run(
         [
-            "ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames",
-            "-show_entries", "stream=nb_read_frames", "-of",
-            "default=nokey=1:noprint_wrappers=1", str(final_output),
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-count_frames",
+            "-show_entries",
+            "stream=nb_read_frames",
+            "-of",
+            "default=nokey=1:noprint_wrappers=1",
+            str(final_output),
         ],
         check=True,
         capture_output=True,
@@ -1210,7 +1315,10 @@ def test_finalize_segment_concatenation_autosave_uses_incomplete_output_suffix(
     assert saved_workspaces == [
         str(tmp_path / "output" / "final_output_incomplete.mp4.json")
     ]
-    assert dummy.last_processing_error == "Segment recording stopped after video read errors."
+    assert (
+        dummy.last_processing_error
+        == "Segment recording stopped after video read errors."
+    )
 
 
 def _make_store_frame_pipeline(next_frame: int = 5754, max_size: int = 8):
@@ -1254,11 +1362,19 @@ def test_legacy_manual_drop_failed_seek_still_reads_available_frames(monkeypatch
     vp.media_rotation = 0
     vp._get_target_input_height = lambda: None
     monkeypatch.setattr(media_pipeline.misc_helpers, "seek_frame", lambda *_args: False)
-    monkeypatch.setattr(media_pipeline.misc_helpers, "read_frame_gpu", lambda *_a, **_kw: (True, object()))
+    monkeypatch.setattr(
+        media_pipeline.misc_helpers,
+        "read_frame_gpu",
+        lambda *_a, **_kw: (True, object()),
+    )
 
     pipe._decode_loop()
 
-    assert [item[0] for item in pipe.raw_frame_queue.queue if item is not None] == [51, 52, 53]
+    assert [item[0] for item in pipe.raw_frame_queue.queue if item is not None] == [
+        51,
+        52,
+        53,
+    ]
     assert pipe.skipped_frames == {50}
 
 
@@ -1266,15 +1382,20 @@ def test_legacy_manual_drop_failed_seek_still_reads_available_frames(monkeypatch
     ("earlier_frame_pending", "later_frame_buffered"),
     [(True, True), (False, True), (False, False)],
 )
-def test_checkpoint_drains_tail_in_order(monkeypatch, earlier_frame_pending, later_frame_buffered):
+def test_checkpoint_drains_tail_in_order(
+    monkeypatch, earlier_frame_pending, later_frame_buffered
+):
     from app.processors.video_utils import media_pipeline
 
     earlier, later = 41618, 41619
     pipe = _make_store_frame_pipeline(next_frame=earlier)
     pipe.feeder_thread = SimpleNamespace(is_alive=lambda: False)
     pipe.main_window = SimpleNamespace(
-        control={}, markers={}, models_processor=MagicMock(),
-        videoSeekSlider=MagicMock(), videoSeekLineEdit=MagicMock(),
+        control={},
+        markers={},
+        models_processor=MagicMock(),
+        videoSeekSlider=MagicMock(),
+        videoSeekLineEdit=MagicMock(),
     )
     pipe.recording_input_eof = True
     pipe._last_gpu_preview_update_sec = 0.0
@@ -1295,9 +1416,15 @@ def test_checkpoint_drains_tail_in_order(monkeypatch, earlier_frame_pending, lat
     vp._finalize_default_style_recording = MagicMock()
     vp.rolling_recording = MagicMock()
     vp.frames_written = 0
-    monkeypatch.setattr(media_pipeline.common_widget_actions, "get_pixmap_from_frame", MagicMock())
-    monkeypatch.setattr(media_pipeline.graphics_view_actions, "update_graphics_view", MagicMock())
-    monkeypatch.setattr(media_pipeline.video_control_actions, "update_video_time_line_edit", MagicMock())
+    monkeypatch.setattr(
+        media_pipeline.common_widget_actions, "get_pixmap_from_frame", MagicMock()
+    )
+    monkeypatch.setattr(
+        media_pipeline.graphics_view_actions, "update_graphics_view", MagicMock()
+    )
+    monkeypatch.setattr(
+        media_pipeline.video_control_actions, "update_video_time_line_edit", MagicMock()
+    )
 
     frame = np.zeros((2, 2, 3), dtype=np.uint8)
     if not later_frame_buffered:
@@ -1320,7 +1447,9 @@ def test_checkpoint_drains_tail_in_order(monkeypatch, earlier_frame_pending, lat
     pipe.store_frame_to_display(earlier, frame, from_signal=False)
     pipe.display_next_frame()
     expected = [earlier, later] if earlier_frame_pending else [later]
-    assert [call.args[1] for call in vp.rolling_recording.write.call_args_list] == expected
+    assert [
+        call.args[1] for call in vp.rolling_recording.write.call_args_list
+    ] == expected
     vp._finalize_default_style_recording.assert_called_once()
 
 
@@ -1359,9 +1488,13 @@ def test_capped_eof_drains_output_frames(planned_end, exit_code, early_error):
     [(50, 0, True), (52, 0, True), (53, 0, False), (51, 1, False)],
 )
 @pytest.mark.parametrize("drop_failed_frame", [False, True])
-def test_recoverable_cap_uses_actual_eof(planned_end, exit_code, clean_eof, drop_failed_frame):
+def test_recoverable_cap_uses_actual_eof(
+    planned_end, exit_code, clean_eof, drop_failed_frame
+):
     pipe = _make_store_frame_pipeline(next_frame=50)
-    pipe.main_window = SimpleNamespace(control={}, dropped_frames={52} if drop_failed_frame else set())
+    pipe.main_window = SimpleNamespace(
+        control={}, dropped_frames={52} if drop_failed_frame else set()
+    )
     pipe.raw_frame_queue = queue.Queue()
     pipe.skipped_frames = set()
     pipe.stopped_by_error_limit = False
@@ -1391,7 +1524,11 @@ def test_recoverable_cap_uses_actual_eof(planned_end, exit_code, clean_eof, drop
 )
 @pytest.mark.parametrize("selected_range", [False, True])
 def test_bad_frame_uses_original_recording_end(
-    monkeypatch, source_end, queued_frames, skipped, selected_range,
+    monkeypatch,
+    source_end,
+    queued_frames,
+    skipped,
+    selected_range,
 ):
     from app.processors.video_utils import media_pipeline
 
@@ -1414,7 +1551,8 @@ def test_bad_frame_uses_original_recording_end(
     vp._get_target_input_height = lambda: None
     monkeypatch.setattr(media_pipeline.misc_helpers, "seek_frame", lambda *_: True)
     monkeypatch.setattr(
-        media_pipeline.misc_helpers, "read_frame_gpu",
+        media_pipeline.misc_helpers,
+        "read_frame_gpu",
         lambda *_a, **_kw: (
             vp.current_frame_number <= source_end and vp.current_frame_number != 101,
             object(),
@@ -1466,7 +1604,12 @@ def test_uncapped_checkpoint_drains_to_actual_end_with_bounded_retries(
     pipe._decode_loop()
 
     assert attempts == list(range(50, last_attempt + 1))
-    assert [number for number, _ in list(pipe.raw_frame_queue.queue)[:-1]] == [50, 51, 52, 53]
+    assert [number for number, _ in list(pipe.raw_frame_queue.queue)[:-1]] == [
+        50,
+        51,
+        52,
+        53,
+    ]
     assert vp.max_frame_number == 53
     assert pipe.recording_input_eof is expected_eof
     assert pipe.stopped_by_error_limit is not expected_eof
@@ -1489,13 +1632,18 @@ def test_uncapped_bad_frame_past_estimate_does_not_truncate(monkeypatch):
     vp._get_target_input_height = lambda: None
     monkeypatch.setattr(media_pipeline.misc_helpers, "seek_frame", lambda *_: True)
     monkeypatch.setattr(
-        media_pipeline.misc_helpers, "read_frame_gpu",
+        media_pipeline.misc_helpers,
+        "read_frame_gpu",
         lambda *_a, **_kw: (vp.current_frame_number in {50, 52, 53}, object()),
     )
 
     pipe._decode_loop()
 
-    assert [number for number, _ in list(pipe.raw_frame_queue.queue)[:-1]] == [50, 52, 53]
+    assert [number for number, _ in list(pipe.raw_frame_queue.queue)[:-1]] == [
+        50,
+        52,
+        53,
+    ]
     assert pipe.skipped_frames == {51}
     assert vp.max_frame_number == 53
     assert pipe.recording_input_eof is True
@@ -1503,10 +1651,18 @@ def test_uncapped_bad_frame_past_estimate_does_not_truncate(monkeypatch):
 
 @pytest.mark.parametrize(
     ("expected_end", "software_end", "verified", "shortfall", "bad_frame"),
-    [(54, 53, True, 1, None), (55, 55, True, 0, None), (83, 53, True, 30, None),
-     (84, 53, True, None, None), (54, 53, False, None, None), (56, 56, True, 0, 54)],
+    [
+        (54, 53, True, 1, None),
+        (55, 55, True, 0, None),
+        (83, 53, True, 30, None),
+        (84, 53, True, None, None),
+        (54, 53, False, None, None),
+        (56, 56, True, 0, 54),
+    ],
 )
-def test_uncapped_tail_verification(monkeypatch, expected_end, software_end, verified, shortfall, bad_frame):
+def test_uncapped_tail_verification(
+    monkeypatch, expected_end, software_end, verified, shortfall, bad_frame
+):
     from app.processors.video_utils import media_pipeline
 
     pipe = _make_store_frame_pipeline(next_frame=50)
@@ -1528,7 +1684,10 @@ def test_uncapped_tail_verification(monkeypatch, expected_end, software_end, ver
 
     def read(capture, *_args, **_kwargs):
         end = software_end if capture is software else 53
-        return vp.current_frame_number <= end and vp.current_frame_number != bad_frame, frame
+        return (
+            vp.current_frame_number <= end and vp.current_frame_number != bad_frame,
+            frame,
+        )
 
     verify = MagicMock(return_value=software if verified else None)
     monkeypatch.setattr(pipe, "_open_verified_software_tail", verify)
@@ -1570,8 +1729,14 @@ def test_encoder_probe_can_read_past_bad_checkpoint_start(monkeypatch):
     monkeypatch.setattr(video_processor.misc_helpers, "seek_frame", seek)
     monkeypatch.setattr(video_processor.misc_helpers, "read_frame", read)
 
-    assert VideoProcessor._probe_readable_recording_frame(vp, 100, 104, None) == (True, frame)
-    assert [call.args for call in seek.call_args_list] == [(capture, 101), (capture, 102)]
+    assert VideoProcessor._probe_readable_recording_frame(vp, 100, 104, None) == (
+        True,
+        frame,
+    )
+    assert [call.args for call in seek.call_args_list] == [
+        (capture, 101),
+        (capture, 102),
+    ]
 
 
 def test_store_frame_to_display_never_evicts_future_frames_past_60_frame_burst():
@@ -1986,7 +2151,9 @@ def test_recovery_marker_uses_original_range_and_capped_grid():
     mp = MediaPipeline.__new__(MediaPipeline)
     mp.main_window = SimpleNamespace(markers={1: {}, 2: {}, 5: {}, 8: {}})
     mp.vp = SimpleNamespace(
-        _used_ffmpeg_cap=False, fps=30.0, recording_source_fps=50.0,
+        _used_ffmpeg_cap=False,
+        fps=30.0,
+        recording_source_fps=50.0,
         rolling_recording=SimpleNamespace(
             checkpoint=SimpleNamespace(data={"segments": [[2, 100]]})
         ),
@@ -2546,7 +2713,10 @@ def test_ffmpeg_postprocessor_concatenate_segments_video_only(monkeypatch):
         is False
     )
 
-def test_target_still_reuses_decode_across_sizes_and_refreshes_on_replacement(tmp_path, monkeypatch):
+
+def test_target_still_reuses_decode_across_sizes_and_refreshes_on_replacement(
+    tmp_path, monkeypatch
+):
     from app.helpers import miscellaneous
 
     path = tmp_path / "target.png"

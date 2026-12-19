@@ -149,10 +149,12 @@ def test_restoring_marker_does_not_replace_saved_values(editor):
     editor.selected_target_face_id = "face"
     editor.target_faces = {"face": object()}
     editor.parameters = {"face": params.copy()}
-    editor.markers = {0: {
-        "parameters": {"face": params.copy()},
-        "control": {"ForceFragmentedRecordingToggle": False},
-    }}
+    editor.markers = {
+        0: {
+            "parameters": {"face": params.copy()},
+            "control": {"ForceFragmentedRecordingToggle": False},
+        }
+    }
     editor.control = {"ForceFragmentedRecordingToggle": True}
     video_control_actions.update_parameters_and_control_from_marker(editor, 0)
     video_control_actions.update_widget_values_from_markers(editor, 0)

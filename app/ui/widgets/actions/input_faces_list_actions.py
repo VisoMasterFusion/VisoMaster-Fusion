@@ -146,10 +146,9 @@ def on_input_faces_subfolders_toggled(main_window: "MainWindow", checked: bool) 
     from app.ui.widgets.actions import list_view_actions, video_control_actions
 
     main_window.control["InputFacesFolderRecursiveToggle"] = bool(checked)
-    if (
-        getattr(main_window, "_loaded_input_face_folder_paths", None)
-        and not video_control_actions.is_issue_scan_active(main_window)
-    ):
+    if getattr(
+        main_window, "_loaded_input_face_folder_paths", None
+    ) and not video_control_actions.is_issue_scan_active(main_window):
         list_view_actions.reload_loaded_input_face_folders(main_window)
 
 

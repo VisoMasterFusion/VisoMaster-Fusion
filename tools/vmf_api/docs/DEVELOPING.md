@@ -69,7 +69,7 @@ commands, `quit`) is the check after a VisoMaster update.
        """One line for the reference. Details after."""
        mw = ctx.mw
        ...
-       return {"done": True}          # JSON-serializable
+       return {"done": True}  # JSON-serializable
    ```
    - `write=True` for anything that changes VisoMaster: refused while busy, before the function runs.
    - `main_thread=False` only for plain reads that never touch Qt (they run in the HTTP thread, e.g. polled during a recording).

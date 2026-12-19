@@ -134,11 +134,17 @@ class ThumbnailManager:
             str: A unique MD5 hash string for the file.
         """
         name = os.path.basename(file_path)
-        file_size = source_stat.st_size if source_stat is not None else os.path.getsize(file_path)
+        file_size = (
+            source_stat.st_size
+            if source_stat is not None
+            else os.path.getsize(file_path)
+        )
         hash_input = f"{name}_{file_size}"
         return hashlib.md5(hash_input.encode("utf-8")).hexdigest()
 
-    def get_thumbnail_path(self, file_path: str, *, source_stat=None) -> Tuple[str, str]:
+    def get_thumbnail_path(
+        self, file_path: str, *, source_stat=None
+    ) -> Tuple[str, str]:
         """
         Generates the potential paths for a thumbnail (PNG and JPG).
 
@@ -153,7 +159,9 @@ class ThumbnailManager:
         jpg_path = os.path.join(self.thumbnail_dir, f"{file_hash}.jpg")
         return png_path, jpg_path
 
-    def find_existing_thumbnail(self, file_path: str, *, source_stat=None) -> str | None:
+    def find_existing_thumbnail(
+        self, file_path: str, *, source_stat=None
+    ) -> str | None:
         """
         Checks for an existing thumbnail file (PNG or JPG) and returns its path.
 
@@ -171,7 +179,9 @@ class ThumbnailManager:
                 return jpg_path
         return None
 
-    def _build_metadata_payload(self, file_path: str, metadata, source_stat=None) -> str | None:
+    def _build_metadata_payload(
+        self, file_path: str, metadata, source_stat=None
+    ) -> str | None:
         if metadata is None:
             return None
 
@@ -194,7 +204,9 @@ class ThumbnailManager:
         }
         return json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
 
-    def _metadata_payload_is_current(self, payload: dict, file_path: str, source_stat=None) -> bool:
+    def _metadata_payload_is_current(
+        self, payload: dict, file_path: str, source_stat=None
+    ) -> bool:
         try:
             stat = source_stat if source_stat is not None else os.stat(file_path)
         except OSError:
@@ -222,7 +234,9 @@ class ThumbnailManager:
         except (TypeError, ValueError):
             return None
 
-    def get_thumbnail_metadata(self, thumbnail_path: str, file_path: str, *, source_stat=None):
+    def get_thumbnail_metadata(
+        self, thumbnail_path: str, file_path: str, *, source_stat=None
+    ):
         """Read cached media metadata embedded in a thumbnail image."""
         try:
             with self._lock:
@@ -253,7 +267,12 @@ class ThumbnailManager:
         return self._metadata_from_payload(payload, file_path, source_stat)
 
     def create_thumbnail(
-        self, frame: np.ndarray, file_path: str | Path, metadata=None, *, source_stat=None
+        self,
+        frame: np.ndarray,
+        file_path: str | Path,
+        metadata=None,
+        *,
+        source_stat=None,
     ) -> Optional[str]:
         """
         Saves a given frame as an optimized thumbnail image.
@@ -1426,7 +1445,9 @@ def open_video_capture(
     )
 
     return _open_nv_or_cv(
-        media_path, prefer_gpu=prefer_gpu, gpu_id=gpu_id,
+        media_path,
+        prefer_gpu=prefer_gpu,
+        gpu_id=gpu_id,
         opencv_open_timeout_ms=opencv_open_timeout_ms,
     )
 
