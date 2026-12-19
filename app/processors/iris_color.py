@@ -147,6 +147,7 @@ class _CardSnapshot:
 class _TargetSourcesSnapshot:
     cards: list[_CardSnapshot]
     embed_profiles: list[tuple[str, dict[str, Any]]]
+    embed_tokens: tuple[tuple[Any, ...], ...] = ()
 
 
 class _RuntimeIrisProfile(dict):
@@ -1867,7 +1868,7 @@ def _analyze_card_snapshot(
             with _SOURCE_LOCK:
                 _samples[key] = _SampleCacheEntry(
                     profile=profile,
-                    has_thumbnail=bool(profile.get("thumbnail_png_b64")),
+                    has_thumbnail=bool(include_thumbnail),
                     cached_at=time.monotonic(),
                 )
                 _samples.move_to_end(key)
@@ -2115,34 +2116,40 @@ def snapshot_target_sources(
     if mw is None:
         return None
 
-    cards_map = dict(_safe_dict_items(getattr(mw, "input_faces", None)))
-    all_embeds = _collect_all_merged_embeddings(mw)
-
     assigned_inputs = _safe_dict_keys(getattr(target, "assigned_input_faces", None))
     assigned_embeds = _safe_dict_keys(
         getattr(target, "assigned_merged_embeddings", None)
     )
 
+    cards_map = getattr(mw, "input_faces", None)
+    all_embeds = _collect_all_merged_embeddings(mw) if assigned_embeds else {}
+
     embed_profiles: list[tuple[str, dict[str, Any]]] = []
+    embed_tokens: list[tuple[Any, ...]] = []
     for eid in assigned_embeds:
         ebtn = all_embeds.get(eid)
         if ebtn is None:
             continue
-        prof = sanitize_profile(
-            getattr(ebtn, "iris_profile", None), validate_thumbnail=False
-        )
+        raw_prof = getattr(ebtn, "iris_profile", None)
+        embed_tokens.append((eid, id(ebtn), id(raw_prof)))
+        prof = sanitize_profile(raw_prof, validate_thumbnail=False)
         if prof is not None:
             embed_profiles.append(
                 (str(getattr(ebtn, "embedding_name", "") or eid), prof)
             )
 
     card_snaps: list[_CardSnapshot] = []
-    for fid in assigned_inputs:
-        card = cards_map.get(fid)
-        if card is not None:
-            card_snaps.append(snapshot_card(fid, card))
+    if isinstance(cards_map, dict):
+        for fid in assigned_inputs:
+            card = cards_map.get(fid)
+            if card is not None:
+                card_snaps.append(snapshot_card(fid, card))
 
-    return _TargetSourcesSnapshot(cards=card_snaps, embed_profiles=embed_profiles)
+    return _TargetSourcesSnapshot(
+        cards=card_snaps,
+        embed_profiles=embed_profiles,
+        embed_tokens=tuple(embed_tokens),
+    )
 
 
 def _format_source_label(embed_names: list[str], face_count: int) -> str:
@@ -2337,15 +2344,32 @@ def tint(
     """Apply scene-illumination-aware Oklab/linear iris color correction preserving ``rgb.device``."""
     if not local_regions or not strength:
         return rgb
+    if rgb.ndim != 3:
+        return rgb
+    img_h, img_w = int(rgb.shape[1]), int(rgb.shape[2])
+    if img_h <= 0 or img_w <= 0:
+        return rgb
 
     eye_regions = _coerce_eye_regions(local_regions)
     if not eye_regions:
         return rgb
 
-    x0 = min(r.x0 for r in eye_regions)
-    y0 = min(r.y0 for r in eye_regions)
-    x1 = max(r.x0 + r.alpha.shape[1] for r in eye_regions)
-    y1 = max(r.y0 + r.alpha.shape[0] for r in eye_regions)
+    clipped_bounds: list[tuple[int, int, int, int]] = []
+    for r in eye_regions:
+        rh, rw = r.alpha.shape
+        cx0 = max(0, r.x0)
+        cy0 = max(0, r.y0)
+        cx1 = min(img_w, r.x0 + rw)
+        cy1 = min(img_h, r.y0 + rh)
+        if cx1 > cx0 and cy1 > cy0:
+            clipped_bounds.append((cx0, cy0, cx1, cy1))
+    if not clipped_bounds:
+        return rgb
+
+    x0 = min(b[0] for b in clipped_bounds)
+    y0 = min(b[1] for b in clipped_bounds)
+    x1 = max(b[2] for b in clipped_bounds)
+    y1 = max(b[3] for b in clipped_bounds)
     H = y1 - y0
     W = x1 - x0
     if H <= 0 or W <= 0:
@@ -2365,16 +2389,33 @@ def tint(
 
     for k, reg in enumerate(eye_regions):
         rh, rw = reg.alpha.shape
-        ry0 = reg.y0 - y0
-        rx0 = reg.x0 - x0
-        roi_alpha = alpha_np[ry0 : ry0 + rh, rx0 : rx0 + rw]
-        take = reg.alpha > roi_alpha
-        np.maximum(roi_alpha, reg.alpha, out=roi_alpha)
+        ix0 = max(x0, reg.x0)
+        iy0 = max(y0, reg.y0)
+        ix1 = min(x1, reg.x0 + rw)
+        iy1 = min(y1, reg.y0 + rh)
+        if ix1 <= ix0 or iy1 <= iy0:
+            continue
 
-        r_slice = r_norm_np[ry0 : ry0 + rh, rx0 : rx0 + rw]
-        r_slice[take] = reg.r_norm[take]
+        sx0 = ix0 - reg.x0
+        sy0 = iy0 - reg.y0
+        sx1 = ix1 - reg.x0
+        sy1 = iy1 - reg.y0
+        dx0 = ix0 - x0
+        dy0 = iy0 - y0
+        dx1 = ix1 - x0
+        dy1 = iy1 - y0
 
-        idx_slice = eye_idx_np[ry0 : ry0 + rh, rx0 : rx0 + rw]
+        reg_alpha = reg.alpha[sy0:sy1, sx0:sx1]
+        reg_r_norm = reg.r_norm[sy0:sy1, sx0:sx1]
+
+        roi_alpha = alpha_np[dy0:dy1, dx0:dx1]
+        take = reg_alpha > roi_alpha
+        np.maximum(roi_alpha, reg_alpha, out=roi_alpha)
+
+        r_slice = r_norm_np[dy0:dy1, dx0:dx1]
+        r_slice[take] = reg_r_norm[take]
+
+        idx_slice = eye_idx_np[dy0:dy1, dx0:dx1]
         idx_slice[take] = k
 
         # Local scene illuminant gain derived from each eye's sclera (constant per eye).
@@ -2402,7 +2443,10 @@ def tint(
         ):
             src_hwc = roi_arr[y0 - ry_off : y1 - ry_off, x0 - rx_off : x1 - rx_off]
     if src_hwc is None:
-        src_hwc = rgb[:, y0:y1, x0:x1].detach().permute(1, 2, 0).cpu().numpy()
+        roi_t = rgb[:, y0:y1, x0:x1].detach()
+        if roi_t.dtype != torch.uint8:
+            roi_t = roi_t.float()
+        src_hwc = roi_t.permute(1, 2, 0).cpu().numpy()
 
     src_act = src_hwc[active_mask]
     pixel_f = src_act.astype(np.float32)
@@ -2674,21 +2718,42 @@ def prepare_parameters(
 
         runtime_prof: _RuntimeIrisProfile | None = None
         cached = getattr(target, "_iris_runtime_cache", None)
-        if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == sig:
+        if (
+            isinstance(cached, tuple)
+            and len(cached) == 2
+            and cached[0] == sig
+            and isinstance(cached[1], _RuntimeIrisProfile)
+        ):
             runtime_prof = cached[1]
         else:
-            profile = resolve_target_iris_profile(
-                worker, target, include_thumbnail=False
+            snap = snapshot_target_sources(worker, target)
+            profile = resolve_snapshot_iris_profile(
+                worker, snap, include_thumbnail=False
             )
             if profile is not None:
                 runtime_prof = _RuntimeIrisProfile(profile)
-            # Re-read signature with updated _samples_gen after cold-cache fill.
-            new_sig = _build_runtime_source_signature(worker, target)
-            if new_sig is not None:
-                try:
-                    target._iris_runtime_cache = (new_sig, runtime_prof)
-                except (AttributeError, TypeError):
-                    pass
+                # Re-read signature with updated _samples_gen after cold-cache fill,
+                # and only cache if assignments did not change before/during inference.
+                new_sig = _build_runtime_source_signature(worker, target)
+                if new_sig is not None and snap is not None:
+                    snap_cards = tuple(
+                        (
+                            c.card_id,
+                            c.card_obj_id,
+                            c.cropped_face_id,
+                            c.media_path,
+                            c.kps5_token,
+                        )
+                        for c in snap.cards
+                    )
+                    if new_sig[:2] == sig[:2] and new_sig[:2] == (
+                        snap_cards,
+                        snap.embed_tokens,
+                    ):
+                        try:
+                            target._iris_runtime_cache = (new_sig, runtime_prof)
+                        except (AttributeError, TypeError):
+                            pass
 
         if runtime_prof is None:
             _log_once(

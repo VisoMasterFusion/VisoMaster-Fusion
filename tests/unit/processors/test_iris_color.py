@@ -1016,3 +1016,348 @@ def test_refresh_iris_source_preview_gating_and_batch_guard():
     assert detect_calls == []
 
     preview.deleteLater()
+
+
+def test_prepare_parameters_transient_failure_and_negative_ttl_recovery():
+    iris_color.clear_sample_cache()
+    open_pts = _make_synthetic_478_points(open_eye=True)
+    closed_pts = _make_synthetic_478_points(open_eye=False)
+    crop_bgr = np.full((256, 256, 3), (180, 120, 60), dtype=np.uint8)
+    card = SimpleNamespace(
+        face_id="f1",
+        media_path="",
+        embedding_store={},
+        cropped_face=crop_bgr,
+    )
+    params = {
+        **iris_color.DEFAULTS,
+        "IrisColorEnableToggle": True,
+        "IrisColorSelection": iris_color.SOURCE,
+    }
+
+    # 1. Transient failure (face_landmark_detectors is None) must NOT cache None on target.
+    target = SimpleNamespace(assigned_input_faces={"f1": object()})
+    worker_no_det = SimpleNamespace(
+        function_worker=SimpleNamespace(face_landmark_detectors=None),
+        main_window=SimpleNamespace(input_faces={"f1": card}),
+    )
+    p_fail = iris_color.prepare_parameters(params, target, worker_no_det)
+    assert "_iris_profile" not in p_fail
+    assert getattr(target, "_iris_runtime_cache", None) is None
+
+    # Restoring the detector immediately succeeds on the next call.
+    worker_ok = SimpleNamespace(
+        function_worker=SimpleNamespace(
+            face_landmark_detectors=SimpleNamespace(
+                detect_face_landmark_478_aligned=lambda _t: open_pts
+            )
+        ),
+        main_window=SimpleNamespace(input_faces={"f1": card}),
+    )
+    p_ok = iris_color.prepare_parameters(params, target, worker_ok)
+    assert "_iris_profile" in p_ok
+    assert "_iris_sample_rgb" in p_ok
+    assert getattr(target, "_iris_runtime_cache", None) is not None
+
+    # 2. Genuine no-eye detection uses _samples 30s negative TTL without permanent target None cache.
+    iris_color.clear_sample_cache()
+    target_neg = SimpleNamespace(assigned_input_faces={"f1": object()})
+    neg_calls: list[int] = []
+    state = {"pts": closed_pts}
+
+    class SwitchableDetector:
+        def detect_face_landmark_478_aligned(self, _t):
+            neg_calls.append(1)
+            return state["pts"]
+
+    worker_sw = SimpleNamespace(
+        function_worker=SimpleNamespace(face_landmark_detectors=SwitchableDetector()),
+        main_window=SimpleNamespace(input_faces={"f1": card}),
+    )
+    assert "_iris_profile" not in iris_color.prepare_parameters(
+        params, target_neg, worker_sw
+    )
+    assert getattr(target_neg, "_iris_runtime_cache", None) is None
+    assert len(neg_calls) == 1
+
+    # Second call within TTL hits _samples negative cache (0 extra detector calls).
+    assert "_iris_profile" not in iris_color.prepare_parameters(
+        params, target_neg, worker_sw
+    )
+    assert getattr(target_neg, "_iris_runtime_cache", None) is None
+    assert len(neg_calls) == 1
+
+    # Once negative TTL expires and eyes open, prepare_parameters recovers.
+    with iris_color._SOURCE_LOCK:
+        for entry in iris_color._samples.values():
+            entry.cached_at -= iris_color._NEGATIVE_CACHE_TTL_SEC + 5.0
+    state["pts"] = open_pts
+    p_rec = iris_color.prepare_parameters(params, target_neg, worker_sw)
+    assert "_iris_profile" in p_rec
+    assert len(neg_calls) == 2
+
+
+def test_prepare_parameters_mid_flight_reassignment_does_not_poison_cache():
+    iris_color.clear_sample_cache()
+    pts = _make_synthetic_478_points(open_eye=True)
+    # Face A: strong blue (BGR: B=200, G=110, R=50 -> RGB: R=50, G=110, B=200)
+    card_a = SimpleNamespace(
+        face_id="faceA",
+        media_path="",
+        embedding_store={},
+        cropped_face=np.full((256, 256, 3), (200, 110, 50), dtype=np.uint8),
+    )
+    # Face B: strong green (BGR: B=60, G=185, R=65 -> RGB: R=65, G=185, B=60)
+    card_b = SimpleNamespace(
+        face_id="faceB",
+        media_path="",
+        embedding_store={},
+        cropped_face=np.full((256, 256, 3), (60, 185, 65), dtype=np.uint8),
+    )
+    target = SimpleNamespace(assigned_input_faces={"faceA": object()})
+    switched = {"done": False}
+
+    class ReassigningDetector:
+        def detect_face_landmark_478_aligned(self, _t):
+            if not switched["done"]:
+                switched["done"] = True
+                # Simulate user switching target from Face A to Face B mid-inference.
+                target.assigned_input_faces = {"faceB": object()}
+            return pts
+
+    worker = SimpleNamespace(
+        function_worker=SimpleNamespace(face_landmark_detectors=ReassigningDetector()),
+        main_window=SimpleNamespace(input_faces={"faceA": card_a, "faceB": card_b}),
+    )
+    params = {
+        **iris_color.DEFAULTS,
+        "IrisColorEnableToggle": True,
+        "IrisColorSelection": iris_color.SOURCE,
+    }
+
+    iris_color.prepare_parameters(params, target, worker)
+    # Must NOT have cached (sig_B, profile_A) on target.
+    assert getattr(target, "_iris_runtime_cache", None) is None
+
+    # Subsequent frame for Face B resolves Face B's green profile and caches it.
+    p_b = iris_color.prepare_parameters(params, target, worker)
+    assert "_iris_sample_rgb" in p_b
+    r_b, g_b, b_b = p_b["_iris_sample_rgb"]
+    assert g_b > b_b + 40.0 and g_b > r_b + 40.0
+    assert getattr(target, "_iris_runtime_cache", None) is not None
+
+
+def test_has_thumbnail_empty_encode_does_not_loop_cache_misses(monkeypatch):
+    iris_color.clear_sample_cache()
+    pts = _make_synthetic_478_points(open_eye=True)
+    monkeypatch.setattr(iris_color, "_encode_eye_thumbnail_b64", lambda _img, _eye: "")
+
+    calls: list[int] = []
+
+    class CountingDetector:
+        def detect_face_landmark_478_aligned(self, _t):
+            calls.append(1)
+            return pts
+
+    card = SimpleNamespace(
+        face_id="f1",
+        media_path="",
+        embedding_store={},
+        cropped_face=np.full((256, 256, 3), (180, 120, 60), dtype=np.uint8),
+    )
+    worker = SimpleNamespace(
+        function_worker=SimpleNamespace(face_landmark_detectors=CountingDetector()),
+        main_window=SimpleNamespace(input_faces={"f1": card}),
+    )
+    target = SimpleNamespace(assigned_input_faces={"f1": object()})
+
+    # 1. Non-thumbnail lookup populates cache with has_thumbnail=False.
+    p0 = iris_color.resolve_target_iris_profile(worker, target, include_thumbnail=False)
+    assert p0 is not None
+    assert p0["thumbnail_png_b64"] == ""
+    assert len(calls) == 1
+
+    # 2. First include_thumbnail=True upgrades cache once (even though thumbnail encodes as "").
+    p1 = iris_color.resolve_target_iris_profile(worker, target, include_thumbnail=True)
+    assert p1 is not None
+    assert p1["thumbnail_png_b64"] == ""
+    assert len(calls) == 2
+
+    # 3. Repeated include_thumbnail=True and peek_cached_target_iris_profile must HIT cache.
+    p2 = iris_color.resolve_target_iris_profile(worker, target, include_thumbnail=True)
+    assert p2 is not None
+    assert len(calls) == 2
+
+    cached, needs_async = iris_color.peek_cached_target_iris_profile(worker, target)
+    assert cached is not None
+    assert needs_async is False
+    assert len(calls) == 2
+
+
+def test_tint_bfloat16_and_out_of_bounds_eye_regions():
+    pts = _make_synthetic_478_points(open_eye=True)
+    regs = iris_color.regions(pts, scale=0.98)
+
+    # 1. Direct tint() on torch.bfloat16 tensor.
+    rgb_bf16 = torch.full((3, 512, 512), 110.0, dtype=torch.bfloat16)
+    out_bf16 = iris_color.tint(
+        rgb_bf16, regs, iris_color.PALETTE["Blue"], strength=90, lift=6
+    )
+    assert out_bf16.dtype == torch.bfloat16
+    px = out_bf16[:, 210, 172].float().tolist()
+    assert px[2] > px[0] + 15.0
+
+    # 2. apply() with auto_fit=False on torch.bfloat16 tensor.
+    worker = SimpleNamespace(
+        is_single_frame=True,
+        video_processor=SimpleNamespace(recording=False),
+        function_worker=SimpleNamespace(
+            face_landmark_detectors=SimpleNamespace(
+                detect_face_landmark_478_aligned=lambda _t: pts
+            )
+        ),
+        main_window=SimpleNamespace(input_faces={}),
+    )
+    params = {
+        **iris_color.DEFAULTS,
+        "IrisColorEnableToggle": True,
+        "IrisColorSelection": "Green",
+        "IrisColorAutoFitToggle": False,
+    }
+    out_apply = iris_color.apply(rgb_bf16, params, worker)
+    assert out_apply.dtype == torch.bfloat16
+    g_px = out_apply[:, 210, 172].float().tolist()
+    assert g_px[1] > g_px[0] and g_px[1] > g_px[2]
+
+    # 3. Out-of-bounds EyeRegion / tuple coordinates are clamped cleanly without crashing.
+    small = torch.full((3, 64, 64), 110, dtype=torch.uint8)
+    alpha_24 = np.ones((24, 24), dtype=np.float32)
+
+    # Partially negative coords.
+    out_neg = iris_color.tint(
+        small, [(-8, -6, alpha_24)], iris_color.PALETTE["Blue"], strength=90, lift=0
+    )
+    assert out_neg[:, 0, 0].tolist()[2] > out_neg[:, 0, 0].tolist()[0] + 15
+    assert out_neg[:, 60, 60].tolist() == [110, 110, 110]
+
+    # Partially exceeding right/bottom edge.
+    out_pos = iris_color.tint(
+        small, [(52, 50, alpha_24)], iris_color.PALETTE["Blue"], strength=90, lift=0
+    )
+    assert out_pos[:, 63, 63].tolist()[2] > out_pos[:, 63, 63].tolist()[0] + 15
+    assert out_pos[:, 0, 0].tolist() == [110, 110, 110]
+
+    # Completely out-of-bounds regions return input tensor unchanged.
+    alpha_10 = np.ones((10, 10), dtype=np.float32)
+    out_oob = iris_color.tint(
+        small,
+        [(-40, -40, alpha_10), (100, 100, alpha_10)],
+        iris_color.PALETTE["Blue"],
+        strength=90,
+        lift=0,
+    )
+    assert out_oob is small
+
+    # Mix of completely OOB region + valid in-bounds region.
+    out_mix = iris_color.tint(
+        small,
+        [(-40, -40, alpha_10), (20, 20, np.ones((12, 12), dtype=np.float32))],
+        iris_color.PALETTE["Blue"],
+        strength=90,
+        lift=0,
+    )
+    assert out_mix[:, 25, 25].tolist()[2] > out_mix[:, 25, 25].tolist()[0] + 15
+
+
+def test_clear_sample_cache_called_on_input_faces_clear(monkeypatch):
+    from app.ui.widgets.actions import card_actions, list_view_actions
+
+    pts = _make_synthetic_478_points(open_eye=True)
+    crop_bgr = np.full((256, 256, 3), (180, 120, 60), dtype=np.uint8)
+
+    def _populate_cache():
+        iris_color.clear_sample_cache()
+        card = SimpleNamespace(
+            face_id="f1",
+            media_path="",
+            embedding_store={},
+            cropped_face=crop_bgr,
+        )
+        worker = SimpleNamespace(
+            function_worker=SimpleNamespace(
+                face_landmark_detectors=SimpleNamespace(
+                    detect_face_landmark_478_aligned=lambda _t: pts
+                )
+            ),
+            main_window=SimpleNamespace(input_faces={"f1": card}),
+        )
+        target = SimpleNamespace(assigned_input_faces={"f1": object()})
+        prof = iris_color.resolve_target_iris_profile(worker, target)
+        assert prof is not None
+        assert len(iris_color._samples) == 1
+
+    monkeypatch.setattr(
+        "app.ui.widgets.actions.video_control_actions.block_if_issue_scan_active",
+        lambda *_args, **_kwargs: False,
+    )
+
+    # 1. card_actions.clear_input_faces clears iris sample cache.
+    _populate_cache()
+    monkeypatch.setattr(
+        card_actions.common_widget_actions,
+        "refresh_frame",
+        lambda **_kwargs: None,
+    )
+    dummy_card = SimpleNamespace(
+        embedding_store={},
+        cropped_face=crop_bgr,
+        kv_map=None,
+        deleteLater=lambda: None,
+    )
+    mw_card = SimpleNamespace(
+        inputFacesList=SimpleNamespace(clear=lambda: None),
+        input_faces={"f1": dummy_card},
+        target_faces={},
+        video_processor=SimpleNamespace(ui_state_is_dirty=False),
+    )
+    card_actions.clear_input_faces(mw_card)  # type: ignore[arg-type]
+    assert len(iris_color._samples) == 0
+
+    # 2. list_view_actions.clear_all_input_faces clears iris sample cache.
+    _populate_cache()
+    monkeypatch.setattr(
+        list_view_actions.common_widget_actions,
+        "refresh_frame",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        "app.ui.widgets.actions.input_faces_list_actions.update_input_faces_folder_button_tooltip",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        "app.ui.widgets.actions.input_faces_list_actions.refresh_input_faces_dimension_slider_bounds",
+        lambda *_args, **_kwargs: None,
+    )
+    dummy_btn = SimpleNamespace(
+        face_id="f1",
+        kv_map=None,
+        cropped_face=crop_bgr,
+        embedding_store={},
+        remove_kv_data_file=lambda: None,
+        _remove_face_from_lists=lambda: None,
+        deleteLater=lambda: None,
+    )
+    mw_list = SimpleNamespace(
+        control={"SkipClearConfirmationToggle": True},
+        input_faces={"f1": dummy_btn},
+        target_faces={},
+        inputFacesList=SimpleNamespace(clear=lambda: None, count=lambda: 1),
+        inputFacesPathLineEdit=SimpleNamespace(
+            setText=lambda _v: None, setToolTip=lambda _v: None
+        ),
+        last_input_media_folder_path="E:/faces",
+        placeholder_update_signal=SimpleNamespace(emit=lambda *_a: None),
+        input_faces_loader_worker=None,
+    )
+    assert list_view_actions.clear_all_input_faces(mw_list) is True  # type: ignore[arg-type]
+    assert len(iris_color._samples) == 0

@@ -107,6 +107,9 @@ def clear_input_faces(main_window: "MainWindow"):
         input_face.deleteLater()
 
     main_window.input_faces.clear()
+    from app.processors import iris_color
+
+    iris_color.clear_sample_cache()
 
     for target_face in main_window.target_faces.values():
         target_face.assigned_input_faces = {}

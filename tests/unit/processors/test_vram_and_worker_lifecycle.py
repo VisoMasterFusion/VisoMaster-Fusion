@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from contextlib import contextmanager
+import os
 import queue
 import subprocess
+import tempfile
 import threading
 import time
 from types import SimpleNamespace
@@ -290,7 +292,12 @@ def _bare_mp(**attrs):
         ("CUDAExecutionProvider", {"device_id": 0}),
         "CPUExecutionProvider",
     ]
-    mp.trt_ep_options = {"device_id": 0, "trt_engine_cache_path": "tensorrt-engines"}
+    mp.trt_ep_options = {
+        "device_id": 0,
+        "trt_engine_cache_path": os.path.join(
+            tempfile.gettempdir(), "vmf_test_isolated_trt_cache"
+        ),
+    }
     mp.cpu_ep_options = {}
     mp.model_lock = threading.RLock()
     mp.dfm_inference_lock = threading.Lock()

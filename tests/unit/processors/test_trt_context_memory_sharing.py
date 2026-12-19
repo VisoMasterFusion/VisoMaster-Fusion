@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import tempfile
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from app.processors.models_data import (
     trt_context_memory_sharing_models,
@@ -13,11 +19,16 @@ from app.processors.models_data import (
 )
 from app.processors.models_processor import ModelsProcessor
 
+_ISOLATED_DEFAULT_TRT_CACHE = os.path.join(
+    tempfile.gettempdir(), "vmf_test_isolated_trt_cache"
+)
+
 
 def _make_processor(
     *,
     provider_name: str = "TensorRT",
     control: dict | None = None,
+    cache_dir: str | Path | None = None,
 ) -> ModelsProcessor:
     mp = ModelsProcessor.__new__(ModelsProcessor)
     mp.provider_name = provider_name
@@ -26,7 +37,12 @@ def _make_processor(
         ("CUDAExecutionProvider", {"device_id": 0}),
         "CPUExecutionProvider",
     ]
-    mp.trt_ep_options = {"device_id": 0}
+    mp.trt_ep_options = {
+        "device_id": 0,
+        "trt_engine_cache_path": (
+            str(cache_dir) if cache_dir is not None else _ISOLATED_DEFAULT_TRT_CACHE
+        ),
+    }
     mp.model_lock = threading.RLock()
     mp.models = {}
     mp.models_path = {}
@@ -110,7 +126,7 @@ def test_unload_mismatched_is_noop_on_non_tensorrt_provider():
     assert mp.models[heavy_model] is heavy_session
 
 
-def test_load_model_respects_trt_context_memory_sharing_toggle():
+def test_load_model_respects_trt_context_memory_sharing_toggle(tmp_path):
     heavy_model = "FaceParser"
     assert heavy_model in trt_context_memory_sharing_models
 
@@ -125,6 +141,7 @@ def test_load_model_respects_trt_context_memory_sharing_toggle():
         mp = _make_processor(
             provider_name="TensorRT",
             control={"TrtContextMemorySharingToggle": toggle_value},
+            cache_dir=tmp_path / "tensorrt-engines",
         )
         mp.models[heavy_model] = None
         mp.models_path[heavy_model] = "dummy_face_parser.onnx"
@@ -192,6 +209,7 @@ def test_load_model_skips_direct_ep_context_when_trt_context_memory_sharing_enab
         mp = _make_processor(
             provider_name="TensorRT-Engine",
             control={"TrtContextMemorySharingToggle": toggle_value},
+            cache_dir=tmp_path / "tensorrt-engines",
         )
         mp.models[model_name] = None
         mp.models_path[model_name] = str(onnx_file)
@@ -286,7 +304,10 @@ def _bare_trt_mp(**attrs: Any) -> ModelsProcessor:
         ("CUDAExecutionProvider", {"device_id": 0}),
         "CPUExecutionProvider",
     ]
-    mp.trt_ep_options = {"device_id": 0, "trt_engine_cache_path": "tensorrt-engines"}
+    mp.trt_ep_options = {
+        "device_id": 0,
+        "trt_engine_cache_path": _ISOLATED_DEFAULT_TRT_CACHE,
+    }
     mp.model_lock = threading.RLock()
     mp.dfm_inference_lock = threading.Lock()
     mp.models = {}
@@ -599,8 +620,11 @@ def test_clean_tensorrt_cache_is_delimiter_bounded(tmp_path):
     assert similar_prefix.exists()
 
 
-def test_load_model_clears_cancel_event_synchronously_before_emit():
+def test_load_model_clears_cancel_event_synchronously_before_emit(tmp_path):
+    cache_dir = tmp_path / "tensorrt-engines"
+    cache_dir.mkdir()
     mp = _bare_trt_mp(
+        trt_ep_options={"device_id": 0, "trt_engine_cache_path": str(cache_dir)},
         models={"RetinaFace": None},
         models_path={"RetinaFace": "dummy_retina.onnx"},
     )
@@ -608,6 +632,7 @@ def test_load_model_clears_cancel_event_synchronously_before_emit():
         expected_seconds=lambda _n: -1.0, record=lambda *_a: None
     )
     mp._check_tensorrt_cache_state = MagicMock(return_value=None)
+    mp._resolve_valid_tensorrt_cache = MagicMock(return_value=(None, None, None))
     mp._ensure_trt_ready_onnx = lambda _n, p: p
 
     cancel_was_cleared_before_emit: list[bool] = []
@@ -1184,3 +1209,34 @@ def test_models_processor_engine_precision_matrix_force_unload_scope_and_unload_
     mp.unload_dfm_model("model_a.dfm", force_immediate=True)
     assert "model_a.dfm" not in mp.dfm_models
     assert released_sessions == [id(sess_obj)]
+
+
+def test_live_workspace_models_and_engines_guard_blocks_mutations(tmp_path):
+    project_root = Path(__file__).resolve().parents[3]
+    protected_targets = (
+        project_root / "tensorrt-engines" / "__guard_probe_nonexistent__.engine",
+        project_root / "model_assets" / "__guard_probe_nonexistent__.onnx",
+    )
+
+    for target in protected_targets:
+        with pytest.raises(AssertionError, match="live workspace path"):
+            os.remove(target)
+        with pytest.raises(AssertionError, match="live workspace path"):
+            os.unlink(target)
+        with pytest.raises(AssertionError, match="live workspace path"):
+            os.replace(tmp_path / "src.tmp", target)
+        with pytest.raises(AssertionError, match="live workspace path"):
+            shutil.rmtree(target)
+        with pytest.raises(AssertionError, match="live workspace path"):
+            target.unlink()
+        with pytest.raises(AssertionError, match="live workspace path"):
+            (tmp_path / "src.tmp").replace(target)
+
+    # Normal deletions and replacements inside tmp_path remain allowed.
+    temp_a = tmp_path / "a.tmp"
+    temp_b = tmp_path / "b.tmp"
+    temp_a.write_bytes(b"ok")
+    temp_a.replace(temp_b)
+    assert temp_b.exists()
+    os.remove(temp_b)
+    assert not temp_b.exists()

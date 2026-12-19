@@ -1949,6 +1949,9 @@ def clear_all_input_faces(main_window: "MainWindow") -> bool:
             input_face_button.deleteLater()
 
     main_window.input_faces.clear()
+    from app.processors import iris_color
+
+    iris_color.clear_sample_cache()
     gc.collect()
     platform_support.empty_cache()
     main_window._loaded_input_face_folder_paths = []
@@ -2054,6 +2057,9 @@ def delete_all_input_faces_to_trash(main_window: "MainWindow") -> bool:
     platform_support.empty_cache()
 
     if not main_window.input_faces:
+        from app.processors import iris_color
+
+        iris_color.clear_sample_cache()
         main_window._loaded_input_face_folder_paths = []
         main_window._dropped_input_face_paths = []
         if f_list is not None and hasattr(f_list, "clear"):
