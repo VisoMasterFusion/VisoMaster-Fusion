@@ -558,7 +558,9 @@ def test_set_target_folder_auto_watch_false_after_active_clears_media(
     scan = MagicMock()
     monkeypatch.setattr(list_view_actions, "scan_and_append_new_target_media", scan)
 
-    list_view_actions.set_target_folder_auto_watch(main_window, True, scan_on_bind=scan_on_bind)
+    list_view_actions.set_target_folder_auto_watch(
+        main_window, True, scan_on_bind=scan_on_bind
+    )
     assert main_window._target_folder_watch_active is True
     assert scan.call_count == int(scan_on_bind)
 
@@ -571,7 +573,9 @@ def test_set_target_folder_auto_watch_false_after_active_clears_media(
 
 def test_target_folder_watch_defers_network_scan_until_loader_finishes(monkeypatch):
     worker = SimpleNamespace(isRunning=MagicMock(return_value=True))
-    window = SimpleNamespace(video_loader_worker=worker, _target_folder_watch_timer=MagicMock())
+    window = SimpleNamespace(
+        video_loader_worker=worker, _target_folder_watch_timer=MagicMock()
+    )
     get_path = MagicMock(return_value="")
     monkeypatch.setattr(list_view_actions, "_get_target_folder_path", get_path)
 
@@ -694,7 +698,9 @@ def test_delete_all_target_media_releases_handles_before_trash(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("source_type", ["files", "folder"])
-def test_select_media_starts_loader_and_configures_folder_watch(monkeypatch, source_type):
+def test_select_media_starts_loader_and_configures_folder_watch(
+    monkeypatch, source_type
+):
     from app.ui.widgets.actions import target_videos_list_actions
 
     sortable_widgets = list_view_actions.sortable_widgets
@@ -710,9 +716,7 @@ def test_select_media_starts_loader_and_configures_folder_watch(monkeypatch, sou
     monkeypatch.setattr(
         list_view_actions.card_actions, "clear_target_faces", lambda *_a, **_k: None
     )
-    monkeypatch.setattr(
-        list_view_actions, "set_target_folder_auto_watch", calls.watch
-    )
+    monkeypatch.setattr(list_view_actions, "set_target_folder_auto_watch", calls.watch)
     monkeypatch.setattr(
         target_videos_list_actions,
         "update_target_folder_button_tooltip",
@@ -723,7 +727,9 @@ def test_select_media_starts_loader_and_configures_folder_watch(monkeypatch, sou
         "getOpenFileNames",
         lambda *_a, **_k: (["a.mp4", "b.mp4"], ""),
     )
-    monkeypatch.setattr(QtWidgets.QFileDialog, "getExistingDirectory", lambda **_kw: "E:/media")
+    monkeypatch.setattr(
+        QtWidgets.QFileDialog, "getExistingDirectory", lambda **_kw: "E:/media"
+    )
 
     mw = SimpleNamespace(
         control={"AutoLoadTargetFolderToggle": True},
@@ -737,4 +743,7 @@ def test_select_media_starts_loader_and_configures_folder_watch(monkeypatch, sou
         calls.watch.assert_called_once_with(mw, True, scan_on_bind=False)
         assert [entry[0] for entry in calls.mock_calls] == ["watch", "load"]
     else:
-        assert calls.load.call_args.kwargs["folder_keys"] == [sortable_widgets.DRAG_DROP_FOLDER_KEY] * 2
+        assert (
+            calls.load.call_args.kwargs["folder_keys"]
+            == [sortable_widgets.DRAG_DROP_FOLDER_KEY] * 2
+        )

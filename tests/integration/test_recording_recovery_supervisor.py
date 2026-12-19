@@ -8,8 +8,14 @@ import psutil
 import pytest
 
 from app.recording_watchdog import supervise
-from app.processors.video_utils.recording_checkpoint import RecordingCheckpoint, _probe_segment
-from app.processors.video_utils.recovery_session import has_active_recovery, save_session
+from app.processors.video_utils.recording_checkpoint import (
+    RecordingCheckpoint,
+    _probe_segment,
+)
+from app.processors.video_utils.recovery_session import (
+    has_active_recovery,
+    save_session,
+)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows watchdog is required")
@@ -25,16 +31,37 @@ def test_watchdog_restarts_from_interrupted_fragmented_video(
     workspace.write_text("{}", encoding="utf-8")
     subprocess.run(
         [
-            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=32x32:rate=5",
-            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
-            "-t", "1.6", "-c:v", "mpeg4" if source_container == "mp4" else "mpeg2video",
-            "-c:a", "aac", "-f", source_container, "-y", str(media),
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=32x32:rate=5",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000",
+            "-t",
+            "1.6",
+            "-c:v",
+            "mpeg4" if source_container == "mp4" else "mpeg2video",
+            "-c:a",
+            "aac",
+            "-f",
+            source_container,
+            "-y",
+            str(media),
         ],
-        check=True, capture_output=True,
+        check=True,
+        capture_output=True,
     )
     directory = tmp_path / "recovery"
     RecordingCheckpoint.create(
-        directory / "recording.json", media, workspace, [(0, 7)],
+        directory / "recording.json",
+        media,
+        workspace,
+        [(0, 7)],
         work_directory=directory / "segments",
     )
     save_session(directory, {"version": 1, "status": "active", "kind": "test"})
@@ -113,7 +140,12 @@ def test_watchdog_restarts_from_interrupted_fragmented_video(
     environment["VISOMASTER_WATCHDOG_CHILD"] = "1"
     environment["VISOMASTER_RECOVERY_DIR"] = str(directory)
     command = [
-        sys.executable, "-c", script, str(directory), str(output), str(pid_file),
+        sys.executable,
+        "-c",
+        script,
+        str(directory),
+        str(output),
+        str(pid_file),
         "manual" if manual_restart else "auto",
     ]
 
@@ -121,7 +153,9 @@ def test_watchdog_restarts_from_interrupted_fragmented_video(
         return has_active_recovery(directory)
 
     if manual_restart:
-        assert supervise(command, environment, directory, can_resume, max_restarts=0) == 17
+        assert (
+            supervise(command, environment, directory, can_resume, max_restarts=0) == 17
+        )
         assert not psutil.pid_exists(int(pid_file.read_text()))
         assert can_resume()
     result = supervise(

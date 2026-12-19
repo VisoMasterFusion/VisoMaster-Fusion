@@ -105,15 +105,23 @@ from pathlib import Path
 
 rt = json.loads(Path(r"<vmf_api>\runtime\server.json").read_text(encoding="utf-8"))
 
+
 def api(cmd, **args):
     req = urllib.request.Request(
-        f"http://127.0.0.1:{rt['port']}/api/{cmd}", data=json.dumps(args).encode(), method="POST",
-        headers={"Authorization": f"Bearer {rt['token']}", "Content-Type": "application/json"})
+        f"http://127.0.0.1:{rt['port']}/api/{cmd}",
+        data=json.dumps(args).encode(),
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {rt['token']}",
+            "Content-Type": "application/json",
+        },
+    )
     with urllib.request.urlopen(req, timeout=600) as r:
         res = json.load(r)
     if not res["ok"]:
         raise RuntimeError(res["error"])
     return res["result"]
+
 
 print(api("diff", path=r"D:\received\preset.json")["control"]["counts"])
 api("start_recording", from_start=True)

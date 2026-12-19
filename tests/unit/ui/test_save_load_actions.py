@@ -766,7 +766,7 @@ def test_startup_applies_saved_theme_without_loading_workspace(
             "isMaximized": True,
             "scan_tools_expanded": True,
             "parameter_section_states": {"swapper": False},
-        }
+        },
     }
     path = tmp_path / "last_workspace.json"
     path.write_text(json.dumps(saved), encoding="utf-8")
@@ -784,14 +784,23 @@ def test_startup_applies_saved_theme_without_loading_workspace(
     apply_theme = MagicMock()
     load_workspace = MagicMock()
     set_scan_tools = MagicMock()
-    monkeypatch.setattr(save_load_actions, "_apply_workspace_window_state", apply_geometry)
+    monkeypatch.setattr(
+        save_load_actions, "_apply_workspace_window_state", apply_geometry
+    )
     monkeypatch.setattr(save_load_actions, "load_saved_workspace", load_workspace)
     monkeypatch.setattr(save_load_actions.control_actions, "change_theme", apply_theme)
-    monkeypatch.setattr(save_load_actions.video_control_actions, "set_scan_tools_expanded", set_scan_tools)
+    monkeypatch.setattr(
+        save_load_actions.video_control_actions,
+        "set_scan_tools_expanded",
+        set_scan_tools,
+    )
 
-    assert save_load_actions.load_last_workspace_appearance(
-        window, restore_layout=restore_layout
-    ) is False
+    assert (
+        save_load_actions.load_last_workspace_appearance(
+            window, restore_layout=restore_layout
+        )
+        is False
+    )
 
     assert window.control["ThemeSelection"] == "Light"
     theme_widget.setCurrentText.assert_called_once_with("Light")
@@ -799,10 +808,15 @@ def test_startup_applies_saved_theme_without_loading_workspace(
     if restore_layout:
         apply_geometry.assert_called_once_with(window, saved["window_state_data"])
         window.schedule_dock_state_restore.assert_called_once_with(
-            dock_state, expect_maximized=True, expect_fullscreen=False, expected_width=1200
+            dock_state,
+            expect_maximized=True,
+            expect_fullscreen=False,
+            expected_width=1200,
         )
         set_scan_tools.assert_called_once_with(window, True)
-        window.apply_parameter_section_states.assert_called_once_with({"swapper": False})
+        window.apply_parameter_section_states.assert_called_once_with(
+            {"swapper": False}
+        )
     else:
         apply_geometry.assert_not_called()
         window.schedule_dock_state_restore.assert_not_called()
@@ -1687,7 +1701,9 @@ def test_workspace_load_handles_malformed_json_and_non_dict_root(tmp_path, monke
     )
     mw = SimpleNamespace(control={}, parameter_widgets={})
     change_theme = MagicMock()
-    monkeypatch.setattr(real_save_load_actions.control_actions, "change_theme", change_theme)
+    monkeypatch.setattr(
+        real_save_load_actions.control_actions, "change_theme", change_theme
+    )
 
     bad_json = tmp_path / "bad.json"
     bad_json.write_text("{not valid", encoding="utf-8")

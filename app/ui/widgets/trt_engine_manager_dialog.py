@@ -362,7 +362,9 @@ class ModelDownloadWorker(QtCore.QThread):
                     break
 
                 self.item_started.emit(idx, total, asset_name)
-                self.log_line.emit(f"[Download] ({idx}/{total}) Fetching {asset_name}...")
+                self.log_line.emit(
+                    f"[Download] ({idx}/{total}) Fetching {asset_name}..."
+                )
 
                 def _progress(done: int, size: int) -> None:
                     self.item_progress.emit(done, size)

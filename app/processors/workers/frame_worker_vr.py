@@ -532,6 +532,7 @@ class VRProcessor:
                     cast(dict, parameters_for_face),
                     target_face_button,
                     vr_crop_chw=perspective_crop_torch_rgb_uint8,  # already a focused face region
+                    enable_iris=bool(_has_input and swap_button_is_checked_global),
                 )
             if reuse_color_stats_ema:
                 _params_for_swap_vr = (
@@ -2021,6 +2022,37 @@ class VRProcessor:
             if len(_group_items) == 2 and _group_items[0]["params"].get(
                 "AutoMouthExpressionEnableToggle", False
             ):
+                _pair_target = _group_items[0]["target_button"]
+                _pair_params = _group_items[0]["params"]
+                _pair_is_dfm = _pair_params.get(
+                    "SwapModelSelection"
+                ) == "DeepFaceLive (DFM)" and bool(
+                    _pair_params.get("DFMModelSelection")
+                )
+                _pair_has_input = bool(
+                    swap_button_is_checked_global
+                    and (
+                        _pair_is_dfm
+                        or (
+                            _pair_target is not None
+                            and (
+                                bool(
+                                    getattr(_pair_target, "assigned_input_faces", None)
+                                )
+                                or bool(
+                                    getattr(
+                                        _pair_target, "assigned_merged_embeddings", None
+                                    )
+                                )
+                                or bool(
+                                    getattr(
+                                        _pair_target, "assigned_input_embedding", None
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
                 _pipeline = getattr(self.worker, "pipeline_processor", None)
                 _detect_mouth_fn = getattr(
                     _pipeline, "_detect_mouth_action_score", None
@@ -2038,18 +2070,21 @@ class VRProcessor:
                             _group_items[0]["target_button"],
                             precomputed_ratio=_pair_ratio,
                             use_precomputed_ratio=True,
+                            enable_iris=_pair_has_input,
                         )
                     except TypeError:
                         _shared_pair_params = self.worker._apply_auto_mouth(
                             cast(dict, _group_items[0]["params"]),
                             _group_items[0]["target_button"],
                             vr_crop_chw=_group_items[0]["face_crop_tensor"],
+                            enable_iris=_pair_has_input,
                         )
                 else:
                     _shared_pair_params = self.worker._apply_auto_mouth(
                         cast(dict, _group_items[0]["params"]),
                         _group_items[0]["target_button"],
                         vr_crop_chw=_group_items[0]["face_crop_tensor"],
+                        enable_iris=_pair_has_input,
                     )
 
             for _eye_idx, item_data in enumerate(_group_items):

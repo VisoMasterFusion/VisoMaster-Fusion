@@ -1,24 +1,21 @@
-from collections import deque
-from functools import partial
-from typing import TYPE_CHECKING, Any, Dict, Type, cast
-from pathlib import Path
 import gc
-import sys
 import os
 import subprocess
+import sys
 import time
+from collections import deque
+from functools import partial
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
 
-from PySide6 import QtWidgets, QtGui, QtCore
+from PySide6 import QtCore, QtGui, QtWidgets
 
+import app.helpers.miscellaneous as misc_helpers
 from app.helpers.app_metadata import AppDisplayMetadata, get_app_display_metadata
 from app.processors.utils import platform_support
+from app.ui.widgets import sortable_widgets, ui_workers, widget_components
+from app.ui.widgets.actions import card_actions, filter_actions
 from app.ui.widgets.actions import common_actions as common_widget_actions
-from app.ui.widgets.actions import card_actions
-from app.ui.widgets.actions import filter_actions
-from app.ui.widgets import widget_components
-import app.helpers.miscellaneous as misc_helpers
-from app.ui.widgets import ui_workers
-from app.ui.widgets import sortable_widgets
 
 if TYPE_CHECKING:
     from app.helpers.typing_helper import FacesParametersTypes
@@ -71,7 +68,7 @@ def _build_target_media_card_and_item(
     webcam_index: int = -1,
     webcam_backend: int = -1,
     folder_key: str | None = None,
-    buttons_list: Dict | None = None,
+    buttons_list: dict | None = None,
 ) -> "sortable_widgets.SortableListWidgetItem | None":
     if folder_key is None and isinstance(q_image, QtGui.QImage):
         tagged_key = q_image.text("viso_folder_key")
@@ -178,7 +175,7 @@ def _build_input_face_card_and_item(
     embedding_store,
     face_id: str,
     folder_key: str | None = None,
-    buttons_list: Dict | None = None,
+    buttons_list: dict | None = None,
 ) -> "sortable_widgets.SortableListWidgetItem | None":
     src_w = 0
     src_h = 0
@@ -282,7 +279,7 @@ def _finalize_target_media_loading(main_window: "MainWindow") -> None:
         sig.emit(list_widget, False)
     worker = getattr(main_window, "video_loader_worker", None)
     started = getattr(worker, "media_timing_started_at", None)
-    if isinstance(started, float):
+    if worker is not None and isinstance(started, float):
         worker.media_timing_started_at = None
         elapsed_ms = (time.perf_counter() - started) * 1000
         print(f"[TIMING] media_list.ui_done ms={elapsed_ms:.1f}")
@@ -316,7 +313,11 @@ def _flush_target_media_thumbnail_batch(main_window: "MainWindow") -> None:
     pending_before = len(pending_items)
     worker = getattr(main_window, "video_loader_worker", None)
     started = getattr(worker, "media_timing_started_at", None)
-    first_batch = isinstance(started, float) and not worker.media_timing_first_batch_logged
+    first_batch = (
+        worker is not None
+        and isinstance(started, float)
+        and not worker.media_timing_first_batch_logged
+    )
     cards_before = len(main_window.target_videos) if first_batch else 0
     adaptive_batch_size = _get_target_media_batch_size(pending_before)
     batch_size = min(adaptive_batch_size, pending_before)
@@ -366,7 +367,12 @@ def _flush_target_media_thumbnail_batch(main_window: "MainWindow") -> None:
             list_widget.viewport().update()
             _advance_target_media_progress(main_window, batch_size)
 
-    if first_batch and len(main_window.target_videos) > cards_before:
+    if (
+        first_batch
+        and worker is not None
+        and isinstance(started, float)
+        and len(main_window.target_videos) > cards_before
+    ):
         worker.media_timing_first_batch_logged = True
         elapsed_ms = (time.perf_counter() - started) * 1000
         print(f"[TIMING] media_list.first_cards ms={elapsed_ms:.1f}")
@@ -666,9 +672,9 @@ def add_media_thumbnail_to_source_faces_list(
 
 def add_media_thumbnail_button(
     main_window: "MainWindow",
-    buttonClass: "Type[widget_components.CardButton]",
+    buttonClass: "type[widget_components.CardButton]",
     listWidget: QtWidgets.QListWidget,
-    buttons_list: Dict,
+    buttons_list: dict,
     image_data,  # Accepts QImage (from workers) or QPixmap (from main thread)
     **kwargs,
 ):
@@ -1777,8 +1783,9 @@ def _confirm_panel_clear(main_window: "MainWindow", title: str, message: str) ->
 
 
 def clear_all_target_media(main_window: "MainWindow") -> bool:
-    from app.ui.widgets.actions import video_control_actions
     import gc
+
+    from app.ui.widgets.actions import video_control_actions
 
     if video_control_actions.block_if_issue_scan_active(main_window, "clear all media"):
         return False
@@ -1942,6 +1949,9 @@ def clear_all_input_faces(main_window: "MainWindow") -> bool:
             input_face_button.deleteLater()
 
     main_window.input_faces.clear()
+    from app.processors import iris_color
+
+    iris_color.clear_sample_cache()
     gc.collect()
     platform_support.empty_cache()
     main_window._loaded_input_face_folder_paths = []
@@ -1960,8 +1970,9 @@ def clear_all_input_faces(main_window: "MainWindow") -> bool:
 
 
 def delete_all_input_faces_to_trash(main_window: "MainWindow") -> bool:
-    from app.ui.widgets.actions import input_faces_list_actions, video_control_actions
     from send2trash import send2trash
+
+    from app.ui.widgets.actions import input_faces_list_actions, video_control_actions
 
     if video_control_actions.block_if_issue_scan_active(
         main_window, "delete all input faces"
@@ -2046,6 +2057,9 @@ def delete_all_input_faces_to_trash(main_window: "MainWindow") -> bool:
     platform_support.empty_cache()
 
     if not main_window.input_faces:
+        from app.processors import iris_color
+
+        iris_color.clear_sample_cache()
         main_window._loaded_input_face_folder_paths = []
         main_window._dropped_input_face_paths = []
         if f_list is not None and hasattr(f_list, "clear"):
@@ -2100,9 +2114,11 @@ def clear_all_embeddings(main_window: "MainWindow") -> bool:
 
 
 def delete_all_target_media_to_trash(main_window: "MainWindow") -> bool:
-    from app.ui.widgets.actions import video_control_actions
-    from send2trash import send2trash
     import gc
+
+    from send2trash import send2trash
+
+    from app.ui.widgets.actions import video_control_actions
 
     if video_control_actions.block_if_issue_scan_active(
         main_window, "delete all target media"
@@ -2990,8 +3006,8 @@ def _prune_missing_auto_loaded_target_media(
 
 def scan_and_append_new_target_media(main_window: "MainWindow"):
     """Append only new media files from the configured target folder."""
-    from app.ui.widgets.actions import video_control_actions
     import app.helpers.miscellaneous as misc_helpers
+    from app.ui.widgets.actions import video_control_actions
 
     if video_control_actions.block_if_issue_scan_active(
         main_window, "auto-load target media"
@@ -3009,9 +3025,7 @@ def scan_and_append_new_target_media(main_window: "MainWindow"):
     if not folder:
         return
 
-    recursive = bool(
-        main_window.control.get("TargetMediaFolderRecursiveToggle", False)
-    )
+    recursive = bool(main_window.control.get("TargetMediaFolderRecursiveToggle", False))
 
     norm_to_orig: dict[str, str] = {}
     if recursive:
@@ -3267,7 +3281,9 @@ def _clear_auto_loaded_target_media(main_window: "MainWindow") -> None:
             pass
 
 
-def set_target_folder_auto_watch(main_window: "MainWindow", enabled: bool, *, scan_on_bind: bool = True):
+def set_target_folder_auto_watch(
+    main_window: "MainWindow", enabled: bool, *, scan_on_bind: bool = True
+):
     watcher = getattr(main_window, "_target_folder_watcher", None)
     timer = getattr(main_window, "_target_folder_watch_timer", None)
 
@@ -3324,9 +3340,7 @@ def set_target_folder_auto_watch(main_window: "MainWindow", enabled: bool, *, sc
         return
 
     folder = _get_target_folder_path(main_window)
-    recursive = bool(
-        main_window.control.get("TargetMediaFolderRecursiveToggle", False)
-    )
+    recursive = bool(main_window.control.get("TargetMediaFolderRecursiveToggle", False))
     watch_sig = (True, os.path.abspath(folder) if folder else "", recursive)
     if (
         was_watching
@@ -3828,6 +3842,7 @@ def _place_restored_embedding(main_window, state, embedding_id, button):
     restored = state["embeddings"][embedding_id]
     restored.kv_map = getattr(button, "kv_map", None)
     restored.kv_map_list = getattr(button, "kv_map_list", None)
+    restored.iris_profile = getattr(button, "iris_profile", None)
     restored.setChecked(button.isChecked())
     if old_list is not None:
         old_list.removeItemWidget(button.list_item)

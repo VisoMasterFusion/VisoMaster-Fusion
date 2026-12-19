@@ -6,6 +6,8 @@ All GPU tests are skipped by default; use -m gpu to run them explicitly.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import os
+import shutil
 import sys
 import threading
 from pathlib import Path
@@ -25,6 +27,126 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 FIXTURE_IMAGES = PROJECT_ROOT / "tests" / "fixtures" / "images"
+
+# ---------------------------------------------------------------------------
+# Suite-wide guard: prevent any test from mutating live engines or model assets
+# ---------------------------------------------------------------------------
+_PROTECTED_WORKSPACE_DIRS: tuple[Path, ...] = (
+    PROJECT_ROOT / "tensorrt-engines",
+    PROJECT_ROOT / "model_assets",
+)
+_PROTECTED_WORKSPACE_DIRS_NORM: tuple[str, ...] = tuple(
+    os.path.normcase(os.path.abspath(str(p))) for p in _PROTECTED_WORKSPACE_DIRS
+)
+
+
+def _assert_not_protected_workspace_path(path: Any, op_name: str) -> None:
+    if path is None or isinstance(path, int):
+        return
+    try:
+        raw = os.fsdecode(path)
+    except TypeError:
+        return
+    if not raw:
+        return
+    resolved = os.path.normcase(os.path.abspath(raw))
+    for protected in _PROTECTED_WORKSPACE_DIRS_NORM:
+        if resolved == protected or resolved.startswith(protected + os.sep):
+            raise AssertionError(
+                f"Test attempted {op_name} on live workspace path '{raw}' "
+                f"(inside '{protected}'). Use tmp_path instead of mutating "
+                "real tensorrt-engines/ or model_assets/."
+            )
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _guard_live_models_and_engines():
+    """Fail fast if any test attempts to delete/rename/replace live workspace assets."""
+    orig_os_remove = os.remove
+    orig_os_unlink = os.unlink
+    orig_os_rmdir = os.rmdir
+    orig_os_rename = os.rename
+    orig_os_replace = os.replace
+    orig_shutil_rmtree = shutil.rmtree
+    orig_path_unlink = Path.unlink
+    orig_path_rmdir = Path.rmdir
+    orig_path_rename = Path.rename
+    orig_path_replace = Path.replace
+
+    def _guarded_os_remove(path: Any, *args: Any, **kwargs: Any) -> None:
+        if kwargs.get("dir_fd") is None:
+            _assert_not_protected_workspace_path(path, "os.remove")
+        return orig_os_remove(path, *args, **kwargs)
+
+    def _guarded_os_unlink(path: Any, *args: Any, **kwargs: Any) -> None:
+        if kwargs.get("dir_fd") is None:
+            _assert_not_protected_workspace_path(path, "os.unlink")
+        return orig_os_unlink(path, *args, **kwargs)
+
+    def _guarded_os_rmdir(path: Any, *args: Any, **kwargs: Any) -> None:
+        if kwargs.get("dir_fd") is None:
+            _assert_not_protected_workspace_path(path, "os.rmdir")
+        return orig_os_rmdir(path, *args, **kwargs)
+
+    def _guarded_os_rename(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        if kwargs.get("src_dir_fd") is None:
+            _assert_not_protected_workspace_path(src, "os.rename")
+        if kwargs.get("dst_dir_fd") is None:
+            _assert_not_protected_workspace_path(dst, "os.rename")
+        return orig_os_rename(src, dst, *args, **kwargs)
+
+    def _guarded_os_replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        if kwargs.get("src_dir_fd") is None:
+            _assert_not_protected_workspace_path(src, "os.replace")
+        if kwargs.get("dst_dir_fd") is None:
+            _assert_not_protected_workspace_path(dst, "os.replace")
+        return orig_os_replace(src, dst, *args, **kwargs)
+
+    def _guarded_shutil_rmtree(path: Any, *args: Any, **kwargs: Any) -> None:
+        _assert_not_protected_workspace_path(path, "shutil.rmtree")
+        return orig_shutil_rmtree(path, *args, **kwargs)
+
+    def _guarded_path_unlink(self: Path, *args: Any, **kwargs: Any) -> None:
+        _assert_not_protected_workspace_path(self, "Path.unlink")
+        return orig_path_unlink(self, *args, **kwargs)
+
+    def _guarded_path_rmdir(self: Path) -> None:
+        _assert_not_protected_workspace_path(self, "Path.rmdir")
+        return orig_path_rmdir(self)
+
+    def _guarded_path_rename(self: Path, target: Any) -> Path:
+        _assert_not_protected_workspace_path(self, "Path.rename")
+        _assert_not_protected_workspace_path(target, "Path.rename")
+        return orig_path_rename(self, target)
+
+    def _guarded_path_replace(self: Path, target: Any) -> Path:
+        _assert_not_protected_workspace_path(self, "Path.replace")
+        _assert_not_protected_workspace_path(target, "Path.replace")
+        return orig_path_replace(self, target)
+
+    os.remove = _guarded_os_remove
+    os.unlink = _guarded_os_unlink
+    os.rmdir = _guarded_os_rmdir
+    os.rename = _guarded_os_rename
+    os.replace = _guarded_os_replace
+    shutil.rmtree = _guarded_shutil_rmtree
+    Path.unlink = _guarded_path_unlink  # type: ignore[method-assign]
+    Path.rmdir = _guarded_path_rmdir  # type: ignore[method-assign]
+    Path.rename = _guarded_path_rename  # type: ignore[method-assign]
+    Path.replace = _guarded_path_replace  # type: ignore[method-assign]
+    try:
+        yield
+    finally:
+        os.remove = orig_os_remove
+        os.unlink = orig_os_unlink
+        os.rmdir = orig_os_rmdir
+        os.rename = orig_os_rename
+        os.replace = orig_os_replace
+        shutil.rmtree = orig_shutil_rmtree
+        Path.unlink = orig_path_unlink  # type: ignore[method-assign]
+        Path.rmdir = orig_path_rmdir  # type: ignore[method-assign]
+        Path.rename = orig_path_rename  # type: ignore[method-assign]
+        Path.replace = orig_path_replace  # type: ignore[method-assign]
 
 # ---------------------------------------------------------------------------
 # Synthetic image fixtures

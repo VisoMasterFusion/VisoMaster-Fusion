@@ -592,8 +592,14 @@ class WorkerPoolManager(QObject):
             if prev is not None and prev.is_alive():
                 prev.stop_event.set()
 
-            if getattr(getattr(self.main_window, "video_processor", None),
-                       "_target_image_timing_started_at", None) is not None:
+            if (
+                getattr(
+                    getattr(self.main_window, "video_processor", None),
+                    "_target_image_timing_started_at",
+                    None,
+                )
+                is not None
+            ):
                 request["image_queued_at"] = time.perf_counter()
             self.pending_single_frame_request = request
 

@@ -52,6 +52,8 @@ ignore_missing_imports = true
 follow_imports = "skip"
 
 [tool.ruff.lint]
+# Pin classic default rules (E4, E7, E9, F) so Ruff 0.17+'s expanded defaults do not break pre-commit.
+select = ["E4", "E7", "E9", "F"]
 # benchmark scripts have a mandatory TensorRT DLL-path setup block before imports
 per-file-ignores = { "custom_kernels/**/benchmark_*.py" = ["E402"], "custom_kernels/run_all_benchmarks.py" = ["E402"] }
 

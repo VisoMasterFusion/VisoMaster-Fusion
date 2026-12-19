@@ -44,7 +44,7 @@ and needs a mirror to become the ring convention:
 
 ```python
 deg = (degrees(atan2(sin, cos)) + 360) % 360
-deg = (360 - deg) % 360          # <- mirror; omitting this swaps left and right
+deg = (360 - deg) % 360  # <- mirror; omitting this swaps left and right
 ```
 
 giving **0 = facing the camera, 90 = subject's right, 180 = facing away, 270 = left**.

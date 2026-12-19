@@ -107,6 +107,9 @@ def clear_input_faces(main_window: "MainWindow"):
         input_face.deleteLater()
 
     main_window.input_faces.clear()
+    from app.processors import iris_color
+
+    iris_color.clear_sample_cache()
 
     for target_face in main_window.target_faces.values():
         target_face.assigned_input_faces = {}
@@ -430,11 +433,13 @@ def find_target_faces(main_window: "MainWindow", clear_removed_faces: bool = Fal
 
                 for face_kps in kpss_5:
                     try:
-                        face_emb, cropped_img = main_window.function_worker.run_recognize_direct(
-                            img,
-                            face_kps,
-                            similarity_type,
-                            recognition_model,
+                        face_emb, cropped_img = (
+                            main_window.function_worker.run_recognize_direct(
+                                img,
+                                face_kps,
+                                similarity_type,
+                                recognition_model,
+                            )
                         )
                     except FaceAlignmentError:
                         continue

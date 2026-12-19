@@ -27,12 +27,17 @@ class RecoveryDependencyUnavailable(CheckpointError):
 def _run_mux(args: list[str], progress=None, *, idle_timeout: float = 120):
     """Run stream-copy export with a deadline that advances with FFmpeg."""
     options = [args[0], "-progress", "pipe:1", "-nostats", *args[1:]]
-    records = Queue()
+    records: Queue[str | None] = Queue()
     with TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as errors:
         with subprocess.Popen(
-            options, stdout=subprocess.PIPE, stderr=errors,
-            text=True, encoding="utf-8", errors="replace",
+            options,
+            stdout=subprocess.PIPE,
+            stderr=errors,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
         ) as process:
+
             def read_progress():
                 try:
                     for line in process.stdout:
@@ -54,7 +59,11 @@ def _run_mux(args: list[str], progress=None, *, idle_timeout: float = 120):
                         break
                     now = perf_counter()
                     key, _, value = record.partition("=")
-                    if key in sizes and value.lstrip("-").isdigit() and int(value) > sizes[key]:
+                    if (
+                        key in sizes
+                        and value.lstrip("-").isdigit()
+                        and int(value) > sizes[key]
+                    ):
                         sizes[key] = int(value)
                         last_progress = now
                         if progress is not None:
@@ -62,11 +71,14 @@ def _run_mux(args: list[str], progress=None, *, idle_timeout: float = 120):
                         if now - last_report >= 10:
                             print(
                                 f"[INFO] Recovery: muxed {sizes['out_time_us'] / 1e6:.1f}s, "
-                                f"{sizes['total_size']} bytes.", flush=True
+                                f"{sizes['total_size']} bytes.",
+                                flush=True,
                             )
                             last_report = now
                     if now - last_progress >= idle_timeout:
-                        raise CheckpointError(f"FFmpeg export made no progress for {idle_timeout:g}s")
+                        raise CheckpointError(
+                            f"FFmpeg export made no progress for {idle_timeout:g}s"
+                        )
                 exit_code = process.wait(timeout=idle_timeout)
             finally:
                 if process.poll() is None:
@@ -98,7 +110,10 @@ def report_recovery_wait(message: str):
 
     def report():
         while not finished.wait(10):
-            print(f"[INFO] Recovery: {message} ({perf_counter() - started:.0f}s elapsed).", flush=True)
+            print(
+                f"[INFO] Recovery: {message} ({perf_counter() - started:.0f}s elapsed).",
+                flush=True,
+            )
 
     print(f"[INFO] Recovery: {message}.", flush=True)
     reporter = Thread(target=report, daemon=True)
@@ -182,8 +197,10 @@ def _probe_segment(path: Path, *, finalized: bool = False) -> tuple[int, list[di
     # may lack a track-level sample count, so count demuxed packets instead.
     count_field = "nb_frames" if finalized else "nb_read_packets"
     try:
-        progress = nullcontext() if finalized else report_recovery_wait(
-            f"checking video packets in {path.name}"
+        progress = (
+            nullcontext()
+            if finalized
+            else report_recovery_wait(f"checking video packets in {path.name}")
         )
         with progress:
             result = subprocess.run(
@@ -210,7 +227,9 @@ def _probe_segment(path: Path, *, finalized: bool = False) -> tuple[int, list[di
                 timeout=120 if finalized else 600,
             )
         if result.stderr.strip():
-            raise CheckpointError(f"ffprobe reported errors for {path}: {result.stderr}")
+            raise CheckpointError(
+                f"ffprobe reported errors for {path}: {result.stderr}"
+            )
         streams = json.loads(result.stdout)["streams"]
         videos = [stream for stream in streams if stream.get("codec_type") == "video"]
         if len(videos) != 1:
@@ -262,19 +281,31 @@ def _source_audio_timing(path: Path) -> tuple[bool, float]:
         data = json.loads(result.stdout)
         streams = data["streams"]
         if not isinstance(streams, list) or any(
-            not isinstance(stream, dict) or not isinstance(stream.get("codec_type"), str)
+            not isinstance(stream, dict)
+            or not isinstance(stream.get("codec_type"), str)
             for stream in streams
         ):
             raise ValueError("Invalid source stream metadata")
-        video = next((stream for stream in streams if stream["codec_type"] == "video"), None)
+        video = next(
+            (stream for stream in streams if stream["codec_type"] == "video"), None
+        )
         if video is None:
             raise ValueError("Source video stream is missing")
         if result.stderr.strip():
-            print(f"[WARN] Recovery: source metadata probe diagnostics for {path}: {result.stderr.strip()}", flush=True)
+            print(
+                f"[WARN] Recovery: source metadata probe diagnostics for {path}: {result.stderr.strip()}",
+                flush=True,
+            )
         has_audio = any(stream.get("codec_type") == "audio" for stream in streams)
         if not has_audio:
             return False, 0.0
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
+    except (
+        OSError,
+        subprocess.SubprocessError,
+        ValueError,
+        KeyError,
+        TypeError,
+    ) as exc:
         raise CheckpointError(f"Cannot inspect source audio {path}: {exc}") from exc
     try:
         offset = float(video["start_time"]) - float(data["format"]["start_time"])
@@ -288,26 +319,54 @@ def probe_capped_video_timing(path: Path, fps: float) -> tuple[int | None, float
     try:
         result = subprocess.run(
             [
-                "ffprobe", "-v", "error", "-select_streams", "v:0",
-                "-show_entries", "stream=duration_ts,time_base,start_time:format=start_time",
-                "-of", "json", str(path),
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=duration_ts,time_base,start_time:format=start_time",
+                "-of",
+                "json",
+                str(path),
             ],
-            check=True, capture_output=True, encoding="utf-8", timeout=3,
+            check=True,
+            capture_output=True,
+            encoding="utf-8",
+            timeout=3,
         )
         data = json.loads(result.stdout)
         video = data["streams"][0]
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError) as exc:
-        print(f"[WARN] Recovery: could not read capped video timing metadata: {exc}", flush=True)
+    except (
+        OSError,
+        subprocess.SubprocessError,
+        ValueError,
+        KeyError,
+        IndexError,
+    ) as exc:
+        print(
+            f"[WARN] Recovery: could not read capped video timing metadata: {exc}",
+            flush=True,
+        )
         return None, 0.0
     try:
         offset = max(
-            0.0, float(Fraction(video["start_time"]) - Fraction(data["format"]["start_time"]))
+            0.0,
+            float(
+                Fraction(video["start_time"]) - Fraction(data["format"]["start_time"])
+            ),
         )
     except (KeyError, TypeError, ValueError, ZeroDivisionError):
         offset = 0.0
     try:
-        ticks = int(video["duration_ts"]) * Fraction(video["time_base"]) * Fraction(f"{fps:.6f}")
-        return (max(1, math.floor(ticks + Fraction(1, 2))) if ticks > 0 else None), offset
+        ticks = (
+            int(video["duration_ts"])
+            * Fraction(video["time_base"])
+            * Fraction(f"{fps:.6f}")
+        )
+        return (
+            max(1, math.floor(ticks + Fraction(1, 2))) if ticks > 0 else None
+        ), offset
     except (KeyError, TypeError, ValueError, ZeroDivisionError):
         return None, offset
 
@@ -343,6 +402,7 @@ class RecordingCheckpoint:
     """Store an ordered segment plan and only advance after validation."""
 
     VERSION = 1
+
     def __init__(self, manifest: Path, data: dict):
         self.manifest = manifest.resolve()
         self.directory = self.manifest.parent
@@ -351,7 +411,7 @@ class RecordingCheckpoint:
         if not self.work_directory.is_absolute():
             raise CheckpointError("Recording work directory must be absolute")
         self._work_prefix = f"recovery-{self.manifest.stem}-"
-        self._verified_stats = {}
+        self._verified_stats: dict[Path, tuple[int, int, int, int]] = {}
 
     def _verify_file(self, path: Path, digest: str) -> None:
         stamp = _file_stamp(path)
@@ -372,8 +432,14 @@ class RecordingCheckpoint:
 
     @classmethod
     def create(
-        cls, manifest: Path, media: Path, workspace: Path, segments: list[tuple[int, int]],
-        *, work_directory: Path, selected_ranges: bool = False,
+        cls,
+        manifest: Path,
+        media: Path,
+        workspace: Path,
+        segments: list[tuple[int, int]],
+        *,
+        work_directory: Path,
+        selected_ranges: bool = False,
         full_video_end: int | None = None,
         verified_dependencies: tuple[dict, ...] | list[dict] = (),
     ) -> "RecordingCheckpoint":
@@ -391,8 +457,7 @@ class RecordingCheckpoint:
         ):
             raise CheckpointError("Invalid segment plan")
         if not selected_ranges and any(
-            segments[i][0] != segments[i - 1][1] + 1
-            for i in range(1, len(segments))
+            segments[i][0] != segments[i - 1][1] + 1 for i in range(1, len(segments))
         ):
             raise CheckpointError("Recording segments must be contiguous")
         manifest.parent.mkdir(parents=True, exist_ok=True)
@@ -404,7 +469,8 @@ class RecordingCheckpoint:
             (item for item in verified_dependencies if item["path"] == str(media)), None
         )
         media_identity = (
-            verified_media if verified_media and "sample_sha256" in verified_media
+            verified_media
+            if verified_media and "sample_sha256" in verified_media
             else _source_identity(media)
         )
         media_stamp = _file_stamp(media)
@@ -466,7 +532,9 @@ class RecordingCheckpoint:
                 try:
                     checkpoint._verify_dependency(item)
                 except CheckpointError as exc:
-                    raise CheckpointError(f"{key} changed since recording started") from exc
+                    raise CheckpointError(
+                        f"{key} changed since recording started"
+                    ) from exc
             names = set()
             updated_frame_counts = False
             for index, item in enumerate(completed):
@@ -475,9 +543,8 @@ class RecordingCheckpoint:
                 if item.get("skipped_only") is True:
                     start, end = segments[index]
                     skipped = item.get("skipped_frames")
-                    if (
-                        skipped != list(range(start, end + 1))
-                        or any(other in item for other in ("file", "sha256", "streams"))
+                    if skipped != list(range(start, end + 1)) or any(
+                        other in item for other in ("file", "sha256", "streams")
                     ):
                         raise CheckpointError("Invalid skipped-only segment")
                     continue
@@ -501,7 +568,10 @@ class RecordingCheckpoint:
             raise CheckpointError(f"Cannot load checkpoint: {exc}") from exc
 
     def _validate_segment(
-        self, index: int, filename: str, expected: dict | None = None,
+        self,
+        index: int,
+        filename: str,
+        expected: dict | None = None,
         skipped_frames: list[int] | None = None,
         probe_result: tuple[int, list[dict]] | None = None,
         last_frame: int | None = None,
@@ -529,20 +599,26 @@ class RecordingCheckpoint:
             raise CheckpointError(f"Invalid skipped frames for segment {path}")
         stamp = _file_stamp(path)
         if expected is None:
-            count, signature = probe_result if probe_result is not None else _probe_segment(path)
+            count, signature = (
+                probe_result if probe_result is not None else _probe_segment(path)
+            )
             digest = _file_hash(path)
         else:
             digest = expected["sha256"]
             self._verify_file(path, digest)
             count, signature = (
-                (expected["frames"], expected["streams"]) if "frames" in expected else _probe_segment(path)
+                (expected["frames"], expected["streams"])
+                if "frames" in expected
+                else _probe_segment(path)
             )
         expected_count = end - start + 1 - len(skipped)
         if type(count) is not int or count <= 0 or count != expected_count:
             raise CheckpointError(
                 f"Segment {path} has {count} frames, expected {expected_count}"
             )
-        if not isinstance(signature, list) or any(not isinstance(stream, dict) for stream in signature):
+        if not isinstance(signature, list) or any(
+            not isinstance(stream, dict) for stream in signature
+        ):
             raise CheckpointError(f"Invalid segment streams: {path}")
         if sum(stream.get("codec_type") == "video" for stream in signature) != 1:
             raise CheckpointError(f"Expected one video stream in {path}")
@@ -556,11 +632,14 @@ class RecordingCheckpoint:
             item["skipped_frames"] = sorted(skipped)
         if expected is not None and item != {"frames": count, **expected}:
             raise CheckpointError(f"Segment changed since checkpoint: {path}")
-        prior_signature = next((
-            item["streams"]
-            for item in self.data["completed"][:index]
-            if not item.get("skipped_only")
-        ), None)
+        prior_signature = next(
+            (
+                item["streams"]
+                for item in self.data["completed"][:index]
+                if not item.get("skipped_only")
+            ),
+            None,
+        )
         if prior_signature is not None and signature != prior_signature:
             raise CheckpointError(f"Segment streams are incompatible: {path}")
         if _file_stamp(path) != stamp:
@@ -576,8 +655,11 @@ class RecordingCheckpoint:
             raise CheckpointError("All segments are already committed")
         start, end = self.data["segments"][index]
         self.finish_partial(path, end, skipped_frames, keep_tail=True)
-        print(f"[INFO] Recovery: committed {Path(path).name}, frames {start}..{end}, "
-              f"skipped={len(skipped_frames or ())}.", flush=True)
+        print(
+            f"[INFO] Recovery: committed {Path(path).name}, frames {start}..{end}, "
+            f"skipped={len(skipped_frames or ())}.",
+            flush=True,
+        )
 
     def commit_skipped_segment(self) -> None:
         """Commit a planned segment for which every source frame was skipped."""
@@ -626,13 +708,17 @@ class RecordingCheckpoint:
         if keep_tail:
             if last_frame < end:
                 updated["segments"].append([last_frame + 1, end])
-            updated["segments"].extend(self.data["segments"][index + 1:])
+            updated["segments"].extend(self.data["segments"][index + 1 :])
         if video_eof is True:
             updated["full_video_end"] = last_frame
         elif video_eof is False:
             updated.pop("full_video_end", None)
         item = self._validate_segment(
-            index, path.name, skipped_frames=skipped_frames, probe_result=probe_result, last_frame=last_frame,
+            index,
+            path.name,
+            skipped_frames=skipped_frames,
+            probe_result=probe_result,
+            last_frame=last_frame,
         )
         updated["completed"] = [*self.data["completed"], item]
         _write_json_atomic(self.manifest, updated)
@@ -651,7 +737,10 @@ class RecordingCheckpoint:
 
     @property
     def fragment_path(self) -> Path:
-        return self.work_directory / f"{self._work_prefix}{len(self.data['completed']):06d}.mp4"
+        return (
+            self.work_directory
+            / f"{self._work_prefix}{len(self.data['completed']):06d}.mp4"
+        )
 
     def discard_work_files(self) -> None:
         """Clean only this recording's named files in a shared temp directory."""
@@ -665,7 +754,10 @@ class RecordingCheckpoint:
             except OSError as exc:
                 failed += 1
                 print(f"[WARN] Recovery: could not remove {path}: {exc}", flush=True)
-        print(f"[INFO] Recovery: work file cleanup finished, removed={removed}, failed={failed}.", flush=True)
+        print(
+            f"[INFO] Recovery: work file cleanup finished, removed={removed}, failed={failed}.",
+            flush=True,
+        )
 
     @property
     def fps_grid_path(self) -> Path:
@@ -708,13 +800,20 @@ class RecordingCheckpoint:
             raise CheckpointError(f"File is already committed: {path}")
         for candidate in candidates:
             if _resolve_path(candidate) in protected:
-                raise CheckpointError(f"Work file is a recording dependency: {candidate}")
-            if candidate.is_symlink() or (candidate.exists() and not candidate.is_file()):
+                raise CheckpointError(
+                    f"Work file is a recording dependency: {candidate}"
+                )
+            if candidate.is_symlink() or (
+                candidate.exists() and not candidate.is_file()
+            ):
                 raise CheckpointError(f"Invalid recording work file: {candidate}")
         for candidate in candidates:
             candidate.unlink(missing_ok=True)
         start, end = self.data["segments"][index]
-        print(f"[INFO] Recovery: opening {path} for processing frames {start}..{end}.", flush=True)
+        print(
+            f"[INFO] Recovery: opening {path} for processing frames {start}..{end}.",
+            flush=True,
+        )
         return path
 
     def record_gap(self, start: int, end: int) -> None:
@@ -733,13 +832,19 @@ class RecordingCheckpoint:
         skips = path.with_suffix(".skips")
         if path.is_symlink() or skips.is_symlink():
             raise CheckpointError("Invalid recording work file")
-        if any(_resolve_path(path) == _resolve_path(self.data[key]["path"]) for key in ("media", "workspace")):
+        if any(
+            _resolve_path(path) == _resolve_path(self.data[key]["path"])
+            for key in ("media", "workspace")
+        ):
             raise CheckpointError(f"Work file is a recording dependency: {path}")
         if not path.is_file():
             return
         end_offset = _complete_fragment_end(path)
         if not end_offset:
-            print(f"[INFO] Recovery: {path.name} contains no complete fragment; retrying its range.", flush=True)
+            print(
+                f"[INFO] Recovery: {path.name} contains no complete fragment; retrying its range.",
+                flush=True,
+            )
             return
         discarded_bytes = path.stat().st_size - end_offset
         if discarded_bytes:
@@ -751,7 +856,7 @@ class RecordingCheckpoint:
             return
         start, end = self.data["segments"][index]
         last = start + frames - 1
-        skipped = []
+        skipped: list[int] = []
         if skips.is_file():
             previous = start - 1
             for row in skips.read_bytes().splitlines(keepends=True):
@@ -769,9 +874,15 @@ class RecordingCheckpoint:
                 previous = gap_end
         if last_input_frame is not None and last > last_input_frame:
             raise CheckpointError("Recovered frame range extends past the input end")
-        self.finish_partial(path, last, skipped, keep_tail=True, probe_result=probe_result)
+        self.finish_partial(
+            path, last, skipped, keep_tail=True, probe_result=probe_result
+        )
         next_index = len(self.data["completed"])
-        next_frame = self.data["segments"][next_index][0] if next_index < len(self.data["segments"]) else "export"
+        next_frame = (
+            self.data["segments"][next_index][0]
+            if next_index < len(self.data["segments"])
+            else "export"
+        )
         print(
             f"[INFO] Recovery: kept {frames} frame(s) from {path.name}; "
             f"skipped={len(skipped)}, discarded_bytes={discarded_bytes}, next={next_frame}.",
@@ -791,7 +902,12 @@ class RecordingCheckpoint:
         self.data = updated
 
     def finalize(
-        self, output: Path, fps: float, *, allow_partial: bool = False, overwrite: bool = True,
+        self,
+        output: Path,
+        fps: float,
+        *,
+        allow_partial: bool = False,
+        overwrite: bool = True,
         progress=None,
     ) -> int:
         """Concatenate completed video segments and add the source audio once."""
@@ -837,7 +953,7 @@ class RecordingCheckpoint:
         if temporary.is_symlink():
             raise CheckpointError(f"Invalid export staging file: {temporary}")
         # A recovery boundary inside a contiguous range does not cut the audio.
-        merged_ranges = []
+        merged_ranges: list[tuple[int, int]] = []
         for (start, end), item in zip(segments, completed):
             if merged_ranges and start == merged_ranges[-1][1] + 1:
                 start, _ = merged_ranges.pop()
@@ -875,10 +991,19 @@ class RecordingCheckpoint:
                 and audio_offset == 0
                 and merged_ranges == [(0, self.data.get("full_video_end"))]
             )
-            audio_mode = "full track copy" if copy_audio else (
-                "AAC with frame-aligned cuts" if source_has_audio else "no source audio"
+            audio_mode = (
+                "full track copy"
+                if copy_audio
+                else (
+                    "AAC with frame-aligned cuts"
+                    if source_has_audio
+                    else "no source audio"
+                )
             )
-            print(f"[INFO] Recovery: mux starting, video=stream copy, audio={audio_mode}.", flush=True)
+            print(
+                f"[INFO] Recovery: mux starting, video=stream copy, audio={audio_mode}.",
+                flush=True,
+            )
             if filter_audio:
                 inputs = [f"[source{i}]" for i in range(len(merged_ranges))]
                 outputs = [f"[cut{i}]" for i in range(len(merged_ranges))]
@@ -894,7 +1019,9 @@ class RecordingCheckpoint:
                         f"{source}atrim=start={start_time:.12f}:end={end_time:.12f},"
                         f"asetpts=PTS-STARTPTS{cut}"
                     )
-                lines.append(f"{''.join(outputs)}concat=n={len(outputs)}:v=0:a=1[audio]")
+                lines.append(
+                    f"{''.join(outputs)}concat=n={len(outputs)}:v=0:a=1[audio]"
+                )
                 audio_graph.write_text(";\n".join(lines), encoding="ascii")
             with list_path.open("x", encoding="utf-8", newline="\n") as stream:
                 for (start, end), item in zip(segments, completed):
@@ -930,11 +1057,19 @@ class RecordingCheckpoint:
                         str(frame_count / fps),
                     ]
                 ),
-                *(["-vn", *_source_input_options(media), "-i", str(media)] if source_has_audio else []),
+                *(
+                    ["-vn", *_source_input_options(media), "-i", str(media)]
+                    if source_has_audio
+                    else []
+                ),
                 *(["-filter_complex_script", str(audio_graph)] if filter_audio else []),
                 "-map",
                 "0:v:0",
-                *(["-map", "[audio]" if filter_audio else "1:a:0"] if source_has_audio else []),
+                *(
+                    ["-map", "[audio]" if filter_audio else "1:a:0"]
+                    if source_has_audio
+                    else []
+                ),
                 "-c:v",
                 "copy",
                 "-c:a",
@@ -945,18 +1080,29 @@ class RecordingCheckpoint:
             mux_started = perf_counter()
             result = _run_mux(args, progress)
             mux_error = result.stderr.lower()
-            if result.returncode and copy_audio and any(
-                "stream #1" in line and "codec not currently supported in container" in line
-                for line in mux_error.splitlines()
+            if (
+                result.returncode
+                and copy_audio
+                and any(
+                    "stream #1" in line
+                    and "codec not currently supported in container" in line
+                    for line in mux_error.splitlines()
+                )
             ):
-                print("[WARN] Recovery: could not copy source audio; encoding the full track as AAC.", flush=True)
+                print(
+                    "[WARN] Recovery: could not copy source audio; encoding the full track as AAC.",
+                    flush=True,
+                )
                 audio_mode = "full track AAC"
                 args[args.index("-c:a") + 1] = "aac"
                 result = _run_mux(args, progress)
             result.check_returncode()
             if result.stderr.strip():
                 raise CheckpointError(f"FFmpeg reported errors: {result.stderr}")
-            print(f"[INFO] Recovery: mux finished in {perf_counter() - mux_started:.2f}s; checking output frame count.", flush=True)
+            print(
+                f"[INFO] Recovery: mux finished in {perf_counter() - mux_started:.2f}s; checking output frame count.",
+                flush=True,
+            )
             output_frames, output_streams = _probe_segment(temporary, finalized=True)
             if output_frames != frame_count:
                 raise CheckpointError(
@@ -976,7 +1122,8 @@ class RecordingCheckpoint:
                 os.link(temporary, output)
             print(
                 f"[INFO] Recovery: export verified and published in {perf_counter() - export_started:.2f}s, "
-                f"video frames={output_frames}/{frame_count}, audio={audio_mode}, output={output}", flush=True,
+                f"video frames={output_frames}/{frame_count}, audio={audio_mode}, output={output}",
+                flush=True,
             )
             return output_frames
         except subprocess.CalledProcessError as exc:
@@ -988,4 +1135,6 @@ class RecordingCheckpoint:
                 try:
                     path.unlink(missing_ok=True)
                 except OSError as exc:
-                    print(f"[WARN] Recovery: could not remove {path}: {exc}", flush=True)
+                    print(
+                        f"[WARN] Recovery: could not remove {path}: {exc}", flush=True
+                    )

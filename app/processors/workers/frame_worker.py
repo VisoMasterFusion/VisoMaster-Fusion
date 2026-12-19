@@ -777,7 +777,9 @@ class FrameWorker(threading.Thread):
                     "Launcher → Update / Maintenance → switch provider (TensorRT ↔ CUDA) "
                     "or rebuild the TensorRT engines."
                 )
-                from app.processors.video_utils.recovery_session import exit_on_cuda_error
+                from app.processors.video_utils.recovery_session import (
+                    exit_on_cuda_error,
+                )
 
                 exit_on_cuda_error(e)
                 try:

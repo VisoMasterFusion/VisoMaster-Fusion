@@ -556,7 +556,10 @@ def test_98_106_tufa98_orformer98_forward_use_mean_eyes_flag():
         ]
         with patch(
             "app.processors.face_landmark_detectors.faceutil.warp_face_by_bounding_box_for_landmark_98",
-            return_value=(torch.zeros((3, 256, 256), dtype=torch.uint8), [256, 256, 0, 0, 0]),
+            return_value=(
+                torch.zeros((3, 256, 256), dtype=torch.uint8),
+                [256, 256, 0, 0, 0],
+            ),
         ):
             inst_98.detect_face_landmark_98(img, bbox, None, use_mean_eyes=True)
 

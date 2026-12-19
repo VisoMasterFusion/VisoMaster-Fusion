@@ -52,8 +52,13 @@ class JobRecoveryQueue:
 
     @classmethod
     def create(
-        cls, directory: Path, jobs_dir: Path, jobs: list[str], snapshot: dict,
-        *, job_hashes: dict[str, str] | None = None,
+        cls,
+        directory: Path,
+        jobs_dir: Path,
+        jobs: list[str],
+        snapshot: dict,
+        *,
+        job_hashes: dict[str, str] | None = None,
     ) -> "JobRecoveryQueue":
         directory = Path(directory).resolve()
         jobs_dir = _resolve_path(jobs_dir, strict=True)
@@ -128,7 +133,9 @@ class JobRecoveryQueue:
                     if result.get("incomplete") is not True and (
                         type(result["frames"]) is not int or result["frames"] <= 0
                     ):
-                        raise CheckpointError(f"Invalid completed job frame count: {name}")
+                        raise CheckpointError(
+                            f"Invalid completed job frame count: {name}"
+                        )
                     continue
             current = data["current_recording"]
             if current is not None:
@@ -157,15 +164,14 @@ class JobRecoveryQueue:
 
     def begin(self, recording: dict) -> None:
         name, strategy, output = (
-            recording["job_name"], recording["strategy"], recording["output"]
+            recording["job_name"],
+            recording["strategy"],
+            recording["output"],
         )
         if self.data["status"] != "active":
             raise CheckpointError("Job recovery queue is not active")
         index = len(self.data["completed"])
-        if (
-            index >= len(self.data["jobs"])
-            or self.data["jobs"][index]["name"] != name
-        ):
+        if index >= len(self.data["jobs"]) or self.data["jobs"][index]["name"] != name:
             raise CheckpointError("Job must be started in queue order")
         if strategy not in ("resume", "restart"):
             raise CheckpointError(f"Unknown recovery strategy: {strategy}")
@@ -181,7 +187,11 @@ class JobRecoveryQueue:
                 _resolve_path(jobs_dir / "completed" / f"{job['name']}.json")
                 for job in self.data["jobs"]
             ),
-            *(Path(item["output"]) for item in self.data["completed"] if "output" in item),
+            *(
+                Path(item["output"])
+                for item in self.data["completed"]
+                if "output" in item
+            ),
         }
         if output in protected or output.is_relative_to(self.directory):
             raise CheckpointError("Job output would overwrite a recovery dependency")
@@ -206,17 +216,26 @@ class JobRecoveryQueue:
         ):
             raise CheckpointError("Cannot skip a job out of queue order")
         result = {"name": name, "incomplete": True}
-        if current and current["strategy"] == "resume" and current.get("checkpoint_path"):
+        if (
+            current
+            and current["strategy"] == "resume"
+            and current.get("checkpoint_path")
+        ):
             checkpoint = Path(current["checkpoint_path"])
             if checkpoint.is_file():
                 result["recording"] = current
                 (self.directory / KEEP_RECOVERY_FILES).touch(exist_ok=True)
-                print(f"[INFO] Recovery: retained checkpoint for '{name}': {checkpoint}", flush=True)
-        self._save({
-            **self.data,
-            "completed": [*self.data["completed"], result],
-            "current_recording": None,
-        })
+                print(
+                    f"[INFO] Recovery: retained checkpoint for '{name}': {checkpoint}",
+                    flush=True,
+                )
+        self._save(
+            {
+                **self.data,
+                "completed": [*self.data["completed"], result],
+                "current_recording": None,
+            }
+        )
 
     def complete(self, name: str, *, published_frames: int | None) -> None:
         current = self.data["current_recording"]

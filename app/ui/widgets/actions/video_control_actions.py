@@ -310,9 +310,9 @@ def add_video_slider_marker(main_window: "MainWindow"):
     Shows an error message box if either precondition is not met, or if a marker
     already exists at that position.
     """
-    if common_widget_actions.recording_parameters_locked(main_window) or block_if_issue_scan_active(
-        main_window, "add a marker"
-    ):
+    if common_widget_actions.recording_parameters_locked(
+        main_window
+    ) or block_if_issue_scan_active(main_window, "add a marker"):
         return
 
     if (
@@ -366,9 +366,9 @@ def add_video_slider_marker(main_window: "MainWindow"):
 
 def show_add_marker_menu(main_window: "MainWindow"):
     """Shows a context menu for adding different types of markers."""
-    if common_widget_actions.recording_parameters_locked(main_window) or block_if_issue_scan_active(
-        main_window, "edit scan markers"
-    ):
+    if common_widget_actions.recording_parameters_locked(
+        main_window
+    ) or block_if_issue_scan_active(main_window, "edit scan markers"):
         return
 
     if (
@@ -487,9 +487,9 @@ def remove_video_slider_marker(main_window: "MainWindow"):
     If the position belongs to a job marker pair, the entire pair is removed.
     If no marker exists at the position, an error message box is shown.
     """
-    if common_widget_actions.recording_parameters_locked(main_window) or block_if_issue_scan_active(
-        main_window, "remove a marker"
-    ):
+    if common_widget_actions.recording_parameters_locked(
+        main_window
+    ) or block_if_issue_scan_active(main_window, "remove a marker"):
         return
 
     if (
@@ -2101,10 +2101,14 @@ def report_recording_error(main_window: "MainWindow", title: str, message: str) 
     ):
         print(f"[ERROR] {title}: {message}")
     else:
-        common_widget_actions.create_and_show_messagebox(main_window, title, message, main_window)
+        common_widget_actions.create_and_show_messagebox(
+            main_window, title, message, main_window
+        )
 
 
-def _prepare_recording_recovery(main_window: "MainWindow", job_context: bool, batch_processing: bool) -> bool:
+def _prepare_recording_recovery(
+    main_window: "MainWindow", job_context: bool, batch_processing: bool
+) -> bool:
     from app.processors.video_utils.recovery_bridge import begin_recording
 
     try:
@@ -2119,7 +2123,9 @@ def _prepare_recording_recovery(main_window: "MainWindow", job_context: bool, ba
         main_window.buttonMediaRecord.setChecked(False)
         main_window.buttonMediaRecord.blockSignals(False)
         report_recording_error(
-            main_window, "Recording Error", f"Could not prepare recording recovery: {exc}"
+            main_window,
+            "Recording Error",
+            f"Could not prepare recording recovery: {exc}",
         )
         if job_context:
             main_window.job_manager_initiated_record = False
@@ -2145,7 +2151,9 @@ def _start_recording_with_recovery(main_window: "MainWindow", start) -> None:
             reset_media_buttons(main_window)
         if stopped is False:
             processor.processing_stopped_signal.emit()
-        report_recording_error(main_window, "Recording Error", processor.last_processing_error)
+        report_recording_error(
+            main_window, "Recording Error", processor.last_processing_error
+        )
     else:
         # process_video()/start_multi_segment_recording() can return early without
         # raising; a journal left active would block recording and trigger restarts.
@@ -2154,7 +2162,9 @@ def _start_recording_with_recovery(main_window: "MainWindow", start) -> None:
             or processor.recording
             or processor.is_processing_segments
         ):
-            processor.last_processing_error = "Recording stopped before the encoder started."
+            processor.last_processing_error = (
+                "Recording stopped before the encoder started."
+            )
             processor._close_recording_journal(cancelled=True)
             stopped = getattr(processor, "processing_stopped_signal", None)
             if stopped is not None:
@@ -2199,7 +2209,9 @@ def record_video(main_window: "MainWindow", checked: bool):
 
     if video_processor.file_type not in ["video", "image"]:
         if checked and (job_mgr_flag or is_batch_processing):
-            reject_start("Recording Not Supported", "The target is not a recordable media file.")
+            reject_start(
+                "Recording Not Supported", "The target is not a recordable media file."
+            )
             return
         main_window.buttonMediaRecord.blockSignals(True)
         main_window.buttonMediaRecord.setChecked(False)
@@ -2262,7 +2274,9 @@ def record_video(main_window: "MainWindow", checked: bool):
                     f"Cannot start recording from frame {current_frame}. Scrubber is at or past the end of the video ({max_frame}).",
                 )
                 return
-            if not _prepare_recording_recovery(main_window, job_mgr_flag, is_batch_processing):
+            if not _prepare_recording_recovery(
+                main_window, job_mgr_flag, is_batch_processing
+            ):
                 return
             # --- Proceed with Default Recording ---
             print(
@@ -2307,7 +2321,9 @@ def record_video(main_window: "MainWindow", checked: bool):
 
             # Proceed if we have valid marker pairs
             if valid_pairs:
-                if not _prepare_recording_recovery(main_window, job_mgr_flag, is_batch_processing):
+                if not _prepare_recording_recovery(
+                    main_window, job_mgr_flag, is_batch_processing
+                ):
                     return
                 print(
                     f"[INFO] Record button pressed: Starting multi-segment recording for {len(valid_pairs)} segment(s)."
@@ -2658,36 +2674,75 @@ def _get_marker_data_for_position(
     return main_window.markers.get(last_marker_key)
 
 
-APPLICATION_CONTROL_KEYS = frozenset({
-    "ThemeSelection", "KeepControlsToggle", "KeepFoundFacesToggle", "KeepInputToggle",
-    "ConfirmBeforeStoppingRecordingToggle", "ConfirmRecordingRecoveryToggle",
-    "AutoSaveLastWorkspaceToggle", "AutoLoadWorkspaceToggle", "SliderMouseWheelControlToggle",
-    "SortEmbeddingsAZToggle", "SkipClearConfirmationToggle", "EnableMediaToastToggle",
-    "ToastDurationText", "ShowSeekBarThumbnailsToggle", "VideoSeekMaxFrameSlider",
-    "TheatreModeUsesFullscreenToggle", "TargetMediaFolderRecursiveToggle",
-    "InputFacesFolderRecursiveToggle", "AutoLoadTargetFolderToggle",
-})
+APPLICATION_CONTROL_KEYS = frozenset(
+    {
+        "ThemeSelection",
+        "KeepControlsToggle",
+        "KeepFoundFacesToggle",
+        "KeepInputToggle",
+        "ConfirmBeforeStoppingRecordingToggle",
+        "ConfirmRecordingRecoveryToggle",
+        "AutoSaveLastWorkspaceToggle",
+        "AutoLoadWorkspaceToggle",
+        "SliderMouseWheelControlToggle",
+        "SortEmbeddingsAZToggle",
+        "SkipClearConfirmationToggle",
+        "EnableMediaToastToggle",
+        "ToastDurationText",
+        "ShowSeekBarThumbnailsToggle",
+        "VideoSeekMaxFrameSlider",
+        "TheatreModeUsesFullscreenToggle",
+        "TargetMediaFolderRecursiveToggle",
+        "InputFacesFolderRecursiveToggle",
+        "AutoLoadTargetFolderToggle",
+    }
+)
 
 PROTECTED_MARKER_CONTROL_KEYS = APPLICATION_CONTROL_KEYS | {
-    "TrackMarkersToggle", "AutoSwapToggle",
-    "ProvidersPrioritySelection", "TrtContextMemorySharingToggle", "nThreadsSlider",
-    "nStreamSlider", "KeepModelsAliveToggle", "PyNvVideoCodecDecodeToggle",
+    "TrackMarkersToggle",
+    "AutoSwapToggle",
+    "ProvidersPrioritySelection",
+    "TrtContextMemorySharingToggle",
+    "nThreadsSlider",
+    "nStreamSlider",
+    "KeepModelsAliveToggle",
+    "PyNvVideoCodecDecodeToggle",
     "ForceFragmentedRecordingToggle",
     "OutputMediaFolder",
     "OutputToTargetLocationToggle",
     "PreserveOutputDirectoryStructureToggle",
     "ClusterOutputBySourceToggle",
-    "OutputFpsCapEnableToggle", "OutputMaxFpsSlider", "FrameEnhancerDownToggle",
+    "OutputFpsCapEnableToggle",
+    "OutputMaxFpsSlider",
+    "FrameEnhancerDownToggle",
     "PyNvVideoCodecEncodeToggle",
-    "HDREncodeToggle", "FFMpegOptionsToggle", "NvEncCodecSelection", "NvEncTuningSelection",
-    "FFPresetsSDRSelection", "FFPresetsHDRSelection", "FFQualitySlider",
-    "FFAutoMatchSourceQualityToggle", "FFSpatialAQToggle", "FFTemporalAQToggle",
-    "OpenOutputToggle", "AutoSaveWorkspaceToggle", "ImageFormatToggle",
-    "VideoPlaybackCustomFpsToggle", "VideoPlaybackCustomFpsSlider",
-    "VideoPlaybackBufferingToggle", "VideoPlaybackSegmentsToggle", "VideoPlaybackLoopToggle",
-    "FrameSkipStepSlider", "LiveSoundVolumeDecimalSlider", "AccurateAudioVideoSyncToggle",
-    "WebcamMaxNoSelection", "WebcamBackendSelection", "WebcamMaxResSelection",
-    "WebCamMaxFPSSelection", "SendVirtCamFramesEnableToggle", "VirtCamBackendSelection",
+    "HDREncodeToggle",
+    "FFMpegOptionsToggle",
+    "NvEncCodecSelection",
+    "NvEncTuningSelection",
+    "FFPresetsSDRSelection",
+    "FFPresetsHDRSelection",
+    "FFQualitySlider",
+    "FFAutoMatchSourceQualityToggle",
+    "FFSpatialAQToggle",
+    "FFTemporalAQToggle",
+    "OpenOutputToggle",
+    "AutoSaveWorkspaceToggle",
+    "ImageFormatToggle",
+    "VideoPlaybackCustomFpsToggle",
+    "VideoPlaybackCustomFpsSlider",
+    "VideoPlaybackBufferingToggle",
+    "VideoPlaybackSegmentsToggle",
+    "VideoPlaybackLoopToggle",
+    "FrameSkipStepSlider",
+    "LiveSoundVolumeDecimalSlider",
+    "AccurateAudioVideoSyncToggle",
+    "WebcamMaxNoSelection",
+    "WebcamBackendSelection",
+    "WebcamMaxResSelection",
+    "WebCamMaxFPSSelection",
+    "SendVirtCamFramesEnableToggle",
+    "VirtCamBackendSelection",
 }
 
 
@@ -2748,10 +2803,13 @@ def merge_marker_state(
                     scale = getattr(widget, "scale_factor", 1) or 1
                     raw_default = float(raw_default) / float(scale)
                 merged_control[widget_name] = raw_default
-        merged_control.update({
-            key: copy.deepcopy(value) for key, value in marker_control.items()
-            if key not in protected_keys
-        })
+        merged_control.update(
+            {
+                key: copy.deepcopy(value)
+                for key, value in marker_control.items()
+                if key not in protected_keys
+            }
+        )
 
     return merged_params, merged_control
 
@@ -2814,6 +2872,14 @@ def update_widget_values_from_markers(main_window: "MainWindow", new_position: i
         )
     finally:
         main_window._syncing_marker_widgets = prev_sync
+        if (
+            not prev_sync
+            and not getattr(main_window, "_batch_update_in_progress", False)
+            and getattr(main_window, "_iris_preview_dirty", False)
+            and hasattr(main_window, "refresh_iris_source_preview")
+        ):
+            main_window._iris_preview_dirty = False
+            main_window.refresh_iris_source_preview()
 
 
 def on_slider_moved(main_window: "MainWindow"):
@@ -2838,6 +2904,9 @@ def run_post_seek_actions(main_window: "MainWindow", new_position: int):
     # Reset ByteTracker state on every user-initiated seek so stale Kalman predictions
     # from the previous position do not corrupt detection on the new position.
     main_window.function_worker.reset_face_tracker()
+    from app.processors import iris_color
+
+    iris_color.reset_temporal_states(main_window)
 
     # Check if the user wants to update the UI based on markers when seeking
     track_markers_enabled = main_window.control.get("TrackMarkersToggle", False)
@@ -3200,7 +3269,9 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
 
                 frame_bgr = None
                 if file_type == "image":
-                    frame_bgr = main_window.video_processor.read_target_image(media_path)
+                    frame_bgr = main_window.video_processor.read_target_image(
+                        media_path
+                    )
                     main_window.video_processor.max_frame_number = 0
                     main_window.video_processor.fps = 0
                     # Update the slider for images
@@ -3244,9 +3315,13 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
                     main_window.videoSeekSlider.setMaximum(max_frames)
                     main_window.videoSeekSlider.blockSignals(False)
 
-                    ret, frame_bgr = misc_helpers.read_frame(media_capture, rotation_angle)
+                    ret, frame_bgr = misc_helpers.read_frame(
+                        media_capture, rotation_angle
+                    )
                     if not ret or frame_bgr is None:
-                        raise RuntimeError(f"Could not read first frame from: {media_path}")
+                        raise RuntimeError(
+                            f"Could not read first frame from: {media_path}"
+                        )
                     misc_helpers.seek_frame(media_capture, 0)
 
                 if frame_bgr is None:
@@ -3369,12 +3444,21 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
                     # 4. At this point, record_video has completed (or been aborted)
                     # We must check *again* if the loop was exited due to cancellation
                     # to avoid incorrectly incrementing the 'processed_count'.
-                    error = getattr(main_window.video_processor, "last_processing_error", None)
+                    error = getattr(
+                        main_window.video_processor, "last_processing_error", None
+                    )
                     if not progress_dialog.confirmedCanceled() and (
-                        error or getattr(main_window.video_processor, "last_recording_incomplete", False)
+                        error
+                        or getattr(
+                            main_window.video_processor,
+                            "last_recording_incomplete",
+                            False,
+                        )
                     ):
                         failed_count += 1
-                        print(f"[WARN] Batch: {media_path}: {error or 'Incomplete video'}. Continuing.")
+                        print(
+                            f"[WARN] Batch: {media_path}: {error or 'Incomplete video'}. Continuing."
+                        )
                     elif not progress_dialog.confirmedCanceled():
                         print(f"[INFO] Finished processing video: {media_path}")
                         processed_count += 1

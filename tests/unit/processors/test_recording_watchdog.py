@@ -87,7 +87,9 @@ def test_supervisor_restarts_native_crash_with_active_checkpoint(tmp_path, monke
 
 def test_startup_deferral_keeps_session_available(tmp_path, monkeypatch):
     from app.processors.video_utils.recovery_session import (
-        RECOVERY_DEFERRED_EXIT_CODE, has_active_recovery, save_session,
+        RECOVERY_DEFERRED_EXIT_CODE,
+        has_active_recovery,
+        save_session,
     )
 
     directory = tmp_path / ("a" * 32)
@@ -95,18 +97,26 @@ def test_startup_deferral_keeps_session_available(tmp_path, monkeypatch):
     launches = []
 
     def defer(_command, environment, _directory):
-        launches.append((
-            environment["VISOMASTER_RESUME_RECORDING"],
-            environment.get(recording_watchdog.MANUAL_RECOVERY_ENV),
-        ))
+        launches.append(
+            (
+                environment["VISOMASTER_RESUME_RECORDING"],
+                environment.get(recording_watchdog.MANUAL_RECOVERY_ENV),
+            )
+        )
         return RECOVERY_DEFERRED_EXIT_CODE
 
     monkeypatch.setattr(recording_watchdog, "run_child", defer)
     assert recording_watchdog.pending_recovery_directories(tmp_path) == [directory]
-    assert recording_watchdog.supervise(
-        ["app"], {}, directory, lambda: has_active_recovery(directory),
-        resume_on_start=True,
-    ) == RECOVERY_DEFERRED_EXIT_CODE
+    assert (
+        recording_watchdog.supervise(
+            ["app"],
+            {},
+            directory,
+            lambda: has_active_recovery(directory),
+            resume_on_start=True,
+        )
+        == RECOVERY_DEFERRED_EXIT_CODE
+    )
     assert launches == [("1", "1")]
     assert has_active_recovery(directory)
 
@@ -121,9 +131,16 @@ def test_watchdog_restart_drops_manual_confirmation_flag(tmp_path, monkeypatch):
 
     monkeypatch.setattr(recording_watchdog, "run_child", run)
     monkeypatch.setattr(recording_watchdog.time, "sleep", lambda _: None)
-    assert recording_watchdog.supervise(
-        ["app"], {}, tmp_path, lambda: True, resume_on_start=True,
-    ) == 0
+    assert (
+        recording_watchdog.supervise(
+            ["app"],
+            {},
+            tmp_path,
+            lambda: True,
+            resume_on_start=True,
+        )
+        == 0
+    )
     assert launches[0][recording_watchdog.MANUAL_RECOVERY_ENV] == "1"
     assert recording_watchdog.MANUAL_RECOVERY_ENV not in launches[1]
     assert launches[1]["VISOMASTER_RESUME_RECORDING"] == "1"
@@ -131,7 +148,8 @@ def test_watchdog_restart_drops_manual_confirmation_flag(tmp_path, monkeypatch):
 
 def test_automatic_restart_can_defer_unavailable_recovery(tmp_path, monkeypatch):
     from app.processors.video_utils.recovery_session import (
-        CUDA_FATAL_EXIT_CODE, RECOVERY_DEFERRED_EXIT_CODE,
+        CUDA_FATAL_EXIT_CODE,
+        RECOVERY_DEFERRED_EXIT_CODE,
     )
 
     launches = []
@@ -143,9 +161,10 @@ def test_automatic_restart_can_defer_unavailable_recovery(tmp_path, monkeypatch)
 
     monkeypatch.setattr(recording_watchdog, "run_child", run)
     monkeypatch.setattr(recording_watchdog.time, "sleep", lambda _: None)
-    assert recording_watchdog.supervise(
-        ["app"], {}, tmp_path, lambda: True
-    ) == RECOVERY_DEFERRED_EXIT_CODE
+    assert (
+        recording_watchdog.supervise(["app"], {}, tmp_path, lambda: True)
+        == RECOVERY_DEFERRED_EXIT_CODE
+    )
     assert len(launches) == 2
     assert recording_watchdog.MANUAL_RECOVERY_ENV not in launches[-1]
 
@@ -163,7 +182,10 @@ def test_live_recovery_directory_cannot_be_adopted(tmp_path):
 @pytest.mark.skipif(os.name != "nt", reason="Windows mutexes are required")
 def test_second_instance_starts_without_prompting_for_live_task(tmp_path, monkeypatch):
     import main
-    from app.processors.video_utils.recovery_session import has_active_recovery, save_session
+    from app.processors.video_utils.recovery_session import (
+        has_active_recovery,
+        save_session,
+    )
 
     monkeypatch.setattr(main, "__file__", str(tmp_path / "main.py"))
     running = tmp_path / "temp_files" / "recording_recovery" / ("a" * 32)
@@ -187,7 +209,9 @@ def test_second_instance_starts_without_prompting_for_live_task(tmp_path, monkey
     assert launches[-1] == (running, "1")
 
 
-def test_supervisor_caps_total_restarts_even_when_checkpoint_advances(tmp_path, monkeypatch):
+def test_supervisor_caps_total_restarts_even_when_checkpoint_advances(
+    tmp_path, monkeypatch
+):
     from app.processors.video_utils.recovery_session import CUDA_FATAL_EXIT_CODE
 
     launches = []
@@ -198,28 +222,42 @@ def test_supervisor_caps_total_restarts_even_when_checkpoint_advances(tmp_path, 
 
     monkeypatch.setattr(recording_watchdog, "run_child", fail)
     monkeypatch.setattr(recording_watchdog.time, "sleep", lambda _seconds: None)
-    monkeypatch.setattr(recording_watchdog, "_recovery_position", lambda _directory: (0, len(launches)))
-    assert recording_watchdog.supervise(["app"], {}, tmp_path, lambda: True) == CUDA_FATAL_EXIT_CODE
+    monkeypatch.setattr(
+        recording_watchdog, "_recovery_position", lambda _directory: (0, len(launches))
+    )
+    assert (
+        recording_watchdog.supervise(["app"], {}, tmp_path, lambda: True)
+        == CUDA_FATAL_EXIT_CODE
+    )
     assert len(launches) == 1001  # Initial launch followed by 1,000 restarts.
 
 
-def test_supervisor_stops_repeated_crashes_at_the_same_checkpoint(tmp_path, monkeypatch):
+def test_supervisor_stops_repeated_crashes_at_the_same_checkpoint(
+    tmp_path, monkeypatch
+):
     from app.processors.video_utils.recovery_session import save_session
 
     launches = []
     delays = []
     manifest = tmp_path / "recording.json"
-    save_session(tmp_path, {
-        "version": 1, "status": "active", "kind": "recording",
-        "strategy": "resume", "checkpoint_path": str(manifest),
-    })
+    save_session(
+        tmp_path,
+        {
+            "version": 1,
+            "status": "active",
+            "kind": "recording",
+            "strategy": "resume",
+            "checkpoint_path": str(manifest),
+        },
+    )
 
     def fail(*_args):
         launches.append(1)
         # A committed frame advance during the third launch resets the retry budget.
         if len(launches) == 3:
             manifest.write_text(
-                json.dumps({"completed": [{}], "segments": [[0, 500]]}), encoding="utf-8"
+                json.dumps({"completed": [{}], "segments": [[0, 500]]}),
+                encoding="utf-8",
             )
         return 86
 
@@ -231,7 +269,9 @@ def test_supervisor_stops_repeated_crashes_at_the_same_checkpoint(tmp_path, monk
 
 
 @pytest.mark.parametrize("keep_files", [False, True])
-def test_supervisor_cleans_finished_recovery_directory(tmp_path, monkeypatch, keep_files):
+def test_supervisor_cleans_finished_recovery_directory(
+    tmp_path, monkeypatch, keep_files
+):
     marker = tmp_path / "completed"
     marker.write_text("data", encoding="utf-8")
     if keep_files:

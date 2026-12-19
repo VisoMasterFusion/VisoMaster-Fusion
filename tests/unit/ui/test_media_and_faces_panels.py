@@ -52,7 +52,12 @@ from app.ui.widgets.sortable_widgets import (
     ],
 )
 def test_video_thumbnail_seeks_to_middle_locally_and_limits_network_reads(
-    qapp, monkeypatch, network_media, black_frames, frame_count, expected_reads,
+    qapp,
+    monkeypatch,
+    network_media,
+    black_frames,
+    frame_count,
+    expected_reads,
 ):
     from app.processors.video_utils import nv_video_codec
 
@@ -65,44 +70,67 @@ def test_video_thumbnail_seeks_to_middle_locally_and_limits_network_reads(
     ] + [(False, None)]
     open_capture = MagicMock(return_value=capture)
     monkeypatch.setattr(nv_video_codec, "open_opencv_video_capture", open_capture)
-    monkeypatch.setattr(common_actions.misc_helpers, "is_network_media_path", lambda _path: network_media)
+    monkeypatch.setattr(
+        common_actions.misc_helpers,
+        "is_network_media_path",
+        lambda _path: network_media,
+    )
     monkeypatch.setattr(common_actions, "get_video_rotation", lambda _path: 0)
     manager = MagicMock()
     manager.find_existing_thumbnail.return_value = None
     path = r"\\server\share\video.mp4"
 
     image, metadata = common_actions.extract_frame_as_image(
-        SimpleNamespace(thumbnail_manager=manager), path, "video", return_metadata=True,
+        SimpleNamespace(thumbnail_manager=manager),
+        path,
+        "video",
+        return_metadata=True,
     )
 
     open_capture.assert_called_once_with(
-        path, open_timeout_ms=5000 if network_media else None, thumbnail=network_media,
+        path,
+        open_timeout_ms=5000 if network_media else None,
+        thumbnail=network_media,
     )
     assert capture.read.call_count == expected_reads
     assert image.pixelColor(0, 0).red() == values[min(expected_reads, frame_count) - 1]
     seek_positions = [
-        args[1] for args, _ in capture.set.call_args_list
+        args[1]
+        for args, _ in capture.set.call_args_list
         if args[0] == common_actions.cv2.CAP_PROP_POS_FRAMES
     ]
     assert seek_positions == ([] if network_media else [10])
     assert not image.isNull() and metadata.total_frames == 20
 
 
-def test_network_video_stays_selectable_without_a_thumbnail(qapp, monkeypatch, tmp_path):
+def test_network_video_stays_selectable_without_a_thumbnail(
+    qapp, monkeypatch, tmp_path
+):
     from app.ui.widgets.ui_workers import TargetMediaLoaderWorker
 
     path = tmp_path / "slow.mp4"
     path.touch()
-    monkeypatch.setattr(common_actions.misc_helpers, "is_network_media_path", lambda _path: True)
-    monkeypatch.setattr(common_actions, "extract_frame_as_image", lambda *_a, **_kw: (None, None))
-    worker = TargetMediaLoaderWorker(main_window=SimpleNamespace(control={}), folder_name=False)
+    monkeypatch.setattr(
+        common_actions.misc_helpers, "is_network_media_path", lambda _path: True
+    )
+    monkeypatch.setattr(
+        common_actions, "extract_frame_as_image", lambda *_a, **_kw: (None, None)
+    )
+    worker = TargetMediaLoaderWorker(
+        main_window=SimpleNamespace(control={}), folder_name=False
+    )
     ready = MagicMock()
     worker.thumbnail_ready.connect(ready)
 
     worker._process_media_concurrently([(str(path), "video-id", str(tmp_path))])
 
     preview_path, image, file_type, media_id, metadata = ready.call_args.args
-    assert (preview_path, file_type, media_id, metadata) == (str(path), "video", "video-id", None)
+    assert (preview_path, file_type, media_id, metadata) == (
+        str(path),
+        "video",
+        "video-id",
+        None,
+    )
     assert not image.isNull()
 
 
@@ -112,12 +140,22 @@ def test_media_toolbar_stays_centered_and_fits_scan_tools(qapp):
     host = QtWidgets.QWidget()
     host.mediaLayout = host
     host.horizontalLayoutMediaButtons = QtWidgets.QHBoxLayout(host)
-    host._sync_media_controls_balance = lambda: MainWindow._sync_media_controls_balance(host)
+    host._sync_media_controls_balance = lambda: MainWindow._sync_media_controls_balance(
+        host
+    )
     host._queue_media_controls_balance = host._sync_media_controls_balance
     for name in (
-        "addMarkerButton", "removeMarkerButton", "previousMarkerButton", "nextMarkerButton",
-        "frameRewindButton", "buttonMediaRecord", "buttonMediaPlay", "frameAdvanceButton",
-        "liveSoundButton", "viewFullScreenButton", "theatreModeButton",
+        "addMarkerButton",
+        "removeMarkerButton",
+        "previousMarkerButton",
+        "nextMarkerButton",
+        "frameRewindButton",
+        "buttonMediaRecord",
+        "buttonMediaPlay",
+        "frameAdvanceButton",
+        "liveSoundButton",
+        "viewFullScreenButton",
+        "theatreModeButton",
     ):
         setattr(host, name, QtWidgets.QPushButton(host))
     host.scanToolsToggleButton = QtWidgets.QPushButton("Scan Tools", host)
@@ -142,7 +180,6 @@ def test_media_toolbar_stays_centered_and_fits_scan_tools(qapp):
     host.close()
 
 
-
 def test_expanded_scan_toolbar_centers_and_shrinks_gaps(qapp):
     from app.ui.main_ui import MainWindow
     from app.ui.widgets.actions import video_control_actions
@@ -153,7 +190,9 @@ def test_expanded_scan_toolbar_centers_and_shrinks_gaps(qapp):
     host.verticalLayoutMediaControls.addLayout(host.horizontalLayoutMediaButtons)
     host.videoSeekSlider = QtWidgets.QSlider(host)
     host.dropped_frames = set()
-    host._queue_media_controls_balance = lambda: MainWindow._sync_media_controls_balance(host)
+    host._queue_media_controls_balance = lambda: (
+        MainWindow._sync_media_controls_balance(host)
+    )
 
     video_control_actions.add_scan_review_controls(host)
     host.resize(1080, 100)
@@ -542,13 +581,21 @@ def test_panel_subfolders_controls_loading_and_watch(qapp, monkeypatch):
     reload_target = MagicMock()
     reload_faces = MagicMock()
     monkeypatch.setattr(list_view_actions, "set_target_folder_auto_watch", watch)
-    monkeypatch.setattr(list_view_actions, "reload_loaded_target_folders", reload_target)
-    monkeypatch.setattr(list_view_actions, "reload_loaded_input_face_folders", reload_faces)
+    monkeypatch.setattr(
+        list_view_actions, "reload_loaded_target_folders", reload_target
+    )
+    monkeypatch.setattr(
+        list_view_actions, "reload_loaded_input_face_folders", reload_faces
+    )
     target_checkbox.toggled.connect(
-        lambda checked: target_videos_list_actions.on_target_subfolders_toggled(window, checked)
+        lambda checked: target_videos_list_actions.on_target_subfolders_toggled(
+            window, checked
+        )
     )
     faces_checkbox.toggled.connect(
-        lambda checked: input_faces_list_actions.on_input_faces_subfolders_toggled(window, checked)
+        lambda checked: input_faces_list_actions.on_input_faces_subfolders_toggled(
+            window, checked
+        )
     )
 
     target_checkbox.setChecked(True)
@@ -1441,7 +1488,9 @@ def test_find_target_faces_uses_vr_detection_when_vr_mode_enabled(qapp):
             return_value=False,
         ),
         patch.object(
-            main_window.video_processor, "read_target_image", create=True,
+            main_window.video_processor,
+            "read_target_image",
+            create=True,
             return_value=np.zeros((160, 320, 3), dtype=np.uint8),
         ),
         patch(
@@ -1539,7 +1588,9 @@ def test_find_target_faces_removed_face_threshold_uses_60_on_0_100_scale(qapp):
             return_value=False,
         ),
         patch.object(
-            main_window.video_processor, "read_target_image", create=True,
+            main_window.video_processor,
+            "read_target_image",
+            create=True,
             return_value=np.zeros((128, 128, 3), dtype=np.uint8),
         ),
         patch(
@@ -1779,7 +1830,9 @@ def test_find_target_faces_adds_both_similar_faces_in_same_frame(qapp):
             return_value=False,
         ),
         patch.object(
-            main_window.video_processor, "read_target_image", create=True,
+            main_window.video_processor,
+            "read_target_image",
+            create=True,
             return_value=np.zeros((128, 200, 3), dtype=np.uint8),
         ),
         patch(
@@ -1857,7 +1910,9 @@ def test_find_target_faces_adds_second_similar_face_when_first_already_exists(qa
             return_value=False,
         ),
         patch.object(
-            main_window.video_processor, "read_target_image", create=True,
+            main_window.video_processor,
+            "read_target_image",
+            create=True,
             return_value=np.zeros((128, 200, 3), dtype=np.uint8),
         ),
         patch(

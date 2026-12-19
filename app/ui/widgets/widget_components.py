@@ -1,31 +1,34 @@
 # pylint: disable=keyword-arg-before-vararg
+import gc
 import os
-import traceback
-from functools import partial
-import uuid
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Dict, List
-from send2trash import send2trash
 import subprocess
 import sys
+import threading
 import time
+import traceback
+import uuid
+from collections.abc import Mapping
+from functools import partial
+from typing import TYPE_CHECKING, Any
 
-from PySide6 import QtWidgets, QtGui, QtCore
-from PySide6.QtWidgets import QPushButton
-from shiboken6 import isValid
 import cv2
 import numpy as np
 import torch
-import gc
+from PySide6 import QtCore, QtGui, QtWidgets
+from PySide6.QtWidgets import QPushButton
+from send2trash import send2trash
+from shiboken6 import isValid
 
-import app.ui.widgets.actions.common_actions as common_widget_actions
-from app.ui.widgets.actions import video_control_actions
-from app.ui.widgets.actions import graphics_view_actions
-from app.ui.widgets.actions import card_actions
-from app.ui.widgets.actions import save_load_actions
-from app.ui.widgets.actions import list_view_actions
 import app.helpers.miscellaneous as misc_helpers
+import app.ui.widgets.actions.common_actions as common_widget_actions
 from app.helpers.miscellaneous import get_video_rotation
+from app.ui.widgets.actions import (
+    card_actions,
+    graphics_view_actions,
+    list_view_actions,
+    save_load_actions,
+    video_control_actions,
+)
 
 if TYPE_CHECKING:
     from app.ui.main_ui import MainWindow
@@ -647,10 +650,9 @@ class TargetMediaCardButton(CardButton):
             getattr(getattr(main_window, "models_processor", None), "device_type", "")
         )
 
-        keep_target_faces = (
-            main_window.control.get("KeepFoundFacesToggle", False)
-            and bool(main_window.target_faces)
-        )
+        keep_target_faces = main_window.control.get(
+            "KeepFoundFacesToggle", False
+        ) and bool(main_window.target_faces)
         if main_window.selected_target_face_id:
             main_window.current_widget_parameters = main_window.parameters[
                 main_window.selected_target_face_id
@@ -681,7 +683,9 @@ class TargetMediaCardButton(CardButton):
             rotation_angle = get_video_rotation(self.media_path)
             network_media = misc_helpers.is_network_media_path(self.media_path)
             if network_media:
-                print("[INFO] Media Load [1/3]: VFR check deferred until the network video opens.")
+                print(
+                    "[INFO] Media Load [1/3]: VFR check deferred until the network video opens."
+                )
             else:
                 vfr_start = time.perf_counter()
                 misc_helpers.check_and_warn_vfr(self.media_path)
@@ -702,7 +706,11 @@ class TargetMediaCardButton(CardButton):
                 opencv_open_timeout_ms=15000 if network_media else None,
             )
             opened = media_capture.isOpened()
-            backend = "PyNvVideoCodec NVDEC" if getattr(media_capture, "is_gpu_backed", False) else "OpenCV VideoCapture"
+            backend = (
+                "PyNvVideoCodec NVDEC"
+                if getattr(media_capture, "is_gpu_backed", False)
+                else "OpenCV VideoCapture"
+            )
             status = "completed" if opened else "failed"
             print(
                 f"[INFO] Media Load [2/3]: {backend} initialization {status} in "
@@ -767,7 +775,9 @@ class TargetMediaCardButton(CardButton):
             frame = main_window.video_processor.read_target_image(self.media_path)
             if decode_started is not None:
                 elapsed_ms = (time.perf_counter() - decode_started) * 1000
-                print(f"[TIMING] target_image.read ms={elapsed_ms:.1f} ok={frame is not None}")
+                print(
+                    f"[TIMING] target_image.read ms={elapsed_ms:.1f} ok={frame is not None}"
+                )
             if frame is None:
                 print(f"[ERROR] Error opening image {self.media_path}")
                 main_window.video_processor.media_path = None
@@ -896,9 +906,13 @@ class TargetMediaCardButton(CardButton):
             # single-frame worker applies the current preview settings.
             main_window.loading_new_media = False
             if image_started is not None:
-                main_window.video_processor._target_image_timing_started_at = image_started
+                main_window.video_processor._target_image_timing_started_at = (
+                    image_started
+                )
             if not main_window.control.get("AutoSwapToggle"):
-                common_widget_actions.refresh_frame(main_window, debounce=False, fit_on_complete=True)
+                common_widget_actions.refresh_frame(
+                    main_window, debounce=False, fit_on_complete=True
+                )
             else:
                 main_window.graphicsViewFrame.viewport().repaint()
         else:
@@ -911,7 +925,9 @@ class TargetMediaCardButton(CardButton):
             if main_window.target_faces and not main_window.selected_target_face_id:
                 list(main_window.target_faces.values())[0].click()
             if self.file_type == "image":
-                common_widget_actions.refresh_frame(main_window, debounce=False, fit_on_complete=True)
+                common_widget_actions.refresh_frame(
+                    main_window, debounce=False, fit_on_complete=True
+                )
             else:
                 common_widget_actions.refresh_frame(main_window)
                 from app.ui.widgets.actions import layout_actions
@@ -1261,7 +1277,7 @@ class TargetFaceCardButton(CardButton):
         self,
         media_path,
         cropped_face,
-        embedding_store: Dict[str, np.ndarray],
+        embedding_store: dict[str, np.ndarray],
         face_id: str,
         *args,
         source_roi: np.ndarray | None = None,
@@ -1290,28 +1306,30 @@ class TargetFaceCardButton(CardButton):
             self.embedding_store
         )
 
-        self.assigned_input_faces: Dict[
-            str, Dict[str, np.ndarray]
+        self.assigned_input_faces: dict[
+            str, dict[str, np.ndarray]
         ] = {}  # Inside Dict (key - input face_id): {Key: embedding_swap_model, Value: InputFaceCardButton.embedding_store}
-        self.assigned_merged_embeddings: Dict[
-            str, Dict[str, np.ndarray]
+        self.assigned_merged_embeddings: dict[
+            str, dict[str, np.ndarray]
         ] = {}  # Key: embedding_swap_model, Value: EmbeddingCardButton.embedding_store
-        self.assigned_input_embedding: Dict[
+        self.assigned_input_embedding: dict[
             str, np.ndarray
         ] = {}  # Key: embedding_swap_model, Value: np.ndarray
-        self.assigned_kv_map: Dict | None = None
+        self.assigned_kv_map: dict | None = None
         self._assigned_kv_average_mode: bool | None = None
         self._assigned_kv_merge_sig: tuple[bool, bool, int] | None = None
-        self._kv_state: tuple[Dict | None, bool | None] | None = None
+        self._kv_state: tuple[dict | None, bool | None] | None = None
 
         # Face re-aging: aged versions of embedding/KV map (populated by Apply button)
-        self.aged_input_embedding: Dict[str, np.ndarray] = {}
-        self.aged_kv_map: Dict | None = None
+        self.aged_input_embedding: dict[str, np.ndarray] = {}
+        self.aged_kv_map: dict | None = None
 
         # Auto-mouth expression: per-face EMA state
+        from app.processors.iris_color import IrisTemporalState
         from app.processors.mouth_openness import MouthOpennessState
 
         self.mouth_openness_state: MouthOpennessState = MouthOpennessState()
+        self.iris_color_state: IrisTemporalState = IrisTemporalState()
 
         self.setCheckable(True)
         layout = QtWidgets.QVBoxLayout(self)
@@ -1367,7 +1385,7 @@ class TargetFaceCardButton(CardButton):
                 return np.array([])  # Return empty array on error
 
             try:
-                similarity_type = str("Auto")
+                similarity_type = "Auto"
                 src_roi = getattr(self, "_source_roi", None)
                 src_kps = getattr(self, "_source_kps_5", None)
 
@@ -1577,6 +1595,9 @@ class TargetFaceCardButton(CardButton):
         main_window.current_widget_parameters = main_window.parameters[
             self.face_id
         ].copy()
+
+        if hasattr(main_window, "refresh_iris_source_preview"):
+            main_window.refresh_iris_source_preview()
 
     def calculate_assigned_input_embedding(
         self, control_override: dict[str, Any] | None = None
@@ -1791,6 +1812,7 @@ class TargetFaceCardButton(CardButton):
             # 3. Merge all collected KV Maps and strictly enforce VRAM localization
             if all_kv_maps:
                 import torch
+
                 from app.processors.utils.kv_token_merge import build_merged_kv_map
 
                 target_device = main_window.models_processor.device
@@ -1855,6 +1877,14 @@ class TargetFaceCardButton(CardButton):
             and self.main_window.video_processor
         ):
             self.main_window.video_processor.ui_state_is_dirty = True
+
+        if (
+            control_override is None
+            and self is getattr(main_window, "cur_selected_target_face_button", None)
+            and not getattr(main_window, "_batch_update_in_progress", False)
+            and hasattr(main_window, "refresh_iris_source_preview")
+        ):
+            main_window.refresh_iris_source_preview()
 
     def create_context_menu(self):
         # create context menu
@@ -2065,7 +2095,6 @@ class TargetFaceCardButton(CardButton):
             main_window.cur_selected_target_face_button = None
             main_window.current_kv_tensors_map = None
 
-
         # Explicitly release large data before Qt schedules widget destruction.
         # KV maps can be 10-100 MB; embeddings are smaller but numpy arrays that
         # benefit from prompt deallocation. deleteLater() only schedules the C++
@@ -2124,7 +2153,7 @@ class InputFaceCardButton(CardButton):
         self,
         media_path,
         cropped_face,
-        embedding_store: Dict[str, np.ndarray],
+        embedding_store: dict[str, np.ndarray],
         face_id: str,
         *args,
         **kwargs,
@@ -2142,7 +2171,7 @@ class InputFaceCardButton(CardButton):
         )
         self.media_path = media_path
         self.folder_key: str = ""
-        self.kv_map: Dict | None = None
+        self.kv_map: dict | None = None
 
         self.setCheckable(True)
         self.setToolTip(media_path)
@@ -2715,10 +2744,13 @@ class InputFaceCardButton(CardButton):
 
 
 class EmbeddingCardButton(CardButton):
+    _iris_sample_finished = QtCore.Signal(object, str)
+    _iris_profile_bg_ready = QtCore.Signal(object)
+
     def __init__(
         self,
         embedding_name: str,
-        embedding_store: Dict[str, np.ndarray],
+        embedding_store: dict[str, np.ndarray],
         embedding_id: str,
         *args: Any,
         **kwargs: Any,
@@ -2731,8 +2763,12 @@ class EmbeddingCardButton(CardButton):
         self.embedding_name = embedding_name
 
         # Support both legacy dictionary maps and new batched list maps
-        self._kv_map: Dict | None = None
-        self._kv_map_list: List[Dict] | None = None
+        self._kv_map: dict | None = None
+        self._kv_map_list: list[dict] | None = None
+        self.iris_profile: dict[str, Any] | None = None
+        self._iris_sampling_in_progress: bool = False
+        self._iris_sample_finished.connect(self._on_iris_sample_finished)
+        self._iris_profile_bg_ready.connect(self._on_iris_profile_bg_ready)
 
         self.setCheckable(True)
         self.setText(embedding_name)
@@ -2747,23 +2783,23 @@ class EmbeddingCardButton(CardButton):
     # --- Property definitions to intercept when a K/V map is assigned ---
 
     @property
-    def kv_map(self) -> Dict | None:
+    def kv_map(self) -> dict | None:
         """Getter for the legacy single K/V map."""
         return self._kv_map
 
     @kv_map.setter
-    def kv_map(self, value: Dict | None) -> None:
+    def kv_map(self, value: dict | None) -> None:
         """Setter for legacy K/V maps. Updates the UI color automatically."""
         self._kv_map = value
         self._update_ui_state()
 
     @property
-    def kv_map_list(self) -> List[Dict] | None:
+    def kv_map_list(self) -> list[dict] | None:
         """Getter for the new raw K/V map lists."""
         return self._kv_map_list
 
     @kv_map_list.setter
-    def kv_map_list(self, value: List[Dict] | None) -> None:
+    def kv_map_list(self, value: list[dict] | None) -> None:
         """Setter for the dynamic unbaked K/V map lists. Updates UI color automatically."""
         self._kv_map_list = value
         self._update_ui_state()
@@ -2871,6 +2907,11 @@ class EmbeddingCardButton(CardButton):
         from app.ui.widgets.actions import list_view_actions
 
         self.popMenu = QtWidgets.QMenu(self)
+        self.sample_iris_action = QtGui.QAction("Sample Iris from Image...", self)
+        self.sample_iris_action.triggered.connect(self.sample_iris_from_image)
+        self.popMenu.addAction(self.sample_iris_action)
+        self.popMenu.addSeparator()
+
         self.remove_action = QtGui.QAction("Remove Embedding", self)
         self.remove_action.triggered.connect(self.remove_embedding_from_list)
         self.popMenu.addAction(self.remove_action)
@@ -2887,6 +2928,7 @@ class EmbeddingCardButton(CardButton):
         self.create_context_menu()
         try:
             scan_active = video_control_actions.is_issue_scan_active(self.main_window)
+            self.sample_iris_action.setEnabled(not scan_active)
             self.remove_action.setEnabled(not scan_active)
             self.clear_all_embeddings_action.setEnabled(
                 bool(self.main_window.merged_embeddings) and not scan_active
@@ -2894,9 +2936,102 @@ class EmbeddingCardButton(CardButton):
             self._exec_context_menu(point)
         finally:
             self._release_context_menu(
+                "sample_iris_action",
                 "remove_action",
                 "clear_all_embeddings_action",
             )
+
+    def sample_iris_from_image(self) -> None:
+        if video_control_actions.block_if_issue_scan_active(
+            self.main_window, "sample iris color"
+        ):
+            return
+        vp = getattr(self.main_window, "video_processor", None)
+        if vp is not None and (
+            getattr(vp, "recording", False) or getattr(vp, "processing", False)
+        ):
+            common_widget_actions.create_and_show_toast_message(
+                self.main_window,
+                "Playback / Recording Active",
+                "Stop playback or recording before sampling an iris image.",
+                style_type="warning",
+            )
+            return
+        if self._iris_sampling_in_progress:
+            return
+        start_dir = getattr(self.main_window, "last_input_media_folder_path", "") or ""
+        image_path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self.main_window,
+            "Select Reference Image for Iris Color",
+            start_dir,
+            "Images (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff)",
+        )
+        if not image_path:
+            return
+
+        fw = getattr(self.main_window, "function_worker", None)
+        mp = getattr(self.main_window, "models_processor", None)
+        control_snap = dict(getattr(self.main_window, "control", None) or {})
+        self._iris_sampling_in_progress = True
+        common_widget_actions.create_and_show_toast_message(
+            self.main_window,
+            "Sampling Iris Color",
+            "Analyzing selected reference image in the background...",
+        )
+
+        def _worker() -> None:
+            prof = None
+            try:
+                from app.processors import iris_color
+
+                prof = iris_color.analyze_image_file_profile(
+                    image_path,
+                    fw,
+                    models_processor=mp,
+                    control=control_snap,
+                )
+            except Exception as exc:  # noqa: BLE001
+                print(
+                    f"[WARN] Could not sample iris from '{image_path}': {type(exc).__name__}: {exc}"
+                )
+                prof = None
+            try:
+                if isValid(self):
+                    self._iris_sample_finished.emit(prof, image_path)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="iris-image-sample").start()
+
+    def _on_iris_sample_finished(self, profile: object, _image_path: str) -> None:
+        self._iris_sampling_in_progress = False
+        if not isValid(self):
+            return
+        if not isinstance(profile, dict):
+            common_widget_actions.create_and_show_toast_message(
+                self.main_window,
+                "Iris Sample Failed",
+                "Could not detect open eyes in the selected image.",
+            )
+            return
+
+        profile["source_label"] = f"Embedding: {self.embedding_name}"
+        self.iris_profile = profile
+        if hasattr(self.main_window, "refresh_iris_source_preview"):
+            self.main_window.refresh_iris_source_preview()
+        common_widget_actions.refresh_frame(self.main_window)
+        common_widget_actions.create_and_show_toast_message(
+            self.main_window,
+            "Iris Color Sampled",
+            f"Saved iris profile for embedding '{self.embedding_name}'.",
+        )
+
+    def _on_iris_profile_bg_ready(self, profile: object) -> None:
+        if not isValid(self) or not isinstance(profile, dict):
+            return
+        self.iris_profile = profile
+        if hasattr(self.main_window, "refresh_iris_source_preview"):
+            self.main_window.refresh_iris_source_preview()
 
     def remove_embedding_from_list(self) -> None:
         if video_control_actions.block_if_issue_scan_active(
@@ -2954,6 +3089,21 @@ class CreateEmbeddingDialog(QtWidgets.QDialog):
             "Will extract K/V Maps from selected faces and merge them. This might take a moment."
         )
 
+        # Checkbox to optionally extract Iris Color profile in background
+        self.include_iris_checkbox = QtWidgets.QCheckBox(
+            "Extract Iris Color profile (background)", self
+        )
+        iris_any_enabled = any(
+            bool(p.get("IrisColorEnableToggle", False))
+            for p in (getattr(main_window, "parameters", None) or {}).values()
+        )
+        self.include_iris_checkbox.setChecked(iris_any_enabled)
+        self.include_iris_checkbox.setToolTip(
+            "Samples eye colors from up to 12 selected faces in the background so "
+            "'Sample input face' works with this embedding without keeping input faces loaded. "
+            "You can also sample later via right-click -> Sample Iris from Image."
+        )
+
         # Create button box
         QBtn = QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
         self.buttonBox = QtWidgets.QDialogButtonBox(QBtn)
@@ -2967,6 +3117,7 @@ class CreateEmbeddingDialog(QtWidgets.QDialog):
         layout.addWidget(QtWidgets.QLabel("Merge Type:"))
         layout.addWidget(self.merge_type_selection)
         layout.addWidget(self.include_kv_checkbox)
+        layout.addWidget(self.include_iris_checkbox)
         layout.addWidget(self.buttonBox)
 
         # Set dialog layout
@@ -3021,6 +3172,7 @@ class CreateEmbeddingDialog(QtWidgets.QDialog):
         if self.include_kv_checkbox.isChecked():
             all_kv_maps = []
             import traceback
+
             from PIL import Image
 
             QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
@@ -3104,15 +3256,68 @@ class CreateEmbeddingDialog(QtWidgets.QDialog):
             embedding_id=embedding_id,
         )
 
-        # 4. Assign the RAW K/V Map list to the new button
-        if final_kv_map_list:
-            if embedding_id in self.main_window.merged_embeddings:
+        # 4. Assign the RAW K/V Map list and auto-extracted Iris Profile to the new button
+        if embedding_id in self.main_window.merged_embeddings:
+            new_embed_btn = self.main_window.merged_embeddings[embedding_id]
+            if final_kv_map_list:
                 # Store the unmerged list so calculate_assigned_input_embedding can merge it dynamically
-                self.main_window.merged_embeddings[
-                    embedding_id
-                ].kv_map_list = final_kv_map_list
+                new_embed_btn.kv_map_list = final_kv_map_list
                 print(
                     f"[INFO] Successfully linked {len(final_kv_map_list)} raw K/V maps to embedding '{self.embedding_name}'."
+                )
+            try:
+                from app.processors import iris_color
+
+                label = f"Embedding: {self.embedding_name}"
+                cached_prof, needs_infer = iris_color.peek_cached_cards_iris_profile(
+                    self.selected_faces[:12],
+                    include_thumbnail=True,
+                    source_label=label,
+                )
+                if cached_prof is not None:
+                    new_embed_btn.iris_profile = cached_prof
+
+                if needs_infer and self.include_iris_checkbox.isChecked():
+                    vp = getattr(self.main_window, "video_processor", None)
+                    busy = bool(
+                        (
+                            vp is not None
+                            and (
+                                getattr(vp, "recording", False)
+                                or getattr(vp, "processing", False)
+                            )
+                        )
+                        or video_control_actions.is_issue_scan_active(self.main_window)
+                    )
+                    if not busy:
+                        snaps = iris_color.snapshot_input_face_cards(
+                            self.selected_faces, max_faces=12
+                        )
+                        fw = getattr(self.main_window, "function_worker", None)
+
+                        def _bg_extract_iris() -> None:
+                            try:
+                                prof = iris_color.analyze_card_snapshots(
+                                    snaps,
+                                    fw,
+                                    include_thumbnail=True,
+                                    source_label=label,
+                                )
+                                if prof is not None and isValid(new_embed_btn):
+                                    new_embed_btn._iris_profile_bg_ready.emit(prof)
+                            except Exception as bg_exc:  # noqa: BLE001
+                                print(
+                                    f"[WARN] Could not extract iris profile for embedding '{self.embedding_name}': {bg_exc}"
+                                )
+
+                        threading.Thread(
+                            target=_bg_extract_iris,
+                            daemon=True,
+                            name="iris-embed-extract",
+                        ).start()
+            except Exception as exc:  # noqa: BLE001
+                print(
+                    f"[WARN] Could not extract iris profile for embedding '{self.embedding_name}': {exc}"
                 )
 
         self.accept()
@@ -3433,13 +3638,13 @@ class ParametersWidget:
         self.default_value = kwargs.get("default_value", False)
         self.min_value = kwargs.get("min_value", False)
         self.max_value = kwargs.get("max_value", False)
-        self.group_layout_data: Dict[str, Dict[str, Any]] = kwargs.get(
+        self.group_layout_data: dict[str, dict[str, Any]] = kwargs.get(
             "group_layout_data", {}
         )
         self.widget_name = kwargs.get("widget_name", False)
         self.label_widget: QtWidgets.QLabel = kwargs.get("label_widget", False)
         self.group_widget: QtWidgets.QGroupBox = kwargs.get("group_widget", False)
-        self.main_window: "MainWindow" = kwargs.get("main_window", False)
+        self.main_window: MainWindow = kwargs.get("main_window", False)
         self.line_edit: ParameterLineEdit | ParameterLineDecimalEdit | None = (
             None  # Only sliders have textbox currently
         )
@@ -3498,9 +3703,9 @@ class SelectionBox(QtWidgets.QComboBox, ParametersWidget):
             space_above = popup_origin.y() - available.top() - 8
             max_space = max(space_below, space_above, 0)
 
-            if desired_height <= max(space_below, 0):
-                popup_height = desired_height
-            elif desired_height <= max(space_above, 0):
+            if desired_height <= max(space_below, 0) or desired_height <= max(
+                space_above, 0
+            ):
                 popup_height = desired_height
             else:
                 popup_height = max(min(desired_height, max_space), row_height + frame)
