@@ -11,6 +11,7 @@ from app.ui.widgets.common_layout_data import COMMON_LAYOUT_DATA
 
 FACE_EXPR = COMMON_LAYOUT_DATA["Face expressions"]
 RECAST_WIDGETS = [
+    "RecastCropScaleDecimalSlider",
     "RecastModeSelection",
     "RecastExpressionFactorDecimalSlider",
     "RecastAnimationRegionSelection",
@@ -38,7 +39,7 @@ def test_recast_widgets_gated_on_recast_selection():
 def test_recast_mode_options_and_default():
     entry = FACE_EXPR["RecastModeSelection"]
     assert entry["options"] == ["Enhancement", "Replacement", "Advanced"]
-    assert entry["default"] in entry["options"]
+    assert entry["default"] == "Replacement"
 
 
 def test_recast_region_options_and_default():
@@ -56,17 +57,26 @@ def test_recast_expression_factor_range():
 
 
 def test_recast_crop_scale_defaults_to_safe_framing():
-    # "Recast advanced mode" dropped the dedicated RecastCropScaleDecimalSlider;
-    # Recast now shares the Face-Expression crop scale.
-    entry = FACE_EXPR["FaceExpressionCropScaleBothDecimalSlider"]
-    # Default matches the proven 2.3 framing (best viable similarity). Too-tight
-    # crops drive the generator into black frames (handled by the guard); wider
-    # is safer. Default must stay within range.
-    assert float(entry["default"]) == 2.3
+    # LivePortrait keeps 2.3 default gated on Simple/Advanced; Recast gets its
+    # own RecastCropScaleDecimalSlider defaulting to 1.5 for likeness framing.
+    lp_entry = FACE_EXPR["FaceExpressionCropScaleBothDecimalSlider"]
+    assert float(lp_entry["default"]) == 2.3
+    assert lp_entry.get("parentSelection") == "FaceExpressionModeSelection"
+    assert lp_entry.get("requiredSelectionValue") == ["Simple", "Advanced"]
     assert (
-        float(entry["min_value"])
-        <= float(entry["default"])
-        <= float(entry["max_value"])
+        float(lp_entry["min_value"])
+        <= float(lp_entry["default"])
+        <= float(lp_entry["max_value"])
+    )
+
+    recast_entry = FACE_EXPR["RecastCropScaleDecimalSlider"]
+    assert float(recast_entry["default"]) == 1.5
+    assert recast_entry.get("parentSelection") == "FaceExpressionModeSelection"
+    assert recast_entry.get("requiredSelectionValue") == "Recast"
+    assert (
+        float(recast_entry["min_value"])
+        <= float(recast_entry["default"])
+        <= float(recast_entry["max_value"])
     )
 
 

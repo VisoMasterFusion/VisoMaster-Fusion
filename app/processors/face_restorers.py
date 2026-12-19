@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import torch
+import torch.nn.functional as F
 import numpy as np
 from torchvision.transforms import v2
 from skimage import transform as trans
@@ -358,6 +359,7 @@ class FaceRestorers:
                     M_tensor,
                     dsize=(512, 512),
                     mode="bilinear",
+                    padding_mode="border",
                     align_corners=True,
                 ).squeeze(0)
 
@@ -551,9 +553,33 @@ class FaceRestorers:
                 M_inv_tensor,
                 dsize=(dsize[0], dsize[1]),
                 mode="bilinear",
-                padding_mode="zeros",
+                padding_mode="border",
                 align_corners=True,
             ).squeeze(0)
+
+            ones_valid = torch.zeros(
+                (1, 1, out_b.shape[-2], out_b.shape[-1]),
+                dtype=torch.float32,
+                device=outpred.device,
+            )
+            ones_valid[:, :, 2:-2, 2:-2] = 1.0
+            valid_mask = kgm.warp_affine(
+                ones_valid,
+                M_inv_tensor,
+                dsize=(dsize[0], dsize[1]),
+                mode="bilinear",
+                padding_mode="zeros",
+                align_corners=True,
+            )
+            valid_mask = (
+                (-F.max_pool2d(-valid_mask, kernel_size=3, stride=1, padding=1))
+                .squeeze(0)
+                .clamp_(0.0, 1.0)
+            )
+            orig_f = swapped_face_upscaled.to(
+                device=outpred.device, dtype=outpred.dtype, non_blocking=True
+            )
+            outpred = torch.lerp(orig_f, outpred, valid_mask)
 
         elif (outpred.shape[-2], outpred.shape[-1]) != (
             swapped_face_upscaled.shape[-2],

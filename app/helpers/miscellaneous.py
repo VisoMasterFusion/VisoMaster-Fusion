@@ -887,7 +887,7 @@ def get_scaling_transforms(control_params: dict) -> tuple:
         control_params.get("expression_faceeditor_t256TypeSelection", "BILINEAR"),
         control_params.get("expression_faceeditor_backTypeSelection", "BILINEAR"),
         control_params.get("block_shiftTypeSelection", "NEAREST"),
-        control_params.get("AntialiasTypeSelection", "False"),
+        control_params.get("AntialiasTypeSelection", "True"),
     )
 
     # Performance check: If this exact configuration is already in the cache, return it immediately.
@@ -944,7 +944,7 @@ def get_scaling_transforms(control_params: dict) -> tuple:
         "nearest",
     )
 
-    antialias_method = control_params.get("AntialiasTypeSelection", "False") == "True"
+    antialias_method = control_params.get("AntialiasTypeSelection", "True") == "True"
 
     # Create the specific Resize transform objects with the selected settings.
     t256_face = v2.Resize(
@@ -2453,19 +2453,27 @@ def merge_embeddings(
     merge_type: str = "Mean",
     preserve_norm: bool = False,
 ) -> np.ndarray:
-    """Merge facial identity embeddings with per-vector L2 normalization.
+    """Merge facial identity embeddings on the unit hypersphere.
 
-    Each input embedding is L2-normalized before aggregation so raw ArcFace
-    vectors (norms ~15-28) and saved unit embeddings (norm 1.0) contribute on
-    an equal footing, then the merged result is L2-normalized again.
+    Raw ArcFace embeddings carry a norm (~12-30) that correlates with image
+    sharpness, frontality, and recognition confidence, whereas saved merged
+    embeddings are already unit-normalized (norm ~1.0). To preserve raw-norm
+    quality weighting across multiple input faces while still keeping mixed
+    saved unit embeddings + raw input faces balanced:
 
-    When ``preserve_norm=True`` (used for ``CSCSArcFace``, whose embeddings are
-    the sum of two unit vectors with natural norm ~1.4-2.0), a single valid
-    vector is returned at its original magnitude and multi-vector merges are
-    rescaled to the mean norm of the valid inputs.
+    - Raw vectors (norm > 2.5) receive bounded weights ``clip(norm / med_raw, 0.25, 2.5)``
+      so sharper frontal photos naturally carry higher weight without allowing
+      extreme outliers to hijack the merge.
+    - Already-normalized vectors (norm <= 2.5, or ``preserve_norm=True`` for
+      ``CSCSArcFace``) receive uniform weight ``1.0``.
 
-    - ``"Mean"``: ``np.mean`` across L2-normalized embeddings.
-    - ``"Median"``: ``np.median`` across L2-normalized embeddings.
+    - ``"Mean"``: quality-weighted spherical mean, re-normalized to unit length.
+    - ``"Median"``: rotation-invariant two-stage spherical estimator — a
+      Weiszfeld geometric median anchor followed by one-sided MAD/Tukey
+      biweight outlier rejection on the unit sphere. On clean sets it stays
+      faithful to the cluster identity, while on mixed/noisy sets it actively
+      downweights or drops off-angle, blurry, or mismatched faces without
+      coordinate-wise shrinkage toward the generic average face.
     """
     if not embeddings:
         return np.array([], dtype=np.float32)
@@ -2499,11 +2507,67 @@ def merge_embeddings(
         return res_single.reshape(orig_shape).astype(out_dtype, copy=False)
 
     stacked = np.stack(unit_vecs, axis=0)
+    orig_norms_arr = np.asarray(orig_norms, dtype=np.float64)
+    is_raw = orig_norms_arr > 2.5
+
+    if preserve_norm or not np.any(is_raw):
+        weights = np.ones(len(unit_vecs), dtype=np.float64)
+    else:
+        med_raw = float(np.median(orig_norms_arr[is_raw]))
+        med_denom = max(med_raw, 1e-12)
+        weights = np.ones(len(unit_vecs), dtype=np.float64)
+        weights[is_raw] = np.clip(orig_norms_arr[is_raw] / med_denom, 0.25, 2.5)
 
     if merge_type == "Median":
-        merged = np.median(stacked, axis=0)
+        if len(unit_vecs) == 2:
+            merged = np.sum(stacked * weights[:, None], axis=0)
+        else:
+            m = np.sum(stacked * weights[:, None], axis=0)
+            m_norm = float(np.linalg.norm(m))
+            if np.isfinite(m_norm) and m_norm > 1e-12:
+                m = m / m_norm
+            else:
+                m = stacked[int(np.argmax(weights))].copy()
+
+            # Stage 1: L1 Weiszfeld geometric median anchor on the unit sphere.
+            for _ in range(20):
+                # Chord distance on the unit sphere: ||u_i - m||_2
+                diffs = stacked - m[None, :]
+                dists = np.linalg.norm(diffs, axis=1)
+                inv_d = weights / np.maximum(dists, 1e-6)
+                cand = np.sum(stacked * inv_d[:, None], axis=0)
+                cand_norm = float(np.linalg.norm(cand))
+                if not np.isfinite(cand_norm) or cand_norm <= 1e-12:
+                    break
+                cand = cand / cand_norm
+                if float(np.linalg.norm(cand - m)) < 1e-7:
+                    m = cand
+                    break
+                m = cand
+
+            # Stage 2: One-sided MAD/Tukey biweight refinement so distant outliers
+            # on the 512-D unit sphere are strongly suppressed (or dropped to 0),
+            # while at least 50% of inputs (dists <= med_d) keep full weight 1.0.
+            for _ in range(15):
+                dists = np.linalg.norm(stacked - m[None, :], axis=1)
+                med_d = float(np.median(dists))
+                mad = float(np.median(np.abs(dists - med_d)))
+                scale = max(1.4826 * mad, 0.10)
+                z = np.maximum(0.0, dists - med_d) / (3.0 * scale)
+                rw = np.where(z < 1.0, (1.0 - z * z) ** 2, 0.0)
+                eff_w = weights * rw
+                cand = np.sum(stacked * eff_w[:, None], axis=0)
+                cand_norm = float(np.linalg.norm(cand))
+                if not np.isfinite(cand_norm) or cand_norm <= 1e-12:
+                    break
+                cand = cand / cand_norm
+                if float(np.linalg.norm(cand - m)) < 1e-7:
+                    m = cand
+                    break
+                m = cand
+            merged = m
     else:
-        merged = np.mean(stacked, axis=0)
+        merged = np.sum(stacked * weights[:, None], axis=0)
 
     final_norm = float(np.linalg.norm(merged))
     if np.isfinite(final_norm) and final_norm > 1e-12:

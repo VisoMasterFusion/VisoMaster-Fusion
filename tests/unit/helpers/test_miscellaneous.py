@@ -355,28 +355,71 @@ def test_merge_embeddings_pre_normalizes_mixed_scales():
         assert np.allclose(res, expected, atol=1e-5)
 
 
-def test_merge_embeddings_median_matches_unit_coordinate_median_and_differs_from_mean():
+def test_merge_embeddings_median_is_rotation_invariant_and_minimizes_chord_distance():
     from app.helpers.miscellaneous import merge_embeddings
 
     rng = np.random.default_rng(123)
-    dim = 512
+    dim = 64
     base = _unit_vec(rng.normal(size=dim))
+    skew_dir = rng.normal(size=dim)
+    skew_dir -= np.dot(skew_dir, base) * base
+    skew_dir = _unit_vec(skew_dir)
+
     vecs = []
-    for i in range(12):
+    for i in range(9):
         noise = rng.normal(size=dim)
         noise -= np.dot(noise, base) * base
         noise = _unit_vec(noise)
-        v = _unit_vec(0.85 * base + np.sqrt(1.0 - 0.85**2) * noise) * (12.0 + i * 1.5)
+        v = _unit_vec(0.96 * base + 0.04 * noise) * (20.0 + i * 0.5)
+        vecs.append(v.astype(np.float32))
+    # Add 3 asymmetric off-pose faces to pull Mean away from the tight cluster
+    for _ in range(3):
+        v = _unit_vec(0.45 * base + np.sqrt(1.0 - 0.45**2) * skew_dir) * 18.0
         vecs.append(v.astype(np.float32))
 
     mean_res = merge_embeddings(vecs, merge_type="Mean")
     med_res = merge_embeddings(vecs, merge_type="Median")
-    unit_stack = np.stack([_unit_vec(v) for v in vecs], axis=0)
-    expected_med = _unit_vec(np.median(unit_stack, axis=0)).astype(np.float32)
 
-    assert np.allclose(med_res, expected_med, atol=1e-6)
     assert np.isclose(np.linalg.norm(med_res), 1.0, atol=1e-6)
-    assert float(np.dot(_unit_vec(mean_res), _unit_vec(med_res))) < 0.998
+    assert float(np.dot(_unit_vec(mean_res), _unit_vec(med_res))) < 0.999
+
+    # Strict orthogonal rotation invariance: merge(v @ Q) == merge(v) @ Q
+    q_mat, _ = np.linalg.qr(rng.normal(size=(dim, dim)))
+    rotated_vecs = [(v.astype(np.float64) @ q_mat).astype(np.float32) for v in vecs]
+    med_rot = merge_embeddings(rotated_vecs, merge_type="Median")
+    expected_rot = (med_res.astype(np.float64) @ q_mat).astype(np.float32)
+    assert np.allclose(med_rot, expected_rot, atol=1e-5)
+
+    # Geometric median achieves strictly smaller weighted chord distance than Mean and coordinate median
+    norms = np.array([float(np.linalg.norm(v)) for v in vecs], dtype=np.float64)
+    med_raw = float(np.median(norms))
+    weights = np.clip(norms / med_raw, 0.25, 2.5)
+    unit_stack = np.stack([_unit_vec(v) for v in vecs], axis=0)
+    coord_med = _unit_vec(np.median(unit_stack, axis=0))
+
+    def _obj(center: np.ndarray) -> float:
+        return float(
+            np.sum(weights * np.linalg.norm(unit_stack - center[None, :], axis=1))
+        )
+
+    assert _obj(_unit_vec(med_res)) < _obj(_unit_vec(mean_res))
+    assert _obj(_unit_vec(med_res)) < _obj(coord_med)
+
+
+def test_merge_embeddings_quality_weights_raw_arcface_norms():
+    from app.helpers.miscellaneous import merge_embeddings
+
+    # Sharp frontal raw embedding (norm 26) vs blurry/angled raw embedding (norm 13)
+    sharp = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32) * 26.0
+    blurry = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32) * 13.0
+    sharp_2 = np.array([0.99, 0.141, 0.0, 0.0], dtype=np.float32) * 26.0
+
+    mean_pair = merge_embeddings([sharp, blurry], merge_type="Mean")
+    # 26:13 == 2:1 weighting -> x component is 2x y component
+    assert np.isclose(mean_pair[0] / mean_pair[1], 2.0, atol=1e-5)
+
+    med_trio = merge_embeddings([sharp, sharp_2, blurry], merge_type="Median")
+    assert float(med_trio[0]) > 0.98
 
 
 def test_merge_embeddings_median_resists_outliers():
@@ -405,6 +448,70 @@ def test_merge_embeddings_median_resists_outliers():
     assert np.isclose(np.linalg.norm(med_res), 1.0, atol=1e-6)
     assert float(np.dot(_unit_vec(med_res), inlier)) > (
         float(np.dot(_unit_vec(mean_res), inlier)) + 0.01
+    )
+
+
+def test_merge_embeddings_median_rejects_correlated_512d_outliers():
+    from app.helpers.miscellaneous import merge_embeddings
+
+    rng = np.random.default_rng(77)
+    dim = 512
+    mu = _unit_vec(rng.normal(size=dim))
+    bias = rng.normal(size=dim)
+    bias -= np.dot(bias, mu) * mu
+    bias = _unit_vec(bias)
+
+    # 6 clean faces + 3 correlated off-pose/bad faces
+    mixed_vecs: list[np.ndarray] = []
+    for _ in range(6):
+        c = float(rng.uniform(0.72, 0.88))
+        n = rng.normal(size=dim)
+        n -= np.dot(n, mu) * mu
+        n = _unit_vec(n)
+        u = c * mu + np.sqrt(1.0 - c * c) * n
+        mixed_vecs.append((u * float(rng.uniform(18.0, 26.0))).astype(np.float32))
+    for _ in range(3):
+        n = rng.normal(size=dim)
+        n -= np.dot(n, mu) * mu
+        n -= np.dot(n, bias) * bias
+        n = _unit_vec(n)
+        u = _unit_vec(0.25 * mu + 0.72 * bias + np.sqrt(1.0 - 0.25**2 - 0.72**2) * n)
+        mixed_vecs.append((u * float(rng.uniform(14.0, 22.0))).astype(np.float32))
+
+    mean_mixed = merge_embeddings(mixed_vecs, merge_type="Mean")
+    med_mixed = merge_embeddings(mixed_vecs, merge_type="Median")
+
+    # Median must beat Mean on true identity and separate meaningfully from Mean
+    assert float(np.dot(_unit_vec(med_mixed), mu)) > (
+        float(np.dot(_unit_vec(mean_mixed), mu)) + 0.015
+    )
+    assert float(np.dot(_unit_vec(mean_mixed), _unit_vec(med_mixed))) < 0.98
+
+    # Strict orthogonal rotation invariance on 512-D vectors
+    q_mat, _ = np.linalg.qr(rng.normal(size=(dim, dim)))
+    rot_vecs = [(v.astype(np.float64) @ q_mat).astype(np.float32) for v in mixed_vecs]
+    med_rot = merge_embeddings(rot_vecs, merge_type="Median")
+    expected_rot = (med_mixed.astype(np.float64) @ q_mat).astype(np.float32)
+    assert np.allclose(med_rot, expected_rot, atol=1e-4)
+
+    # On a clean 10-face set with no outliers, Median stays faithful to Mean
+    clean_vecs: list[np.ndarray] = []
+    for _ in range(10):
+        c = float(rng.uniform(0.72, 0.88))
+        n = rng.normal(size=dim)
+        n -= np.dot(n, mu) * mu
+        n = _unit_vec(n)
+        u = c * mu + np.sqrt(1.0 - c * c) * n
+        clean_vecs.append((u * float(rng.uniform(18.0, 26.0))).astype(np.float32))
+
+    mean_clean = merge_embeddings(clean_vecs, merge_type="Mean")
+    med_clean = merge_embeddings(clean_vecs, merge_type="Median")
+    assert (
+        abs(
+            float(np.dot(_unit_vec(med_clean), mu))
+            - float(np.dot(_unit_vec(mean_clean), mu))
+        )
+        < 0.005
     )
 
 

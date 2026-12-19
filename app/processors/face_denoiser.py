@@ -7,7 +7,9 @@ from contextlib import nullcontext
 from collections import OrderedDict
 
 import torch
+import torch.nn.functional as F
 import numpy as np
+import kornia.geometry.transform as kgm
 from torchvision.transforms import v2
 
 if TYPE_CHECKING:
@@ -428,6 +430,7 @@ class FaceDenoiser:
         micro_grain_strength: float = 0.0,
         limited_cfg_enabled: bool = False,
         cfg_interval_end: float = 0.6,
+        blend_dst: Optional[np.ndarray] = None,
     ) -> torch.Tensor:
         """
         Runs the Diffusion-based Denoiser/Restorer (ReF-LDM).
@@ -533,14 +536,81 @@ class FaceDenoiser:
         target_proc_dim: int = 512
         _, h_input, w_input = image_cxhxw_uint8.shape
         if h_input != target_proc_dim or w_input != target_proc_dim:
-            image_to_process_cxhxw_uint8: torch.Tensor = v2.functional.resize(
+            orig_512_u8: torch.Tensor = v2.functional.resize(
                 image_cxhxw_uint8,
                 [target_proc_dim, target_proc_dim],
                 interpolation=v2.InterpolationMode.BILINEAR,
                 antialias=True,
             )
         else:
-            image_to_process_cxhxw_uint8 = image_cxhxw_uint8
+            orig_512_u8 = image_cxhxw_uint8
+
+        did_ffhq_warp = False
+        ffhq_tform = None
+        image_to_process_cxhxw_uint8: torch.Tensor = orig_512_u8
+        if (
+            blend_dst is not None
+            and isinstance(blend_dst, np.ndarray)
+            and blend_dst.shape == (5, 2)
+            and np.all(np.isfinite(blend_dst))
+        ):
+            ffhq_kps = getattr(self.models_processor, "FFHQ_kps", None)
+            if ffhq_kps is None:
+                from app.processors.models_data import FFHQ_KPS
+
+                ffhq_kps = FFHQ_KPS
+            ffhq_tform = faceutil.estimate_face_similarity(blend_dst, ffhq_kps)
+            if ffhq_tform is not None:
+                is_identity_512 = np.allclose(
+                    ffhq_tform.params[0:2],
+                    np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64),
+                    atol=1e-4,
+                )
+                if not is_identity_512:
+                    m_fwd = (
+                        torch.from_numpy(ffhq_tform.params[0:2])
+                        .to(
+                            device=orig_512_u8.device,
+                            dtype=torch.float32,
+                            non_blocking=True,
+                        )
+                        .unsqueeze(0)
+                    )
+                    warped_in = kgm.warp_affine(
+                        orig_512_u8.unsqueeze(0).to(
+                            dtype=torch.float32, non_blocking=True
+                        ),
+                        m_fwd,
+                        dsize=(target_proc_dim, target_proc_dim),
+                        mode="bilinear",
+                        padding_mode="border",
+                        align_corners=True,
+                    ).squeeze(0)
+                    image_to_process_cxhxw_uint8 = (
+                        warped_in.round_().clamp_(0.0, 255.0).to(orig_512_u8.dtype)
+                    )
+                    if color_mask is not None:
+                        cm = color_mask.to(
+                            device=orig_512_u8.device, dtype=torch.float32
+                        )
+                        if cm.dim() == 2:
+                            cm = cm.unsqueeze(0)
+                        if cm.shape[-2:] != (target_proc_dim, target_proc_dim):
+                            cm = v2.functional.resize(
+                                cm,
+                                [target_proc_dim, target_proc_dim],
+                                interpolation=v2.InterpolationMode.BILINEAR,
+                                antialias=False,
+                            )
+                        color_mask = kgm.warp_affine(
+                            cm.unsqueeze(0),
+                            m_fwd,
+                            dsize=(target_proc_dim, target_proc_dim),
+                            mode="bilinear",
+                            padding_mode="zeros",
+                            align_corners=True,
+                        ).squeeze(0)
+                    did_ffhq_warp = True
 
         h_proc: int = image_to_process_cxhxw_uint8.shape[1]
         w_proc: int = image_to_process_cxhxw_uint8.shape[2]
@@ -663,7 +733,7 @@ class FaceDenoiser:
                     raw_estimated_x0 - lq_latent_x0_scaled_for_unet
                 )
                 # Soft-clamp uncancelled residual noise spikes to suppress macro-grain
-                clamped_delta: torch.Tensor = torch.clamp(latent_delta, -2.5, 2.5)
+                clamped_delta: torch.Tensor = torch.clamp(latent_delta, -3.2, 3.2)
                 effective_delta: torch.Tensor = torch.lerp(
                     latent_delta, clamped_delta, COARSE_GRAIN_LAMBDA
                 )
@@ -983,8 +1053,8 @@ class FaceDenoiser:
             # The condition (LQ image) remains static. Write it to channels 8-15 once.
             ddim_unet_input_16_channel[:, 8:16] = lq_latent_x0_scaled_for_unet
 
-            # Biological latent dynamic envelope for VQGAN (codebook upper bound is ~2.8)
-            LATENT_DYNAMIC_BOUND: float = 2.8
+            # Safe latent dynamic envelope for VQGAN (codebook spans [-3.085, +2.916] + continuous tails)
+            LATENT_DYNAMIC_BOUND: float = 3.5
 
             # Pre-format external K/V tensors and pre-bind local cond/uncond IOBinding
             # instances ONCE for the entire sampling loop. Because all input/output buffers
@@ -1145,7 +1215,7 @@ class FaceDenoiser:
                         uncond_clean = torch.nan_to_num(
                             e_t_uncond, nan=0.0, posinf=3.5, neginf=-3.5
                         )
-                        cfg_diff = torch.clamp(cond_clean - uncond_clean, -2.5, 2.5)
+                        cfg_diff = torch.clamp(cond_clean - uncond_clean, -4.0, 4.0)
                         e_t = uncond_clean + cfg_diff * denoiser_cfg_scale
                     else:
                         e_t = torch.nan_to_num(
@@ -1253,7 +1323,7 @@ class FaceDenoiser:
                     pred_x0_scaled_current_step - lq_latent_x0_scaled_for_unet
                 )
                 clamped_delta_ddim: torch.Tensor = torch.clamp(
-                    latent_delta_ddim, -2.2, 2.2
+                    latent_delta_ddim, -3.2, 3.2
                 )
                 effective_delta_ddim: torch.Tensor = torch.lerp(
                     latent_delta_ddim, clamped_delta_ddim, COARSE_GRAIN_LAMBDA
@@ -1276,9 +1346,9 @@ class FaceDenoiser:
         final_latent_sanitized: torch.Tensor = torch.nan_to_num(
             final_denoised_latent_x0_scaled / self.vae_scale_factor,
             nan=0.0,
-            posinf=2.8,
-            neginf=-2.8,
-        ).clamp_(-2.8, 2.8)
+            posinf=3.5,
+            neginf=-3.5,
+        ).clamp_(-3.5, 3.5)
 
         del final_denoised_latent_x0_scaled
 
@@ -1347,7 +1417,11 @@ class FaceDenoiser:
             try:
                 matched_result: torch.Tensor = (
                     faceutil.apply_local_lab_color_correction(
-                        ref_tensor, res_tensor, 100.0
+                        ref_tensor,
+                        res_tensor,
+                        100.0,
+                        chroma_sigma=10.0,
+                        luma_sigma=40.0,
                     )
                 )
                 image_after_postproc_float_0_1 = matched_result / 255.0
@@ -1363,7 +1437,7 @@ class FaceDenoiser:
 
             if COARSE_GRAIN_LAMBDA > 0.0:
                 coring_gate: torch.Tensor = torch.clamp(
-                    (torch.abs(raw_detail) - 0.015) / 0.035, 0.0, 1.0
+                    (torch.abs(raw_detail) - 0.008) / 0.025, 0.0, 1.0
                 )
                 gated_detail: torch.Tensor = raw_detail * coring_gate
                 effective_detail: torch.Tensor = torch.lerp(
@@ -1423,6 +1497,52 @@ class FaceDenoiser:
         final_image_uint8: torch.Tensor = (
             (image_after_postproc_float_0_1 * 255.0).round_().clamp_(0.0, 255.0).byte()
         )
+
+        if did_ffhq_warp and ffhq_tform is not None:
+            m_inv = (
+                torch.from_numpy(ffhq_tform.inverse.params[0:2])
+                .to(
+                    device=final_image_uint8.device,
+                    dtype=torch.float32,
+                    non_blocking=True,
+                )
+                .unsqueeze(0)
+            )
+            unwarped_f = kgm.warp_affine(
+                final_image_uint8.unsqueeze(0).to(
+                    dtype=torch.float32, non_blocking=True
+                ),
+                m_inv,
+                dsize=(target_proc_dim, target_proc_dim),
+                mode="bilinear",
+                padding_mode="border",
+                align_corners=True,
+            ).squeeze(0)
+            ones_512 = torch.zeros(
+                (1, 1, target_proc_dim, target_proc_dim),
+                dtype=torch.float32,
+                device=unwarped_f.device,
+            )
+            ones_512[:, :, 2:-2, 2:-2] = 1.0
+            valid_mask = kgm.warp_affine(
+                ones_512,
+                m_inv,
+                dsize=(target_proc_dim, target_proc_dim),
+                mode="bilinear",
+                padding_mode="zeros",
+                align_corners=True,
+            )
+            valid_mask = (
+                (-F.max_pool2d(-valid_mask, kernel_size=3, stride=1, padding=1))
+                .squeeze(0)
+                .clamp_(0.0, 1.0)
+            )
+            final_image_uint8 = (
+                torch.lerp(orig_512_u8.float(), unwarped_f, valid_mask)
+                .round_()
+                .clamp_(0.0, 255.0)
+                .byte()
+            )
 
         if h_proc != h_input or w_proc != w_input:
             output_image_cxhxw_uint8: torch.Tensor = v2.functional.resize(

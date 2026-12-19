@@ -1272,6 +1272,140 @@ def _infer_crop_is_ffhq_aligned(embedding_store: Mapping[str, Any] | None) -> bo
     )
 
 
+def prepare_input_face_pil_512_ffhq(
+    input_face_button: Any,
+    main_window: Any = None,
+):
+    """Build a sharp 512x512 FFHQ-aligned RGB PIL.Image for an input face card.
+
+    Prefers warping directly from the full-resolution source image on disk using
+    ``embedding_store['kps_5']`` (zero 112->512 Lanczos blur and exact FFHQ
+    framing for ReF-LDM K/V extraction and face re-aging). Falls back cleanly to
+    ``cropped_face`` aligned to ``FFHQ_KPS`` when the source file is unavailable.
+    """
+    import cv2
+    from PIL import Image
+
+    from app.processors.models_data import FFHQ_KPS
+    from app.processors.utils import faceutil
+
+    media_path = getattr(input_face_button, "media_path", None)
+    emb_store = getattr(input_face_button, "embedding_store", None)
+    if media_path and os.path.exists(media_path):
+        try:
+            frame_bgr = misc_helpers.read_image_file(media_path)
+            if frame_bgr is not None and getattr(frame_bgr, "size", 0) > 0:
+                kps_5 = (
+                    emb_store.get("kps_5") if isinstance(emb_store, Mapping) else None
+                )
+                if (
+                    kps_5 is None
+                    or getattr(kps_5, "size", 0) == 0
+                    or np.asarray(kps_5).shape != (5, 2)
+                ) and main_window is not None:
+                    fw = getattr(main_window, "function_worker", None)
+                    mp = getattr(main_window, "models_processor", None)
+                    if fw is not None and mp is not None:
+                        control = getattr(main_window, "control", {}) or {}
+                        detect_mode = str(
+                            control.get("DetectorModelSelection", "RetinaFace")
+                        )
+                        detector_input_size = misc_helpers.resolve_detector_input_size(
+                            control, detect_mode
+                        )
+                        detect_score = (
+                            float(control.get("DetectorScoreSlider", 50)) / 100.0
+                        )
+                        detect_rot_angles = (
+                            [0, 90, 180, 270]
+                            if bool(control.get("AutoRotationToggle", False))
+                            else [0]
+                        )
+                        frame_rgb_det = np.ascontiguousarray(frame_bgr[..., ::-1])
+                        img_chw = (
+                            torch.from_numpy(frame_rgb_det)
+                            .to(mp.device)
+                            .permute(2, 0, 1)
+                        )
+                        _, det_kpss_5, _ = fw.run_detect(
+                            img_chw,
+                            detect_mode,
+                            max_num=1,
+                            score=detect_score,
+                            input_size=detector_input_size,
+                            use_landmark_detection=False,
+                            rotation_angles=detect_rot_angles,
+                            bypass_bytetrack=True,
+                        )
+                        if det_kpss_5 is not None and len(det_kpss_5) > 0:
+                            kps_5 = det_kpss_5[0]
+                            if isinstance(emb_store, dict):
+                                emb_store["kps_5"] = kps_5
+
+                if kps_5 is not None:
+                    kps_arr = np.asarray(kps_5, dtype=np.float32)
+                    if kps_arr.shape == (5, 2) and np.all(np.isfinite(kps_arr)):
+                        tform = faceutil.estimate_face_similarity(kps_arr, FFHQ_KPS)
+                        if tform is not None:
+                            frame_rgb = np.ascontiguousarray(frame_bgr[..., ::-1])
+                            m_mat = np.asarray(tform.params[0:2], dtype=np.float32)
+                            interp = (
+                                cv2.INTER_AREA
+                                if float(tform.scale) < 1.0
+                                else cv2.INTER_CUBIC
+                            )
+                            warped_rgb = cv2.warpAffine(
+                                frame_rgb,
+                                m_mat,
+                                (512, 512),
+                                flags=interp,
+                                borderMode=cv2.BORDER_REPLICATE,
+                            )
+                            return Image.fromarray(warped_rgb)
+        except Exception as exc:
+            print(
+                f"[WARN] Full-res FFHQ crop failed for '{media_path}', falling back to cropped_face: {exc}"
+            )
+
+    cropped_face_np = getattr(input_face_button, "cropped_face", None)
+    if cropped_face_np is None or getattr(cropped_face_np, "size", 0) == 0:
+        raise ValueError(
+            "Input face has neither a readable source image nor cropped_face"
+        )
+
+    crop_rgb = np.ascontiguousarray(cropped_face_np[..., ::-1])
+    h, w = int(crop_rgb.shape[0]), int(crop_rgb.shape[1])
+    is_ffhq_crop = getattr(input_face_button, "_crop_is_ffhq_aligned", None)
+    if is_ffhq_crop is None:
+        is_ffhq_crop = _infer_crop_is_ffhq_aligned(emb_store)
+
+    if is_ffhq_crop:
+        pil_img = Image.fromarray(crop_rgb)
+        if pil_img.size != (512, 512):
+            pil_img = pil_img.resize((512, 512), Image.Resampling.LANCZOS)
+        return pil_img
+
+    src_kps = faceutil.arcface_src[0].copy() * np.array(
+        [w / 112.0, h / 112.0], dtype=np.float32
+    )
+    tform_fb = faceutil.estimate_face_similarity(src_kps, FFHQ_KPS)
+    if tform_fb is not None:
+        m_fb = np.asarray(tform_fb.params[0:2], dtype=np.float32)
+        warped_fb = cv2.warpAffine(
+            crop_rgb,
+            m_fb,
+            (512, 512),
+            flags=cv2.INTER_CUBIC,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+        return Image.fromarray(warped_fb)
+
+    pil_img = Image.fromarray(crop_rgb)
+    if pil_img.size != (512, 512):
+        pil_img = pil_img.resize((512, 512), Image.Resampling.LANCZOS)
+    return pil_img
+
+
 class TargetFaceCardButton(CardButton):
     def __init__(
         self,
@@ -1712,10 +1846,10 @@ class TargetFaceCardButton(CardButton):
         )
 
         # 1. READ K/V MERGE CONTROLS
-        average_kv_maps = bool(control.get("AverageKVToggle", True))
-        kv_token_merge_enabled = bool(control.get("KVTokenMergeToggle", False))
+        average_kv_maps = bool(control.get("AverageKVToggle", False))
+        kv_token_merge_enabled = bool(control.get("KVTokenMergeToggle", True))
         kv_token_merge_max_sources = max(
-            1, int(control.get("KVTokenMergeMaxSourcesSlider", 3))
+            1, int(control.get("KVTokenMergeMaxSourcesSlider", 4))
         )
         kv_merge_sig = (
             average_kv_maps,
@@ -1773,15 +1907,9 @@ class TargetFaceCardButton(CardButton):
                                 f"[INFO] Generating K/V map for input face: {input_face_button.media_path}"
                             )
                             try:
-                                from PIL import Image
-
-                                cropped_face_np = input_face_button.cropped_face
-                                pil_img = Image.fromarray(cropped_face_np[..., ::-1])
-
-                                if pil_img.size != (512, 512):
-                                    pil_img = pil_img.resize(
-                                        (512, 512), Image.Resampling.LANCZOS
-                                    )
+                                pil_img = prepare_input_face_pil_512_ffhq(
+                                    input_face_button, main_window
+                                )
 
                                 # Batch processing: Keep the extractor loaded for the duration of the loop
                                 kv_map = (
@@ -3173,8 +3301,6 @@ class CreateEmbeddingDialog(QtWidgets.QDialog):
             all_kv_maps = []
             import traceback
 
-            from PIL import Image
-
             QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
 
             try:
@@ -3194,12 +3320,9 @@ class CreateEmbeddingDialog(QtWidgets.QDialog):
                                 f"[INFO] Dialog: Generating K/V map for {input_face.media_path}"
                             )
                             try:
-                                cropped_face_np = input_face.cropped_face
-                                pil_img = Image.fromarray(cropped_face_np[..., ::-1])
-                                if pil_img.size != (512, 512):
-                                    pil_img = pil_img.resize(
-                                        (512, 512), Image.Resampling.LANCZOS
-                                    )
+                                pil_img = prepare_input_face_pil_512_ffhq(
+                                    input_face, self.main_window
+                                )
 
                                 # Batch processing: Keep the extractor loaded for the duration of the loop
                                 # average_refs has no mathematical impact here because we process 1 image at a time

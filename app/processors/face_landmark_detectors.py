@@ -809,7 +809,7 @@ class FaceLandmarkDetectors:
             if det_kpss is None or len(det_kpss) == 0:
                 return None, None, None
             # Align the face using provided keypoints. Different modes use different alignment templates.
-            if warp_mode in ["arcface128", "arcfacemap"]:
+            if warp_mode in ["arcface128", "inswapper128", "arcfacemap"]:
                 aimg, M = faceutil.warp_face_by_face_landmark_5(
                     img,
                     det_kpss,
@@ -1223,10 +1223,12 @@ class FaceLandmarkDetectors:
         use_mean_eyes = kwargs.get("use_mean_eyes", False)
 
         # Select warp mode based on the number of keypoints available.
+        # Use inswapper128 (centered vertical framing) rather than arcface128
+        # so the chin stays comfortably inside the 224x224 crop without clipping.
         warp_mode = (
             None
             if (from_points and det_kpss is not None and det_kpss.shape[0] > 5)
-            else "arcface128"
+            else "inswapper128"
         )
         aimg, M, IM = self._prepare_crop(
             img,

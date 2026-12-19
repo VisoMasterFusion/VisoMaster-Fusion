@@ -989,3 +989,50 @@ def test_swapper_template_selection_and_restorer_blend_dst_sync():
             blend_dst=FFHQ_KPS.copy(),
         )
         assert spy_warp.call_count == 0
+
+
+def test_apply_facerestorer_ffhq_warps_avoid_black_borders():
+    """Forward and inverse FFHQ warps in FaceRestorers must use border padding and a
+    2px-inset validity mask so OSDFace/restorers never see or emit black strips."""
+    from unittest.mock import MagicMock
+
+    import numpy as np
+    import torch
+
+    from app.processors.models_data import ARCFACE_DST, FFHQ_KPS
+    from app.processors.utils import faceutil
+
+    mp = MagicMock()
+    mp.device = torch.device("cpu")
+    mp.FFHQ_kps = FFHQ_KPS.copy()
+    mp.arcface_dst = ARCFACE_DST.copy()
+    fr = FaceRestorers(mp, MagicMock())
+    fr._set_active_model = lambda *_a, **_kw: None  # type: ignore[method-assign]
+
+    seen_inputs: list[torch.Tensor] = []
+
+    def _passthrough_osdface(inp, out, **_kw):
+        seen_inputs.append(inp.clone())
+        out.copy_(inp)
+        return True
+
+    fr.run_OSDFace = _passthrough_osdface  # type: ignore[method-assign]
+
+    uniform_face = torch.full((3, 512, 512), 160, dtype=torch.uint8)
+    for mode in ("inswapper128", "arcface128"):
+        seen_inputs.clear()
+        tpl = np.squeeze(faceutil.get_arcface_template(image_size=512, mode=mode))
+        out = fr.apply_facerestorer(
+            uniform_face,
+            "Blend",
+            "OSDFace",
+            100.0,
+            0.5,
+            50.0,
+            blend_dst=tpl,
+        )
+        assert len(seen_inputs) == 1
+        # Uniform 160 in [-1, 1] is ~+0.255; zero-padded black strips would drop to -1.0
+        assert float(seen_inputs[0].min().item()) > 0.15, mode
+        # Inverse warp + validity mask composite must contain no black bottom/side edges
+        assert float(out.min().item()) >= 150.0, mode

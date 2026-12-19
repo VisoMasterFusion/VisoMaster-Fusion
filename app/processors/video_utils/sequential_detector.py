@@ -1623,7 +1623,12 @@ class SequentialDetector:
                         kps_203_local[:, 0] += lm203_x1
                         kps_203_local[:, 1] += lm203_y1
                     has_valid_203 = True
-                    if landmark_mode == "203" and len(lm_203_5) > 0:
+                    if (
+                        use_landmark
+                        and landmark_mode == "203"
+                        and from_points
+                        and len(lm_203_5) > 0
+                    ):
                         lm_203_5_shifted = numpy.asarray(
                             lm_203_5, dtype=numpy.float32
                         ).copy()

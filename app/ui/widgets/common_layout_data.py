@@ -341,7 +341,23 @@ COMMON_LAYOUT_DATA: Any = {
             "decimals": 1,
             "parentToggle": "FaceExpressionEnableBothToggle",
             "requiredToggleValue": True,
-            "help": "Changes swap crop scale. Increase the value to capture the face more distantly. For Recast, best used around 1.5.",
+            "parentSelection": "FaceExpressionModeSelection",
+            "requiredSelectionValue": ["Simple", "Advanced"],
+            "help": "Changes swap crop scale for LivePortrait. Increase the value to capture the face more distantly.",
+        },
+        "RecastCropScaleDecimalSlider": {
+            "level": 2,
+            "label": "Crop Scale",
+            "min_value": "1.2",
+            "max_value": "3.0",
+            "default": "1.5",
+            "step": 0.1,
+            "decimals": 1,
+            "parentToggle": "FaceExpressionEnableBothToggle",
+            "requiredToggleValue": True,
+            "parentSelection": "FaceExpressionModeSelection",
+            "requiredSelectionValue": "Recast",
+            "help": "Changes PerformRecast crop scale. 1.5 maximizes facial resolution and likeness preservation; increase slightly if extreme head angles clip.",
         },
         "FaceExpressionVYRatioBothDecimalSlider": {
             "level": 2,
@@ -360,15 +376,15 @@ COMMON_LAYOUT_DATA: Any = {
             "level": 2,
             "label": "Recast Mode",
             "options": ["Enhancement", "Replacement", "Advanced"],
-            "default": "Enhancement",
+            "default": "Replacement",
             "parentToggle": "FaceExpressionEnableBothToggle",
             "requiredToggleValue": True,
             "parentSelection": "FaceExpressionModeSelection",
             "requiredSelectionValue": "Recast",
-            "help": "Enhancement overlays the driving expression onto the swapped face. "
-            "Replacement prioritizes the driving expression while preserving the swapped "
-            "face's identity cues. Advanced unlocks granular control over individual "
-            "facial regions using independent percentage multipliers.",
+            "help": "Replacement transfers the driving expression cleanly while preserving the swapped "
+            "face's identity cues (recommended default). Enhancement is additive on top of the swap's "
+            "existing expression (use lower Expression Strength 0.2-0.5 to avoid double-applied expressions). "
+            "Advanced unlocks granular control over individual facial regions using independent percentage multipliers.",
         },
         "RecastAnimationRegionSelection": {
             "level": 2,

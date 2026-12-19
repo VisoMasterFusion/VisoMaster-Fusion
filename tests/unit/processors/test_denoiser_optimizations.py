@@ -477,3 +477,47 @@ def test_full_restore_enqueues_each_frame_contiguously_across_3_threads():
     runs = [step_owners[0:5], step_owners[5:10], step_owners[10:15]]
     assert all(len(set(run)) == 1 for run in runs)
     assert len({run[0] for run in runs}) == 3
+
+
+def test_prepare_input_face_pil_512_ffhq_fullres_and_fallback(tmp_path):
+    """K/V prep extracts full-res FFHQ 512x512 from media_path when available and falls
+    back cleanly to FFHQ-aligned cropped_face when media_path is missing."""
+    import cv2
+    from app.processors.models_data import FFHQ_KPS
+    from app.ui.widgets.widget_components import prepare_input_face_pil_512_ffhq
+
+    # Build a 1024x1024 RGB image with sharp high-frequency checkerboard inside the face
+    full_img = np.full((1024, 1024, 3), 120, dtype=np.uint8)
+    yy, xx = np.indices((1024, 1024))
+    checker = (((yy // 2) + (xx // 2)) % 2).astype(np.uint8) * 100 + 80
+    full_img[:, :, 0] = checker
+    full_img[:, :, 1] = checker
+    full_img[:, :, 2] = checker
+    img_path = tmp_path / "source_face.png"
+    cv2.imwrite(str(img_path), cv2.cvtColor(full_img, cv2.COLOR_RGB2BGR))
+
+    # Flat uniform 112x112 thumbnail (std == 0) to prove we used the full-res source
+    flat_crop = np.full((112, 112, 3), 150, dtype=np.uint8)
+    btn = SimpleNamespace(
+        media_path=str(img_path),
+        cropped_face=flat_crop,
+        embedding_store={"kps_5": FFHQ_KPS.astype(np.float32) * 2.0},
+    )
+
+    pil_full = prepare_input_face_pil_512_ffhq(btn)
+    arr_full = np.asarray(pil_full)
+    assert arr_full.shape == (512, 512, 3)
+    # Must preserve high-frequency checkerboard variance from the 1024x1024 file
+    assert float(arr_full[128:384, 128:384].std()) > 20.0
+
+    # Fallback when media_path does not exist: align cropped_face with border padding
+    btn_missing = SimpleNamespace(
+        media_path=str(tmp_path / "does_not_exist.png"),
+        cropped_face=flat_crop,
+        embedding_store={},
+    )
+    pil_fallback = prepare_input_face_pil_512_ffhq(btn_missing)
+    arr_fallback = np.asarray(pil_fallback)
+    assert arr_fallback.shape == (512, 512, 3)
+    # Border-replicated uniform 150 image has no black zero-padded corners
+    assert int(arr_fallback.min()) >= 145

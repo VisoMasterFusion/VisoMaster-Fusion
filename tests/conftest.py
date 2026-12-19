@@ -148,6 +148,7 @@ def _guard_live_models_and_engines():
         Path.rename = orig_path_rename  # type: ignore[method-assign]
         Path.replace = orig_path_replace  # type: ignore[method-assign]
 
+
 # ---------------------------------------------------------------------------
 # Synthetic image fixtures
 # ---------------------------------------------------------------------------

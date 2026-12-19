@@ -1221,15 +1221,13 @@ def apply_face_reaging(main_window: "MainWindow", *_args) -> None:
         models_processor = main_window.models_processor
         function_worker = main_window.function_worker
 
-        # BGR numpy → RGB CHW uint8 tensor
-        face_rgb_np = np.ascontiguousarray(cropped_face_bgr[..., ::-1])
+        # Build a sharp 512x512 FFHQ RGB tensor from the full-res source photo when
+        # available (falls back to FFHQ-aligned cropped_face if file is missing).
+        from app.ui.widgets.widget_components import prepare_input_face_pil_512_ffhq
+
+        pil_512 = prepare_input_face_pil_512_ffhq(input_face_button, main_window)
+        face_rgb_np = np.ascontiguousarray(np.asarray(pil_512, dtype=np.uint8))
         face_chw = torch.from_numpy(face_rgb_np).permute(2, 0, 1)  # CHW uint8
-
-        # Ensure 512 × 512
-        if face_chw.shape[1] != 512 or face_chw.shape[2] != 512:
-            from torchvision.transforms import v2
-
-            face_chw = v2.Resize((512, 512), antialias=False)(face_chw)
 
         # Run re-aging
         aged_chw = function_worker.apply_reaging(
@@ -1264,10 +1262,10 @@ def apply_face_reaging(main_window: "MainWindow", *_args) -> None:
             aged_kps_5 = None
 
         if aged_kps_5 is None:
-            from app.processors.utils import faceutil
+            from app.processors.models_data import FFHQ_KPS
 
-            aged_kps_5 = faceutil.arcface_src[0].copy() * np.array(
-                [w / 112.0, h / 112.0], dtype=np.float32
+            aged_kps_5 = FFHQ_KPS.copy() * np.array(
+                [w / 512.0, h / 512.0], dtype=np.float32
             )
 
         similarity_type = str("Auto")

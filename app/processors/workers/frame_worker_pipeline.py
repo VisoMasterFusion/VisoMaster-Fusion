@@ -211,10 +211,10 @@ def ensure_target_face_kv_map(
     if not denoiser_on:
         return
 
-    desired_avg_mode = bool(control.get("AverageKVToggle", True))
-    desired_token_merge = bool(control.get("KVTokenMergeToggle", False))
+    desired_avg_mode = bool(control.get("AverageKVToggle", False))
+    desired_token_merge = bool(control.get("KVTokenMergeToggle", True))
     desired_token_merge_budget = max(
-        1, int(control.get("KVTokenMergeMaxSourcesSlider", 3))
+        1, int(control.get("KVTokenMergeMaxSourcesSlider", 4))
     )
     desired_kv_sig = (
         desired_avg_mode,
@@ -238,9 +238,9 @@ def ensure_target_face_kv_map(
         if existing_avg_mode is None:
             return False
         # Legacy state without _assigned_kv_merge_sig: rebuild if AverageKVToggle
-        # changed or if token merging is requested while AverageKVToggle is OFF.
+        # changed or if token merging is explicitly requested while AverageKVToggle is OFF.
         return existing_avg_mode != desired_avg_mode or (
-            (not desired_avg_mode) and desired_token_merge
+            (not desired_avg_mode) and bool(control.get("KVTokenMergeToggle", False))
         )
 
     if not _needs_promotion():
@@ -414,6 +414,7 @@ class PipelineProcessor:
         kv_map: dict | None,
         color_mask: torch.Tensor | None = None,
         blend_mask: torch.Tensor | None = None,
+        blend_dst: np.ndarray | None = None,
     ) -> torch.Tensor:
         """Helper to run the diffusion-based denoiser (Ref-LDM).
 
@@ -422,7 +423,7 @@ class PipelineProcessor:
           - "AfterFirst" → DenoiserAfterFirstRestorerToggle (between Restoration 1 and 2)
           - "After"      → DenoiserAfterRestorersToggle (after Restoration 2)
         """
-        use_exclusive_path = control.get("UseReferenceExclusivePathToggle", False)
+        use_exclusive_path = control.get("UseReferenceExclusivePathToggle", True)
         denoiser_seed_from_slider_val = int(control.get("DenoiserBaseSeedSlider", 1))
         denoiser_mode_val = control.get(
             f"DenoiserModeSelection{pass_suffix}", "Single Step (Fast)"
@@ -443,8 +444,8 @@ class PipelineProcessor:
 
         # Coarse grain mitigation and micro-grain synthesis controls
         coarse_grain_reduction_val: float = (
-            float(control.get("DenoiserCoarseGrainAmountDecimalSlider", 0.85))
-            if control.get("DenoiserCoarseGrainReductionToggle", True)
+            float(control.get("DenoiserCoarseGrainAmountDecimalSlider", 0.50))
+            if control.get("DenoiserCoarseGrainReductionToggle", False)
             else 0.0
         )
         micro_grain_val: float = (
@@ -479,6 +480,7 @@ class PipelineProcessor:
             micro_grain_strength=micro_grain_val,
             limited_cfg_enabled=limited_cfg_enabled_val,
             cfg_interval_end=cfg_interval_end_val,
+            blend_dst=blend_dst,
         )
 
         denoised_image = torch.clamp(denoised_image, 0, 255)
@@ -3211,6 +3213,7 @@ class PipelineProcessor:
                     cast(dict, parameters),
                     cast(dict, control),
                     driving_kps=kps_all_crop,
+                    target_kps=kps_ref,
                 )
             else:
                 swap = self.worker.function_worker.apply_face_expression_restorer(
@@ -3220,7 +3223,7 @@ class PipelineProcessor:
                     cast(dict, control),
                     driving_kps=kps_all_crop,
                 )
-            geometry_modified = True
+                geometry_modified = True
 
         # Face editor beginning
         if (
@@ -3298,6 +3301,7 @@ class PipelineProcessor:
                 kv_map,
                 color_mask=mask_forcalc_512,
                 blend_mask=before_blend_mask,
+                blend_dst=swapper_blend_dst,
             )
 
         # --- MOUTH ENHANCEMENT & ALIGNMENT (PRE-RESTORER) ---
@@ -3656,6 +3660,7 @@ class PipelineProcessor:
                     cast(dict, parameters),
                     cast(dict, control),
                     driving_kps=kps_all_crop,
+                    target_kps=kps_ref,
                 )
             else:
                 swap = self.worker.function_worker.apply_face_expression_restorer(
@@ -3665,7 +3670,7 @@ class PipelineProcessor:
                     cast(dict, control),
                     driving_kps=kps_all_crop,
                 )
-            geometry_modified = True
+                geometry_modified = True
 
         # Face Editor (After First)
         if (
@@ -3727,6 +3732,7 @@ class PipelineProcessor:
                 kv_map,
                 color_mask=mask_forcalc_512,
                 blend_mask=swap_mask,
+                blend_dst=swapper_blend_dst,
             )
 
         # --- RESTORATION 2 ---
@@ -3790,6 +3796,7 @@ class PipelineProcessor:
                     cast(dict, parameters),
                     cast(dict, control),
                     driving_kps=kps_all_crop,
+                    target_kps=kps_ref,
                 )
             else:
                 swap = self.worker.function_worker.apply_face_expression_restorer(
@@ -3799,7 +3806,7 @@ class PipelineProcessor:
                     cast(dict, control),
                     driving_kps=kps_all_crop,
                 )
-            geometry_modified = True
+                geometry_modified = True
 
         # Editor (After Second)
         if (
@@ -4474,6 +4481,7 @@ class PipelineProcessor:
                 kv_map,
                 color_mask=mask_autocolor_end,
                 blend_mask=swap_mask,
+                blend_dst=swapper_blend_dst,
             )
 
         # Release final pre-paste reference buffers no longer needed (MEM-07)
@@ -5123,17 +5131,6 @@ class PipelineProcessor:
         _tenengrad_thresh = 0.05
         _comb_weight = 0.5
 
-        def _combined_from_lg(
-            L: torch.Tensor, Gx: torch.Tensor, Gy: torch.Tensor
-        ) -> float:
-            var_lap = (L.pow(2).mean() - L.mean().pow(2)).clamp(min=0.0)
-            ttengrad = (
-                ((Gx.pow(2) + Gy.pow(2)).sqrt() > _tenengrad_thresh).float().mean()
-            )
-            return float(
-                (_comb_weight * var_lap + (1.0 - _comb_weight) * ttengrad).item()
-            )
-
         gray_orig_face = (
             (original_face_512.float() / 255.0).mean(dim=0, keepdim=True).unsqueeze(0)
         )
@@ -5156,6 +5153,48 @@ class PipelineProcessor:
             f_orig_face = F.conv2d(gray_orig_face, k_fused, padding=1)[0]
             f_swap_orig = F.conv2d(gray_swap_orig, k_fused, padding=1)[0]
             f_swap = F.conv2d(gray_swap, k_fused, padding=1)[0]
+
+        m_sharp: torch.Tensor | None = None
+        m_sum: torch.Tensor | None = None
+        if swap_mask is not None and isinstance(swap_mask, torch.Tensor):
+            m_tmp = swap_mask.to(device=f_orig_face.device, dtype=f_orig_face.dtype)
+            if m_tmp.dim() == 2:
+                m_tmp = m_tmp.unsqueeze(0).unsqueeze(0)
+            elif m_tmp.dim() == 3:
+                m_tmp = m_tmp.unsqueeze(0)
+            if m_tmp.shape[-2:] != f_orig_face.shape[-2:]:
+                m_tmp = F.interpolate(
+                    m_tmp,
+                    size=f_orig_face.shape[-2:],
+                    mode="bilinear",
+                    align_corners=False,
+                )
+            m_bin = (m_tmp[0, 0] > 0.5).to(dtype=f_orig_face.dtype)
+            m_bin_sum = m_bin.sum()
+            if float(m_bin_sum.item()) >= 16.0:
+                m_sharp = m_bin
+                m_sum = m_bin_sum
+
+        def _combined_from_lg(
+            L: torch.Tensor, Gx: torch.Tensor, Gy: torch.Tensor
+        ) -> float:
+            if m_sharp is not None and m_sum is not None and m_sharp.shape == L.shape:
+                mean_l = (L * m_sharp).sum() / m_sum
+                var_lap = ((L.pow(2) * m_sharp).sum() / m_sum - mean_l.pow(2)).clamp(
+                    min=0.0
+                )
+                ttengrad = (
+                    ((Gx.pow(2) + Gy.pow(2)).sqrt() > _tenengrad_thresh).to(L.dtype)
+                    * m_sharp
+                ).sum() / m_sum
+            else:
+                var_lap = (L.pow(2).mean() - L.mean().pow(2)).clamp(min=0.0)
+                ttengrad = (
+                    ((Gx.pow(2) + Gy.pow(2)).sqrt() > _tenengrad_thresh).float().mean()
+                )
+            return float(
+                (_comb_weight * var_lap + (1.0 - _comb_weight) * ttengrad).item()
+            )
 
         score_new_original = (
             _combined_from_lg(f_orig_face[0], f_orig_face[1], f_orig_face[2]) * 100.0
