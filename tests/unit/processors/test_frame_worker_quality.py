@@ -2872,3 +2872,50 @@ def test_denoiser_blend_dst_profile_fallback_and_geometry_redetect():
     assert np.allclose(captured_denoiser_dsts[0], shifted_kps, atol=1e-4)
     assert captured_denoiser_dsts[1] is not None
     assert np.allclose(captured_denoiser_dsts[1], shifted_kps, atol=1e-4)
+
+    # 3. Non-512 swap crop (e.g. 384x384 with FaceShaping Beginning): re-detected
+    #    landmarks in 384 space are rescaled accurately to 512x512 coordinates.
+    captured_denoiser_dsts.clear()
+    worker.function_worker.run_detect.reset_mock()
+    swap_384 = torch.full((3, 384, 384), 128.0, dtype=torch.float32)
+    cast(Any, pipeline).get_swapped_and_prev_face = MagicMock(
+        side_effect=lambda inp, *_a, **_kw: (
+            swap_384.clone(),
+            (inp.float() / 255.0).permute(1, 2, 0),
+        )
+    )
+    cast(Any, pipeline).get_dynamic_side_mask = MagicMock(
+        return_value=torch.ones((1, 384, 384), dtype=torch.float32)
+    )
+    worker.function_worker.apply_face_shaping_gpu.side_effect = lambda s, *_a, **_kw: s
+    shifted_kps_384 = (shifted_kps + 0.5) * (384.0 / 512.0) - 0.5
+    worker.function_worker.run_detect.return_value = (
+        np.array([[75.0, 75.0, 309.0, 309.0]], dtype=np.float32),
+        np.array([shifted_kps_384], dtype=np.float32),
+        None,
+    )
+    params_384 = _default_swapper_params(
+        SwapModelSelection="Inswapper128",
+        FaceEditorEnableToggle=False,
+        FaceShapingEnableToggle=True,
+        FaceShapingPreSwapToggle=False,
+        FaceEditorBeforeTypeSelection="Beginning",
+        FaceRestorerEnableToggle=False,
+        FaceRestorerEnable2Toggle=False,
+    )
+    pipeline.swap_core(
+        orig_512,
+        _sample_kps_5(),
+        s_e=np.ones(512, dtype=np.float32),
+        t_e=np.ones(512, dtype=np.float32),
+        parameters=params_384,
+        control=ctrl,
+        is_perspective_crop=True,
+    )
+    assert worker.function_worker.run_detect.call_count == 1
+    assert worker.function_worker.run_detect.call_args.args[0].shape == (3, 384, 384)
+    assert len(captured_denoiser_dsts) == 2
+    assert captured_denoiser_dsts[0] is not None
+    assert np.allclose(captured_denoiser_dsts[0], shifted_kps, atol=1e-3)
+    assert captured_denoiser_dsts[1] is not None
+    assert np.allclose(captured_denoiser_dsts[1], shifted_kps, atol=1e-3)

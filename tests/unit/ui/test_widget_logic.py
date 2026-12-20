@@ -1173,17 +1173,19 @@ def test_control_actions_unload_and_denoiser_kv_handlers(monkeypatch):
         swapfacesButton=SimpleNamespace(isChecked=lambda: False),
         parameter_widgets={},
     )
+    tf_off._kv_bg_gen = 3
     with patch.object(control_actions, "common_widget_actions"):
         control_actions.handle_denoiser_state_change(
             cast(Any, mw_off), False, "DenoiserUNetEnableBeforeRestorersToggle"
         )
+    assert tf_off._kv_bg_gen == 4
     assert tf_off.assigned_kv_map is None
     assert tf_off._assigned_kv_average_mode is None
     assert tf_off._kv_state is None
     assert tf_off.aged_kv_map is None
     assert mw_off.current_kv_tensors_map is None
 
-    # Denoiser toggle ON promotes merged embedding KV immediately under lock
+    # Denoiser toggle ON promotes merged embedding KV without holding kv_lock on GUI thread
     lock_entered = {"n": 0}
 
     class _SpyLock:
@@ -1230,7 +1232,7 @@ def test_control_actions_unload_and_denoiser_kv_handlers(monkeypatch):
             cast(Any, mw_on), True, "DenoiserAfterFirstRestorerToggle"
         )
     assert mw_on.control["DenoiserAfterFirstRestorerToggle"] is True
-    assert lock_entered["n"] == 1
+    assert lock_entered["n"] == 0
     tf_on.calculate_assigned_input_embedding.assert_called_once_with()
     assert tf_on.assigned_kv_map is expected_kv
     assert mw_on.current_kv_tensors_map is expected_kv
@@ -1658,6 +1660,7 @@ def test_calculate_assigned_input_embedding_gui_thread_offloads_kv_extraction(
     prep_done = threading.Event()
     publish_done = threading.Event()
     prep_thread_ids: list[int] = []
+    refresh_thread_ids: list[int] = []
     lock_held_during_prep: list[bool] = []
 
     kv_lock = threading.Lock()
@@ -1675,12 +1678,12 @@ def test_calculate_assigned_input_embedding_gui_thread_offloads_kv_extraction(
     def _fake_get_kv(_pil, unload_after=False):
         return {"l0": {"k": torch.ones((1, 2)), "v": torch.ones((1, 2))}}
 
+    def _fake_refresh(_mw):
+        refresh_thread_ids.append(threading.get_ident())
+        publish_done.set()
+
     monkeypatch.setattr(wc, "prepare_input_face_pil_512_ffhq", _fake_prep)
-    monkeypatch.setattr(
-        wc.common_widget_actions,
-        "refresh_frame",
-        lambda _mw: publish_done.set(),
-    )
+    monkeypatch.setattr(wc.common_widget_actions, "refresh_frame", _fake_refresh)
 
     img_path = tmp_path / "async_face.png"
     img_path.write_bytes(b"placeholder")
@@ -1722,17 +1725,69 @@ def test_calculate_assigned_input_embedding_gui_thread_offloads_kv_extraction(
     tf.kv_data_color_transferred = False
 
     tf.calculate_assigned_input_embedding()
+    # Simulate a frame rendered while background extraction is still in flight
+    mw.video_processor.ui_state_is_dirty = False
     assert prep_done.wait(timeout=5.0)
-    # Wait for background thread to publish assigned_kv_map
+    # Wait for GUI-thread finalize callback to publish assigned_kv_map AND refresh_frame
     deadline = QtCore.QElapsedTimer()
     deadline.start()
-    while tf.assigned_kv_map is None and deadline.elapsed() < 5000:
+    while not publish_done.is_set() and deadline.elapsed() < 5000:
         _app.processEvents()
         threading.Event().wait(0.01)
 
+    assert publish_done.is_set()
     assert len(prep_thread_ids) == 1
     assert prep_thread_ids[0] != gui_thread_id
+    assert refresh_thread_ids == [gui_thread_id]
     assert lock_held_during_prep == [False]
     assert in_btn.kv_alignment == KV_ALIGNMENT_VERSION
     assert tf.assigned_kv_map is not None
     assert mw.current_kv_tensors_map is tf.assigned_kv_map
+    assert mw.video_processor.ui_state_is_dirty is True
+
+    # allow_async_kv=False runs synchronously on GUI thread (used by batch jobs)
+    in_btn.kv_map = None
+    in_btn.kv_alignment = None
+    tf.assigned_kv_map = None
+    mw.current_kv_tensors_map = None
+    prep_thread_ids.clear()
+    tf.calculate_assigned_input_embedding(allow_async_kv=False)
+    assert prep_thread_ids == [gui_thread_id]
+    assert tf.assigned_kv_map is not None
+    assert mw.current_kv_tensors_map is tf.assigned_kv_map
+
+    # Cancelling via denoiser OFF while extraction is in flight must not re-publish KV
+    from unittest.mock import patch
+    from app.ui.widgets.actions import control_actions
+
+    in_btn.kv_map = None
+    in_btn.kv_alignment = None
+    tf.assigned_kv_map = None
+    mw.current_kv_tensors_map = None
+    mw.target_faces = {"tf1": tf}
+    mw.parameter_widgets = {}
+    mw.function_worker.unload_denoiser_models = lambda: None
+    gate = threading.Event()
+    started = threading.Event()
+    publish_done.clear()
+
+    def _gated_prep(_btn, _mw=None):
+        started.set()
+        gate.wait(timeout=5.0)
+        return Image.new("RGB", (512, 512), (128, 128, 128))
+
+    monkeypatch.setattr(wc, "prepare_input_face_pil_512_ffhq", _gated_prep)
+    tf.calculate_assigned_input_embedding()
+    assert started.wait(timeout=5.0)
+    with patch.object(control_actions, "common_widget_actions"):
+        control_actions.handle_denoiser_state_change(
+            cast(Any, mw), False, "DenoiserUNetEnableBeforeRestorersToggle"
+        )
+    gate.set()
+    deadline.restart()
+    while deadline.elapsed() < 200:
+        _app.processEvents()
+        threading.Event().wait(0.01)
+    assert tf.assigned_kv_map is None
+    assert mw.current_kv_tensors_map is None
+    assert not publish_done.is_set()

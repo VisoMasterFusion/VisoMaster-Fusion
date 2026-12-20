@@ -458,6 +458,14 @@ def _load_job_input_faces(main_window: "MainWindow", data: dict):
     worker.start()
 
 
+def _recalc_target_face_kv_sync(target_face_button: Any) -> None:
+    """Compute target face embeddings and K/V maps synchronously before job execution."""
+    try:
+        target_face_button.calculate_assigned_input_embedding(allow_async_kv=False)
+    except TypeError:
+        target_face_button.calculate_assigned_input_embedding()
+
+
 def _load_embedding_kv_with_meta(path):
     import torch
     from app.processors.face_denoiser import KV_ALIGNMENT_KEY
@@ -1208,7 +1216,7 @@ def load_job_workspace(main_window: "MainWindow", job_name: str):
             print(
                 f"[INFO] Pre-calculating embedding and K/V map for target face {face_id}..."
             )
-            target_face_button.calculate_assigned_input_embedding()
+            _recalc_target_face_kv_sync(target_face_button)
 
         progress_dialog.update_progress(8, total_steps, steps[7])
         print(f"[INFO] Loaded workspace from: {data_filename}")
@@ -1387,7 +1395,7 @@ def _restore_workspace_from_snapshot(
 
         # Calculate assigned_input_embedding here for KV injection
         for face_id, target_face_button in main_window.target_faces.items():
-            target_face_button.calculate_assigned_input_embedding()
+            _recalc_target_face_kv_sync(target_face_button)
 
         if strict:
             _verify_job_face_assignments(main_window, data)
@@ -2175,7 +2183,7 @@ def load_job_settings(main_window: "MainWindow", job_data: dict):
             print(
                 f"[INFO] Pre-calculating embedding and K/V map for target face {face_id}..."
             )
-            target_face_button.calculate_assigned_input_embedding()
+            _recalc_target_face_kv_sync(target_face_button)
 
         # Reclaim VRAM from models loaded by a previous batch job that are no longer needed
         try:

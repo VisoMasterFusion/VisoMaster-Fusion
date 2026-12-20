@@ -3253,6 +3253,20 @@ class PipelineProcessor:
                             if cand_kps.shape == (5, 2) and np.all(
                                 np.isfinite(cand_kps)
                             ):
+                                cur_h = int(cur_swap.shape[-2])
+                                cur_w = int(cur_swap.shape[-1])
+                                if (
+                                    cur_h > 0
+                                    and cur_w > 0
+                                    and (cur_h != 512 or cur_w != 512)
+                                ):
+                                    cand_kps = cand_kps.copy()
+                                    cand_kps[:, 0] = (cand_kps[:, 0] + 0.5) * (
+                                        512.0 / float(cur_w)
+                                    ) - 0.5
+                                    cand_kps[:, 1] = (cand_kps[:, 1] + 0.5) * (
+                                        512.0 / float(cur_h)
+                                    ) - 0.5
                                 denoiser_redetected_kps = cand_kps
                     except Exception:
                         denoiser_redetected_kps = None

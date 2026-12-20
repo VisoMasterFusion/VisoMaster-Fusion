@@ -447,11 +447,6 @@ def handle_denoiser_state_change(
             # refresh_frame() runs so the first frame after toggling ON has valid K/V.
             if not batch_active:
                 target_faces = getattr(main_window, "target_faces", None) or {}
-                kv_lock = getattr(
-                    getattr(main_window, "function_worker", None),
-                    "denoiser_kv_extraction_lock",
-                    None,
-                )
                 for target_face in target_faces.values():
                     if getattr(target_face, "assigned_kv_map", None) is not None:
                         continue
@@ -465,12 +460,7 @@ def handle_denoiser_state_change(
                     )
                     if not callable(calc_fn):
                         continue
-                    if kv_lock is not None:
-                        with kv_lock:
-                            if getattr(target_face, "assigned_kv_map", None) is None:
-                                calc_fn()
-                    else:
-                        calc_fn()
+                    calc_fn()
 
                 selected_id = getattr(main_window, "selected_target_face_id", None)
                 if selected_id and selected_id in target_faces:
@@ -481,15 +471,14 @@ def handle_denoiser_state_change(
                         main_window.current_kv_tensors_map = active_face.assigned_kv_map
                 main_window._denoiser_kv_promoted_at_toggle = True
         else:
-            # If NO denoiser pass will be active, aggressively free VRAM.
+            # If NO denoiser pass will be active, cancel in-flight background KV
+            # extraction, release active GPU KV maps, and aggressively free VRAM.
             print(
                 "[INFO] All denoiser passes are inactive. Unloading all denoiser-related models."
             )
-            main_window.function_worker.unload_denoiser_models()
-            main_window.function_worker.unload_denoiser_kv_extractor()
-            # Release active target-face GPU KV maps when all denoiser passes are OFF.
             target_faces = getattr(main_window, "target_faces", None) or {}
             for target_face in target_faces.values():
+                target_face._kv_bg_gen = getattr(target_face, "_kv_bg_gen", 0) + 1
                 if hasattr(target_face, "assigned_kv_map"):
                     target_face.assigned_kv_map = None
                 if hasattr(target_face, "_assigned_kv_average_mode"):
@@ -502,6 +491,8 @@ def handle_denoiser_state_change(
                     target_face.aged_kv_map = None
             if hasattr(main_window, "current_kv_tensors_map"):
                 main_window.current_kv_tensors_map = None
+            main_window.function_worker.unload_denoiser_models()
+            main_window.function_worker.unload_denoiser_kv_extractor()
 
     # 5. Update UI visibility for the specific pass that was just toggled.
     pass_suffix_to_update = None
@@ -593,9 +584,6 @@ def handle_emb_merge_method_change(
     if not isinstance(target_faces, dict) or not target_faces:
         return
 
-    fw = getattr(main_window, "function_worker", None)
-    kv_lock = getattr(fw, "denoiser_kv_extraction_lock", None)
-
     for target_face in target_faces.values():
         if not (
             getattr(target_face, "assigned_input_faces", None)
@@ -605,11 +593,7 @@ def handle_emb_merge_method_change(
         calc_fn = getattr(target_face, "calculate_assigned_input_embedding", None)
         if not callable(calc_fn):
             continue
-        if kv_lock is not None:
-            with kv_lock:
-                calc_fn()
-        else:
-            calc_fn()
+        calc_fn()
 
     selected_id = getattr(main_window, "selected_target_face_id", None)
     if selected_id and selected_id in target_faces:

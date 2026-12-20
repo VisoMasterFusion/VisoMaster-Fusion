@@ -1482,6 +1482,10 @@ def prepare_input_face_pil_512_ffhq(
 
 
 class TargetFaceCardButton(CardButton):
+    _kv_bg_active_lock = threading.Lock()
+    _kv_bg_active_count: int = 0
+    _kv_bg_pending_unload: bool = False
+
     def __init__(
         self,
         media_path,
@@ -1809,7 +1813,10 @@ class TargetFaceCardButton(CardButton):
             main_window.refresh_iris_source_preview()
 
     def calculate_assigned_input_embedding(
-        self, control_override: dict[str, Any] | None = None
+        self,
+        control_override: dict[str, Any] | None = None,
+        *,
+        allow_async_kv: bool = True,
     ) -> None:
         """
         Gathers and processes selected embeddings and K/V Maps dynamically based on UI state.
@@ -1981,11 +1988,21 @@ class TargetFaceCardButton(CardButton):
                 ]
                 fw_obj = getattr(main_window, "function_worker", None)
 
-                if on_gui_thread and missing_btns and fw_obj is not None:
+                if (
+                    allow_async_kv
+                    and on_gui_thread
+                    and missing_btns
+                    and fw_obj is not None
+                ):
                     # Offload disk decode, detector inference, and KV extraction to a
                     # daemon thread so the Qt GUI event loop is never blocked.
                     gen = getattr(self, "_kv_bg_gen", 0)
-                    control_snap = control.copy()
+                    was_qt_valid = isinstance(self, QtCore.QObject) and isValid(self)
+                    control_override_snap = (
+                        control_override.copy()
+                        if isinstance(control_override, dict)
+                        else None
+                    )
                     btns_snap = list(missing_btns)
 
                     self._kv_absent_sig = None
@@ -2019,7 +2036,9 @@ class TargetFaceCardButton(CardButton):
                         kv_lock = getattr(fw_obj, "denoiser_kv_extraction_lock", None)
                         try:
                             for btn in btns_snap:
-                                if getattr(self, "_kv_bg_gen", 0) != gen:
+                                if getattr(self, "_kv_bg_gen", 0) != gen or getattr(
+                                    main_window, "_closing", False
+                                ):
                                     break
                                 if not _needs_input_kv_extraction(btn):
                                     continue
@@ -2031,7 +2050,9 @@ class TargetFaceCardButton(CardButton):
                                     pil_img = prepare_input_face_pil_512_ffhq(
                                         btn, main_window
                                     )
-                                    if getattr(self, "_kv_bg_gen", 0) != gen:
+                                    if getattr(self, "_kv_bg_gen", 0) != gen or getattr(
+                                        main_window, "_closing", False
+                                    ):
                                         break
                                     if kv_lock is not None:
                                         with kv_lock:
@@ -2067,40 +2088,71 @@ class TargetFaceCardButton(CardButton):
                                     btn.kv_map = {}
                                     btn.kv_alignment = KV_ALIGNMENT_VERSION
                         finally:
-                            if extracted_any:
+                            should_unload = False
+                            with TargetFaceCardButton._kv_bg_active_lock:
+                                if extracted_any:
+                                    TargetFaceCardButton._kv_bg_pending_unload = True
+                                TargetFaceCardButton._kv_bg_active_count = max(
+                                    0, TargetFaceCardButton._kv_bg_active_count - 1
+                                )
+                                if (
+                                    TargetFaceCardButton._kv_bg_active_count == 0
+                                    and TargetFaceCardButton._kv_bg_pending_unload
+                                ):
+                                    TargetFaceCardButton._kv_bg_pending_unload = False
+                                    should_unload = True
+                            if should_unload:
                                 try:
                                     fw_obj.unload_denoiser_kv_extractor()
                                 except Exception:
                                     pass
 
-                        if getattr(self, "_kv_bg_gen", 0) != gen:
-                            return
-                        try:
-                            self.calculate_assigned_input_embedding(
-                                control_override=control_snap
-                            )
-                        except Exception as e:
-                            print(f"[ERROR] Failed publishing background K/V map: {e}")
+                        if getattr(self, "_kv_bg_gen", 0) != gen or getattr(
+                            main_window, "_closing", False
+                        ):
                             return
 
-                        def _refresh_on_gui() -> None:
-                            if isinstance(self, QtCore.QObject) and not isValid(self):
+                        def _finalize_on_gui() -> None:
+                            if was_qt_valid and not isValid(self):
                                 return
                             if getattr(self, "_kv_bg_gen", 0) != gen:
                                 return
                             if getattr(main_window, "_closing", False):
                                 return
+                            try:
+                                self.calculate_assigned_input_embedding(
+                                    control_override=control_override_snap,
+                                    allow_async_kv=False,
+                                )
+                            except Exception as e:
+                                print(
+                                    f"[ERROR] Failed publishing background K/V map: {e}"
+                                )
+                                return
                             common_widget_actions.refresh_frame(main_window)
 
-                        if QtCore.QCoreApplication.instance() is not None:
-                            QtCore.QTimer.singleShot(0, _refresh_on_gui)
+                        live_app = QtCore.QCoreApplication.instance()
+                        if live_app is not None:
+                            # Pass QApplication context so Qt posts to the GUI thread's
+                            # event loop (2-arg QTimer.singleShot is a silent no-op from
+                            # a plain Python threading.Thread).
+                            QtCore.QTimer.singleShot(0, live_app, _finalize_on_gui)
 
+                    with TargetFaceCardButton._kv_bg_active_lock:
+                        TargetFaceCardButton._kv_bg_active_count += 1
                     bg_thread = threading.Thread(
                         target=_bg_extract_and_publish,
                         name=f"kv-extract-{getattr(self, 'face_id', 'face')}",
                         daemon=True,
                     )
-                    bg_thread.start()
+                    try:
+                        bg_thread.start()
+                    except Exception:
+                        with TargetFaceCardButton._kv_bg_active_lock:
+                            TargetFaceCardButton._kv_bg_active_count = max(
+                                0, TargetFaceCardButton._kv_bg_active_count - 1
+                            )
+                        raise
                     return
 
                 extracted_new_kv = False
@@ -4175,17 +4227,8 @@ class ToggleButton(QtWidgets.QPushButton, ParametersWidget):
                 self.main_window._denoiser_kv_promoted_at_toggle = False
                 return
             target_faces = getattr(self.main_window, "target_faces", None) or {}
-            kv_lock = getattr(
-                getattr(self.main_window, "function_worker", None),
-                "denoiser_kv_extraction_lock",
-                None,
-            )
             for face in target_faces.values():
-                if kv_lock is not None:
-                    with kv_lock:
-                        face.calculate_assigned_input_embedding()
-                else:
-                    face.calculate_assigned_input_embedding()
+                face.calculate_assigned_input_embedding()
 
             import app.ui.widgets.actions.common_actions as common_widget_actions
 
