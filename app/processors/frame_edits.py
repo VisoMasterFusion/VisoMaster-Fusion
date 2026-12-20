@@ -1096,6 +1096,7 @@ class FrameEdits:
         parameters: dict,
         control: dict,
         driving_kps: np.ndarray | None = None,
+        target_kps: np.ndarray | None = None,
     ) -> torch.Tensor:
         """Transfer expression onto the swapped face using PerformRecast.
 
@@ -1111,6 +1112,8 @@ class FrameEdits:
             parameters: Dictionary containing UI parameters.
             control: UI control dictionary.
             driving_kps: Optional pre-computed 203-point driving landmarks.
+            target_kps: Optional 5-point landmarks in the crop coordinate space
+                used for symmetric ``from_points=True`` 203-landmark detection.
 
         Returns:
             torch.Tensor: The expression-recast face image (float32, [0,255]).
@@ -1139,7 +1142,12 @@ class FrameEdits:
             self.function_worker.perform_recast_prewarm()
             with stream_context, torch.no_grad():
                 return self._apply_perform_recast_body(
-                    driving, target, parameters, control, driving_kps=driving_kps
+                    driving,
+                    target,
+                    parameters,
+                    control,
+                    driving_kps=driving_kps,
+                    target_kps=target_kps,
                 )
         except RuntimeError as e:
             print(f"[WARN] PerformRecast failed ({e}); returning unmodified face.")
@@ -1152,11 +1160,12 @@ class FrameEdits:
         parameters: dict,
         control: dict,
         driving_kps: np.ndarray | None = None,
+        target_kps: np.ndarray | None = None,
     ) -> torch.Tensor:
         if True:
             use_mean_eyes = control.get("LandmarkMeanEyesToggle", False)
 
-            mode = parameters.get("RecastModeSelection", "Enhancement")
+            mode = parameters.get("RecastModeSelection", "Replacement")
             if isinstance(mode, str):
                 mode = mode.strip()
             factor = float(parameters.get("RecastExpressionFactorDecimalSlider", 1.0))
@@ -1183,7 +1192,10 @@ class FrameEdits:
                 parameters.get("RecastRelativeStructuralBlendDecimalSlider", 0.50)
             )
             crop_scale = float(
-                parameters.get("FaceExpressionCropScaleBothDecimalSlider", 1.5)
+                parameters.get(
+                    "RecastCropScaleDecimalSlider",
+                    parameters.get("FaceExpressionCropScaleBothDecimalSlider", 1.5),
+                )
             )
             vy_ratio = float(
                 parameters.get("FaceExpressionVYRatioBothDecimalSlider", -0.125)
@@ -1195,6 +1207,17 @@ class FrameEdits:
             # Recast is not guaranteed to be exactly 512x512, and a mismatched
             # bbox produced degenerate landmarks / crops.
             d_h, d_w = int(driving.shape[-2]), int(driving.shape[-1])
+            t_h, t_w = int(target.shape[-2]), int(target.shape[-1])
+            valid_target_kps5: np.ndarray | None = (
+                target_kps
+                if (
+                    target_kps is not None
+                    and isinstance(target_kps, np.ndarray)
+                    and target_kps.shape == (5, 2)
+                    and np.all(np.isfinite(target_kps))
+                )
+                else None
+            )
 
             # --- DRIVING FACE (source of expression) ---
             if (
@@ -1205,15 +1228,31 @@ class FrameEdits:
             ):
                 driving_lmk_crop = driving_kps
             else:
-                _, driving_lmk_crop, _ = self.function_worker.run_detect_landmark(
-                    driving,
-                    bbox=np.array([0, 0, d_w, d_h], dtype=np.float32),
-                    det_kpss=[],
-                    detect_mode="203",
-                    score=0.5,
-                    from_points=False,
-                    use_mean_eyes=use_mean_eyes,
-                )
+                driving_lmk_crop = None
+                if valid_target_kps5 is not None and (d_h, d_w) == (t_h, t_w):
+                    _, driving_lmk_crop, _ = self.function_worker.run_detect_landmark(
+                        driving,
+                        bbox=np.array([0, 0, d_w, d_h], dtype=np.float32),
+                        det_kpss=valid_target_kps5,
+                        detect_mode="203",
+                        score=0.5,
+                        from_points=True,
+                        use_mean_eyes=use_mean_eyes,
+                    )
+                if (
+                    driving_lmk_crop is None
+                    or not hasattr(driving_lmk_crop, "__len__")
+                    or len(driving_lmk_crop) != 203
+                ):
+                    _, driving_lmk_crop, _ = self.function_worker.run_detect_landmark(
+                        driving,
+                        bbox=np.array([0, 0, d_w, d_h], dtype=np.float32),
+                        det_kpss=[],
+                        detect_mode="203",
+                        score=0.5,
+                        from_points=False,
+                        use_mean_eyes=use_mean_eyes,
+                    )
 
             if (
                 driving_lmk_crop is None
@@ -1242,16 +1281,41 @@ class FrameEdits:
 
             # --- TARGET FACE (identity / pose to preserve) ---
             target = target.clamp(0, 255).type(torch.uint8)
-            t_h, t_w = int(target.shape[-2]), int(target.shape[-1])
-            _, source_lmk, _ = self.function_worker.run_detect_landmark(
-                target,
-                bbox=np.array([0, 0, t_w, t_h], dtype=np.float32),
-                det_kpss=None,
-                detect_mode="203",
-                score=0.5,
-                from_points=False,
-                use_mean_eyes=use_mean_eyes,
-            )
+            target_det_kpss5: np.ndarray | None = valid_target_kps5
+            if target_det_kpss5 is None and (t_h, t_w) == (d_h, d_w):
+                derived_5 = faceutil.convert_face_landmark_203_to_5(
+                    driving_lmk_crop, use_mean_eyes=use_mean_eyes
+                )
+                if (
+                    isinstance(derived_5, np.ndarray)
+                    and derived_5.shape == (5, 2)
+                    and np.all(np.isfinite(derived_5))
+                ):
+                    target_det_kpss5 = derived_5
+
+            source_lmk = None
+            if target_det_kpss5 is not None:
+                _, source_lmk, _ = self.function_worker.run_detect_landmark(
+                    target,
+                    bbox=np.array([0, 0, t_w, t_h], dtype=np.float32),
+                    det_kpss=target_det_kpss5,
+                    detect_mode="203",
+                    score=0.5,
+                    from_points=True,
+                    use_mean_eyes=use_mean_eyes,
+                )
+            if source_lmk is None or (
+                hasattr(source_lmk, "__len__") and len(source_lmk) == 0
+            ):
+                _, source_lmk, _ = self.function_worker.run_detect_landmark(
+                    target,
+                    bbox=np.array([0, 0, t_w, t_h], dtype=np.float32),
+                    det_kpss=None,
+                    detect_mode="203",
+                    score=0.5,
+                    from_points=False,
+                    use_mean_eyes=use_mean_eyes,
+                )
             if source_lmk is None or (
                 hasattr(source_lmk, "__len__") and len(source_lmk) == 0
             ):

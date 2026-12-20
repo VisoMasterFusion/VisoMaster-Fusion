@@ -1927,6 +1927,8 @@ def clear_all_input_faces(main_window: "MainWindow") -> bool:
                         target_face.remove_assigned_input_face(face_id)
             if hasattr(input_face_button, "kv_map"):
                 input_face_button.kv_map = None
+            if hasattr(input_face_button, "kv_alignment"):
+                input_face_button.kv_alignment = None
             if hasattr(input_face_button, "cropped_face"):
                 input_face_button.cropped_face = None
             if hasattr(input_face_button, "embedding_store") and isinstance(
@@ -1940,6 +1942,8 @@ def clear_all_input_faces(main_window: "MainWindow") -> bool:
             input_face_button._remove_face_from_lists()
             if hasattr(input_face_button, "kv_map"):
                 input_face_button.kv_map = None
+            if hasattr(input_face_button, "kv_alignment"):
+                input_face_button.kv_alignment = None
             if hasattr(input_face_button, "cropped_face"):
                 input_face_button.cropped_face = None
             if hasattr(input_face_button, "embedding_store") and isinstance(
@@ -2037,6 +2041,8 @@ def delete_all_input_faces_to_trash(main_window: "MainWindow") -> bool:
         main_window.input_faces.pop(face_key, None)
         if hasattr(button, "kv_map"):
             button.kv_map = None
+        if hasattr(button, "kv_alignment"):
+            button.kv_alignment = None
         if hasattr(button, "cropped_face"):
             button.cropped_face = None
         if hasattr(button, "embedding_store") and isinstance(
@@ -3666,6 +3672,8 @@ def _on_embedding_tab_close(main_window: "MainWindow", index: int) -> None:
             btn._kv_map_list = None
         elif hasattr(btn, "kv_map_list"):
             btn.kv_map_list = None
+        if hasattr(btn, "kv_alignment"):
+            btn.kv_alignment = None
         if hasattr(btn, "embedding_store") and isinstance(btn.embedding_store, dict):
             btn.embedding_store.clear()
     state["embeddings"].clear()
@@ -3842,6 +3850,7 @@ def _place_restored_embedding(main_window, state, embedding_id, button):
     restored = state["embeddings"][embedding_id]
     restored.kv_map = getattr(button, "kv_map", None)
     restored.kv_map_list = getattr(button, "kv_map_list", None)
+    restored.kv_alignment = getattr(button, "kv_alignment", None)
     restored.iris_profile = getattr(button, "iris_profile", None)
     restored.setChecked(button.isChecked())
     if old_list is not None:

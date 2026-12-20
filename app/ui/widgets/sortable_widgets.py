@@ -822,6 +822,8 @@ class SortableListWidget(QtWidgets.QListWidget):
                 btn.kv_map = None
             if hasattr(btn, "_kv_map_list"):
                 btn._kv_map_list = None
+            if hasattr(btn, "kv_alignment"):
+                btn.kv_alignment = None
             if hasattr(btn, "assigned_kv_map"):
                 btn.assigned_kv_map = None
             if hasattr(btn, "_assigned_kv_average_mode"):

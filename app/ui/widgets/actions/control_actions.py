@@ -384,7 +384,7 @@ def handle_denoiser_state_change(
     )
     old_after_enabled = main_window.control.get("DenoiserAfterRestorersToggle", False)
     old_exclusive_path_enabled = main_window.control.get(
-        "UseReferenceExclusivePathToggle", False
+        "UseReferenceExclusivePathToggle", True
     )
 
     # 2. Determine the *new* state of all toggles by applying the incoming change.
@@ -447,11 +447,6 @@ def handle_denoiser_state_change(
             # refresh_frame() runs so the first frame after toggling ON has valid K/V.
             if not batch_active:
                 target_faces = getattr(main_window, "target_faces", None) or {}
-                kv_lock = getattr(
-                    getattr(main_window, "function_worker", None),
-                    "denoiser_kv_extraction_lock",
-                    None,
-                )
                 for target_face in target_faces.values():
                     if getattr(target_face, "assigned_kv_map", None) is not None:
                         continue
@@ -465,12 +460,7 @@ def handle_denoiser_state_change(
                     )
                     if not callable(calc_fn):
                         continue
-                    if kv_lock is not None:
-                        with kv_lock:
-                            if getattr(target_face, "assigned_kv_map", None) is None:
-                                calc_fn()
-                    else:
-                        calc_fn()
+                    calc_fn()
 
                 selected_id = getattr(main_window, "selected_target_face_id", None)
                 if selected_id and selected_id in target_faces:
@@ -481,15 +471,14 @@ def handle_denoiser_state_change(
                         main_window.current_kv_tensors_map = active_face.assigned_kv_map
                 main_window._denoiser_kv_promoted_at_toggle = True
         else:
-            # If NO denoiser pass will be active, aggressively free VRAM.
+            # If NO denoiser pass will be active, cancel in-flight background KV
+            # extraction, release active GPU KV maps, and aggressively free VRAM.
             print(
                 "[INFO] All denoiser passes are inactive. Unloading all denoiser-related models."
             )
-            main_window.function_worker.unload_denoiser_models()
-            main_window.function_worker.unload_denoiser_kv_extractor()
-            # Release active target-face GPU KV maps when all denoiser passes are OFF.
             target_faces = getattr(main_window, "target_faces", None) or {}
             for target_face in target_faces.values():
+                target_face._kv_bg_gen = getattr(target_face, "_kv_bg_gen", 0) + 1
                 if hasattr(target_face, "assigned_kv_map"):
                     target_face.assigned_kv_map = None
                 if hasattr(target_face, "_assigned_kv_average_mode"):
@@ -502,6 +491,8 @@ def handle_denoiser_state_change(
                     target_face.aged_kv_map = None
             if hasattr(main_window, "current_kv_tensors_map"):
                 main_window.current_kv_tensors_map = None
+            main_window.function_worker.unload_denoiser_models()
+            main_window.function_worker.unload_denoiser_kv_extractor()
 
     # 5. Update UI visibility for the specific pass that was just toggled.
     pass_suffix_to_update = None
@@ -593,9 +584,6 @@ def handle_emb_merge_method_change(
     if not isinstance(target_faces, dict) or not target_faces:
         return
 
-    fw = getattr(main_window, "function_worker", None)
-    kv_lock = getattr(fw, "denoiser_kv_extraction_lock", None)
-
     for target_face in target_faces.values():
         if not (
             getattr(target_face, "assigned_input_faces", None)
@@ -605,11 +593,7 @@ def handle_emb_merge_method_change(
         calc_fn = getattr(target_face, "calculate_assigned_input_embedding", None)
         if not callable(calc_fn):
             continue
-        if kv_lock is not None:
-            with kv_lock:
-                calc_fn()
-        else:
-            calc_fn()
+        calc_fn()
 
     selected_id = getattr(main_window, "selected_target_face_id", None)
     if selected_id and selected_id in target_faces:
@@ -1212,24 +1196,29 @@ def apply_face_reaging(main_window: "MainWindow", *_args) -> None:
         print("[WARN] apply_face_reaging: Input face button not found.")
         return
 
-    cropped_face_bgr = input_face_button.cropped_face
-    if cropped_face_bgr is None or cropped_face_bgr.size == 0:
-        print("[WARN] apply_face_reaging: Input face has no cropped image.")
+    cropped_face_bgr = getattr(input_face_button, "cropped_face", None)
+    has_cropped_face = (
+        cropped_face_bgr is not None and getattr(cropped_face_bgr, "size", 0) > 0
+    )
+    media_path = getattr(input_face_button, "media_path", None)
+    has_media_file = bool(media_path and os.path.exists(media_path))
+    if not has_cropped_face and not has_media_file:
+        print(
+            "[WARN] apply_face_reaging: Input face has neither a readable source image nor cropped image."
+        )
         return
 
     try:
         models_processor = main_window.models_processor
         function_worker = main_window.function_worker
 
-        # BGR numpy → RGB CHW uint8 tensor
-        face_rgb_np = np.ascontiguousarray(cropped_face_bgr[..., ::-1])
+        # Build a sharp 512x512 FFHQ RGB tensor from the full-res source photo when
+        # available (falls back to FFHQ-aligned cropped_face if file is missing).
+        from app.ui.widgets.widget_components import prepare_input_face_pil_512_ffhq
+
+        pil_512 = prepare_input_face_pil_512_ffhq(input_face_button, main_window)
+        face_rgb_np = np.ascontiguousarray(np.array(pil_512, dtype=np.uint8, copy=True))
         face_chw = torch.from_numpy(face_rgb_np).permute(2, 0, 1)  # CHW uint8
-
-        # Ensure 512 × 512
-        if face_chw.shape[1] != 512 or face_chw.shape[2] != 512:
-            from torchvision.transforms import v2
-
-            face_chw = v2.Resize((512, 512), antialias=False)(face_chw)
 
         # Run re-aging
         aged_chw = function_worker.apply_reaging(
@@ -1264,10 +1253,10 @@ def apply_face_reaging(main_window: "MainWindow", *_args) -> None:
             aged_kps_5 = None
 
         if aged_kps_5 is None:
-            from app.processors.utils import faceutil
+            from app.processors.models_data import FFHQ_KPS
 
-            aged_kps_5 = faceutil.arcface_src[0].copy() * np.array(
-                [w / 112.0, h / 112.0], dtype=np.float32
+            aged_kps_5 = FFHQ_KPS.copy() * np.array(
+                [w / 512.0, h / 512.0], dtype=np.float32
             )
 
         similarity_type = str("Auto")

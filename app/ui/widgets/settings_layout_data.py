@@ -662,7 +662,7 @@ SETTINGS_LAYOUT_DATA: Any = {
             "default": "Mean",
             "exec_function": control_actions.handle_emb_merge_method_change,
             "exec_function_args": ["EmbMergeMethodSelection"],
-            "help": 'Select the method to merge facial embeddings. "Mean" averages L2-normalized embeddings, while "Median" takes the per-dimension median for stronger robustness to outliers.',
+            "help": 'Select the method to merge facial embeddings. "Mean" computes a quality-weighted average on the unit sphere, while "Median" uses a rotation-invariant spherical median with MAD/Tukey outlier rejection to downweight or drop off-angle, blurry, or mismatched input faces while preserving identity likeness.',
         },
     },
     "Detectors": {

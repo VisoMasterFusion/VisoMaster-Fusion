@@ -1971,3 +1971,159 @@ def test_preset_actions_save_rename_and_delete_lifecycle(tmp_path, monkeypatch):
     preset_actions.delete_preset(mw, SimpleNamespace(text=lambda: "renamed_preset"))
     assert str(presets_dir / "renamed_preset.json") in trashed
     assert str(presets_dir / "renamed_preset_ctl.json") in trashed
+
+
+def test_kv_alignment_tagging_invalidates_legacy_input_face_and_warns_legacy_embedding(
+    tmp_path, monkeypatch, capsys
+):
+    """Saved v2 K/V .pt files carry kv_alignment='ffhq_512_v2'; loading an untagged
+    legacy input-face .pt with a source photo on disk discards the stale kv_map,
+    while an untagged legacy embedding .pt still loads with a [WARN] log."""
+    import os
+    import torch
+    from app.processors.face_denoiser import KV_ALIGNMENT_KEY, KV_ALIGNMENT_VERSION
+    from app.ui.widgets.actions import save_load_actions as real_save_load_actions
+
+    app, win = _create_isolated_main_window(monkeypatch, tmp_path)
+    try:
+        win.project_root_path = tmp_path
+        kv_dir = tmp_path / "model_assets" / "reference_kv_data"
+        kv_dir.mkdir(parents=True, exist_ok=True)
+
+        # Legacy untagged input-face .pt + existing source image on disk
+        face_img = tmp_path / "legacy_face.png"
+        face_img.write_bytes(b"fake")
+        legacy_input_pt = kv_dir / "legacy_in.pt"
+        torch.save({"kv_map": {"l0": {"k": torch.ones(1, 2)}}}, legacy_input_pt)
+
+        # Tagged v2 input-face .pt
+        v2_img = tmp_path / "v2_face.png"
+        v2_img.write_bytes(b"fake")
+        v2_input_pt = kv_dir / "v2_in.pt"
+        torch.save(
+            {
+                "kv_map": {"l0": {"k": torch.full((1, 2), 3.0)}},
+                KV_ALIGNMENT_KEY: KV_ALIGNMENT_VERSION,
+            },
+            v2_input_pt,
+        )
+
+        # Legacy untagged embedding .pt
+        legacy_emb_pt = kv_dir / "legacy_emb.pt"
+        torch.save(
+            {"kv_map_list": [{"l0": {"k": torch.full((1, 2), 2.0)}}]}, legacy_emb_pt
+        )
+
+        ws_path = tmp_path / "kv_align_ws.json"
+        ws_path.write_text(
+            json.dumps(
+                {
+                    "control": {},
+                    "input_faces_data": {
+                        "if_legacy": {
+                            "media_path": str(face_img),
+                            "kv_map": str(legacy_input_pt),
+                        },
+                        "if_v2": {
+                            "media_path": str(v2_img),
+                            "kv_map": str(v2_input_pt),
+                        },
+                    },
+                    "embeddings_data": {
+                        "e_legacy": {
+                            "embedding_name": "OldEmb",
+                            "embedding_store": {"Inswapper128ArcFace": [1.0, 0.0]},
+                            "kv_map": str(legacy_emb_pt),
+                        }
+                    },
+                    "target_medias_data": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        legacy_btn = SimpleNamespace(
+            face_id="if_legacy",
+            media_path=str(face_img),
+            cropped_face=None,
+            kv_map=None,
+            kv_alignment=None,
+        )
+        v2_btn = SimpleNamespace(
+            face_id="if_v2",
+            media_path=str(v2_img),
+            cropped_face=None,
+            kv_map=None,
+            kv_alignment=None,
+        )
+
+        class _PopulateFacesWorker(_NoOpLoaderWorker):
+            def run(self):
+                win.input_faces["if_legacy"] = legacy_btn
+                win.input_faces["if_v2"] = v2_btn
+
+        def _fake_add_embed(mw_arg, name, store, embedding_id=None):
+            mw_arg.merged_embeddings[embedding_id] = SimpleNamespace(
+                embedding_name=name,
+                embedding_store=store,
+                kv_map=None,
+                kv_map_list=None,
+                kv_alignment=None,
+            )
+
+        monkeypatch.setattr(
+            real_save_load_actions.ui_workers,
+            "InputFacesLoaderWorker",
+            _PopulateFacesWorker,
+        )
+        monkeypatch.setattr(
+            real_save_load_actions.list_view_actions,
+            "create_and_add_embed_button_to_list",
+            _fake_add_embed,
+        )
+        monkeypatch.setattr(
+            real_save_load_actions.list_view_actions,
+            "restore_embedding_tabs_state",
+            lambda *_a, **_k: None,
+        )
+        monkeypatch.setattr(
+            real_save_load_actions.list_view_actions,
+            "load_target_webcams",
+            lambda *_a, **_k: None,
+        )
+        monkeypatch.setattr(
+            real_save_load_actions.common_widget_actions,
+            "refresh_frame",
+            lambda *_a, **_k: None,
+        )
+
+        real_save_load_actions.load_saved_workspace(win, str(ws_path))
+        captured = capsys.readouterr().out
+
+        # Legacy input face with photo on disk is invalidated so it auto-re-extracts
+        assert legacy_btn.kv_map is None
+        assert legacy_btn.kv_alignment is None
+        # V2 input face is restored intact with version tag
+        assert v2_btn.kv_map is not None
+        assert v2_btn.kv_alignment == KV_ALIGNMENT_VERSION
+        # Legacy embedding keeps backward compatibility and logs [WARN]
+        emb_btn = win.merged_embeddings["e_legacy"]
+        assert emb_btn.kv_map_list is not None
+        assert emb_btn.kv_alignment is None
+        assert "[WARN] Loaded legacy K/V map for embedding 'OldEmb'" in captured
+
+        # Saving workspace stamps kv_alignment into the saved .pt payload
+        win.control["DenoiserUNetEnableBeforeRestorersToggle"] = True
+        saved_ws = tmp_path / "saved_v2_ws.json"
+        real_save_load_actions.save_current_workspace(win, str(saved_ws))
+        saved_data = json.loads(saved_ws.read_text(encoding="utf-8"))
+        saved_v2_pt = saved_data["input_faces_data"]["if_v2"]["kv_map"]
+        assert saved_v2_pt and os.path.exists(saved_v2_pt)
+        reloaded_payload = torch.load(
+            saved_v2_pt, map_location="cpu", weights_only=True
+        )
+        assert reloaded_payload.get(KV_ALIGNMENT_KEY) == KV_ALIGNMENT_VERSION
+    finally:
+        win.input_faces_loader_worker = None
+        win.close()
+        app.processEvents()

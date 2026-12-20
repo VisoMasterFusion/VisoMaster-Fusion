@@ -535,8 +535,18 @@ def open_embeddings_from_file(main_window: "MainWindow"):
                         kv_map_path = embed_data.get("kv_map")
                         if kv_map_path and os.path.exists(kv_map_path):
                             try:
+                                from app.processors.face_denoiser import (
+                                    KV_ALIGNMENT_KEY,
+                                    KV_ALIGNMENT_VERSION,
+                                )
+
                                 payload = torch.load(
                                     kv_map_path, map_location="cpu", weights_only=True
+                                )
+                                kv_align = (
+                                    payload.get(KV_ALIGNMENT_KEY)
+                                    if isinstance(payload, dict)
+                                    else None
                                 )
                                 if isinstance(payload, dict):
                                     # Check for new list format first, fallback to legacy dict format
@@ -548,6 +558,13 @@ def open_embeddings_from_file(main_window: "MainWindow"):
                                         embed_button.kv_map = payload.get("kv_map")
                                 else:
                                     embed_button.kv_map = payload
+                                embed_button.kv_alignment = kv_align
+                                if kv_align != KV_ALIGNMENT_VERSION:
+                                    print(
+                                        f"[WARN] Loaded legacy K/V map for embedding '{embed_data['name']}' "
+                                        f"(missing '{KV_ALIGNMENT_VERSION}' alignment tag). "
+                                        "Re-create this embedding from source photos for optimal FFHQ ReF-LDM alignment."
+                                    )
                                 print(
                                     f"[INFO] Restored standalone K/V map for imported embedding: {embed_data['name']}"
                                 )
@@ -635,12 +652,17 @@ def save_embeddings_to_file(main_window: "MainWindow", save_as=False):
 
         if kv_payload_to_save is not None:
             try:
+                from app.processors.face_denoiser import KV_ALIGNMENT_KEY
+
                 # Save whatever payload we found (either a List[Dict] or a Dict)
-                payload = (
+                payload: dict[str, Any] = (
                     {"kv_map_list": kv_payload_to_save}
                     if getattr(embed_button, "kv_map_list", None)
                     else {"kv_map": kv_payload_to_save}
                 )
+                kv_align = getattr(embed_button, "kv_alignment", None)
+                if kv_align:
+                    payload[KV_ALIGNMENT_KEY] = kv_align
                 # Optimize: Route through hashing helper to deduplicate and register
                 kv_map_path = _save_hashed_kv_payload(
                     main_window,
@@ -1103,25 +1125,63 @@ def load_saved_workspace(
 
                     if kv_map_path and os.path.exists(kv_map_path):
                         try:
+                            from app.processors.face_denoiser import (
+                                KV_ALIGNMENT_KEY,
+                                KV_ALIGNMENT_VERSION,
+                            )
+
                             payload = torch.load(
                                 kv_map_path, map_location="cpu", weights_only=True
                             )
-                            if isinstance(payload, dict):
-                                input_face_button.kv_map = payload.get("kv_map")
-                            else:  # Backwards compatibility
-                                input_face_button.kv_map = payload
-
-                            # SELF-HEALING REGISTRY: Log dual dependencies on load (Workspace JSON + Image File)
-                            parents_to_register = [str(data_filename)]
-                            if media_path:
-                                parents_to_register.append(str(media_path))
-
-                            _update_registry(
-                                main_window,
-                                Path(kv_map_path).name,
-                                parents_to_register,
-                                "reference_kv_data",
+                            kv_align = (
+                                payload.get(KV_ALIGNMENT_KEY)
+                                if isinstance(payload, dict)
+                                else None
                             )
+                            source_path = (
+                                getattr(input_face_button, "media_path", None)
+                                or media_path
+                            )
+                            cropped_face = getattr(
+                                input_face_button, "cropped_face", None
+                            )
+                            can_reextract = bool(
+                                (source_path and os.path.exists(source_path))
+                                or (
+                                    cropped_face is not None
+                                    and getattr(cropped_face, "size", 0) > 0
+                                )
+                            )
+                            if kv_align != KV_ALIGNMENT_VERSION and can_reextract:
+                                input_face_button.kv_map = None
+                                input_face_button.kv_alignment = None
+                                print(
+                                    f"[INFO] Ignoring legacy K/V map (alignment={kv_align!r}) for "
+                                    f"'{source_path}'; will auto-re-extract in FFHQ 512x512 space."
+                                )
+                            else:
+                                if isinstance(payload, dict):
+                                    input_face_button.kv_map = payload.get("kv_map")
+                                else:  # Backwards compatibility
+                                    input_face_button.kv_map = payload
+                                input_face_button.kv_alignment = kv_align
+                                if kv_align != KV_ALIGNMENT_VERSION:
+                                    print(
+                                        f"[WARN] Loaded legacy K/V map (alignment={kv_align!r}) for "
+                                        f"'{source_path}' without a readable source photo."
+                                    )
+
+                                # SELF-HEALING REGISTRY: Log dual dependencies on load (Workspace JSON + Image File)
+                                parents_to_register = [str(data_filename)]
+                                if media_path:
+                                    parents_to_register.append(str(media_path))
+
+                                _update_registry(
+                                    main_window,
+                                    Path(kv_map_path).name,
+                                    parents_to_register,
+                                    "reference_kv_data",
+                                )
                         except Exception as e:
                             print(
                                 f"[ERROR] Error loading K/V map from {kv_map_path}: {e}"
@@ -1160,9 +1220,19 @@ def load_saved_workspace(
                     kv_map_path = embedding_data.get("kv_map")
                     if kv_map_path and os.path.exists(kv_map_path):
                         try:
+                            from app.processors.face_denoiser import (
+                                KV_ALIGNMENT_KEY,
+                                KV_ALIGNMENT_VERSION,
+                            )
+
                             # R-03: Safe standard weight loading, mapped to CPU initially to prevent VRAM fragmentation
                             payload = torch.load(
                                 kv_map_path, map_location="cpu", weights_only=True
+                            )
+                            kv_align = (
+                                payload.get(KV_ALIGNMENT_KEY)
+                                if isinstance(payload, dict)
+                                else None
                             )
 
                             if isinstance(payload, dict):
@@ -1175,7 +1245,14 @@ def load_saved_workspace(
                             else:
                                 # ANCIENT COMPATIBILITY: Direct payload fallback
                                 embed_button.kv_map = payload
+                            embed_button.kv_alignment = kv_align
 
+                            if kv_align != KV_ALIGNMENT_VERSION:
+                                print(
+                                    f"[WARN] Loaded legacy K/V map for embedding '{embedding_name}' "
+                                    f"(missing '{KV_ALIGNMENT_VERSION}' alignment tag). "
+                                    "Re-create this embedding from source photos for optimal FFHQ ReF-LDM alignment."
+                                )
                             print(
                                 f"[INFO] Restored K/V map data for embedding: {embedding_name}"
                             )
@@ -2012,7 +2089,12 @@ def save_current_workspace(
         kv_map_path = None
         if is_denoiser_enabled and getattr(input_face, "kv_map", None) is not None:
             try:
-                payload = {"kv_map": input_face.kv_map}
+                from app.processors.face_denoiser import KV_ALIGNMENT_KEY
+
+                payload: dict[str, Any] = {"kv_map": input_face.kv_map}
+                kv_align = getattr(input_face, "kv_alignment", None)
+                if kv_align:
+                    payload[KV_ALIGNMENT_KEY] = kv_align
                 # Optimize: Route through hashing helper to deduplicate and register BOTH paths
                 kv_map_path = _save_hashed_kv_payload(
                     main_window,
@@ -2072,12 +2154,17 @@ def save_current_workspace(
 
         if kv_payload_to_save is not None:
             try:
+                from app.processors.face_denoiser import KV_ALIGNMENT_KEY
+
                 # Save whatever payload we found
                 payload = (
                     {"kv_map_list": kv_payload_to_save}
                     if getattr(embedding_button, "kv_map_list", None)
                     else {"kv_map": kv_payload_to_save}
                 )
+                kv_align = getattr(embedding_button, "kv_alignment", None)
+                if kv_align:
+                    payload[KV_ALIGNMENT_KEY] = kv_align
                 # Optimize: Route through hashing helper to deduplicate and register
                 kv_map_path = _save_hashed_kv_payload(
                     main_window,

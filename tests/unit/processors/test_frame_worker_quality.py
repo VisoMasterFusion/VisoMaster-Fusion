@@ -1645,7 +1645,13 @@ def test_swap_core_audit_pipeline_regressions_c2_c3_m2_m4_c4_r3():
     denoiser_seen_masks = []
 
     def _spy_denoiser(
-        img_in, ctrl, pass_name, kv_map, color_mask=None, blend_mask=None
+        img_in,
+        ctrl,
+        pass_name,
+        kv_map,
+        color_mask=None,
+        blend_mask=None,
+        blend_dst=None,
     ):
         denoiser_seen_masks.append((pass_name, color_mask.clone(), blend_mask.clone()))
         return img_in
@@ -2371,3 +2377,545 @@ def test_frame_edits_forwards_use_mean_eyes_to_warp():
             {"LandmarkMeanEyesToggle": True, "FaceEditorEnableToggle": True},
         )
     assert seen_edit_mean_eyes == [True]
+
+
+def test_perform_recast_symmetric_target_203_and_crop_scale():
+    """apply_perform_recast reads RecastCropScaleDecimalSlider (default 1.5) and
+    uses target_kps with from_points=True for symmetric target 203 detection."""
+    mp = SimpleNamespace(device="cpu", device_type="cpu")
+    worker = MagicMock()
+    lmk203 = np.tile(np.array([[256.0, 256.0]], dtype=np.float32), (203, 1))
+    lmk203[:, 0] += np.linspace(-60.0, 60.0, 203, dtype=np.float32)
+    lmk203[:, 1] += np.linspace(-60.0, 60.0, 203, dtype=np.float32)
+    kps5 = _sample_kps_5()
+
+    detect_calls: list[dict] = []
+
+    def _fake_detect(img, bbox, det_kpss, **kwargs):
+        detect_calls.append({"det_kpss": det_kpss, **kwargs})
+        return kps5, lmk203, []
+
+    worker.run_detect_landmark.side_effect = _fake_detect
+    worker.perform_recast_motion.return_value = {"exp": torch.zeros((1, 49, 3))}
+    worker.perform_recast_build_source_info.return_value = {
+        "x_s": torch.zeros((1, 49, 3))
+    }
+    worker.perform_recast_extract_appearance.return_value = torch.zeros(
+        (1, 32, 16, 64, 64)
+    )
+    worker.perform_recast_compose_driven_keypoints.return_value = torch.zeros(
+        (1, 49, 3)
+    )
+    worker.perform_recast_warp_decode.return_value = torch.full(
+        (3, 512, 512), 140.0, dtype=torch.float32
+    )
+
+    edits = FrameEdits(cast(Any, mp), cast(Any, worker))
+    img = torch.full((3, 512, 512), 140, dtype=torch.uint8)
+    seen_scales: list[float] = []
+
+    orig_warp = faceutil.warp_face_by_face_landmark_x
+
+    def _spy_warp(*args, **kwargs):
+        seen_scales.append(float(kwargs["scale"]))
+        return orig_warp(*args, **kwargs)
+
+    params = {
+        "RecastModeSelection": "Replacement",
+        "RecastCropScaleDecimalSlider": 1.5,
+        "FaceExpressionCropScaleBothDecimalSlider": 2.3,
+        "FaceExpressionVYRatioBothDecimalSlider": -0.125,
+    }
+    with patch(
+        "app.processors.frame_edits.faceutil.warp_face_by_face_landmark_x",
+        side_effect=_spy_warp,
+    ):
+        edits.apply_perform_recast(
+            img,
+            img,
+            params,
+            {"LandmarkMeanEyesToggle": False},
+            driving_kps=lmk203,
+            target_kps=kps5,
+        )
+
+    # Target 203 detection used from_points=True with kps5 (symmetric with driving)
+    assert len(detect_calls) == 1
+    assert detect_calls[0]["from_points"] is True
+    assert detect_calls[0]["detect_mode"] == "203"
+    assert np.allclose(detect_calls[0]["det_kpss"], kps5)
+    # Both driving and target warps used RecastCropScaleDecimalSlider (1.5), not 2.3
+    assert seen_scales == [1.5, 1.5]
+
+
+def test_detect_face_landmark_203_from_points_uses_inswapper128():
+    """FaceLandmark203 with 5-pt from_points=True must warp with inswapper128 (not
+    arcface128) so the chin is not clipped at the bottom of the 224x224 crop."""
+    from app.processors.face_landmark_detectors import FaceLandmarkDetectors
+
+    mp = SimpleNamespace(device="cpu", device_type="cpu")
+    det = FaceLandmarkDetectors(cast(Any, mp), cast(Any, MagicMock()))
+    seen_modes: list[str] = []
+
+    orig_warp5 = faceutil.warp_face_by_face_landmark_5
+
+    def _spy_warp5(*args, **kwargs):
+        seen_modes.append(str(kwargs.get("mode")))
+        return orig_warp5(*args, **kwargs)
+
+    img = torch.full((3, 512, 512), 128, dtype=torch.uint8)
+    kps5 = _sample_kps_5()
+    bbox = np.array([100.0, 100.0, 412.0, 412.0], dtype=np.float32)
+
+    with (
+        patch.object(faceutil, "warp_face_by_face_landmark_5", side_effect=_spy_warp5),
+        patch.object(
+            det,
+            "_run_onnx_binding",
+            return_value=[
+                np.zeros((1,), dtype=np.float32),
+                np.zeros((1,), dtype=np.float32),
+                np.full((1, 406), 0.5, dtype=np.float32),
+            ],
+        ),
+    ):
+        det.detect_face_landmark_203(img, bbox, kps5, from_points=True)
+
+    assert seen_modes == ["inswapper128"]
+
+
+def test_recast_does_not_trigger_restorer_redetect_reference():
+    """PerformRecast preserves head geometry, so swap_core must NOT set
+    redetect_reference=True on Restorer 1 (keeping smoothed kps_ref intact)."""
+    img = torch.full((3, 512, 512), 120, dtype=torch.uint8)
+    pipeline, worker = _make_pipeline_and_worker(img)
+    cast(Any, pipeline).get_affined_face_dim_and_swapping_latents = MagicMock(
+        side_effect=lambda original_faces, *_a, **_kw: (
+            original_faces[0],
+            None,
+            4,
+            torch.zeros((1, 512)),
+        )
+    )
+    worker.function_worker.apply_facerestorer.side_effect = lambda s, *_a, **_kw: (
+        s.clone()
+    )
+    recast_kwargs: list[dict] = []
+
+    def _fake_recast(orig, sw, params, ctrl, **kwargs):
+        recast_kwargs.append(dict(kwargs))
+        return sw.clone()
+
+    worker.function_worker.apply_perform_recast.side_effect = _fake_recast
+
+    params = _default_swapper_params(
+        FaceExpressionEnableBothToggle=True,
+        FaceExpressionModeSelection="Recast",
+        FaceExpressionBeforeTypeSelection="Beginning",
+        FaceExpressionLipsToggle=False,
+        FaceExpressionEyesToggle=False,
+        FaceExpressionBrowsToggle=False,
+        FaceExpressionGeneralToggle=False,
+        FaceRestorerEnableToggle=True,
+        FaceRestorerDetTypeSelection="Reference",
+        FaceRestorerTypeSelection="OSDFace",
+        FaceRestorerPassSlider=1,
+        FaceRestorerAutoEnableToggle=False,
+        FaceRestorerBlendSlider=100,
+        FaceFidelityWeightDecimalSlider=0.5,
+    )
+    t_e = np.ones(512, dtype=np.float32)
+
+    pipeline.swap_core(
+        img,
+        _sample_kps_5(),
+        s_e=t_e,
+        t_e=t_e,
+        parameters=params,
+        control={"DetectorScoreSlider": 50},
+        is_perspective_crop=True,
+    )
+
+    assert len(recast_kwargs) == 1
+    assert recast_kwargs[0].get("target_kps") is not None
+    assert (
+        worker.function_worker.apply_facerestorer.call_args.kwargs.get(
+            "redetect_reference"
+        )
+        is False
+    )
+
+
+def test_requires_203_does_not_overwrite_kps5_when_landmark_toggle_off():
+    """When LandmarkDetectToggle=False (or DetectFromPointsToggle=False), auxiliary
+    requires_203 extraction must NOT overwrite RetinaFace's 5-point kpss_5."""
+    orig_kps5 = _sample_kps_5()
+    shifted_203_5 = orig_kps5 + np.array([[4.0, -3.0]], dtype=np.float32)
+    lmk203 = np.tile(np.array([[256.0, 256.0]], dtype=np.float32), (203, 1))
+    bboxes = np.array([[100.0, 100.0, 412.0, 412.0]], dtype=np.float32)
+    kpss_5_arr = orig_kps5.reshape(1, 5, 2).copy()
+
+    class _StopAfterDetect(Exception):
+        pass
+
+    fw = SimpleNamespace(
+        local_control_state_from_feeder={"swap_enabled": True, "edit_enabled": False},
+        main_window=SimpleNamespace(
+            swapfacesButton=SimpleNamespace(isChecked=lambda: True),
+            editFacesButton=SimpleNamespace(isChecked=lambda: False),
+            target_faces={"t1": object()},
+            default_parameters=SimpleNamespace(data={}),
+        ),
+        video_processor=SimpleNamespace(state_lock=threading.Lock()),
+        lock=threading.Lock(),
+        parameters={"t1": {"FaceExpressionEnableBothToggle": True}},
+        is_single_frame=True,
+        _MIN_FACE_PIXELS=16,
+        is_view_face_compare=False,
+        is_view_face_mask=False,
+        function_worker=MagicMock(),
+    )
+    fw.function_worker.run_detect.return_value = (
+        bboxes,
+        kpss_5_arr,
+        kpss_5_arr.copy(),
+    )
+    fw.function_worker.run_detect_landmark.return_value = (shifted_203_5, lmk203, [])
+    fw.function_worker.run_recognize_direct.side_effect = _StopAfterDetect()
+
+    proc = StandardProcessor(cast(Any, fw))
+    orig_img = torch.zeros((3, 512, 512), dtype=torch.uint8)
+    control = {
+        "ManualRotationEnableToggle": False,
+        "DetectorModelSelection": "RetinaFace",
+        "DetectorScoreSlider": 50,
+        "MaxFacesToDetectSlider": 5,
+        "LandmarkDetectToggle": False,
+        "LandmarkDetectModelSelection": "203",
+        "DetectFromPointsToggle": False,
+        "LandmarkDetectScoreSlider": 50,
+        "LandmarkMeanEyesToggle": False,
+        "AutoRotationToggle": False,
+        "ShowAllDetectedFacesBBoxToggle": False,
+        "ShowByteTrackBBoxToggle": False,
+        "RecognitionModelSelection": "Inswapper128ArcFace",
+        "SimilarityTypeSelection": "Opal",
+    }
+
+    with pytest.raises(_StopAfterDetect):
+        proc.process_standard_frame(orig_img, control, threading.Event())
+
+    # 203 landmarks ran for expression restorer, but kpss_5 stayed RetinaFace's original
+    fw.function_worker.run_detect_landmark.assert_called_once()
+    assert np.allclose(kpss_5_arr[0], orig_kps5)
+
+
+def test_face_restorer_auto_masks_sharpness_by_swap_mask():
+    """face_restorer_auto must compute sharpness strictly inside swap_mask so sharp
+    unmasked background/hair does not push scalar alpha upward on a smooth face."""
+    pipeline, _ = _make_pipeline_and_worker(
+        torch.full((3, 512, 512), 140, dtype=torch.uint8)
+    )
+
+    # Centered face mask (256x256 interior of 512x512)
+    swap_mask = torch.zeros((1, 512, 512), dtype=torch.float32)
+    swap_mask[:, 128:384, 128:384] = 1.0
+
+    yy = torch.arange(512).view(512, 1)
+    xx = torch.arange(512).view(1, 512)
+    checker = (((yy + xx) % 2).float() * 180.0 + 30.0).expand(3, 512, 512)
+
+    # Original target frame: smooth skin INSIDE mask, high-contrast hair/background OUTSIDE
+    orig_face = checker.clone()
+    orig_face[:, 128:384, 128:384] = 140.0
+
+    # Unrestored swap: smooth everywhere
+    swap_orig = torch.full((3, 512, 512), 140.0, dtype=torch.float32)
+    # Restored swap: sharp inside the face, smooth outside
+    swap_restored = swap_orig.clone()
+    swap_restored[:, 140:372, 140:372] = checker[:, 140:372, 140:372]
+
+    # With swap_mask: target interior is smooth -> auto-restorer picks near-0 alpha
+    alpha_masked, _ = pipeline.face_restorer_auto(
+        orig_face,
+        swap_orig,
+        swap_restored,
+        1.0,
+        0.0,
+        1.0,
+        False,
+        swap_mask,
+    )
+    # Without swap_mask (None): outer checkerboard inflates target sharpness -> much higher alpha
+    alpha_unmasked, _ = pipeline.face_restorer_auto(
+        orig_face,
+        swap_orig,
+        swap_restored,
+        1.0,
+        0.0,
+        1.0,
+        False,
+        None,
+    )
+    assert alpha_masked < 0.15
+    assert alpha_unmasked > alpha_masked + 0.4
+
+
+def test_gpu_step3_203_does_not_reuse_step2_when_from_points_false():
+    """When LandmarkDetectToggle=True, LandmarkDetectModelSelection='203',
+    DetectFromPointsToggle=False, and requires_203=True, GPU Step 3 must NOT reuse
+    Step 2's from_points=True 203 landmarks and must fall through to bbox-mode 203."""
+    orig_kps5 = _sample_kps_5()
+    lmk203_pts = np.full((203, 2), 200.0, dtype=np.float32)
+    lmk203_bbox = np.full((203, 2), 260.0, dtype=np.float32)
+    bboxes = np.array([[100.0, 100.0, 412.0, 412.0]], dtype=np.float32)
+    kpss_5_arr = orig_kps5.reshape(1, 5, 2).copy()
+
+    class _StopAfterDetect(Exception):
+        pass
+
+    seen_lm_calls: list[dict] = []
+
+    def _fake_lm(img, bbox, kps5, **kwargs):
+        seen_lm_calls.append(dict(kwargs))
+        if kwargs.get("from_points"):
+            return orig_kps5.copy(), lmk203_pts.copy(), [0.9]
+        return orig_kps5.copy(), lmk203_bbox.copy(), [0.9]
+
+    fw = SimpleNamespace(
+        local_control_state_from_feeder={"swap_enabled": True, "edit_enabled": False},
+        main_window=SimpleNamespace(
+            swapfacesButton=SimpleNamespace(isChecked=lambda: True),
+            editFacesButton=SimpleNamespace(isChecked=lambda: False),
+            target_faces={"t1": object()},
+            default_parameters=SimpleNamespace(data={}),
+        ),
+        video_processor=SimpleNamespace(state_lock=threading.Lock()),
+        lock=threading.Lock(),
+        parameters={"t1": {"FaceExpressionEnableBothToggle": True}},
+        is_single_frame=True,
+        _MIN_FACE_PIXELS=16,
+        is_view_face_compare=False,
+        is_view_face_mask=False,
+        function_worker=MagicMock(),
+    )
+    # Step 1 returns no dense landmarks -> has_valid_dense_kpss=False
+    fw.function_worker.run_detect.return_value = (
+        bboxes,
+        kpss_5_arr,
+        np.empty((0,), dtype=np.float32),
+    )
+    fw.function_worker.run_detect_landmark.side_effect = _fake_lm
+    fw.function_worker.run_recognize_direct.side_effect = _StopAfterDetect()
+
+    proc = StandardProcessor(cast(Any, fw))
+    orig_img = torch.zeros((3, 512, 512), dtype=torch.uint8)
+    control = {
+        "ManualRotationEnableToggle": False,
+        "DetectorModelSelection": "RetinaFace",
+        "DetectorScoreSlider": 50,
+        "MaxFacesToDetectSlider": 5,
+        "LandmarkDetectToggle": True,
+        "LandmarkDetectModelSelection": "203",
+        "DetectFromPointsToggle": False,
+        "LandmarkDetectScoreSlider": 50,
+        "LandmarkMeanEyesToggle": False,
+        "AutoRotationToggle": False,
+        "ShowAllDetectedFacesBBoxToggle": False,
+        "ShowByteTrackBBoxToggle": False,
+        "RecognitionModelSelection": "Inswapper128ArcFace",
+        "SimilarityTypeSelection": "Opal",
+    }
+
+    with pytest.raises(_StopAfterDetect):
+        proc.process_standard_frame(orig_img, control, threading.Event())
+
+    # Step 2 ran 203 with from_points=True, then Step 3 fell through to from_points=False
+    assert len(seen_lm_calls) == 2
+    assert seen_lm_calls[0]["from_points"] is True
+    assert seen_lm_calls[1]["from_points"] is False
+
+
+def test_face_restorer_auto_erodes_mask_and_handles_mismatched_shapes():
+    """face_restorer_auto erodes swap_mask by 1 px so outside-mask edges adjacent to
+    the mask boundary never leak into sharpness, and aligns mismatched orig/swap sizes."""
+    pipeline, _ = _make_pipeline_and_worker(
+        torch.full((3, 512, 512), 140, dtype=torch.uint8)
+    )
+
+    # Small interior mask (32x32 inside 64x64) where boundary pixels are 1 px from high contrast
+    swap_mask = torch.zeros((1, 64, 64), dtype=torch.float32)
+    swap_mask[:, 16:48, 16:48] = 1.0
+
+    # Place a sharp 255/0 wall immediately outside the mask boundary (row/col 15 and 48)
+    orig_face = torch.full((3, 64, 64), 140.0, dtype=torch.float32)
+    orig_face[:, :16, :] = 255.0
+    orig_face[:, 48:, :] = 0.0
+    orig_face[:, :, :16] = 255.0
+    orig_face[:, :, 48:] = 0.0
+
+    swap_orig = torch.full((3, 64, 64), 140.0, dtype=torch.float32)
+    yy = torch.arange(64).view(64, 1)
+    xx = torch.arange(64).view(1, 64)
+    checker = (((yy + xx) % 2).float() * 140.0 + 70.0).expand(3, 64, 64)
+    swap_restored = swap_orig.clone()
+    swap_restored[:, 18:46, 18:46] = checker[:, 18:46, 18:46]
+
+    alpha_val, _ = pipeline.face_restorer_auto(
+        orig_face, swap_orig, swap_restored, 1.0, 0.0, 1.0, False, swap_mask
+    )
+    # With 1-px erosion, the 140->255/0 boundary wall does NOT inflate orig_face sharpness
+    assert alpha_val < 0.15
+
+    # Mismatched resolutions: orig_face 512x512 vs swap_orig/swap 256x256
+    orig_512 = torch.full((3, 512, 512), 140.0, dtype=torch.float32)
+    orig_512[:, :100, :] = 255.0
+    swap_256 = torch.full((3, 256, 256), 140.0, dtype=torch.float32)
+    mask_512 = torch.zeros((1, 512, 512), dtype=torch.float32)
+    mask_512[:, 128:384, 128:384] = 1.0
+    alpha_mm, blur_mm = pipeline.face_restorer_auto(
+        orig_512, swap_256, swap_256, 1.0, 0.0, 1.0, False, mask_512
+    )
+    assert isinstance(alpha_mm, float) and 0.0 <= alpha_mm <= 1.0
+    assert blur_mm == 0
+
+
+def test_denoiser_blend_dst_profile_fallback_and_geometry_redetect():
+    """_apply_denoiser_pass falls back from foreshortened profile src1 to frontal
+    template, and swap_core re-detects 5-pt landmarks for denoiser after FaceEditor."""
+    from app.processors.models_data import FFHQ_KPS
+
+    orig_512 = torch.full((3, 512, 512), 128, dtype=torch.uint8)
+    pipeline, worker = _make_pipeline_and_worker(orig_512)
+    worker.models_processor.FFHQ_kps = FFHQ_KPS.copy()
+    worker.get_face_similarity_tform = FrameWorker.get_face_similarity_tform.__get__(
+        worker, FrameWorker
+    )
+    worker.get_swapper_canonical_template = (
+        FrameWorker.get_swapper_canonical_template.__get__(worker, FrameWorker)
+    )
+    worker.INSWAPPER_TEMPLATE_MODELS = FrameWorker.INSWAPPER_TEMPLATE_MODELS
+    worker.GHOSTFACE_MODELS = FrameWorker.GHOSTFACE_MODELS
+
+    captured_denoiser_dsts: list[np.ndarray | None] = []
+
+    def _capture_denoiser(img_in, **kwargs):
+        captured_denoiser_dsts.append(kwargs.get("blend_dst"))
+        return img_in
+
+    worker.function_worker.apply_denoiser_unet.side_effect = _capture_denoiser
+
+    # 1. Direct _apply_denoiser_pass with profile src1 + frontal src3 fallback -> uses src3
+    gh_src1 = faceutil.src1.copy() * (512.0 / 112.0)
+    gh_src3 = faceutil.src3.copy() * (512.0 / 112.0)
+    pipeline._apply_denoiser_pass(
+        orig_512,
+        {"UseReferenceExclusivePathToggle": False},
+        "Before",
+        None,
+        blend_dst=gh_src1,
+        fallback_blend_dst=gh_src3,
+    )
+    assert len(captured_denoiser_dsts) == 1
+    assert captured_denoiser_dsts[0] is not None
+    assert np.allclose(captured_denoiser_dsts[0], gh_src3, atol=1e-4)
+
+    # 2. swap_core with FaceEditor (Beginning) + Before denoiser -> re-detects kps_5 once
+    captured_denoiser_dsts.clear()
+    cast(Any, pipeline).get_affined_face_dim_and_swapping_latents = MagicMock(
+        side_effect=lambda original_faces, *_a, **_kw: (
+            original_faces[0],
+            None,
+            4,
+            torch.zeros((1, 512)),
+        )
+    )
+    worker.function_worker.swap_edit_face_core.side_effect = lambda s, *_a, **_kw: s
+    shifted_kps = FFHQ_KPS.copy() + np.array([[6.0, -4.0]], dtype=np.float32)
+    worker.function_worker.run_detect.return_value = (
+        np.array([[100.0, 100.0, 412.0, 412.0]], dtype=np.float32),
+        np.array([shifted_kps], dtype=np.float32),
+        None,
+    )
+    worker.local_control_state_from_feeder = {
+        "swap_enabled": True,
+        "edit_enabled": True,
+    }
+
+    params = _default_swapper_params(
+        SwapModelSelection="Inswapper128",
+        FaceEditorEnableToggle=True,
+        FaceEditorBeforeTypeSelection="Beginning",
+        FaceRestorerEnableToggle=False,
+        FaceRestorerEnable2Toggle=False,
+    )
+    ctrl = {
+        "DetectorModelSelection": "RetinaFace",
+        "DetectorScoreSlider": 50,
+        "DenoiserUNetEnableBeforeRestorersToggle": True,
+        "DenoiserAfterFirstRestorerToggle": True,
+        "UseReferenceExclusivePathToggle": False,
+    }
+    pipeline.swap_core(
+        orig_512,
+        _sample_kps_5(),
+        s_e=np.ones(512, dtype=np.float32),
+        t_e=np.ones(512, dtype=np.float32),
+        parameters=params,
+        control=ctrl,
+        is_perspective_crop=True,
+    )
+    # Two denoiser passes ran with no geometry edit between them -> run_detect called once
+    assert worker.function_worker.run_detect.call_count == 1
+    assert len(captured_denoiser_dsts) == 2
+    assert captured_denoiser_dsts[0] is not None
+    assert np.allclose(captured_denoiser_dsts[0], shifted_kps, atol=1e-4)
+    assert captured_denoiser_dsts[1] is not None
+    assert np.allclose(captured_denoiser_dsts[1], shifted_kps, atol=1e-4)
+
+    # 3. Non-512 swap crop (e.g. 384x384 with FaceShaping Beginning): re-detected
+    #    landmarks in 384 space are rescaled accurately to 512x512 coordinates.
+    captured_denoiser_dsts.clear()
+    worker.function_worker.run_detect.reset_mock()
+    swap_384 = torch.full((3, 384, 384), 128.0, dtype=torch.float32)
+    cast(Any, pipeline).get_swapped_and_prev_face = MagicMock(
+        side_effect=lambda inp, *_a, **_kw: (
+            swap_384.clone(),
+            (inp.float() / 255.0).permute(1, 2, 0),
+        )
+    )
+    cast(Any, pipeline).get_dynamic_side_mask = MagicMock(
+        return_value=torch.ones((1, 384, 384), dtype=torch.float32)
+    )
+    worker.function_worker.apply_face_shaping_gpu.side_effect = lambda s, *_a, **_kw: s
+    shifted_kps_384 = (shifted_kps + 0.5) * (384.0 / 512.0) - 0.5
+    worker.function_worker.run_detect.return_value = (
+        np.array([[75.0, 75.0, 309.0, 309.0]], dtype=np.float32),
+        np.array([shifted_kps_384], dtype=np.float32),
+        None,
+    )
+    params_384 = _default_swapper_params(
+        SwapModelSelection="Inswapper128",
+        FaceEditorEnableToggle=False,
+        FaceShapingEnableToggle=True,
+        FaceShapingPreSwapToggle=False,
+        FaceEditorBeforeTypeSelection="Beginning",
+        FaceRestorerEnableToggle=False,
+        FaceRestorerEnable2Toggle=False,
+    )
+    pipeline.swap_core(
+        orig_512,
+        _sample_kps_5(),
+        s_e=np.ones(512, dtype=np.float32),
+        t_e=np.ones(512, dtype=np.float32),
+        parameters=params_384,
+        control=ctrl,
+        is_perspective_crop=True,
+    )
+    assert worker.function_worker.run_detect.call_count == 1
+    assert worker.function_worker.run_detect.call_args.args[0].shape == (3, 384, 384)
+    assert len(captured_denoiser_dsts) == 2
+    assert captured_denoiser_dsts[0] is not None
+    assert np.allclose(captured_denoiser_dsts[0], shifted_kps, atol=1e-3)
+    assert captured_denoiser_dsts[1] is not None
+    assert np.allclose(captured_denoiser_dsts[1], shifted_kps, atol=1e-3)

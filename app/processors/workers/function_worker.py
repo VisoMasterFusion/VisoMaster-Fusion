@@ -1103,9 +1103,15 @@ class FunctionWorker:
         parameters: dict,
         control: dict,
         driving_kps: Any = None,
+        target_kps: Any = None,
     ) -> torch.Tensor:
         return self.frame_edits.apply_perform_recast(
-            original_face_512, swap, parameters, control, driving_kps=driving_kps
+            original_face_512,
+            swap,
+            parameters,
+            control,
+            driving_kps=driving_kps,
+            target_kps=target_kps,
         )
 
     # --- Face Mask Wrappers ---
@@ -1300,6 +1306,7 @@ class FunctionWorker:
         micro_grain_strength: float = 0.0,
         limited_cfg_enabled: bool = False,
         cfg_interval_end: float = 0.6,
+        blend_dst: Optional[np.ndarray] = None,
     ) -> torch.Tensor:
         return self.face_denoiser.apply_denoiser_unet(
             image_cxhxw_uint8=image_cxhxw_uint8,
@@ -1318,6 +1325,7 @@ class FunctionWorker:
             micro_grain_strength=micro_grain_strength,
             limited_cfg_enabled=limited_cfg_enabled,
             cfg_interval_end=cfg_interval_end,
+            blend_dst=blend_dst,
         )
 
     def run_vae_encoder(

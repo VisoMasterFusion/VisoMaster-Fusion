@@ -15,6 +15,7 @@ from app.helpers.miscellaneous import (
     resolve_detector_input_size,
     resolve_kps5_detector_mode,
 )
+from app.processors.utils import faceutil
 
 if TYPE_CHECKING:
     from app.processors.models_processor import ModelsProcessor
@@ -358,6 +359,7 @@ class FaceRestorers:
                     M_tensor,
                     dsize=(512, 512),
                     mode="bilinear",
+                    padding_mode="border",
                     align_corners=True,
                 ).squeeze(0)
 
@@ -551,9 +553,23 @@ class FaceRestorers:
                 M_inv_tensor,
                 dsize=(dsize[0], dsize[1]),
                 mode="bilinear",
-                padding_mode="zeros",
+                padding_mode="border",
                 align_corners=True,
             ).squeeze(0)
+
+            valid_mask = faceutil.build_feathered_warp_valid_mask(
+                int(out_b.shape[-2]),
+                int(out_b.shape[-1]),
+                M_inv_tensor,
+                (dsize[0], dsize[1]),
+                inset=2,
+                feather=8,
+            )
+            orig_f = swapped_face_upscaled.to(
+                device=outpred.device, dtype=outpred.dtype, non_blocking=True
+            )
+            outpred = torch.lerp(orig_f, outpred, valid_mask)
+            del valid_mask, orig_f
 
         elif (outpred.shape[-2], outpred.shape[-1]) != (
             swapped_face_upscaled.shape[-2],

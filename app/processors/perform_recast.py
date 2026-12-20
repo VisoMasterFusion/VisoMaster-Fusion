@@ -463,7 +463,7 @@ class PerformRecast:
         self,
         source_info: dict[str, torch.Tensor],
         exp_d: torch.Tensor,
-        mode: str = "Enhancement",
+        mode: str = "Replacement",
         factor: float = 1.0,
         region: str = "all",
         eye_driving_weight: float = 1.0,

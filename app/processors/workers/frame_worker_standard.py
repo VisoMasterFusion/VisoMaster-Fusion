@@ -374,10 +374,12 @@ class StandardProcessor:
                                 else np.zeros((203, 2), dtype=np.float32)
                             )
 
-                            # If Step 1 failed and user actually requested 203 for the swap,
-                            # ensure we update the Swapper's 5 points (with spatial hijack guard).
+                            # If Step 1 failed and user actually requested 203 from_points
+                            # for the swap, ensure we update the Swapper's 5 points (with spatial hijack guard).
                             if (
-                                landmark_mode == "203"
+                                use_landmark
+                                and landmark_mode == "203"
+                                and from_points
                                 and not has_valid_dense_kpss
                                 and len(lm_203_5) > 0
                                 and faceutil.validate_refined_kps5(
@@ -421,6 +423,7 @@ class StandardProcessor:
                     # to avoid a redundant neural network forward pass.
                     if (
                         landmark_mode == "203"
+                        and from_points
                         and kpss_203 is not None
                         and len(kpss_203) > idx
                     ):
@@ -1575,9 +1578,10 @@ class StandardProcessor:
                                 np.asarray(lm_203, dtype=np.float32), rx1, ry1
                             )
                             if (
-                                landmark_mode == "203"
+                                use_landmark
+                                and landmark_mode == "203"
+                                and from_points
                                 and len(lm_203_5) > 0
-                                and (not use_landmark or from_points)
                             ):
                                 cand_203_5 = self._shift_points(
                                     np.asarray(lm_203_5, dtype=np.float32), rx1, ry1

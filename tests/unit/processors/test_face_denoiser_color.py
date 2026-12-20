@@ -259,3 +259,276 @@ def test_denoiser_cancels_vae_red_tint_and_neutralizes_cavity_hotspots():
 
     # Hot-spot pixel in dark cavity must remain dark (neutralized back to input)
     assert int(cur[:, 293, 253].max().item()) < 50
+
+
+def test_denoiser_preserves_local_iris_and_lip_color_shift_while_cancelling_global_tint():
+    """Widened denoiser LAB sigmas (10/40) keep local likeness shading/color while still
+    cancelling global VAE red/green shifts."""
+    face, eye_y, eye_x = _make_synthetic_face_512()
+
+    class _LocalFeatureMockDenoiser:
+        def __init__(self) -> None:
+            self.stored_input: torch.Tensor | None = None
+
+        def build(self) -> FaceDenoiser:
+            outer = self
+
+            class _MP:
+                def __init__(self) -> None:
+                    self.device = "cpu"
+                    self.model_lock = threading.RLock()
+                    self.main_window = SimpleNamespace(
+                        fixed_unet_model_name="RefLDM_UNET_EXTERNAL_KV"
+                    )
+                    self.models = {
+                        "RefLDM_UNET_EXTERNAL_KV": object(),
+                        "RefLDMVAEEncoder": object(),
+                        "RefLDMVAEDecoder": object(),
+                    }
+
+                def load_model(self, name: str) -> object:
+                    return self.models[name]
+
+            class _FW:
+                def run_vae_encoder(
+                    self, img_bchw: torch.Tensor, out_latent: torch.Tensor
+                ) -> bool:
+                    outer.stored_input = img_bchw.clone()
+                    out_latent.zero_()
+                    return True
+
+                def run_ref_ldm_unet(
+                    self, *, output_unet_tensor: torch.Tensor, **_kw
+                ) -> bool:
+                    output_unet_tensor.zero_()
+                    return True
+
+                def run_vae_decoder(
+                    self, latent: torch.Tensor, out_img: torch.Tensor
+                ) -> bool:
+                    assert outer.stored_input is not None
+                    decoded = outer.stored_input.clone()
+                    # Global VAE red tint
+                    decoded[:, 0] += 0.10
+                    decoded[:, 1] -= 0.05
+                    decoded[:, 2] -= 0.05
+                    # Local ~14px dark-blue iris restored by denoiser inside left eye
+                    decoded[:, 0, 223:237, 168:182] -= 0.45
+                    decoded[:, 1, 223:237, 168:182] -= 0.20
+                    decoded[:, 2, 223:237, 168:182] += 0.10
+                    out_img.copy_(decoded)
+                    return True
+
+            return FaceDenoiser(_MP(), _FW())  # type: ignore[arg-type]
+
+    denoiser = _LocalFeatureMockDenoiser().build()
+    out = denoiser.apply_denoiser_unet(
+        face,
+        reference_kv_map=None,
+        use_reference_exclusive_path=False,
+        denoiser_mode="Single Step (Fast)",
+        denoiser_single_step_t=1,
+        enable_color_correction=True,
+        color_mask=None,
+    )
+
+    # Global red tint on midtone skin is cancelled
+    skin_before = face[:, 270:290, 180:230].float().mean(dim=(1, 2))
+    skin_after = out[:, 270:290, 180:230].float().mean(dim=(1, 2))
+    assert float(torch.abs(skin_after - skin_before).max()) < 4.5
+
+    # Local ~14px blue iris chroma shift survives (B > R strongly preserved vs old 6.0 baseline ~26.5)
+    iris_after = out[:, 226:234, 171:179].float().mean(dim=(1, 2))
+    assert float(iris_after[2] - iris_after[0]) > 35.0
+
+
+def test_denoiser_ffhq_alignment_border_padding_and_skips_identity(monkeypatch):
+    """Non-FFHQ blend_dst warps into FFHQ with border padding (no black strips) and
+    inverse-warps with validity mask; FFHQ blend_dst skips warps entirely."""
+    from unittest.mock import patch
+    import kornia.geometry.transform as kgm
+    from app.processors.models_data import FFHQ_KPS
+
+    captured_vae_in: list[torch.Tensor] = []
+
+    class _MP:
+        def __init__(self) -> None:
+            self.device = "cpu"
+            self.model_lock = threading.RLock()
+            self.FFHQ_kps = FFHQ_KPS
+            self.main_window = SimpleNamespace(
+                fixed_unet_model_name="RefLDM_UNET_EXTERNAL_KV"
+            )
+            self.models = {
+                "RefLDM_UNET_EXTERNAL_KV": object(),
+                "RefLDMVAEEncoder": object(),
+                "RefLDMVAEDecoder": object(),
+            }
+
+        def load_model(self, name: str) -> object:
+            return self.models[name]
+
+    class _FW:
+        def __init__(self) -> None:
+            self.last_in: torch.Tensor | None = None
+
+        def run_vae_encoder(
+            self, img_bchw: torch.Tensor, out_latent: torch.Tensor
+        ) -> bool:
+            self.last_in = img_bchw.clone()
+            captured_vae_in.append(img_bchw.clone())
+            out_latent.zero_()
+            return True
+
+        def run_ref_ldm_unet(self, *, output_unet_tensor: torch.Tensor, **_kw) -> bool:
+            output_unet_tensor.zero_()
+            return True
+
+        def run_vae_decoder(self, latent: torch.Tensor, out_img: torch.Tensor) -> bool:
+            assert self.last_in is not None
+            out_img.copy_(self.last_in)
+            return True
+
+    denoiser = FaceDenoiser(_MP(), _FW())  # type: ignore[arg-type]
+    uniform_face = torch.full((3, 512, 512), 160, dtype=torch.uint8)
+    inswapper_dst = faceutil.get_arcface_template(512, "inswapper128")[0]
+
+    # 1. Non-FFHQ inswapper128 blend_dst -> border-padded forward & inverse warps, zero black pixels
+    with patch.object(kgm, "warp_affine", wraps=kgm.warp_affine) as spy_warp_ins:
+        out = denoiser.apply_denoiser_unet(
+            uniform_face,
+            reference_kv_map=None,
+            use_reference_exclusive_path=False,
+            denoiser_mode="Single Step (Fast)",
+            denoiser_single_step_t=1,
+            enable_color_correction=False,
+            blend_dst=inswapper_dst,
+        )
+        assert spy_warp_ins.call_count >= 2
+    assert len(captured_vae_in) == 1
+    # VAE input must contain no black (-1.0) zero-padded pixels
+    assert float(captured_vae_in[0].min().item()) > 0.1
+    # Output must have no black bottom/side edges
+    assert int(out.min().item()) >= 150
+
+    # 2. FFHQ blend_dst at 512x512 -> skips warp_affine completely
+    with patch.object(kgm, "warp_affine", wraps=kgm.warp_affine) as spy_warp:
+        out_id = denoiser.apply_denoiser_unet(
+            uniform_face,
+            reference_kv_map=None,
+            use_reference_exclusive_path=False,
+            denoiser_mode="Single Step (Fast)",
+            denoiser_single_step_t=1,
+            enable_color_correction=False,
+            blend_dst=FFHQ_KPS,
+        )
+        assert spy_warp.call_count == 0
+        assert int(out_id.min().item()) >= 155
+
+
+def test_local_lab_color_correction_valid_mask_blocks_border_stripe_bleed():
+    """Passing valid_mask to apply_local_lab_color_correction excludes non-black
+    replicated border stripes so wide luma_sigma=40 does not bleed stripe tints inward."""
+    face, _, _ = _make_synthetic_face_512()
+    # Simulate a bright saturated green border-replicated stripe across top 60 px
+    src = face.clone()
+    src[0, :60, :] = 10
+    src[1, :60, :] = 245
+    src[2, :60, :] = 10
+    # Target (VAE output) is warm neutral skin everywhere
+    target = face.float()
+
+    valid_mask = torch.ones((1, 512, 512), dtype=torch.float32)
+    valid_mask[:, :60, :] = 0.0
+
+    out_masked = faceutil.apply_local_lab_color_correction(
+        src, target, 100.0, chroma_sigma=10.0, luma_sigma=40.0, valid_mask=valid_mask
+    )
+    out_unmasked = faceutil.apply_local_lab_color_correction(
+        src, target, 100.0, chroma_sigma=10.0, luma_sigma=40.0, valid_mask=None
+    )
+
+    # Adjacent forehead region (rows 62..85) must stay true to original skin with valid_mask
+    forehead_orig = face[:, 62:85, 160:350].float().mean(dim=(1, 2))
+    forehead_masked = out_masked[:, 62:85, 160:350].mean(dim=(1, 2))
+    forehead_unmasked = out_unmasked[:, 62:85, 160:350].mean(dim=(1, 2))
+    assert float(torch.abs(forehead_masked - forehead_orig).max()) < 2.0
+    # Without valid_mask, the bright green border stripe bleeds strongly into green channel
+    assert float(forehead_unmasked[1] - forehead_orig[1]) > 15.0
+
+
+def test_denoiser_post_unwarp_sharpening_grain_profile_guard_and_feathered_mask():
+    """Denoiser skips distorted profile blend_dst, avoids warping color_mask, applies
+    sharpening/micro-grain in crop space after unwarp, and feathers valid_mask smoothly."""
+    from unittest.mock import patch
+    import kornia.geometry.transform as kgm
+    from app.processors.models_data import FFHQ_KPS
+
+    denoiser = _build_mock_denoiser()
+    denoiser.models_processor.FFHQ_kps = FFHQ_KPS.copy()
+
+    # 1. Profile template src1 has high residual error -> skips FFHQ warp entirely
+    gh_src1 = faceutil.src1.copy() * (512.0 / 112.0)
+    face = torch.full((3, 512, 512), 150, dtype=torch.uint8)
+    with patch.object(kgm, "warp_affine", wraps=kgm.warp_affine) as spy_warp:
+        out_prof = denoiser.apply_denoiser_unet(
+            face,
+            reference_kv_map=None,
+            use_reference_exclusive_path=False,
+            denoiser_mode="Single Step (Fast)",
+            denoiser_single_step_t=1,
+            enable_color_correction=False,
+            blend_dst=gh_src1,
+        )
+        assert spy_warp.call_count == 0
+        assert int(out_prof.min().item()) >= 148
+
+    # 2. Non-FFHQ inswapper128 + color_mask + micro_grain: color_mask is NOT warped,
+    #    and grain appears strictly inside crop-space color_mask without caller mutation.
+    inswapper_dst = faceutil.get_arcface_template(512, "inswapper128")[0]
+    crop_mask = torch.zeros((1, 512, 512), dtype=torch.float32)
+    crop_mask[:, 150:360, 150:360] = 1.0
+    crop_mask_ref = crop_mask.clone()
+
+    with patch.object(kgm, "warp_affine", wraps=kgm.warp_affine) as spy_warp_grain:
+        out_grain = denoiser.apply_denoiser_unet(
+            face,
+            reference_kv_map=None,
+            use_reference_exclusive_path=False,
+            denoiser_mode="Single Step (Fast)",
+            denoiser_single_step_t=1,
+            enable_color_correction=False,
+            color_mask=crop_mask,
+            micro_grain_strength=0.8,
+            blend_dst=inswapper_dst,
+        )
+        # 3 warps total: forward image, inverse image, inverse valid_mask (no color_mask warp)
+        assert spy_warp_grain.call_count == 3
+
+    assert torch.equal(crop_mask, crop_mask_ref)
+    # Grain inside crop_mask has noticeable variance; outside mask stays uniform 150
+    assert float(out_grain[:, 180:330, 180:330].float().std().item()) > 1.5
+    assert float(out_grain[:, 20:100, 20:100].float().std().item()) < 0.01
+
+    # 3. build_feathered_warp_valid_mask has exact 0.0 outside boundary, smooth ramp, 1.0 interior
+    tform = faceutil.estimate_safe_ffhq_similarity(inswapper_dst, FFHQ_KPS)
+    assert tform is not None
+    m_inv = torch.from_numpy(tform.inverse.params[0:2]).float().unsqueeze(0)
+    vm = faceutil.build_feathered_warp_valid_mask(512, 512, m_inv, (512, 512))
+    assert vm.shape == (1, 512, 512)
+    # Interior is 1.0
+    assert float(vm[0, 256, 256].item()) == 1.0
+    # Smooth vertical transition along center column (no hard 1-px step > 0.35)
+    col = vm[0, :, 256]
+    max_step = float(torch.abs(col[1:] - col[:-1]).max().item())
+    assert max_step < 0.35
+    # Verify exact 0.0 outside boundary on a scaled-in crop (e.g., AlphaFace frontal)
+    af_frontal = faceutil.src3.copy() * 4.0
+    af_frontal[:, 0] += 32.0
+    tform_af = faceutil.estimate_safe_ffhq_similarity(af_frontal, FFHQ_KPS)
+    assert tform_af is not None
+    m_inv_af = torch.from_numpy(tform_af.inverse.params[0:2]).float().unsqueeze(0)
+    vm_af = faceutil.build_feathered_warp_valid_mask(512, 512, m_inv_af, (512, 512))
+    assert float(vm_af[0, 511, 256].item()) == 0.0
+    col_af = vm_af[0, :, 256]
+    assert float(torch.abs(col_af[1:] - col_af[:-1]).max().item()) < 0.35

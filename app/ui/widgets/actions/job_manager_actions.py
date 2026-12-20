@@ -458,16 +458,31 @@ def _load_job_input_faces(main_window: "MainWindow", data: dict):
     worker.start()
 
 
-def _load_embedding_kv(path):
+def _recalc_target_face_kv_sync(target_face_button: Any) -> None:
+    """Compute target face embeddings and K/V maps synchronously before job execution."""
+    try:
+        target_face_button.calculate_assigned_input_embedding(allow_async_kv=False)
+    except TypeError:
+        target_face_button.calculate_assigned_input_embedding()
+
+
+def _load_embedding_kv_with_meta(path):
     import torch
+    from app.processors.face_denoiser import KV_ALIGNMENT_KEY
 
     payload = torch.load(path, map_location="cpu", weights_only=True)
     if isinstance(payload, dict):
+        kv_align = payload.get(KV_ALIGNMENT_KEY)
         if "kv_map_list" in payload:
-            return "kv_map_list", payload["kv_map_list"]
+            return "kv_map_list", payload["kv_map_list"], kv_align
         if "kv_map" in payload:
-            return "kv_map", payload["kv_map"]
-    return "kv_map", payload
+            return "kv_map", payload["kv_map"], kv_align
+    return "kv_map", payload, None
+
+
+def _load_embedding_kv(path):
+    field, payload, _kv_align = _load_embedding_kv_with_meta(path)
+    return field, payload
 
 
 def _load_job_embeddings(main_window: "MainWindow", data: dict):
@@ -501,8 +516,17 @@ def _load_job_embeddings(main_window: "MainWindow", data: dict):
             kv_map_path = embedding_data.get("kv_map")
             if kv_map_path and os.path.exists(kv_map_path):
                 try:
-                    field, payload = _load_embedding_kv(kv_map_path)
+                    from app.processors.face_denoiser import KV_ALIGNMENT_VERSION
+
+                    field, payload, kv_align = _load_embedding_kv_with_meta(kv_map_path)
                     setattr(embed_button, field, payload)
+                    embed_button.kv_alignment = kv_align
+                    if kv_align != KV_ALIGNMENT_VERSION:
+                        print(
+                            f"[WARN] Loaded legacy K/V map for job embedding '{embedding_data['embedding_name']}' "
+                            f"(missing '{KV_ALIGNMENT_VERSION}' alignment tag). "
+                            "Re-create this embedding from source photos for optimal FFHQ ReF-LDM alignment."
+                        )
                     print(
                         f"[INFO] Restored K/V map for job embedding: {embedding_data['embedding_name']}"
                     )
@@ -1192,7 +1216,7 @@ def load_job_workspace(main_window: "MainWindow", job_name: str):
             print(
                 f"[INFO] Pre-calculating embedding and K/V map for target face {face_id}..."
             )
-            target_face_button.calculate_assigned_input_embedding()
+            _recalc_target_face_kv_sync(target_face_button)
 
         progress_dialog.update_progress(8, total_steps, steps[7])
         print(f"[INFO] Loaded workspace from: {data_filename}")
@@ -1371,7 +1395,7 @@ def _restore_workspace_from_snapshot(
 
         # Calculate assigned_input_embedding here for KV injection
         for face_id, target_face_button in main_window.target_faces.items():
-            target_face_button.calculate_assigned_input_embedding()
+            _recalc_target_face_kv_sync(target_face_button)
 
         if strict:
             _verify_job_face_assignments(main_window, data)
@@ -1556,11 +1580,16 @@ def _serialize_job_data(
             and kv_payload_to_save is not None
             and (assigned_embeddings is None or embedding_id in assigned_embeddings)
         ):
-            payload = (
+            from app.processors.face_denoiser import KV_ALIGNMENT_KEY
+
+            payload: dict[str, Any] = (
                 {"kv_map_list": kv_payload_to_save}
                 if kv_map_list
                 else {"kv_map": kv_payload_to_save}
             )
+            kv_align = getattr(embed_button, "kv_alignment", None)
+            if kv_align:
+                payload[KV_ALIGNMENT_KEY] = kv_align
             if recovery_kv_dir is None:
                 kv_map_path = save_load_actions._save_hashed_kv_payload(
                     main_window, payload
@@ -2154,7 +2183,7 @@ def load_job_settings(main_window: "MainWindow", job_data: dict):
             print(
                 f"[INFO] Pre-calculating embedding and K/V map for target face {face_id}..."
             )
-            target_face_button.calculate_assigned_input_embedding()
+            _recalc_target_face_kv_sync(target_face_button)
 
         # Reclaim VRAM from models loaded by a previous batch job that are no longer needed
         try:

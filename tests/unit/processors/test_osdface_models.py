@@ -989,3 +989,95 @@ def test_swapper_template_selection_and_restorer_blend_dst_sync():
             blend_dst=FFHQ_KPS.copy(),
         )
         assert spy_warp.call_count == 0
+
+
+def test_apply_facerestorer_ffhq_warps_avoid_black_borders():
+    """Forward and inverse FFHQ warps in FaceRestorers must use border padding and a
+    2px-inset validity mask so OSDFace/restorers never see or emit black strips."""
+    from unittest.mock import MagicMock
+
+    import numpy as np
+    import torch
+
+    from app.processors.models_data import ARCFACE_DST, FFHQ_KPS
+    from app.processors.utils import faceutil
+
+    mp = MagicMock()
+    mp.device = torch.device("cpu")
+    mp.FFHQ_kps = FFHQ_KPS.copy()
+    mp.arcface_dst = ARCFACE_DST.copy()
+    fr = FaceRestorers(mp, MagicMock())
+    fr._set_active_model = lambda *_a, **_kw: None  # type: ignore[method-assign]
+
+    seen_inputs: list[torch.Tensor] = []
+
+    def _passthrough_osdface(inp, out, **_kw):
+        seen_inputs.append(inp.clone())
+        out.copy_(inp)
+        return True
+
+    fr.run_OSDFace = _passthrough_osdface  # type: ignore[method-assign]
+
+    uniform_face = torch.full((3, 512, 512), 160, dtype=torch.uint8)
+    for mode in ("inswapper128", "arcface128"):
+        seen_inputs.clear()
+        tpl = np.squeeze(faceutil.get_arcface_template(image_size=512, mode=mode))
+        out = fr.apply_facerestorer(
+            uniform_face,
+            "Blend",
+            "OSDFace",
+            100.0,
+            0.5,
+            50.0,
+            blend_dst=tpl,
+        )
+        assert len(seen_inputs) == 1
+        # Uniform 160 in [-1, 1] is ~+0.255; zero-padded black strips would drop to -1.0
+        assert float(seen_inputs[0].min().item()) > 0.15, mode
+        # Inverse warp + validity mask composite must contain no black bottom/side edges
+        assert float(out.min().item()) >= 150.0, mode
+
+
+def test_apply_facerestorer_valid_mask_is_feathered_without_hard_seam():
+    """FaceRestorers inverse-warp blend uses a smooth feathered valid_mask so there
+    is no hard 1-2 px step when the FFHQ boundary falls inside the crop (e.g. AlphaFace)."""
+    from unittest.mock import MagicMock
+
+    import torch
+
+    from app.processors.models_data import ARCFACE_DST, FFHQ_KPS
+    from app.processors.utils import faceutil
+
+    mp = MagicMock()
+    mp.device = torch.device("cpu")
+    mp.FFHQ_kps = FFHQ_KPS.copy()
+    mp.arcface_dst = ARCFACE_DST.copy()
+    fr = FaceRestorers(mp, MagicMock())
+    fr._set_active_model = lambda *_a, **_kw: None  # type: ignore[method-assign]
+
+    # Constant restored output brighter than original input so the transition band is measurable
+    def _bright_osdface(_inp, out, **_kw):
+        out.fill_(0.6)  # ~204 in [0, 255]
+        return True
+
+    fr.run_OSDFace = _bright_osdface  # type: ignore[method-assign]
+
+    orig = torch.full((3, 512, 512), 100, dtype=torch.uint8)
+    af_frontal = faceutil.src3.copy() * 4.0
+    af_frontal[:, 0] += 32.0
+    out = fr.apply_facerestorer(
+        orig,
+        "Blend",
+        "OSDFace",
+        100.0,
+        0.5,
+        50.0,
+        blend_dst=af_frontal,
+    )
+    # Bottom edge (outside FFHQ valid box) blends back to original 100
+    assert abs(float(out[0, 510, 256].item()) - 100.0) < 1.0
+    # Center interior receives full restored ~204
+    assert abs(float(out[0, 256, 256].item()) - 204.0) < 2.0
+    # Transition along the bottom seam is smoothly feathered (max 1-px step < 30 out of 104)
+    col = out[0, 460:512, 256].float()
+    assert float(torch.abs(col[1:] - col[:-1]).max().item()) < 30.0
