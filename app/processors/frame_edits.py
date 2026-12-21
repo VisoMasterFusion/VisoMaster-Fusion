@@ -194,6 +194,7 @@ class FrameEdits:
         parameters: dict,
         control: dict,
         driving_kps: np.ndarray | None = None,
+        target_kps: np.ndarray | None = None,
     ) -> torch.Tensor:
         """
         Restores the expression of the face using the LivePortrait model pipeline.
@@ -304,18 +305,41 @@ class FrameEdits:
             # --- TARGET FACE ---
             target = target.clamp(0, 255).type(torch.uint8)
 
-            # Always run detection on the target face to get the landmarks for warping
-            _, source_lmk, _ = self.function_worker.run_detect_landmark(
-                target,
-                bbox=np.array(
-                    [0, 0, target.shape[-1], target.shape[-2]], dtype=np.float32
-                ),
-                det_kpss=None,
-                detect_mode="203",
-                score=0.5,
-                from_points=False,
-                use_mean_eyes=use_mean_eyes,
+            # Prefer symmetric from_points=True 203 detection seeded by target_kps when
+            # supplied (matches PerformRecast & driving 203 crop), falling back to full bbox.
+            _tgt_bbox = np.array(
+                [0, 0, target.shape[-1], target.shape[-2]], dtype=np.float32
             )
+            source_lmk = None
+            if (
+                target_kps is not None
+                and isinstance(target_kps, np.ndarray)
+                and target_kps.shape == (5, 2)
+                and bool(np.isfinite(target_kps).all())
+            ):
+                _, source_lmk, _ = self.function_worker.run_detect_landmark(
+                    target,
+                    bbox=_tgt_bbox,
+                    det_kpss=target_kps,
+                    detect_mode="203",
+                    score=0.5,
+                    from_points=True,
+                    use_mean_eyes=use_mean_eyes,
+                )
+            if (
+                source_lmk is None
+                or not hasattr(source_lmk, "__len__")
+                or len(source_lmk) != 203
+            ):
+                _, source_lmk, _ = self.function_worker.run_detect_landmark(
+                    target,
+                    bbox=_tgt_bbox,
+                    det_kpss=None,
+                    detect_mode="203",
+                    score=0.5,
+                    from_points=False,
+                    use_mean_eyes=use_mean_eyes,
+                )
 
             if source_lmk is None or (
                 hasattr(source_lmk, "__len__") and len(source_lmk) == 0
@@ -1456,6 +1480,7 @@ class FrameEdits:
         swap_restorecalc: torch.Tensor,
         parameters: dict,
         control: dict,
+        target_kps: np.ndarray | None = None,
         **kwargs,
     ) -> torch.Tensor:
         """
@@ -1495,24 +1520,47 @@ class FrameEdits:
                 init_source_eye_ratio = 0.0
                 init_source_lip_ratio = 0.0
 
-                # Detection
-                _, lmk_crop, _ = self.function_worker.run_detect_landmark(
-                    swap_restorecalc,
-                    bbox=np.array(
-                        [
-                            0,
-                            0,
-                            swap_restorecalc.shape[-1],
-                            swap_restorecalc.shape[-2],
-                        ],
-                        dtype=np.float32,
-                    ),
-                    det_kpss=[],
-                    detect_mode="203",
-                    score=0.5,
-                    from_points=False,
-                    use_mean_eyes=use_mean_eyes,
+                # Detection: prefer from_points=True seeded by target_kps when provided,
+                # falling back cleanly to full-crop bbox detection.
+                _edit_bbox = np.array(
+                    [
+                        0,
+                        0,
+                        swap_restorecalc.shape[-1],
+                        swap_restorecalc.shape[-2],
+                    ],
+                    dtype=np.float32,
                 )
+                lmk_crop = None
+                if (
+                    target_kps is not None
+                    and isinstance(target_kps, np.ndarray)
+                    and target_kps.shape == (5, 2)
+                    and bool(np.isfinite(target_kps).all())
+                ):
+                    _, lmk_crop, _ = self.function_worker.run_detect_landmark(
+                        swap_restorecalc,
+                        bbox=_edit_bbox,
+                        det_kpss=target_kps,
+                        detect_mode="203",
+                        score=0.5,
+                        from_points=True,
+                        use_mean_eyes=use_mean_eyes,
+                    )
+                if (
+                    lmk_crop is None
+                    or not hasattr(lmk_crop, "__len__")
+                    or len(lmk_crop) != 203
+                ):
+                    _, lmk_crop, _ = self.function_worker.run_detect_landmark(
+                        swap_restorecalc,
+                        bbox=_edit_bbox,
+                        det_kpss=[],
+                        detect_mode="203",
+                        score=0.5,
+                        from_points=False,
+                        use_mean_eyes=use_mean_eyes,
+                    )
                 if (
                     lmk_crop is None
                     or not hasattr(lmk_crop, "__len__")

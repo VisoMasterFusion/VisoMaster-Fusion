@@ -26,6 +26,7 @@ from app.helpers.miscellaneous import (
     find_best_target_match,
     get_scaling_transforms,
 )
+from app.processors.video_utils.sequential_detector import FrameDetections
 from app.processors.workers.frame_worker_vr import VRProcessor
 from app.processors.workers.frame_worker_standard import StandardProcessor
 from app.processors.workers.frame_worker_pipeline import PipelineProcessor
@@ -68,9 +69,6 @@ class FrameWorker(threading.Thread):
     # Q-IMP-01: interpolation mode constants for face alignment
     _BICUBIC_INTERP: str = "bicubic"
     _BILINEAR_INTERP: str = "bilinear"
-
-    # Q-QUAL-01: EMA alpha for keypoint smoothing
-    _KPS_EMA_ALPHA: float = 0.35
 
     # Q-IMP-04: minimum face bounding-box side length (pixels) to process
     _MIN_FACE_PIXELS: int = 20
@@ -190,6 +188,9 @@ class FrameWorker(threading.Thread):
         self.local_control_state_from_feeder: dict[str, Any] = {}
         self.precomputed_embeddings = None
         self.precomputed_face_metadata = None
+        self.precomputed_head_bboxes: np.ndarray | None = None
+        self.precomputed_all_bboxes: np.ndarray | None = None
+        self.precomputed_all_kpss_5: np.ndarray | None = None
         self._single_frame_ui_snapshot: dict[str, bool] = {}
         if not self.is_pool_worker:
             try:
@@ -206,9 +207,6 @@ class FrameWorker(threading.Thread):
 
         # Dirty-check cache for set_scaling_transforms (FW-PERF-07)
         self._last_scaling_control: dict[str, Any] | None = None
-
-        # Q-QUAL-01: EMA-smoothed keypoints to reduce detection-interval flicker
-        self._smoothed_kps: dict[int, np.ndarray] = {}
 
         # Precalculater bboxes and kps from the video_processor in chronological order
         self.precomputed_bboxes: list[np.ndarray] | None = None
@@ -323,8 +321,45 @@ class FrameWorker(threading.Thread):
                         # Stopped while waiting, discard task
                         break  # 'finally' will call task_done()
 
-                    # Unpack the task which includes frame, specific parameters AND precomputed detections
-                    if len(task) >= 10:
+                    # Unpack the task: supports typed 5-element FrameDetections bundle
+                    # as well as legacy 8-, 9-, and 10-element tuples.
+                    if len(task) == 5:
+                        (
+                            self.frame_number,
+                            self.frame,
+                            local_params_from_feeder,
+                            local_control_from_feeder,
+                            detections_bundle,
+                        ) = task
+                        if isinstance(detections_bundle, FrameDetections):
+                            self.precomputed_bboxes = detections_bundle.bboxes
+                            self.precomputed_kpss_5 = detections_bundle.kpss_5
+                            self.precomputed_kpss = detections_bundle.kpss
+                            self.precomputed_kpss_203 = detections_bundle.kpss_203
+                            self.precomputed_embeddings = detections_bundle.embeddings
+                            self.precomputed_face_metadata = (
+                                detections_bundle.face_metadata
+                            )
+                            self.precomputed_head_bboxes = (
+                                detections_bundle.head_bboxes
+                            )
+                            self.precomputed_all_bboxes = (
+                                detections_bundle.all_detected_bboxes
+                            )
+                            self.precomputed_all_kpss_5 = (
+                                detections_bundle.all_detected_kpss_5
+                            )
+                        else:
+                            self.precomputed_bboxes = None
+                            self.precomputed_kpss_5 = None
+                            self.precomputed_kpss = None
+                            self.precomputed_kpss_203 = None
+                            self.precomputed_embeddings = None
+                            self.precomputed_face_metadata = None
+                            self.precomputed_head_bboxes = None
+                            self.precomputed_all_bboxes = None
+                            self.precomputed_all_kpss_5 = None
+                    elif len(task) >= 10:
                         (
                             self.frame_number,
                             self.frame,
@@ -337,6 +372,9 @@ class FrameWorker(threading.Thread):
                             self.precomputed_embeddings,
                             self.precomputed_face_metadata,
                         ) = task[:10]
+                        self.precomputed_head_bboxes = None
+                        self.precomputed_all_bboxes = None
+                        self.precomputed_all_kpss_5 = None
                     elif len(task) >= 9:
                         (
                             self.frame_number,
@@ -350,6 +388,9 @@ class FrameWorker(threading.Thread):
                             self.precomputed_embeddings,
                         ) = task[:9]
                         self.precomputed_face_metadata = None
+                        self.precomputed_head_bboxes = None
+                        self.precomputed_all_bboxes = None
+                        self.precomputed_all_kpss_5 = None
                     else:
                         (
                             self.frame_number,
@@ -363,6 +404,9 @@ class FrameWorker(threading.Thread):
                         ) = task
                         self.precomputed_embeddings = None
                         self.precomputed_face_metadata = None
+                        self.precomputed_head_bboxes = None
+                        self.precomputed_all_bboxes = None
+                        self.precomputed_all_kpss_5 = None
 
                     # Store them locally in the worker
                     self.parameters = local_params_from_feeder
@@ -461,6 +505,7 @@ class FrameWorker(threading.Thread):
                     self.precomputed_kpss_203 = None
                     self.precomputed_embeddings = None
                     self.precomputed_face_metadata = None
+                    self.precomputed_head_bboxes = None
                     self.parameters = {}
                     self.local_control_state_from_feeder = {}
                     task = None
@@ -529,6 +574,7 @@ class FrameWorker(threading.Thread):
         self.frame = None
         self.precomputed_embeddings = None
         self.precomputed_face_metadata = None
+        self.precomputed_head_bboxes = None
         self.parameters = {}
         self.local_control_state_from_feeder = {}
 

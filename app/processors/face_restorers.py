@@ -239,6 +239,8 @@ class FaceRestorers:
         osdface_latent_strength: float = 1.0,
         redetect_reference: bool = False,
         blend_dst: Optional[np.ndarray] = None,
+        cached_redetected_kps: Optional[np.ndarray] = None,
+        redetect_attempted: bool = False,
     ) -> torch.Tensor:
         model_name_to_load = self.model_map.get(restorer_type)
         if not model_name_to_load:
@@ -270,7 +272,17 @@ class FaceRestorers:
                 # normal swaps, and re-detect 5-pt landmarks when geometry edits
                 # (Expression Restorer, Face Editor, Face Shaping) shifted features.
                 dst = None
-                if redetect_reference or target_kps is None or len(target_kps) == 0:
+                if (
+                    redetect_reference
+                    and cached_redetected_kps is not None
+                    and isinstance(cached_redetected_kps, np.ndarray)
+                    and cached_redetected_kps.shape == (5, 2)
+                    and bool(np.isfinite(cached_redetected_kps).all())
+                ):
+                    dst = cached_redetected_kps
+                elif (redetect_reference and not redetect_attempted) or (
+                    target_kps is None or len(target_kps) == 0
+                ):
                     control = getattr(
                         getattr(self.models_processor, "main_window", None),
                         "control",

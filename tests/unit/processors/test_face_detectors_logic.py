@@ -8,6 +8,7 @@ from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+import pytest
 import torch
 
 from app.processors.external.yolox.tracker.byte_tracker import BYTETracker, STrack
@@ -885,3 +886,247 @@ def test_large_face_replicate_padding_fallback_unshifts_all_outputs():
     np.testing.assert_allclose(det_exp, base_bbox, atol=1e-4)
     np.testing.assert_allclose(k5_exp, base_kps5, atol=1e-4)
     np.testing.assert_allclose(k_all_exp, base_kps5, atol=1e-4)
+
+
+def test_bypass_bytetrack_does_not_clobber_last_track_ids_and_return_track_ids_atomic():
+    """Worker calls with bypass_bytetrack=True must never clobber sequential ByteTrack IDs
+    or evict a resident VR180 bbox-only detector."""
+    unloaded: list[str] = []
+    mp = SimpleNamespace(
+        device="cpu",
+        device_type="cpu",
+        binding_device_id=0,
+        models={"RetinaFace": object(), "YoloFace11nVR180": object()},
+        load_model=lambda name: mp.models.get(name),
+        unload_model=lambda name: unloaded.append(name),
+        model_lock=threading.RLock(),
+        main_window=SimpleNamespace(control={}),
+    )
+    fd = FaceDetectors(cast(Any, mp), MagicMock())
+
+    box = np.array([[10.0, 10.0, 60.0, 60.0]], dtype=np.float32)
+    k5 = np.array(
+        [[[20, 20], [50, 20], [35, 35], [25, 48], [45, 48]]], dtype=np.float32
+    )
+    sc = np.array([0.95], dtype=np.float32)
+
+    fd.detector_map["RetinaFace"]["function"] = lambda **_kw: (
+        box.copy(),
+        k5.copy(),
+        k5.copy(),
+        sc.copy(),
+    )
+    fd.detector_map["Yolov11 VR180"]["function"] = lambda **_kw: (
+        box.copy(),
+        k5.copy(),
+        k5.copy(),
+        sc.copy(),
+    )
+
+    img = torch.zeros((3, 128, 128), dtype=torch.uint8)
+    bt_ctrl = {
+        "FaceTrackingEnableToggle": True,
+        "ByteTrackTrackThreshSlider": 40,
+        "ByteTrackMatchThreshSlider": 80,
+        "ByteTrackTrackBufferSlider": 30,
+    }
+
+    # Establish ByteTrack ID across two frames and verify atomic return_track_ids=True
+    fd.run_detect(
+        img,
+        "RetinaFace",
+        control_override=bt_ctrl,
+        return_scores=True,
+        return_track_ids=True,
+    )
+    _d, _k5, _ka, _sc, tids = fd.run_detect(
+        img,
+        "RetinaFace",
+        control_override=bt_ctrl,
+        return_scores=True,
+        return_track_ids=True,
+    )
+    assert len(tids) == 1 and isinstance(tids[0], int)
+    assert fd.get_last_track_ids() == tids
+
+    # Concurrent worker bypass_bytetrack=True must NOT clobber last_track_ids
+    _d2, _k52, _ka2, tids_bypass = fd.run_detect(
+        img,
+        "RetinaFace",
+        bypass_bytetrack=True,
+        control_override=bt_ctrl,
+        return_track_ids=True,
+    )
+    assert tids_bypass == [None]
+    assert fd.get_last_track_ids() == tids
+
+    # Resident VR180 detector must not be evicted by a one-off bypass_bytetrack RetinaFace call
+    fd.current_detector_model = "YoloFace11nVR180"
+    unloaded.clear()
+    fd.run_detect(
+        img,
+        "RetinaFace",
+        bypass_bytetrack=True,
+        control_override=bt_ctrl,
+    )
+    assert "YoloFace11nVR180" not in unloaded
+    assert fd.current_detector_model == "YoloFace11nVR180"
+
+    # Conversely, switching from RetinaFace into VR180 bbox detector while VR180 mode is ON
+    # must not evict RetinaFace (since perspective crop fallback needs it immediately).
+    fd.current_detector_model = "RetinaFace"
+    unloaded.clear()
+    vr_ctrl = dict(bt_ctrl)
+    vr_ctrl["VR180ModeEnableToggle"] = True
+    fd.run_detect(
+        img,
+        "Yolov11 VR180",
+        bypass_bytetrack=True,
+        control_override=vr_ctrl,
+    )
+    assert "RetinaFace" not in unloaded
+    assert fd.current_detector_model == "YoloFace11nVR180"
+
+
+def test_warp_face_by_face_landmark_5_fast_matches_kornia_reference():
+    import kornia.geometry.transform as kgm
+    from torchvision.transforms import v2
+    from app.processors.utils import faceutil
+
+    rng = np.random.default_rng(7)
+    img_np = rng.integers(0, 256, size=(3, 256, 256), dtype=np.uint8)
+    img_t = torch.from_numpy(img_np)
+    kps5 = np.array(
+        [[95, 105], [160, 108], [128, 138], [102, 175], [156, 172]], dtype=np.float32
+    )
+    for interp, mode_str in (
+        (v2.InterpolationMode.BILINEAR, "bilinear"),
+        (v2.InterpolationMode.BICUBIC, "bicubic"),
+    ):
+        fast_out, M = faceutil.warp_face_by_face_landmark_5(
+            img_t, kps5, image_size=224, mode="inswapper128", interpolation=interp
+        )
+        padded = faceutil.pad_image_by_size(img_t, 224).unsqueeze(0).float()
+        M_t = torch.from_numpy(M).float().unsqueeze(0)
+        ref_f = kgm.warp_affine(
+            padded, M_t, dsize=(224, 224), mode=mode_str, align_corners=True
+        ).squeeze(0)
+        ref_out = faceutil._cast_warped_to_dtype(ref_f, img_t.dtype)
+        # Allow <= 1 uint8 rounding step from float64 vs float32 theta precision
+        assert int((fast_out.int() - ref_out.int()).abs().max().item()) <= 1
+
+    # For NEAREST mode, verify >=99.5% exact pixel match on random noise (single-ULP
+    # half-pixel ties can flip an isolated noise pixel) AND <=1 uint8 diff on a smooth ramp.
+    fast_n, M_n = faceutil.warp_face_by_face_landmark_5(
+        img_t,
+        kps5,
+        image_size=224,
+        mode="inswapper128",
+        interpolation=v2.InterpolationMode.NEAREST,
+    )
+    padded_n = faceutil.pad_image_by_size(img_t, 224).unsqueeze(0).float()
+    ref_n = faceutil._cast_warped_to_dtype(
+        kgm.warp_affine(
+            padded_n,
+            torch.from_numpy(M_n).float().unsqueeze(0),
+            dsize=(224, 224),
+            mode="nearest",
+            align_corners=True,
+        ).squeeze(0),
+        img_t.dtype,
+    )
+    exact_ratio = float((fast_n == ref_n).float().mean().item())
+    assert exact_ratio >= 0.995
+
+    ramp = torch.arange(256, dtype=torch.uint8).view(1, 1, 256).expand(3, 256, 256).contiguous()
+    fast_r, M_r = faceutil.warp_face_by_face_landmark_5(
+        ramp,
+        kps5,
+        image_size=224,
+        mode="inswapper128",
+        interpolation=v2.InterpolationMode.NEAREST,
+    )
+    ref_r = faceutil._cast_warped_to_dtype(
+        kgm.warp_affine(
+            faceutil.pad_image_by_size(ramp, 224).unsqueeze(0).float(),
+            torch.from_numpy(M_r).float().unsqueeze(0),
+            dsize=(224, 224),
+            mode="nearest",
+            align_corners=True,
+        ).squeeze(0),
+        ramp.dtype,
+    )
+    assert int((fast_r.int() - ref_r.int()).abs().max().item()) <= 1
+
+
+def test_vr180_yolo_detectors_honor_multi_angle_rotations_with_box_nms():
+    """Both VR180 YOLO detectors must run all requested rotation angles (not silently drop
+    90/180/270) and deduplicate multi-angle hits via box-only NMS (use_keypoint_nms=False)."""
+    for method_name in ("detect_yoloface11_vr180", "detect_yoloface12_vr180"):
+        mp = SimpleNamespace(
+            device="cpu",
+            device_type="cpu",
+            binding_device_id=0,
+            models={},
+            main_window=SimpleNamespace(control={}),
+        )
+        fd = FaceDetectors(cast(Any, mp), MagicMock())
+
+        call_idx = {"n": 0}
+        # Only angle #2 (180 deg) and angle #3 (270 deg) fire on the same face box!
+        def _fake_ort_run(_model_name, _session, _iob):
+            idx = call_idx["n"]
+            call_idx["n"] += 1
+            if idx == 2:
+                # 180 deg hit: centered box (cx=320, cy=320, w=120, h=120, score=0.90) + dummy anchor
+                return [
+                    np.array(
+                        [[[320.0, 0.0], [320.0, 0.0], [120.0, 0.0], [120.0, 0.0], [0.90, 0.0]]],
+                        dtype=np.float32,
+                    )
+                ]
+            if idx == 3:
+                # 270 deg duplicate hit on same face with slightly lower score
+                return [
+                    np.array(
+                        [[[320.0, 0.0], [320.0, 0.0], [120.0, 0.0], [120.0, 0.0], [0.80, 0.0]]],
+                        dtype=np.float32,
+                    )
+                ]
+            return [np.zeros((1, 5, 2), dtype=np.float32)]
+
+        fd._run_model_with_lazy_build_check = _fake_ort_run
+        seen_use_kps_nms: list[bool] = []
+        orig_filter = fd._filter_detections_gpu
+
+        def _spy_filter(*args, **kwargs):
+            seen_use_kps_nms.append(kwargs.get("use_keypoint_nms", True))
+            return orig_filter(*args, **kwargs)
+
+        fd._filter_detections_gpu = _spy_filter
+
+        class _DummySession:
+            def io_binding(self):
+                return SimpleNamespace(
+                    bind_input=lambda **_kw: None,
+                    bind_output=lambda *_a, **_kw: None,
+                )
+
+        img = torch.zeros((3, 512, 512), dtype=torch.uint8)
+        det, kps5, _kps_all, scores = getattr(fd, method_name)(
+            ort_session=_DummySession(),
+            img=img,
+            score=0.5,
+            rotation_angles=[0, 90, 180, 270],
+            max_num=10,
+            use_landmark_detection=False,
+            landmark_detect_mode="203",
+            landmark_score=0.5,
+            from_points=False,
+        )
+        # All 4 angles executed, box-only NMS used, duplicate collapsed to 1 detection (score ~0.90)
+        assert call_idx["n"] == 4
+        assert seen_use_kps_nms == [False]
+        assert det.shape == (1, 4)
+        assert kps5.shape == (1, 5, 2)
+        assert float(scores[0]) == pytest.approx(0.90, abs=1e-4)

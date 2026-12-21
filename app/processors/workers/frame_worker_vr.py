@@ -221,6 +221,125 @@ class VRProcessor:
             return None
         return np.array([x1_eq, y1_eq, x2_eq, y2_eq], dtype=np.float32)
 
+    @staticmethod
+    def _unpack_detect_bboxes_with_scores(result: Any) -> np.ndarray:
+        """Normalize run_detect tuple (3- or 4-tuple) into (N, 4|5) float32 array with scores."""
+        if not result:
+            return np.empty((0, 4), dtype=np.float32)
+        arr = result[0]
+        if arr is None:
+            return np.empty((0, 4), dtype=np.float32)
+        if not isinstance(arr, np.ndarray):
+            arr = np.asarray(arr, dtype=np.float32)
+        else:
+            arr = arr.astype(np.float32, copy=False)
+        if arr.size == 0:
+            return np.empty((0, 4), dtype=np.float32)
+        if arr.ndim == 1 and arr.shape[0] in (4, 5):
+            arr = arr.reshape(1, -1)
+        if arr.ndim != 2 or arr.shape[1] < 4:
+            return np.empty((0, 4), dtype=np.float32)
+        if arr.shape[1] == 4 and len(result) >= 4 and result[3] is not None:
+            scores = np.asarray(result[3], dtype=np.float32).reshape(-1)
+            if scores.shape[0] == arr.shape[0] and np.all(np.isfinite(scores)):
+                arr = np.hstack([arr, scores[:, np.newaxis]])
+        return arr
+
+    @staticmethod
+    def _tile_border_centrality_weight(bbox_tile: np.ndarray, crop_size: int) -> float:
+        """Return [0.60, 1.0] weight favoring centered unclipped tile detections over border-clipped ones."""
+        margin = max(0.04 * float(crop_size), 1.0)
+        x1, y1, x2, y2 = (float(v) for v in bbox_tile[:4])
+        min_clearance = min(x1, y1, float(crop_size) - x2, float(crop_size) - y2)
+        if min_clearance >= margin:
+            return 1.0
+        t = float(np.clip(min_clearance / margin, 0.0, 1.0))
+        return 0.60 + 0.40 * t
+
+    @staticmethod
+    def _pairwise_containment(
+        boxes_a: torch.Tensor, boxes_b: torch.Tensor
+    ) -> torch.Tensor:
+        """Compute inter_area / min(area_a, area_b) matrix of shape (Na, Nb)."""
+        lt = torch.maximum(boxes_a[:, None, :2], boxes_b[None, :, :2])
+        rb = torch.minimum(boxes_a[:, None, 2:], boxes_b[None, :, 2:])
+        wh = (rb - lt).clamp(min=0.0)
+        inter = wh[:, :, 0] * wh[:, :, 1]
+        area_a = ((boxes_a[:, 2] - boxes_a[:, 0]) * (boxes_a[:, 3] - boxes_a[:, 1])).clamp(
+            min=1e-6
+        )
+        area_b = ((boxes_b[:, 2] - boxes_b[:, 0]) * (boxes_b[:, 3] - boxes_b[:, 1])).clamp(
+            min=1e-6
+        )
+        min_area = torch.minimum(area_a[:, None], area_b[None, :]).clamp(min=1e-6)
+        return inter / min_area
+
+    @staticmethod
+    def _is_plausible_target_crop_bbox(
+        bbox: np.ndarray | None, crop_size: int
+    ) -> bool:
+        """Verify projected target crop bbox is centered and non-degenerate."""
+        if bbox is None or len(bbox) < 4 or not np.all(np.isfinite(bbox[:4])):
+            return False
+        bw = float(bbox[2] - bbox[0])
+        bh = float(bbox[3] - bbox[1])
+        cs = float(crop_size)
+        if bw < 0.15 * cs or bh < 0.15 * cs or bw > 0.98 * cs or bh > 0.98 * cs:
+            return False
+        cx = 0.5 * float(bbox[0] + bbox[2])
+        cy = 0.5 * float(bbox[1] + bbox[3])
+        half = 0.5 * cs
+        return abs(cx - half) <= 0.30 * cs and abs(cy - half) <= 0.30 * cs
+
+    @staticmethod
+    def _is_duplicate_of_target_crop_bbox(
+        nb_box: np.ndarray, target_box: np.ndarray
+    ) -> bool:
+        """Return True if a candidate neighbor bbox heavily overlaps the target face itself."""
+        tx1, ty1, tx2, ty2 = (float(v) for v in target_box[:4])
+        nx1, ny1, nx2, ny2 = (float(v) for v in nb_box[:4])
+        tw, th = max(tx2 - tx1, 1.0), max(ty2 - ty1, 1.0)
+        nw, nh = max(nx2 - nx1, 1.0), max(ny2 - ny1, 1.0)
+        inter = max(0.0, min(tx2, nx2) - max(tx1, nx1)) * max(
+            0.0, min(ty2, ny2) - max(ty1, ny1)
+        )
+        union = tw * th + nw * nh - inter
+        if inter / max(union, 1e-6) >= 0.50:
+            return True
+        dist = math.hypot(
+            0.5 * (tx1 + tx2) - 0.5 * (nx1 + nx2),
+            0.5 * (ty1 + ty2) - 0.5 * (ny1 + ny2),
+        )
+        return dist < 0.25 * max(tw, th)
+
+    @staticmethod
+    def _is_valid_phase1_kps5(
+        kps5: Any,
+        crop_size: int,
+        target_bbox: np.ndarray,
+        neighbor_bboxes: list[np.ndarray],
+    ) -> bool:
+        """Check Phase 1 5-point landmarks are finite, in-bounds, and not hijacked by a neighbor."""
+        arr = np.asarray(kps5, dtype=np.float32)
+        if arr.ndim == 3 and arr.shape[0] > 0:
+            arr = arr[0]
+        if arr.shape != (5, 2) or not np.all(np.isfinite(arr)):
+            return False
+        cs = float(crop_size)
+        lo, hi = -0.10 * cs, 1.10 * cs
+        if float(arr.min()) < lo or float(arr.max()) > hi:
+            return False
+        if neighbor_bboxes:
+            cx = float(arr[:, 0].mean())
+            cy = float(arr[:, 1].mean())
+            tx1, ty1, tx2, ty2 = (float(v) for v in target_bbox[:4])
+            if not ((tx1 <= cx <= tx2) and (ty1 <= cy <= ty2)):
+                for nb in neighbor_bboxes:
+                    nx1, ny1, nx2, ny2 = (float(v) for v in nb[:4])
+                    if (nx1 <= cx <= nx2) and (ny1 <= cy <= ny2):
+                        return False
+        return True
+
     def _detect_faces_vr_tiled(
         self,
         equirect_converter: EquirectangularConverter,
@@ -235,8 +354,8 @@ class VRProcessor:
         projection distortion (high elevation, near an eye's edge, or very large
         near-camera faces).
 
-        Returns a list of float32 numpy arrays, each (4,) or (5,) in frame pixel
-        coordinates.
+        Returns a list of float32 numpy arrays, each (5,) = [x1, y1, x2, y2, weighted_score]
+        in frame pixel coordinates.
         """
         tile_fov = 90.0
         # The grid is derived from the geometry so it sweeps exactly the sphere the
@@ -262,9 +381,7 @@ class VRProcessor:
                 if (abs(phi) > 60.0 and control.get("AutoRotationToggle", False))
                 else [0]
             )
-            bboxes_tile, _, _ = self.worker.function_worker.run_detect(
-                tile_crop,
-                control["DetectorModelSelection"],
+            _det_kwargs = dict(
                 max_num=control["MaxFacesToDetectSlider"],
                 score=det_score,
                 input_size=resolve_detector_input_size(
@@ -279,12 +396,22 @@ class VRProcessor:
                 previous_detections=None,
                 bypass_bytetrack=True,
             )
+            try:
+                _det_res = self.worker.function_worker.run_detect(
+                    tile_crop,
+                    control["DetectorModelSelection"],
+                    return_scores=True,
+                    **_det_kwargs,
+                )
+            except TypeError:
+                _det_res = self.worker.function_worker.run_detect(
+                    tile_crop,
+                    control["DetectorModelSelection"],
+                    **_det_kwargs,
+                )
 
-            if not isinstance(bboxes_tile, np.ndarray):
-                bboxes_tile = np.array(bboxes_tile)
-            if bboxes_tile.ndim == 1 and bboxes_tile.shape[0] in (4, 5):
-                bboxes_tile = bboxes_tile.reshape(1, -1)
-            if bboxes_tile.ndim != 2 or bboxes_tile.shape[0] == 0:
+            bboxes_tile = self._unpack_detect_bboxes_with_scores(_det_res)
+            if bboxes_tile.shape[0] == 0:
                 continue
 
             for bbox_tile in bboxes_tile:
@@ -299,12 +426,13 @@ class VRProcessor:
                 )
                 if eq_bbox is None:
                     continue
-                if bboxes_tile.shape[1] >= 5:
-                    found.append(
-                        np.append(eq_bbox, float(bbox_tile[4])).astype(np.float32)
-                    )
-                else:
-                    found.append(eq_bbox)
+                base_score = (
+                    float(bbox_tile[4]) if bboxes_tile.shape[1] >= 5 else 0.9
+                )
+                centrality = self._tile_border_centrality_weight(bbox_tile, crop_size)
+                found.append(
+                    np.append(eq_bbox, base_score * centrality).astype(np.float32)
+                )
 
         return found
 
@@ -347,6 +475,7 @@ class VRProcessor:
         precomputed_params_for_swap: dict[str, Any] | None = None,
         reuse_color_stats_ema: bool = False,
         neighbor_faces_kps5: list[np.ndarray] | None = None,
+        vr_track_geo: tuple[float, float, float, float] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Processes a single perspective crop extracted from a VR frame.
 
@@ -455,19 +584,20 @@ class VRProcessor:
 
             _needs_203 = bool(
                 parameters_for_face.get("FaceExpressionEnableBothToggle", False)
-                or parameters_for_face.get("AutoMouthExpressionEnableToggle", False)
+                or (
+                    parameters_for_face.get("AutoMouthExpressionEnableToggle", False)
+                    and parameters_for_face.get("AutoMouthRestoreModeSelection", "")
+                    != "Face Parser Only"
+                )
                 or (
                     edit_button_is_checked_global
-                    and (
-                        parameters_for_face.get("FaceEditorEnableToggle", False)
-                        or any(
-                            parameters_for_face.get(f, False)
-                            for f in (
-                                "FaceMakeupEnableToggle",
-                                "HairMakeupEnableToggle",
-                                "EyeBrowsMakeupEnableToggle",
-                                "LipsMakeupEnableToggle",
-                            )
+                    and any(
+                        parameters_for_face.get(f, False)
+                        for f in (
+                            "FaceMakeupEnableToggle",
+                            "HairMakeupEnableToggle",
+                            "EyeBrowsMakeupEnableToggle",
+                            "LipsMakeupEnableToggle",
                         )
                     )
                 )
@@ -497,6 +627,64 @@ class VRProcessor:
                     and len(_lm_203) == 203
                 ):
                     kps_203_on_crop = _lm_203
+                    # Smooth separately-extracted VR kps_203 using spherical EMA so
+                    # expression landmarks stay temporally stable when landmark_mode != "203".
+                    if (
+                        control_global.get("KPSSmoothingEnableToggle", False)
+                        and not getattr(self.worker, "is_single_frame", False)
+                        and vr_track_geo is not None
+                    ):
+                        _seq_det_203 = getattr(
+                            getattr(self.worker, "video_processor", None),
+                            "sequential_detector",
+                            None,
+                        )
+                        _smooth_203_fn = getattr(
+                            _seq_det_203, "smooth_vr_crop_landmarks", None
+                        )
+                        if callable(_smooth_203_fn):
+                            _kps_alpha_203 = max(
+                                0.01,
+                                min(
+                                    1.0,
+                                    float(
+                                        control_global.get("KPSEmaAlphaSlider", 35)
+                                    )
+                                    / 100.0,
+                                ),
+                            )
+                            _raw_fn_203 = getattr(self.worker, "frame_number", -1)
+                            _frame_arg_203 = (
+                                int(_raw_fn_203)
+                                if isinstance(_raw_fn_203, (int, np.integer))
+                                and int(_raw_fn_203) >= 0
+                                else None
+                            )
+                            _t_geo, _p_geo, _fov_geo, _rt_geo = vr_track_geo
+                            _id_key_203 = (
+                                str(getattr(target_face_button, "face_id", ""))
+                                if target_face_button is not None
+                                else None
+                            )
+                            try:
+                                _sm_203 = _smooth_203_fn(
+                                    f"{eye_side_for_debug}:203",
+                                    _t_geo,
+                                    _p_geo,
+                                    kps_203_on_crop,
+                                    _kps_alpha_203,
+                                    frame_number=_frame_arg_203,
+                                    fov=_fov_geo,
+                                    crop_size=crop_w,
+                                    rot_theta=_rt_geo,
+                                    identity_key=_id_key_203 or None,
+                                )
+                                if isinstance(_sm_203, np.ndarray):
+                                    kps_203_on_crop = _sm_203
+                            except Exception as _ema203_err:
+                                print(
+                                    f"[WARN] VR kps_203 EMA smoothing failed: {_ema203_err}"
+                                )
 
             source_kps = None
             if target_face_button:
@@ -520,6 +708,7 @@ class VRProcessor:
                     ]
                     source_kps = store.get("kps_5")
 
+            raw_kps_5_on_crop = kps_5_on_crop_param.copy()
             kps_5_on_crop_param = keypoints_adjustments(
                 kps_5_on_crop_param,
                 cast(dict, parameters_for_face),
@@ -545,7 +734,9 @@ class VRProcessor:
             _swap_core_succeeded = True
             diag_mask_1x512x512_from_swap_core: torch.Tensor | None = None
             try:
-                vr_swap_extra_kwargs: dict[str, Any] = {}
+                vr_swap_extra_kwargs: dict[str, Any] = {
+                    "raw_kps_5": raw_kps_5_on_crop,
+                }
                 if neighbor_faces_kps5:
                     vr_swap_extra_kwargs["neighbor_faces_kps5"] = neighbor_faces_kps5
                 (
@@ -837,35 +1028,47 @@ class VRProcessor:
                         )
                     )
                     if _needs_editor_fallback or _needs_makeup:
-                        _vr_det_mode = str(control_global["DetectorModelSelection"])
-                        _, _, kps_all_for_editor_list = (
-                            self.worker.function_worker.run_detect(
-                                processed_crop_torch_rgb_uint8,
-                                _vr_det_mode,
-                                max_num=1,
-                                score=control_global["DetectorScoreSlider"] / 100.0,
-                                input_size=resolve_detector_input_size(
-                                    control_global, _vr_det_mode
-                                ),
-                                use_landmark_detection=True,
-                                landmark_detect_mode="203",
-                                landmark_score=control_global[
-                                    "LandmarkDetectScoreSlider"
-                                ]
-                                / 100.0,
-                                from_points=True,
-                                rotation_angles=[0],
-                                use_mean_eyes=control_global.get(
-                                    "LandmarkMeanEyesToggle", False
-                                ),
-                                bypass_bytetrack=True,
-                            )
-                        )
+                        # Reuse already-extracted kps_203_on_crop instead of re-running full
+                        # face detection on the perspective crop; fall back to FaceLandmark203
+                        # directly if missing/invalid.
                         kps_all_for_editor_on_crop = (
-                            kps_all_for_editor_list[0]
-                            if len(kps_all_for_editor_list) > 0
+                            kps_203_on_crop
+                            if (
+                                kps_203_on_crop is not None
+                                and isinstance(kps_203_on_crop, np.ndarray)
+                                and kps_203_on_crop.shape == (203, 2)
+                                and bool(np.isfinite(kps_203_on_crop).all())
+                                and not np.all(kps_203_on_crop == 0)
+                            )
                             else None
                         )
+                        if kps_all_for_editor_on_crop is None:
+                            _pad_mk = int(crop_w * 0.025)
+                            _bbox_mk = np.array(
+                                [_pad_mk, _pad_mk, crop_w - _pad_mk, crop_h - _pad_mk],
+                                dtype=np.float32,
+                            )
+                            _, _lm_mk_203, _ = (
+                                self.worker.function_worker.run_detect_landmark(
+                                    img=processed_crop_torch_rgb_uint8,
+                                    bbox=_bbox_mk,
+                                    det_kpss=raw_kps_5_on_crop,
+                                    detect_mode="203",
+                                    score=0.5,
+                                    from_points=True,
+                                    use_mean_eyes=control_global.get(
+                                        "LandmarkMeanEyesToggle", False
+                                    ),
+                                )
+                            )
+                            if (
+                                _lm_mk_203 is not None
+                                and hasattr(_lm_mk_203, "__len__")
+                                and len(_lm_mk_203) == 203
+                            ):
+                                kps_all_for_editor_on_crop = np.asarray(
+                                    _lm_mk_203, dtype=np.float32
+                                )
                         if (
                             kps_all_for_editor_on_crop is not None
                             and kps_all_for_editor_on_crop.size > 0
@@ -877,6 +1080,7 @@ class VRProcessor:
                                         processed_crop_torch_rgb_uint8,
                                         cast(dict, parameters_for_face),
                                         control_global,
+                                        target_kps=raw_kps_5_on_crop,
                                     )
                                 )
                                 stitch_alpha_mask = None
@@ -1100,9 +1304,7 @@ class VRProcessor:
         _use_mean_eyes = control.get("LandmarkMeanEyesToggle", False)
 
         def _run_det(tensor, bypass_bytetrack=False):
-            return self.worker.function_worker.run_detect(
-                tensor,
-                _det_mode,
+            _det_kwargs = dict(
                 max_num=_det_max,
                 score=_det_score,
                 input_size=_det_input_size,
@@ -1114,6 +1316,20 @@ class VRProcessor:
                 use_mean_eyes=_use_mean_eyes,
                 bypass_bytetrack=bypass_bytetrack,
             )
+            try:
+                _res = self.worker.function_worker.run_detect(
+                    tensor,
+                    _det_mode,
+                    return_scores=True,
+                    **_det_kwargs,
+                )
+            except TypeError:
+                _res = self.worker.function_worker.run_detect(
+                    tensor,
+                    _det_mode,
+                    **_det_kwargs,
+                )
+            return self._unpack_detect_bboxes_with_scores(_res)
 
         def _norm_bboxes(arr):
             if not isinstance(arr, np.ndarray):
@@ -1150,10 +1366,10 @@ class VRProcessor:
                 _bottom_tensor = original_equirect_tensor_for_vr[:, _half_h:, :]
 
                 _bboxes_top = _norm_bboxes(
-                    _run_det(_top_tensor, bypass_bytetrack=True)[0]
+                    _run_det(_top_tensor, bypass_bytetrack=True)
                 )
                 _bboxes_bottom = _norm_bboxes(
-                    _run_det(_bottom_tensor, bypass_bytetrack=True)[0]
+                    _run_det(_bottom_tensor, bypass_bytetrack=True)
                 )
 
                 # Offset bottom-half y-coordinates into full-equirect space
@@ -1176,10 +1392,10 @@ class VRProcessor:
                 # bypass_bytetrack=True: per-eye detection uses half-width coordinate spaces,
                 # which would corrupt the tracker's Kalman state if ByteTrack ran on both halves.
                 _bboxes_left = _norm_bboxes(
-                    _run_det(_left_tensor, bypass_bytetrack=True)[0]
+                    _run_det(_left_tensor, bypass_bytetrack=True)
                 )
                 _bboxes_right = _norm_bboxes(
-                    _run_det(_right_tensor, bypass_bytetrack=True)[0]
+                    _run_det(_right_tensor, bypass_bytetrack=True)
                 )
 
                 # Offset right-half x-coordinates into full-equirect space
@@ -1199,7 +1415,7 @@ class VRProcessor:
                 # VR-C6: pass bypass_bytetrack=True so concurrent VR pool workers never
                 # corrupt the shared ByteTrack Kalman state.
                 bboxes_eq_np = _norm_bboxes(
-                    _run_det(original_equirect_tensor_for_vr, bypass_bytetrack=True)[0]
+                    _run_det(original_equirect_tensor_for_vr, bypass_bytetrack=True)
                 )
 
             if not isinstance(bboxes_eq_np, np.ndarray):
@@ -1250,30 +1466,43 @@ class VRProcessor:
                                 ).clamp(min=0.0)
                             )
                             _t_keep = torchvision.ops.nms(
-                                _tile_boxes_t, _t_scores, iou_threshold=0.45
+                                _tile_boxes_t, _t_scores, iou_threshold=0.35
                             )
                             _tile_arr = _tile_arr[_t_keep.numpy()]
                             _tile_boxes_t = torch.from_numpy(
                                 _tile_arr[:, :4].astype(np.float32, copy=False)
                             )
+                            # Suppress nested clipped edge fragments (inter / min_area >= 0.65)
+                            if _tile_arr.shape[0] > 1:
+                                _cont = self._pairwise_containment(
+                                    _tile_boxes_t, _tile_boxes_t
+                                ).numpy()
+                                _kept_idx: list[int] = []
+                                for _ci in range(_tile_arr.shape[0]):
+                                    if any(_cont[_ci, _ki] >= 0.65 for _ki in _kept_idx):
+                                        continue
+                                    _kept_idx.append(_ci)
+                                _tile_arr = _tile_arr[_kept_idx]
+                                _tile_boxes_t = torch.from_numpy(
+                                    _tile_arr[:, :4].astype(np.float32, copy=False)
+                                )
 
                         # Step 2 — suppress tile detections that already have a
-                        # corresponding equirect detection.  If a tile bbox overlaps any
-                        # equirect bbox by IoU ≥ 0.45, it represents the same face and
-                        # adding it would cause double-processing (two swaps stitched on
-                        # top of each other → artifacts, wrong size, colour shift).
-                        # Only genuinely NEW detections (IoU < 0.45 with all equirect
-                        # bboxes) are merged into the candidate list.
+                        # corresponding equirect detection (IoU >= 0.35 or nested
+                        # containment >= 0.65). Only genuinely NEW detections are merged.
                         if bboxes_eq_np.ndim == 2 and bboxes_eq_np.shape[0] > 0:
                             _eq_boxes_t = torch.from_numpy(
                                 bboxes_eq_np[:, :4].astype(np.float32, copy=False)
                             )
-                            # pairwise IoU matrix: shape (N_tile, N_equirect)
                             _iou_tile_vs_eq = torchvision.ops.box_iou(
                                 _tile_boxes_t, _eq_boxes_t
                             )
+                            _cont_tile_vs_eq = self._pairwise_containment(
+                                _tile_boxes_t, _eq_boxes_t
+                            )
                             _novel_mask = (
-                                _iou_tile_vs_eq.max(dim=1).values < 0.45
+                                (_iou_tile_vs_eq.max(dim=1).values < 0.35)
+                                & (_cont_tile_vs_eq.max(dim=1).values < 0.65)
                             ).numpy()
                             _novel_tile = _tile_arr[_novel_mask]
                             if _novel_tile.shape[0] > 0:
@@ -1525,7 +1754,9 @@ class VRProcessor:
                 )
                 target_bbox_on_crop = (
                     projected_crop_bbox
-                    if projected_crop_bbox is not None
+                    if self._is_plausible_target_crop_bbox(
+                        projected_crop_bbox, crop_size
+                    )
                     else fallback_bbox_on_crop
                 )
 
@@ -1548,7 +1779,9 @@ class VRProcessor:
                         geometry,
                         _is_left_eye,
                     )
-                    if nb_proj is not None:
+                    if nb_proj is not None and not self._is_duplicate_of_target_crop_bbox(
+                        nb_proj, target_bbox_on_crop
+                    ):
                         neighbor_crop_bboxes.append(nb_proj)
 
                 lm_call_kwargs: dict[str, Any] = {
@@ -1579,6 +1812,13 @@ class VRProcessor:
                     or isinstance(kpss_5_crop, list)
                     and len(kpss_5_crop) > 0
                 )
+                if landmark_ok and not self._is_valid_phase1_kps5(
+                    kpss_5_crop[0],
+                    crop_size,
+                    target_bbox_on_crop,
+                    neighbor_crop_bboxes,
+                ):
+                    landmark_ok = False
                 _crop_landmark_results.append(
                     {
                         "theta": theta,
@@ -1697,71 +1937,10 @@ class VRProcessor:
                         else:
                             _fd["kps_all_on_crop"] = None
 
-        # Optional VR temporal KPS EMA smoothing (when enabled & supported by sequential_detector)
-        if control.get("KPSSmoothingEnableToggle", False):
-            _seq_det = getattr(
-                getattr(self.worker, "video_processor", None),
-                "sequential_detector",
-                None,
-            )
-            _smooth_fn = getattr(_seq_det, "smooth_vr_crop_landmarks", None)
-            if callable(_smooth_fn):
-                _kps_alpha = max(
-                    0.01,
-                    min(1.0, float(control.get("KPSEmaAlphaSlider", 35)) / 100.0),
-                )
-                _raw_fn = getattr(self.worker, "frame_number", -1)
-                _frame_arg = (
-                    int(_raw_fn)
-                    if isinstance(_raw_fn, (int, np.integer)) and int(_raw_fn) >= 0
-                    else None
-                )
-                for _fd in _crop_landmark_results:
-                    if _fd["kps_on_crop"] is None:
-                        continue
-                    try:
-                        _eye_key = _fd["original_eye_side"]
-                        _crop_sz = int(
-                            _fd.get("crop_size") or _fd["face_crop_tensor"].shape[-1]
-                        )
-                        _rot_theta = geometry.rotation_theta(
-                            _fd["theta"], _fd["is_left_eye"]
-                        )
-                        _smoothed_5 = _smooth_fn(
-                            _eye_key,
-                            _fd["theta"],
-                            _fd["phi"],
-                            _fd["kps_on_crop"],
-                            _kps_alpha,
-                            frame_number=_frame_arg,
-                            fov=_fd["fov_used_for_crop"],
-                            crop_size=_crop_sz,
-                            rot_theta=_rot_theta,
-                        )
-                        if isinstance(_smoothed_5, np.ndarray):
-                            _fd["kps_on_crop"] = _smoothed_5
-                        _kps_all = _fd.get("kps_all_on_crop")
-                        if isinstance(_kps_all, np.ndarray) and _kps_all.size > 0:
-                            if _kps_all.shape == _fd["kps_on_crop"].shape:
-                                _fd["kps_all_on_crop"] = _fd["kps_on_crop"]
-                            else:
-                                _smoothed_all = _smooth_fn(
-                                    _eye_key,
-                                    _fd["theta"],
-                                    _fd["phi"],
-                                    _kps_all,
-                                    _kps_alpha,
-                                    frame_number=_frame_arg,
-                                    fov=_fd["fov_used_for_crop"],
-                                    crop_size=_crop_sz,
-                                    rot_theta=_rot_theta,
-                                )
-                                if isinstance(_smoothed_all, np.ndarray):
-                                    _fd["kps_all_on_crop"] = _smoothed_all
-                    except Exception as _ema_err:
-                        print(f"[WARN] VR KPS EMA smoothing failed: {_ema_err}")
-
         # Phase 2: recognition and target matching for all faces with valid landmarks.
+        # Note: VR temporal KPS EMA runs AFTER recognition and stereo L/R pairing so
+        # each matched target supplies a real identity_key (preventing track swaps
+        # when two people cross in VR) and single-frame refreshes never spawn tracks.
         _min_face_pixels = getattr(self.worker, "_MIN_FACE_PIXELS", 20)
         _recognized_faces: list[dict[str, Any]] = []
         for _fd in _crop_landmark_results:
@@ -1837,6 +2016,9 @@ class VRProcessor:
                     "original_eye_side": original_eye_side,
                     "is_left_eye": _fd["is_left_eye"],
                     "face_crop_tensor": face_crop_tensor,
+                    "crop_size": int(
+                        _fd.get("crop_size") or face_crop_tensor.shape[-1]
+                    ),
                     "kps_on_crop": kps_on_crop,
                     "kps_all_on_crop": kps_all_on_crop,
                     "target_button": best_target_button_vr,
@@ -1989,6 +2171,85 @@ class VRProcessor:
                     else:
                         del _item["face_crop_tensor"]
             analyzed_faces_for_vr = _kept_faces
+
+        # Identity-aware VR temporal KPS EMA smoothing (after recognition & stereo
+        # L/R pairing so both eyes receive the resolved target identity_key, unmatched
+        # bystanders are skipped, and paused single-frame refreshes never mutate EMA).
+        if (
+            control.get("KPSSmoothingEnableToggle", False)
+            and not getattr(self.worker, "is_single_frame", False)
+            and analyzed_faces_for_vr
+        ):
+            _seq_det = getattr(
+                getattr(self.worker, "video_processor", None),
+                "sequential_detector",
+                None,
+            )
+            _smooth_fn = getattr(_seq_det, "smooth_vr_crop_landmarks", None)
+            if callable(_smooth_fn):
+                _kps_alpha = max(
+                    0.01,
+                    min(1.0, float(control.get("KPSEmaAlphaSlider", 35)) / 100.0),
+                )
+                _raw_fn = getattr(self.worker, "frame_number", -1)
+                _frame_arg = (
+                    int(_raw_fn)
+                    if isinstance(_raw_fn, (int, np.integer)) and int(_raw_fn) >= 0
+                    else None
+                )
+                for _item in analyzed_faces_for_vr:
+                    if _item.get("kps_on_crop") is None:
+                        continue
+                    try:
+                        _eye_key = _item["original_eye_side"]
+                        _crop_sz = int(
+                            _item.get("crop_size")
+                            or _item["face_crop_tensor"].shape[-1]
+                        )
+                        _rot_theta = geometry.rotation_theta(
+                            _item["theta"], _item["is_left_eye"]
+                        )
+                        _tgt_btn = _item.get("target_button")
+                        _id_key = (
+                            str(getattr(_tgt_btn, "face_id", ""))
+                            if _tgt_btn is not None
+                            else ""
+                        ) or None
+                        _smoothed_5 = _smooth_fn(
+                            _eye_key,
+                            _item["theta"],
+                            _item["phi"],
+                            _item["kps_on_crop"],
+                            _kps_alpha,
+                            frame_number=_frame_arg,
+                            fov=_item["fov_used_for_crop"],
+                            crop_size=_crop_sz,
+                            rot_theta=_rot_theta,
+                            identity_key=_id_key,
+                        )
+                        if isinstance(_smoothed_5, np.ndarray):
+                            _item["kps_on_crop"] = _smoothed_5
+                        _kps_all = _item.get("kps_all_on_crop")
+                        if isinstance(_kps_all, np.ndarray) and _kps_all.size > 0:
+                            if _kps_all.shape == _item["kps_on_crop"].shape:
+                                _item["kps_all_on_crop"] = _item["kps_on_crop"]
+                            else:
+                                _smoothed_all = _smooth_fn(
+                                    _eye_key,
+                                    _item["theta"],
+                                    _item["phi"],
+                                    _kps_all,
+                                    _kps_alpha,
+                                    frame_number=_frame_arg,
+                                    fov=_item["fov_used_for_crop"],
+                                    crop_size=_crop_sz,
+                                    rot_theta=_rot_theta,
+                                    identity_key=_id_key,
+                                )
+                                if isinstance(_smoothed_all, np.ndarray):
+                                    _item["kps_all_on_crop"] = _smoothed_all
+                    except Exception as _ema_err:
+                        print(f"[WARN] VR KPS EMA smoothing failed: {_ema_err}")
 
         # Process collected faces (grouped by stereo pair_id for VR-Q4 consistency)
         compare_mode_active_vr = (
@@ -2148,7 +2409,18 @@ class VRProcessor:
                         _nb_k5 = self._estimate_neighbor_kps5_from_bbox(_nb_box)
                         if _nb_k5 is not None:
                             vr_neighbor_kps5.append(_nb_k5)
-                    vr_crop_extra_kwargs: dict[str, Any] = {}
+                    vr_crop_extra_kwargs: dict[str, Any] = {
+                        "vr_track_geo": (
+                            float(item_data["theta"]),
+                            float(item_data["phi"]),
+                            float(item_data["fov_used_for_crop"]),
+                            float(
+                                geometry.rotation_theta(
+                                    item_data["theta"], item_data["is_left_eye"]
+                                )
+                            ),
+                        )
+                    }
                     if vr_neighbor_kps5:
                         vr_crop_extra_kwargs["neighbor_faces_kps5"] = vr_neighbor_kps5
                     (
@@ -2229,8 +2501,37 @@ class VRProcessor:
                     _k_all = item_data.get("kps_all_on_crop")
                     _k_5 = item_data.get("kps_on_crop")
                     if _use_adj:
+                        _overlay_src_kps = None
+                        _tgt_btn_ov = item_data.get("target_button")
+                        if _tgt_btn_ov is not None and item_data["params"].get(
+                            "FaceKeypointsReplaceEnableToggle", False
+                        ):
+                            _in_faces_ov = getattr(
+                                _tgt_btn_ov, "assigned_input_faces", None
+                            )
+                            if _in_faces_ov:
+                                _first_store_ov = next(
+                                    iter(_in_faces_ov.values()), None
+                                )
+                                if isinstance(_first_store_ov, dict):
+                                    _overlay_src_kps = _first_store_ov.get("kps_5")
+                            elif getattr(
+                                _tgt_btn_ov, "assigned_merged_embeddings", None
+                            ):
+                                _first_store_ov = next(
+                                    iter(
+                                        _tgt_btn_ov.assigned_merged_embeddings.values()
+                                    ),
+                                    None,
+                                )
+                                if isinstance(_first_store_ov, dict):
+                                    _overlay_src_kps = _first_store_ov.get("kps_5")
                         _lm_pts = (
-                            keypoints_adjustments(_k_5, cast(dict, item_data["params"]))
+                            keypoints_adjustments(
+                                _k_5,
+                                cast(dict, item_data["params"]),
+                                source_kps=_overlay_src_kps,
+                            )
                             if _k_5 is not None
                             else None
                         )

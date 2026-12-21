@@ -26,9 +26,34 @@ from app.ui.widgets.actions import common_actions as common_widget_actions
 #'''
 
 
+def _reset_sequential_detector(main_window: "MainWindow") -> bool:
+    """Safely clear SequentialDetector temporal smoothing / tracking state.
+
+    Returns True when a SequentialDetector handled the reset (including ByteTrack).
+    """
+    video_processor = getattr(main_window, "video_processor", None)
+    sequential_detector = (
+        getattr(video_processor, "sequential_detector", None)
+        if video_processor is not None
+        else None
+    )
+    if sequential_detector is not None and hasattr(sequential_detector, "reset_state"):
+        sequential_detector.reset_state()
+        return True
+    return False
+
+
+def handle_detector_setting_change(
+    main_window: "MainWindow", new_value: Any, control_name: str | None = None
+) -> None:
+    """Reset sequential smoothing/tracking state when detector or landmark geometry settings change."""
+    _reset_sequential_detector(main_window)
+
+
 def handle_face_detector_tracking_reset(main_window: "MainWindow", value: bool) -> None:
     """Resets the tracker instance when tracking is toggled or media changes."""
-    main_window.function_worker.reset_face_tracker()
+    if not _reset_sequential_detector(main_window):
+        main_window.function_worker.reset_face_tracker()
     # When ByteTrack is disabled, reset its child toggle so it doesn't stay True
     # while hidden (parentToggle mechanism only hides the widget, it doesn't reset the value).
     if not value:
@@ -845,6 +870,7 @@ def handle_landmark_state_change(
     main_window: "MainWindow", new_value: bool, control_name: str
 ) -> None:
     """Loads/Unloads landmark models when the main toggle is changed."""
+    _reset_sequential_detector(main_window)
     models_processor = main_window.models_processor
     function_worker = main_window.function_worker
     landmark_detectors = function_worker.face_landmark_detectors
@@ -886,6 +912,7 @@ def handle_landmark_model_selection_change(
     """Unloads the old landmark model and loads the new one."""
     from app.processors.models_data import landmark_model_mapping
 
+    _reset_sequential_detector(main_window)
     is_enabled = main_window.control.get("LandmarkDetectToggle", False)
     new_model_name = landmark_model_mapping.get(new_detect_mode)
 

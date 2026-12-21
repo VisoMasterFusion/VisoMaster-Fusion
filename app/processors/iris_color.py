@@ -1,10 +1,12 @@
 """Per-face iris color correction for VisoMaster Fusion.
 
 Uses VisoMaster's GPU-accelerated ``FaceLandmark478`` model via ``ModelsProcessor``
-and ``FaceLandmarkDetectors`` as a coarse eye prior on the aligned 512x512 swap crop,
-refines iris center, diameter, pupil core, eyelid skin, and sclera boundaries directly
-on the 512x512 eye pixels, and applies a Linear RGB + Oklab scene-illumination-aware
-color corrector on the swap's device while preserving pupil darkness, sclera whites,
+and ``FaceLandmarkDetectors`` (or reuses already-computed 478-point crop landmarks
+with zero extra inference when ``LandmarkDetectModelSelection == "478"``) as an
+accurate neural iris prior on the aligned 512x512 swap crop, refines iris center,
+diameter, pupil core, eyelid skin, and sclera boundaries directly on the 512x512
+eye pixels, and applies a Linear RGB + Oklab scene-illumination-aware color
+corrector on the swap's device while preserving pupil darkness, sclera whites,
 corneal catchlights, and natural iris texture.
 """
 
@@ -26,8 +28,8 @@ import cv2
 import numpy as np
 import torch
 
-# MediaPipe face mesh indices, ordered around the visible opening of each eye.
-# https://github.com/google-ai-edge/mediapipe/blob/master/mediapipe/python/solutions/face_mesh_connections.py
+# MediaPipe 478-point face mesh indices, ordered around the visible opening of each eye.
+# Left iris: center 468, rim 469..472; Right iris: center 473, rim 474..477.
 EYES = (
     (
         468,
@@ -111,10 +113,12 @@ _LATERAL_ARC_ANGLES = np.concatenate(
 _LATERAL_COS = np.cos(_LATERAL_ARC_ANGLES).astype(np.float32)
 _LATERAL_SIN = np.sin(_LATERAL_ARC_ANGLES).astype(np.float32)
 
-_COARSE_OFFSETS = np.array([-4.0, -2.0, 0.0, 2.0, 4.0], dtype=np.float32)
-_COARSE_R_SCALES = np.linspace(0.72, 1.24, 9, dtype=np.float32)
-_FINE_OFFSETS = np.array([-1.0, -0.5, 0.0, 0.5, 1.0], dtype=np.float32)
-_FINE_R_DELTAS = np.array([-0.04, -0.02, 0.0, 0.02, 0.04], dtype=np.float32)
+# Compact 478-anchored coarse->fine limbus search (63 coarse + 75 fine = 138 candidates),
+# covering +-4.5px at 0.75px precision and [0.72..1.28] radius scale without drifting to lashes.
+_COARSE_OFFSETS = np.array([-3.0, 0.0, 3.0], dtype=np.float32)
+_COARSE_R_SCALES = np.linspace(0.76, 1.24, 7, dtype=np.float32)
+_FINE_OFFSETS = np.array([-1.5, -0.75, 0.0, 0.75, 1.5], dtype=np.float32)
+_FINE_R_DELTAS = np.array([-0.04, 0.0, 0.04], dtype=np.float32)
 
 _SKIN_RING_K_INNER = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
 _SKIN_RING_K_OUTER = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
@@ -202,9 +206,10 @@ _logged_messages: set[str] = set()
 
 @dataclass
 class IrisTemporalState:
-    """Per-target-face EMA state for stable video iris radius and sclera white balance."""
+    """Per-target-face EMA state for stable video iris radius, pupil ratio, and sclera WB."""
 
     radius_ratio: dict[int, float] = field(default_factory=dict)
+    pupil_ratio: dict[int, float] = field(default_factory=dict)
     sclera_wb: dict[int, np.ndarray] = field(default_factory=dict)
     last_frame_number: int | None = None
     lock: Lock = field(default_factory=Lock, repr=False)
@@ -218,6 +223,7 @@ class IrisTemporalState:
     def reset(self) -> None:
         with self.lock:
             self.radius_ratio.clear()
+            self.pupil_ratio.clear()
             self.sclera_wb.clear()
             self.last_frame_number = None
 
@@ -394,7 +400,8 @@ def build_layout_section() -> dict[str, dict[str, Any]]:
             "Auto Fit Iris & Pupil",
             (
                 "Automatically refines iris position, diameter, pupil size, and eyelid/sclera boundaries "
-                "directly on the 512x512 eye pixels. Turn off to use raw 478-landmark geometry."
+                "directly on the 512x512 eye pixels anchored to 478 neural iris landmarks. "
+                "Turn off to use raw 478-landmark geometry."
             ),
         ),
         "IrisColorAutoToneToggle": child(
@@ -565,7 +572,7 @@ def _validate_eye_geometry(
 ) -> (
     tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float, float, float] | None
 ):
-    """Validate 478-landmark eye openness and iris geometry, returning key geometric primitives."""
+    """Validate 478-landmark eye openness and neural iris geometry, returning key geometric primitives."""
     pts = np.asarray(points, dtype=np.float32)
     if pts.ndim != 2 or pts.shape[0] < 478 or pts.shape[1] < 2:
         return None
@@ -655,10 +662,10 @@ def eye_mask(
     if x1 - x0 < 6 or y1 - y0 < 6:
         return None
 
-    # Pixel coverage at 4x supersampling, feathered only towards the inside of the eyelid.
-    mask = np.zeros(((y1 - y0) * 4, (x1 - x0) * 4), dtype=np.uint8)
-    poly = np.rint((lid - [x0, y0]) * 4 + 1.5).astype(np.int32)
-    cv2.fillPoly(mask, [poly], 255)
+    # Pixel coverage at 2x antialiased supersampling, feathered only towards the inside of the eyelid.
+    mask = np.zeros(((y1 - y0) * 2, (x1 - x0) * 2), dtype=np.uint8)
+    poly = np.rint((lid - [x0, y0]) * 2.0 + 0.5).astype(np.int32)
+    cv2.fillPoly(mask, [poly], 255, lineType=cv2.LINE_AA)
     mask = (
         cv2.resize(mask, (x1 - x0, y1 - y0), interpolation=cv2.INTER_AREA).astype(
             np.float32
@@ -765,7 +772,7 @@ def _search_lateral_limbus(
     prior_dy = cand_cy[:, 0] - cy_prior
     prior_pen = 0.025 * (
         (prior_dx * prior_dx + prior_dy * prior_dy) / max(rx_0 * rx_0, 1.0)
-        + 1.5 * (cand_rs - 1.0) ** 2
+        + 1.4 * (cand_rs - 1.0) ** 2
     )
     scores = np.where(vis_count >= min_vis, mean_step - prior_pen, -1e9)
     best_idx = int(np.argmax(scores))
@@ -777,6 +784,12 @@ def _search_lateral_limbus(
         float(cand_rs[best_idx]),
         float(max(0.0, mean_step[best_idx])),
     )
+
+
+def _oklab_dist(patch_oklab: np.ndarray, ref: np.ndarray) -> np.ndarray:
+    """Fast Euclidean distance in Oklab space for small eye ROI patches."""
+    diff = patch_oklab - ref[None, None, :]
+    return np.sqrt(np.sum(diff * diff, axis=2)).astype(np.float32)
 
 
 def _analyze_single_eye(
@@ -795,7 +808,7 @@ def _analyze_single_eye(
     roi_offset: tuple[int, int] = (0, 0),
     compute_quality: bool = True,
 ) -> EyeRegion | None:
-    """Build a refined 512x512 ``EyeRegion`` using 478 landmarks plus optional pixel refinement."""
+    """Build a refined 512x512 ``EyeRegion`` using 478 neural iris landmarks plus pixel refinement."""
     geom = _validate_eye_geometry(points, index, ids)
     if geom is None:
         return None
@@ -807,10 +820,10 @@ def _analyze_single_eye(
     if roi_w < 8 or roi_h < 8:
         return None
 
-    # 4x supersampled eyelid polygon coverage + inward feathering.
-    lid_hi = np.zeros((roi_h * 4, roi_w * 4), dtype=np.uint8)
-    poly = np.rint((lid - [x0, y0]) * 4 + 1.5).astype(np.int32)
-    cv2.fillPoly(lid_hi, [poly], 255)
+    # 2x antialiased eyelid polygon coverage + inward feathering (4x fewer pixels than 4x).
+    lid_hi = np.zeros((roi_h * 2, roi_w * 2), dtype=np.uint8)
+    poly = np.rint((lid - [x0, y0]) * 2.0 + 0.5).astype(np.int32)
+    cv2.fillPoly(lid_hi, [poly], 255, lineType=cv2.LINE_AA)
     lid_cov = (
         cv2.resize(lid_hi, (roi_w, roi_h), interpolation=cv2.INTER_AREA).astype(
             np.float32
@@ -905,19 +918,14 @@ def _analyze_single_eye(
     if int(np.count_nonzero(skin_ring)) >= 18:
         skin_oklab = np.median(patch_oklab[skin_ring], axis=0).astype(np.float32)
 
-    # 2. Initial iris core estimate for building the limbus contrast map.
+    # 2. Initial iris core estimate (used as fallback if refined stroma is empty).
     init_iris_mask = (
         (r_init < 0.78) & (lid_cov > 0.65) & (L_map > 0.09) & (L_map < 0.88)
     )
-    if int(np.count_nonzero(init_iris_mask)) >= 10:
-        c_iris_init = float(np.median(C_map[init_iris_mask]))
-    else:
-        c_iris_init = 0.0
 
-    # 3. Lateral-arc Daugman-style limbus search (coarse -> fine).
-    contrast_raw = (L_map + 0.55 * np.maximum(0.0, c_iris_init - C_map)).astype(
-        np.float32
-    )
+    # 3. White-sclera vs. colored/dark-iris lateral-arc circle search (coarse -> fine)
+    # anchored tightly to FaceLandmark478's neural iris prior.
+    contrast_raw = (L_map - 0.95 * C_map).astype(np.float32)
     contrast_field = cv2.GaussianBlur(contrast_raw, (3, 3), 0.7)
     lid_valid_flat = np.ascontiguousarray(lid_cov > 0.52).ravel()
 
@@ -941,7 +949,7 @@ def _analyze_single_eye(
         _COARSE_LATERAL_SIN,
     )
     if raw_step > 0.03:
-        fine_rs = np.clip(best_rs + _FINE_R_DELTAS, 0.70, 1.26).astype(np.float32)
+        fine_rs = np.clip(best_rs + _FINE_R_DELTAS, 0.70, 1.28).astype(np.float32)
         best_cx, best_cy, best_rs, raw_step = _search_lateral_limbus(
             contrast_field,
             lid_valid_flat,
@@ -966,11 +974,12 @@ def _analyze_single_eye(
     rx_fitted = rx_0 * (1.0 + fit_conf * (best_rs - 1.0))
     ry_fitted = ry_0 * (1.0 + fit_conf * (best_rs - 1.0))
 
-    # Clamp fitted radii safely.
-    rx = float(np.clip(rx_fitted, max(3.0, rx_0 * 0.70), min(40.0, rx_0 * 1.26)))
-    ry = float(np.clip(ry_fitted, max(3.0, ry_0 * 0.70), min(40.0, ry_0 * 1.26)))
+    # Clamp fitted radii safely around 478's neural iris estimate.
+    rx = float(np.clip(rx_fitted, max(3.0, rx_0 * 0.70), min(40.0, rx_0 * 1.28)))
+    ry = float(np.clip(ry_fitted, max(3.0, ry_0 * 0.70), min(40.0, ry_0 * 1.28)))
 
     use_ema = temporal_state is not None and (update_temporal or reuse_temporal)
+    can_mutate_temporal = bool(update_temporal)
 
     # Smooth relative iris radius ratio over time in video playback to avoid breathing.
     if use_ema and temporal_state is not None and width > 12.0:
@@ -980,22 +989,43 @@ def _analyze_single_eye(
             if update_temporal:
                 if frame_number is not None and frame_number >= 0:
                     last_fn = temporal_state.last_frame_number
-                    if last_fn is not None and (
-                        frame_number < last_fn - 8 or frame_number > last_fn + 12
+                    if last_fn is not None:
+                        if frame_number > last_fn + 12 or frame_number < last_fn - 32:
+                            # Genuine forward discontinuity or large backward seek -> reset EMA
+                            temporal_state.radius_ratio.clear()
+                            temporal_state.pupil_ratio.clear()
+                            temporal_state.sclera_wb.clear()
+                            temporal_state.last_frame_number = frame_number
+                            can_mutate_temporal = True
+                        elif frame_number < last_fn:
+                            # Out-of-order lagging worker frame:
+                            # do not regress last_frame_number or wipe/corrupt newer EMA state.
+                            can_mutate_temporal = False
+                        else:
+                            temporal_state.last_frame_number = frame_number
+                            can_mutate_temporal = True
+                    else:
+                        temporal_state.last_frame_number = frame_number
+                        can_mutate_temporal = True
+                if can_mutate_temporal:
+                    prev_ratio = temporal_state.radius_ratio.get(eye_slot)
+                    if (
+                        prev_ratio is not None
+                        and 0.09 < prev_ratio < 0.39
+                        and abs(cur_ratio - prev_ratio) <= 0.08
                     ):
-                        temporal_state.radius_ratio.clear()
-                        temporal_state.sclera_wb.clear()
-                    temporal_state.last_frame_number = frame_number
-                prev_ratio = temporal_state.radius_ratio.get(eye_slot)
-                if (
-                    prev_ratio is not None
-                    and 0.09 < prev_ratio < 0.39
-                    and abs(cur_ratio - prev_ratio) <= 0.08
-                ):
-                    smooth_ratio = 0.65 * prev_ratio + 0.35 * cur_ratio
+                        smooth_ratio = 0.65 * prev_ratio + 0.35 * cur_ratio
+                    else:
+                        smooth_ratio = cur_ratio
+                    temporal_state.radius_ratio[eye_slot] = smooth_ratio
                 else:
-                    smooth_ratio = cur_ratio
-                temporal_state.radius_ratio[eye_slot] = smooth_ratio
+                    prev_ratio = temporal_state.radius_ratio.get(eye_slot)
+                    if (
+                        prev_ratio is not None
+                        and 0.09 < prev_ratio < 0.39
+                        and abs(cur_ratio - prev_ratio) <= 0.12
+                    ):
+                        smooth_ratio = prev_ratio
             elif reuse_temporal:
                 prev_ratio = temporal_state.radius_ratio.get(eye_slot)
                 if (
@@ -1037,25 +1067,65 @@ def _analyze_single_eye(
     L_stroma = float(iris_oklab_median[0])
 
     adaptive_pupil = False
+    pupil_cx = cx
+    pupil_cy = cy
     if L_stroma > 0.16:
-        dark_thresh = min(L_stroma * 0.60, L_stroma - 0.075)
+        dark_thresh = min(L_stroma * 0.62, L_stroma - 0.07)
         pupil_cand = (
             (r_norm <= 0.60) & (lid_cov > 0.45) & (L_map < dark_thresh)
         ).astype(np.uint8)
         if int(np.count_nonzero(pupil_cand)) >= 6:
-            _num_lbl, lbl_img = cv2.connectedComponents(pupil_cand, connectivity=8)
-            core_labels = set(np.unique(lbl_img[(r_norm <= 0.25) & (lbl_img > 0)]))
-            if core_labels:
-                pupil_blob = np.isin(lbl_img, list(core_labels))
-                pupil_area = int(np.count_nonzero(pupil_blob))
-                if pupil_area >= 6:
+            _num_lbl, lbl_img, stats, centroids = cv2.connectedComponentsWithStats(
+                pupil_cand, connectivity=8
+            )
+            core_lbls = np.unique(lbl_img[(r_norm <= 0.25) & (lbl_img > 0)])
+            if core_lbls.size > 0:
+                areas = stats[core_lbls, cv2.CC_STAT_AREA].astype(np.float32)
+                pupil_area = float(areas.sum())
+                if pupil_area >= 6.0:
                     equiv_r = math.sqrt(pupil_area / math.pi)
                     denom_r = math.sqrt(max(rx * ry, 1.0))
                     pupil_r_ratio = float(np.clip(equiv_r / denom_r, 0.22, 0.54))
                     adaptive_pupil = True
+                    # Refine pupil center gently (clamped within 0.18 * r) for off-axis gaze
+                    c_xy = centroids[core_lbls]
+                    p_x_abs = float((c_xy[:, 0] * areas).sum() / pupil_area) + float(x0)
+                    p_y_abs = float((c_xy[:, 1] * areas).sum() / pupil_area) + float(y0)
+                    max_p_shift = 0.18 * max(rx, ry)
+                    pdx = p_x_abs - cx
+                    pdy = p_y_abs - cy
+                    p_dist = math.hypot(pdx, pdy)
+                    if p_dist > max_p_shift and p_dist > 1e-6:
+                        scale_p = max_p_shift / p_dist
+                        pdx *= scale_p
+                        pdy *= scale_p
+                    pupil_cx = cx + pdx
+                    pupil_cy = cy + pdy
+
+    if adaptive_pupil and use_ema and temporal_state is not None:
+        smooth_pupil: float | None = None
+        with temporal_state.lock:
+            if update_temporal and can_mutate_temporal:
+                prev_p = temporal_state.pupil_ratio.get(eye_slot)
+                if prev_p is not None and abs(pupil_r_ratio - prev_p) <= 0.12:
+                    smooth_pupil = 0.70 * prev_p + 0.30 * pupil_r_ratio
+                else:
+                    smooth_pupil = pupil_r_ratio
+                temporal_state.pupil_ratio[eye_slot] = smooth_pupil
+            elif reuse_temporal or (update_temporal and not can_mutate_temporal):
+                prev_p = temporal_state.pupil_ratio.get(eye_slot)
+                if prev_p is not None:
+                    smooth_pupil = prev_p
+        if smooth_pupil is not None:
+            pupil_r_ratio = float(np.clip(smooth_pupil, 0.22, 0.54))
 
     if adaptive_pupil:
-        pupil_cutout = _ramp(pupil_r_ratio * 0.88, pupil_r_ratio * 1.28, r_norm)
+        r_pupil = (
+            _compute_r_norm(pupil_cx, pupil_cy, rx, ry)
+            if (pupil_cx != cx or pupil_cy != cy)
+            else r_norm
+        )
+        pupil_cutout = _ramp(pupil_r_ratio * 0.88, pupil_r_ratio * 1.28, r_pupil)
     else:
         pupil_cutout = _ramp(0.29, 0.46, r_norm)
 
@@ -1092,7 +1162,7 @@ def _analyze_single_eye(
         cur_wb = np.clip(sclera_lin_rgb / s_luma_lin, 0.65, 1.45).astype(np.float32)
         smooth_wb: np.ndarray | None = None
         with temporal_state.lock:
-            if update_temporal:
+            if update_temporal and can_mutate_temporal:
                 prev_wb = temporal_state.sclera_wb.get(eye_slot)
                 if (
                     prev_wb is not None
@@ -1102,7 +1172,7 @@ def _analyze_single_eye(
                 else:
                     smooth_wb = cur_wb
                 temporal_state.sclera_wb[eye_slot] = smooth_wb
-            elif reuse_temporal:
+            elif reuse_temporal or (update_temporal and not can_mutate_temporal):
                 prev_wb = temporal_state.sclera_wb.get(eye_slot)
                 if prev_wb is not None:
                     smooth_wb = prev_wb.copy()
@@ -1114,18 +1184,14 @@ def _analyze_single_eye(
     alpha = (lid_mask * pupil_cutout * outer_falloff * visible).astype(np.float32)
 
     tissue_keep = np.ones((roi_h, roi_w), dtype=np.float32)
-    diff_iris = np.linalg.norm(
-        patch_oklab - iris_oklab_median[None, None, :], axis=2
-    ).astype(np.float32)
+    diff_iris = _oklab_dist(patch_oklab, iris_oklab_median)
 
     if (
         sclera_oklab is not None
         and sclera_confidence > 0.15
         and (sclera_luma - L_stroma) > 0.06
     ):
-        diff_sclera = np.linalg.norm(
-            patch_oklab - sclera_oklab[None, None, :], axis=2
-        ).astype(np.float32)
+        diff_sclera = _oklab_dist(patch_oklab, sclera_oklab)
         outer_zone = _ramp(0.72, 0.90, r_norm)
         bright_enough = _ramp(
             0.45 * (L_stroma + sclera_luma),
@@ -1139,9 +1205,7 @@ def _analyze_single_eye(
     if skin_oklab is not None:
         skin_iris_sep = float(np.linalg.norm(skin_oklab - iris_oklab_median))
         if skin_iris_sep > 0.10:
-            diff_skin = np.linalg.norm(
-                patch_oklab - skin_oklab[None, None, :], axis=2
-            ).astype(np.float32)
+            diff_skin = _oklab_dist(patch_oklab, skin_oklab)
             sep_conf = float(_ramp(0.10, 0.22, skin_iris_sep))
             lid_border = np.maximum(
                 1.0 - _ramp(0.55, 0.96, lid_mask), _ramp(0.76, 0.95, r_norm)
@@ -1212,7 +1276,7 @@ def analyze_eyes(
     roi_offset: tuple[int, int] = (0, 0),
     compute_quality: bool = True,
 ) -> list[EyeRegion]:
-    """Analyze visible eyes on a 512x512 RGB image using 478 landmarks and optional pixel refinement."""
+    """Analyze visible eyes on a 512x512 RGB image using 478 neural landmarks and optional pixel refinement."""
     if points is None:
         return []
     results: list[EyeRegion] = []
@@ -1263,6 +1327,25 @@ def _get_main_window(worker_or_mw: Any) -> Any:
     ):
         return worker_or_mw
     return None
+
+
+def _is_valid_478_points(points: Any) -> np.ndarray | None:
+    """Validate a (478, 2) 512x512 landmark array with plausible inter-ocular span."""
+    if points is None:
+        return None
+    try:
+        arr = np.asarray(points, dtype=np.float32)
+    except (TypeError, ValueError):
+        return None
+    if arr.ndim != 2 or arr.shape[0] < 478 or arr.shape[1] < 2:
+        return None
+    pts = arr[:478, :2]
+    if not np.isfinite(pts).all() or np.all(pts == 0):
+        return None
+    span = float(np.linalg.norm(pts[468] - pts[473]))
+    if not 50.0 <= span <= 300.0:
+        return None
+    return pts
 
 
 def _detect_from_worker(
@@ -2776,7 +2859,13 @@ def prepare_parameters(
 
 
 @torch.no_grad()
-def apply(rgb: torch.Tensor, params: dict[str, Any], worker: Any) -> torch.Tensor:
+def apply(
+    rgb: torch.Tensor,
+    params: dict[str, Any],
+    worker: Any,
+    *,
+    kps_478_crop: np.ndarray | None = None,
+) -> torch.Tensor:
     """Apply per-face iris color correction to a ``[3, 512, 512]`` RGB swap tensor."""
     if not params.get("IrisColorEnableToggle", False) or tuple(rgb.shape) != (
         3,
@@ -2790,15 +2879,19 @@ def apply(rgb: torch.Tensor, params: dict[str, Any], worker: Any) -> torch.Tenso
         if not strength or color is None:
             return rgb
 
-        # Downsample 512x512 -> 256x256 directly on the swap's device for GPU FaceLandmark478.
-        small_256 = (
-            torch.nn.functional.avg_pool2d(rgb.float(), 2, 2)
-            .clamp_(0.0, 255.0)
-            .div_(255.0)
-            .unsqueeze(0)
-            .contiguous()
-        )
-        points = _detect_from_worker(worker, small_256)
+        # Reuse precomputed 478-pt crop landmarks when available (zero extra model
+        # inference); otherwise downsample 512x512 -> 256x256 directly on the swap's
+        # device for GPU FaceLandmark478 aligned inference.
+        points = _is_valid_478_points(kps_478_crop)
+        if points is None:
+            small_256 = (
+                torch.nn.functional.avg_pool2d(rgb.float(), 2, 2)
+                .clamp_(0.0, 255.0)
+                .div_(255.0)
+                .unsqueeze(0)
+                .contiguous()
+            )
+            points = _detect_from_worker(worker, small_256)
         if points is None:
             return rgb
 

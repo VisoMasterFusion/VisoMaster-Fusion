@@ -878,6 +878,9 @@ class FunctionWorker:
 
     def get_last_track_ids(self) -> list[int | None]:
         """Return per-face ByteTrack IDs aligned with the latest ``run_detect`` call."""
+        getter = getattr(self.face_detectors, "get_last_track_ids", None)
+        if callable(getter):
+            return list(getter() or [])
         return list(getattr(self.face_detectors, "last_track_ids", []) or [])
 
     # --- Frame Enhancer & Utility Wrappers ---
@@ -981,9 +984,15 @@ class FunctionWorker:
         parameters: dict,
         control: dict,
         driving_kps: Any = None,
+        target_kps: Any = None,
     ) -> torch.Tensor:
         return self.frame_edits.apply_face_expression_restorer(
-            original_face_512, swap, parameters, control, driving_kps=driving_kps
+            original_face_512,
+            swap,
+            parameters,
+            control,
+            driving_kps=driving_kps,
+            target_kps=target_kps,
         )
 
     def swap_edit_face_core(
@@ -992,9 +1001,10 @@ class FunctionWorker:
         original_face: torch.Tensor,
         parameters: dict,
         control: dict,
+        target_kps: Any = None,
     ) -> torch.Tensor:
         return self.frame_edits.swap_edit_face_core(
-            swap, original_face, parameters, control
+            swap, original_face, parameters, control, target_kps=target_kps
         )
 
     def swap_edit_face_core_makeup(
@@ -1412,6 +1422,8 @@ class FunctionWorker:
         osdface_latent_strength: float = 1.0,
         redetect_reference: bool = False,
         blend_dst: np.ndarray | None = None,
+        cached_redetected_kps: np.ndarray | None = None,
+        redetect_attempted: bool = False,
     ) -> torch.Tensor:
         return self.face_restorers.apply_facerestorer(
             swapped_face_upscaled,
@@ -1426,6 +1438,8 @@ class FunctionWorker:
             osdface_latent_strength=osdface_latent_strength,
             redetect_reference=redetect_reference,
             blend_dst=blend_dst,
+            cached_redetected_kps=cached_redetected_kps,
+            redetect_attempted=redetect_attempted,
         )
 
     def apply_reaging(

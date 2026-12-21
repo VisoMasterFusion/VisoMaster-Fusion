@@ -218,6 +218,7 @@ class FaceDetectors:
         self._tracker_frame_seq: int = 0
         self._low_match_streak: int = 0
         self._scene_cut_baseline_ids: set[int] = set()
+        self._last_track_ids_lock = threading.Lock()
         self.last_track_ids: list[int | None] = []
         self.lambda_s = 0.3  # Smoothing factor for cumulative scores
 
@@ -422,6 +423,7 @@ class FaceDetectors:
         max_num,
         skip_nms=False,
         has_rotations: bool = False,
+        use_keypoint_nms: bool = True,
     ):
         """
         Performs GPU-accelerated NMS, automatic heuristic sorting, and filtering on raw detections.
@@ -484,16 +486,22 @@ class FaceDetectors:
         # 2. KEYPOINT-AWARE NON-MAXIMUM SUPPRESSION (NMS)
         # ----------------------------------------------------------------------
         if not skip_nms:
-            # Keeps distinct overlapping/embracing faces whose 5-point landmarks
-            # are well separated, while suppressing true duplicate boxes.
-            keep_indices = self.apply_keypoint_aware_nms(
-                bboxes_tensor,
-                scores_tensor,
-                kpss_tensor,
-                base_iou_threshold=0.40,
-                hard_duplicate_iou=0.70,
-                min_kps_separation_ratio=0.30,
-            )
+            if use_keypoint_nms:
+                # Keeps distinct overlapping/embracing faces whose 5-point landmarks
+                # are well separated, while suppressing true duplicate boxes.
+                keep_indices = self.apply_keypoint_aware_nms(
+                    bboxes_tensor,
+                    scores_tensor,
+                    kpss_tensor,
+                    base_iou_threshold=0.40,
+                    hard_duplicate_iou=0.70,
+                    min_kps_separation_ratio=0.30,
+                )
+            else:
+                # Box-only detectors (e.g. VR180 YOLO) synthesize upright keypoints
+                # per rotation angle; standard box NMS cleanly deduplicates across
+                # multi-angle passes without synthetic keypoint disagreement.
+                keep_indices = nms(bboxes_tensor, scores_tensor, iou_threshold=0.40)
             det_boxes = bboxes_tensor[keep_indices]
             det_kpss = kpss_tensor[keep_indices]
             det_scores = scores_tensor[keep_indices]
@@ -774,6 +782,7 @@ class FaceDetectors:
         bypass_bytetrack: bool = False,
         control_override: dict | None = None,
         return_scores: bool = False,
+        return_track_ids: bool = False,
         pad_frac: float = 0.0,
         large_face_pad_fallback: bool = True,
         **kwargs: Any,
@@ -796,39 +805,74 @@ class FaceDetectors:
         if bypass_bytetrack:
             use_bytetrack = False
 
+        def _pack_return(
+            d_out: Any,
+            k5_out: Any,
+            ka_out: Any,
+            sc_out: Any,
+            tids_out: list[int | None],
+        ) -> tuple:
+            if return_scores and return_track_ids:
+                return d_out, k5_out, ka_out, sc_out, tids_out
+            if return_scores:
+                return d_out, k5_out, ka_out, sc_out
+            if return_track_ids:
+                return d_out, k5_out, ka_out, tids_out
+            return d_out, k5_out, ka_out
+
         # FULL DETECTION FALLBACK
         detector = self.detector_map.get(detect_mode)
         if not detector:
-            if return_scores:
-                return (
-                    np.empty((0, 4)),
-                    np.empty((0, 5, 2)),
-                    np.empty((0,), dtype=object),
-                    np.empty((0,), dtype=np.float32),
-                )
-            return np.empty((0, 4)), np.empty((0, 5, 2)), np.empty((0,), dtype=object)
+            return _pack_return(
+                np.empty((0, 4)),
+                np.empty((0, 5, 2)),
+                np.empty((0,), dtype=object),
+                np.empty((0,), dtype=np.float32),
+                [],
+            )
 
         model_name = detector["model_name"]
         # FD-RACE-01: serialise model switch without holding _ort_model_lock across
         # unload_model() (which acquires mp.model_lock -> prevents AB-BA deadlock).
+        # Avoid evicting a resident VR180 bbox-only detector when a worker runs a
+        # one-off bypass_bytetrack 5-pt crop detection (e.g. RetinaFace), and avoid
+        # evicting RetinaFace when VR180 switches into a bbox-only detector while
+        # VR180ModeEnableToggle is active (since VR perspective crops need RetinaFace).
+        _vr_bbox_only_models = ("YoloFace11nVR180", "YoloFace12nVR180")
         with self._ort_model_lock:
             prev_detector_model = self.current_detector_model
-            self.current_detector_model = model_name
-        if prev_detector_model and prev_detector_model != model_name:
+            keep_resident_vr = (
+                bypass_bytetrack
+                and prev_detector_model in _vr_bbox_only_models
+                and model_name not in _vr_bbox_only_models
+            )
+            keep_retinaface_for_vr = (
+                bypass_bytetrack
+                and bool(control.get("VR180ModeEnableToggle", False))
+                and prev_detector_model == "RetinaFace"
+                and model_name in _vr_bbox_only_models
+            )
+            if not keep_resident_vr:
+                self.current_detector_model = model_name
+        if (
+            prev_detector_model
+            and prev_detector_model != model_name
+            and not keep_resident_vr
+            and not keep_retinaface_for_vr
+        ):
             self.models_processor.unload_model(prev_detector_model)
         ort_session = self.models_processor.load_model(model_name)
         if not ort_session:
             print(
                 f"[ERROR] {model_name} model failed to load or is not available. Skipping detection."
             )
-            if return_scores:
-                return (
-                    np.empty((0, 4)),
-                    np.empty((0, 5, 2)),
-                    np.empty((0,), dtype=object),
-                    np.empty((0,), dtype=np.float32),
-                )
-            return np.empty((0, 4)), np.empty((0, 5, 2)), np.empty((0,), dtype=object)
+            return _pack_return(
+                np.empty((0, 4)),
+                np.empty((0, 5, 2)),
+                np.empty((0,), dtype=object),
+                np.empty((0,), dtype=np.float32),
+                [],
+            )
 
         detection_function = detector["function"]
 
@@ -1092,7 +1136,7 @@ class FaceDetectors:
                 # but refine_landmarks logic handles it
                 kpss = np.array(tracked_kpss_all, dtype=object)
                 score_values = np.array(tracked_scores, dtype=np.float32).flatten()
-                self.last_track_ids = tracked_ids
+                track_ids_out: list[int | None] = list(tracked_ids)
             else:
                 # BT-12 / BT-14: no confirmed tracks yet (first frame, scene cut, or
                 # tracker reset after seek).  Fall back to raw detector output so that
@@ -1104,16 +1148,31 @@ class FaceDetectors:
                         if len(det_scores) == len(det)
                         else np.full(len(det), 0.9, dtype=np.float32)
                     )
-                    self.last_track_ids = [None] * len(det)
+                    track_ids_out = [None] * len(det)
                     # det, kpss_5, kpss already hold the raw detector output — keep them
                 else:
                     det = np.empty((0, 4), dtype=np.float32)
                     kpss_5 = np.empty((0, 5, 2), dtype=np.float32)
                     kpss = np.empty((0,), dtype=object)
                     score_values = np.empty((0,), dtype=np.float32)
-                    self.last_track_ids = []
+                    track_ids_out = []
+            _tid_lock = getattr(self, "_last_track_ids_lock", None)
+            if _tid_lock is not None:
+                with _tid_lock:
+                    self.last_track_ids = list(track_ids_out)
+            else:
+                self.last_track_ids = list(track_ids_out)
         else:
-            self.last_track_ids = [None] * len(det)
+            track_ids_out = [None] * len(det)
+            # Concurrent worker calls pass bypass_bytetrack=True; never clobber the
+            # sequential detector thread's ByteTrack IDs from a worker thread.
+            if not bypass_bytetrack:
+                _tid_lock = getattr(self, "_last_track_ids_lock", None)
+                if _tid_lock is not None:
+                    with _tid_lock:
+                        self.last_track_ids = list(track_ids_out)
+                else:
+                    self.last_track_ids = list(track_ids_out)
 
         # Optionally refine landmarks (if the user wants detailed landmarks)
         bytetrack_active = use_bytetrack and BYTETracker is not None
@@ -1130,13 +1189,17 @@ class FaceDetectors:
                 from_points,
                 **kwargs,
             )
-            if return_scores:
-                return det_r, kpss_5_r, kpss_r, scores_r
-            return det_r, kpss_5_r, kpss_r
+            return _pack_return(det_r, kpss_5_r, kpss_r, scores_r, track_ids_out)
 
-        if return_scores:
-            return det, kpss_5, kpss, current_scores
-        return det, kpss_5, kpss
+        return _pack_return(det, kpss_5, kpss, current_scores, track_ids_out)
+
+    def get_last_track_ids(self) -> list[int | None]:
+        """Thread-safe snapshot of the last sequential ByteTrack track IDs."""
+        _tid_lock = getattr(self, "_last_track_ids_lock", None)
+        if _tid_lock is not None:
+            with _tid_lock:
+                return list(getattr(self, "last_track_ids", []) or [])
+        return list(getattr(self, "last_track_ids", []) or [])
 
     def reset_tracker(self):
         """Reset the ByteTracker and its history (call on video seek or toggle to discard stale state)."""
@@ -1154,6 +1217,11 @@ class FaceDetectors:
                 pass
         with self._track_history_lock:
             self.track_history.clear()
+        _tid_lock = getattr(self, "_last_track_ids_lock", None)
+        if _tid_lock is not None:
+            with _tid_lock:
+                self.last_track_ids = []
+        else:
             self.last_track_ids = []
 
     def _calculate_iou(self, boxA, boxB):
@@ -1737,16 +1805,7 @@ class FaceDetectors:
         scores_list, bboxes_list, kpss_list = [], [], []
         cx, cy = final_input_size[0] / 2, final_input_size[1] / 2
 
-        # VR180 detectors output boxes with synthetic upright keypoints (no orientation
-        # cue), so running 4 auto-rotation angles only causes 4 synthetic copies to
-        # compete randomly in NMS. Keep angle 0 when multi-angle auto-rotation is passed.
-        effective_angles = (
-            [0]
-            if (len(rotation_angles) > 1 and 0 in rotation_angles)
-            else rotation_angles
-        )
-
-        for angle in effective_angles:
+        for angle in rotation_angles:
             if angle != 0:
                 aimg, M = faceutil.transform(
                     det_img, (cx, cy), input_size[0], 1.0, angle
@@ -1825,6 +1884,7 @@ class FaceDetectors:
             det_scale,
             kwargs.get("max_num"),
             has_rotations=len(rotation_angles) > 1,
+            use_keypoint_nms=False,
         )
         if det is None:
             return (
@@ -1864,16 +1924,7 @@ class FaceDetectors:
         scores_list, bboxes_list, kpss_list = [], [], []
         cx, cy = final_input_size[0] / 2, final_input_size[1] / 2
 
-        # VR180 detectors output boxes with synthetic upright keypoints (no orientation
-        # cue), so running 4 auto-rotation angles only causes 4 synthetic copies to
-        # compete randomly in NMS. Keep angle 0 when multi-angle auto-rotation is passed.
-        effective_angles = (
-            [0]
-            if (len(rotation_angles) > 1 and 0 in rotation_angles)
-            else rotation_angles
-        )
-
-        for angle in effective_angles:
+        for angle in rotation_angles:
             if angle != 0:
                 aimg, M = faceutil.transform(
                     det_img, (cx, cy), input_size[0], 1.0, angle
@@ -1952,6 +2003,7 @@ class FaceDetectors:
             det_scale,
             kwargs.get("max_num"),
             has_rotations=len(rotation_angles) > 1,
+            use_keypoint_nms=False,
         )
         if det is None:
             return (

@@ -1088,16 +1088,17 @@ def warp_face_by_face_landmark_5(
             img[:, ry1:ry2, rx1:rx2] if img.dim() == 3 else img[:, :, ry1:ry2, rx1:rx2]
         )
         img_b = src_slice.unsqueeze(0) if src_slice.dim() == 3 else src_slice
-        M_tensor = torch.from_numpy(M_roi).float().unsqueeze(0).to(img.device)
+        M_use = M_roi
     else:
         img_b = img.unsqueeze(0) if img.dim() == 3 else img
-        M_tensor = torch.from_numpy(M).float().unsqueeze(0).to(img.device)
+        M_use = M
 
-    img_warped = kgm.warp_affine(
+    img_warped = warp_affine_fast(
         img_b.float(),
-        M_tensor,
+        M_use,
         dsize=(image_size, image_size),
         mode=mode_kgm,
+        padding_mode="zeros",
         align_corners=True,
     ).squeeze(0)
 
@@ -3064,6 +3065,16 @@ def transform_img_kgm(
         _dsize = tuple(dsize)
     else:
         _dsize = (dsize, dsize)
+
+    if padding_mode != "fill" and align_corners:
+        return warp_affine_fast(
+            img,
+            M,
+            dsize=(_dsize[0], _dsize[1]),
+            mode=mode,
+            padding_mode=padding_mode,
+            align_corners=True,
+        )
 
     # Convert M to a torch tensor if it is a numpy.ndarray
     if isinstance(M, np.ndarray):

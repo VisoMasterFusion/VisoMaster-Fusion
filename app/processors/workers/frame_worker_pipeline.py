@@ -2293,6 +2293,7 @@ class PipelineProcessor:
         yawnet_deg: float | None = None,
         source_img_for_crop: torch.Tensor | None = None,
         neighbor_faces_kps5: list[np.ndarray] | None = None,
+        raw_kps_5: np.ndarray | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """
         Core function for face swapping. Handles:
@@ -2309,6 +2310,7 @@ class PipelineProcessor:
         control = control if control is not None else {}
         swapper_model = parameters["SwapModelSelection"]
         itex = 1  # FW-BUG-10: default before any branching to prevent NameError
+        geom_kps_5 = raw_kps_5 if raw_kps_5 is not None else kps_5
 
         # OPTIMIZED: Lightweight functional resize wrapper to prevent VRAM fragmentation
         # and GC stutters caused by inline v2.Resize class instantiation.
@@ -2476,13 +2478,12 @@ class PipelineProcessor:
             original_face_256_unscaled if face_scale_shrinking else original_face_256
         )
 
-        # OPTIMIZATION: Transform full-frame smoothed keypoints to the 512x512 crop space
+        # OPTIMIZATION: Transform full-frame smoothed 203 keypoints to the 512x512 crop space
         kps_all_crop = None
         if kps_203 is not None and len(kps_203) == 203 and not np.all(kps_203 == 0):
             raw_kps_crop = tform(kps_203)
             kps_all_crop = np.array(raw_kps_crop, dtype=np.float32)
-        elif kps is not None and len(kps) > 0 and not np.all(kps == 0):
-            # Fallback: Project active primary landmarks (HRFFA 68, TUFA 314, WFLW 98)
+        elif kps is not None and len(kps) == 203 and not np.all(kps == 0):
             raw_kps_crop = tform(kps)
             kps_all_crop = np.array(raw_kps_crop, dtype=np.float32)
 
@@ -2832,7 +2833,7 @@ class PipelineProcessor:
 
         # --- DYNAMIC MASKS INITIALIZATION ---
         current_swap_h, current_swap_w = swap.shape[1], swap.shape[2]
-        yaw_deg, pitch_deg = faceutil.calc_face_yaw_pitch(kps_5)
+        yaw_deg, pitch_deg = faceutil.calc_face_yaw_pitch(geom_kps_5)
 
         # Degrees away from facing the camera, for the occluder / XSeg profile safeguard
         # only. When YawNet ran for this face we use its true full-circle angle; without
@@ -2853,7 +2854,7 @@ class PipelineProcessor:
             current_swap_w,
             self.worker.models_processor.device,
             parameters,
-            kps_5,
+            geom_kps_5,
             tform,
         )
 
@@ -3180,10 +3181,6 @@ class PipelineProcessor:
                 print(f"[WARN] Semantic occlusion gate skipped: {e}")
             semantic_gate_applied = True
 
-        M_ref = cast(np.ndarray, tform.params)[0:2]
-        ones_column_ref = np.ones((kps_5.shape[0], 1), dtype=np.float32)
-        kps_ref = np.hstack([kps_5, ones_column_ref]) @ M_ref.T
-
         _blend_dst_fn = getattr(self.worker, "get_swapper_canonical_template", None)
         _frontal_dst_raw = (
             _blend_dst_fn(swapper_model) if callable(_blend_dst_fn) else None
@@ -3217,20 +3214,23 @@ class PipelineProcessor:
         swap = torch.clamp(swap, 0.0, 255.0)
         geometry_modified = bool(apply_pre_swap_shaping)
         geometry_version: int = 1 if geometry_modified else 0
-        denoiser_redetected_kps: np.ndarray | None = None
-        denoiser_redetected_version: int = 0
+        post_edit_redetected_kps: np.ndarray | None = None
+        post_edit_redetected_version: int = 0
 
-        def _resolve_denoiser_blend_dst(
+        def _resolve_post_edit_kps_5(
             cur_swap: torch.Tensor,
         ) -> np.ndarray | None:
-            nonlocal denoiser_redetected_kps, denoiser_redetected_version
-            if geometry_modified and denoiser_redetected_version != geometry_version:
+            """Shared geometry_version-keyed 5-pt re-detection cache used by Denoiser and Restorers."""
+            nonlocal post_edit_redetected_kps, post_edit_redetected_version
+            if not geometry_modified:
+                return None
+            if post_edit_redetected_version != geometry_version:
                 from app.helpers.miscellaneous import (
                     resolve_detector_input_size,
                     resolve_kps5_detector_mode,
                 )
 
-                denoiser_redetected_kps = None
+                post_edit_redetected_kps = None
                 det_mode = resolve_kps5_detector_mode(control, bbox_only_fallback=None)
                 if det_mode is not None:
                     try:
@@ -3267,17 +3267,23 @@ class PipelineProcessor:
                                     cand_kps[:, 1] = (cand_kps[:, 1] + 0.5) * (
                                         512.0 / float(cur_h)
                                     ) - 0.5
-                                denoiser_redetected_kps = cand_kps
+                                post_edit_redetected_kps = cand_kps
                     except Exception:
-                        denoiser_redetected_kps = None
-                denoiser_redetected_version = geometry_version
+                        post_edit_redetected_kps = None
+                post_edit_redetected_version = geometry_version
+            return post_edit_redetected_kps
+
+        def _resolve_denoiser_blend_dst(
+            cur_swap: torch.Tensor,
+        ) -> np.ndarray | None:
+            redetected_kps = _resolve_post_edit_kps_5(cur_swap)
             ffhq_kps = getattr(self.worker.models_processor, "FFHQ_kps", None)
             if ffhq_kps is None:
                 from app.processors.models_data import FFHQ_KPS
 
                 ffhq_kps = FFHQ_KPS
             candidates = (
-                (denoiser_redetected_kps, swapper_blend_dst, frontal_blend_dst)
+                (redetected_kps, swapper_blend_dst, frontal_blend_dst)
                 if geometry_modified
                 else (swapper_blend_dst, frontal_blend_dst)
             )
@@ -3289,6 +3295,70 @@ class PipelineProcessor:
                 ):
                     return cand_dst
             return None
+
+        def _effective_crop_kps_5() -> np.ndarray:
+            """Return post-edit re-detected 5-pt crop landmarks if already cached for this geometry_version."""
+            if (
+                geometry_modified
+                and post_edit_redetected_version == geometry_version
+                and post_edit_redetected_kps is not None
+            ):
+                return post_edit_redetected_kps
+            return kps_ref
+
+        def _call_restorer_with_shared_ref_cache(
+            restorer_img: torch.Tensor,
+            det_type: str,
+            restorer_type: str,
+            blend_val: float,
+            fidelity_val: float,
+            det_score: float,
+            *,
+            slot_id: int,
+            osdface_timestep: int,
+            osdface_latent_strength: float,
+        ) -> torch.Tensor:
+            cached_ref_kps: np.ndarray | None = None
+            extra_kw: dict[str, Any] = {}
+            if geometry_modified and det_type == "Reference":
+                cached_ref_kps = _resolve_post_edit_kps_5(restorer_img)
+                # Negative cache: _resolve_post_edit_kps_5 already attempted detection
+                # for this geometry_version; forward redetect_attempted=True so
+                # FaceRestorers never re-runs run_detect on every pass/slot when None.
+                extra_kw["redetect_attempted"] = True
+            if cached_ref_kps is not None:
+                extra_kw["cached_redetected_kps"] = cached_ref_kps
+            try:
+                return self.worker.function_worker.apply_facerestorer(
+                    restorer_img,
+                    det_type,
+                    restorer_type,
+                    blend_val,
+                    fidelity_val,
+                    det_score,
+                    kps_ref,
+                    slot_id=slot_id,
+                    osdface_timestep=osdface_timestep,
+                    osdface_latent_strength=osdface_latent_strength,
+                    redetect_reference=geometry_modified,
+                    blend_dst=swapper_blend_dst,
+                    **extra_kw,
+                )
+            except TypeError:
+                return self.worker.function_worker.apply_facerestorer(
+                    restorer_img,
+                    det_type,
+                    restorer_type,
+                    blend_val,
+                    fidelity_val,
+                    det_score,
+                    kps_ref,
+                    slot_id=slot_id,
+                    osdface_timestep=osdface_timestep,
+                    osdface_latent_strength=osdface_latent_strength,
+                    redetect_reference=geometry_modified,
+                    blend_dst=swapper_blend_dst,
+                )
 
         # --- FACE EDITING (Beginning) ---
         # Expression Restorer beginning
@@ -3304,6 +3374,7 @@ class PipelineProcessor:
             )
             and parameters["FaceExpressionBeforeTypeSelection"] == "Beginning"
         ):
+            _expr_target_kps = _effective_crop_kps_5()
             if parameters.get("FaceExpressionModeSelection", "Advanced") == "Recast":
                 swap = self.worker.function_worker.apply_perform_recast(
                     original_face_512,
@@ -3311,7 +3382,7 @@ class PipelineProcessor:
                     cast(dict, parameters),
                     cast(dict, control),
                     driving_kps=kps_all_crop,
-                    target_kps=kps_ref,
+                    target_kps=_expr_target_kps,
                 )
             else:
                 swap = self.worker.function_worker.apply_face_expression_restorer(
@@ -3320,6 +3391,7 @@ class PipelineProcessor:
                     cast(dict, parameters),
                     cast(dict, control),
                     driving_kps=kps_all_crop,
+                    target_kps=_expr_target_kps,
                 )
                 geometry_modified = True
                 geometry_version += 1
@@ -3351,7 +3423,7 @@ class PipelineProcessor:
                 .contiguous()
             )
             swap = self.worker.function_worker.swap_edit_face_core(
-                swap, swap, parameters, control
+                swap, swap, parameters, control, target_kps=_effective_crop_kps_5()
             )
             geometry_modified = True
             geometry_version += 1
@@ -3365,7 +3437,7 @@ class PipelineProcessor:
             == "Beginning"
         ):
             swap = self.worker.function_worker.apply_face_shaping_gpu(
-                swap, kps_ref, parameters
+                swap, _effective_crop_kps_5(), parameters
             )
             geometry_modified = True
             geometry_version += 1
@@ -3441,21 +3513,18 @@ class PipelineProcessor:
             swap_original = swap.clone()
             swap_restorecalc = swap.clone()
             for _ in range(restorer1_passes):
-                swap_restorecalc = self.worker.function_worker.apply_facerestorer(
+                swap_restorecalc = _call_restorer_with_shared_ref_cache(
                     swap_restorecalc,
                     parameters["FaceRestorerDetTypeSelection"],
                     parameters["FaceRestorerTypeSelection"],
                     parameters["FaceRestorerBlendSlider"],
                     parameters["FaceFidelityWeightDecimalSlider"],
                     control["DetectorScoreSlider"],
-                    kps_ref,
                     slot_id=1,
                     osdface_timestep=parameters.get("OSDFaceTimestepSlider", 399),
                     osdface_latent_strength=parameters.get(
                         "OSDFaceLatentStrengthDecimalSlider", 1.0
                     ),
-                    redetect_reference=geometry_modified,
-                    blend_dst=swapper_blend_dst,
                 )
             # When manual blend is active (non-auto), blend immediately so downstream
             # FaceParser sees the actual blended face rather than the unblended 100% pass.
@@ -3575,13 +3644,13 @@ class PipelineProcessor:
                     )
                 swap_mask_noFP.mul_(mask_clip)
 
-        # Restore Eyes/Mouth
+        # Restore Eyes/Mouth (anchor to unadjusted target geometry in unscaled crop space)
         if parameters.get("RestoreMouthEnableToggle", False) or parameters.get(
             "RestoreEyesEnableToggle", False
         ):
-            M = cast(np.ndarray, tform.params)[0:2]
-            ones_column = np.ones((kps_5.shape[0], 1), dtype=np.float32)
-            dst_kps_5 = np.hstack([kps_5, ones_column]) @ M.T
+            M = cast(np.ndarray, tform_original.params)[0:2]
+            ones_column = np.ones((geom_kps_5.shape[0], 1), dtype=np.float32)
+            dst_kps_5 = np.hstack([geom_kps_5, ones_column]) @ M.T
 
             img_swap_mask = torch.ones(
                 (1, 512, 512),
@@ -3754,6 +3823,7 @@ class PipelineProcessor:
             and parameters["FaceExpressionBeforeTypeSelection"]
             == "After First Restorer"
         ):
+            _expr_target_kps = _effective_crop_kps_5()
             if parameters.get("FaceExpressionModeSelection", "Advanced") == "Recast":
                 swap = self.worker.function_worker.apply_perform_recast(
                     original_face_512,
@@ -3761,7 +3831,7 @@ class PipelineProcessor:
                     cast(dict, parameters),
                     cast(dict, control),
                     driving_kps=kps_all_crop,
-                    target_kps=kps_ref,
+                    target_kps=_expr_target_kps,
                 )
             else:
                 swap = self.worker.function_worker.apply_face_expression_restorer(
@@ -3770,6 +3840,7 @@ class PipelineProcessor:
                     cast(dict, parameters),
                     cast(dict, control),
                     driving_kps=kps_all_crop,
+                    target_kps=_expr_target_kps,
                 )
                 geometry_modified = True
                 geometry_version += 1
@@ -3797,7 +3868,11 @@ class PipelineProcessor:
                 .contiguous()
             )
             swap = self.worker.function_worker.swap_edit_face_core(
-                swap, swap_restorecalc, parameters, control
+                swap,
+                swap_restorecalc,
+                parameters,
+                control,
+                target_kps=_effective_crop_kps_5(),
             )
             geometry_modified = True
             geometry_version += 1
@@ -3822,7 +3897,7 @@ class PipelineProcessor:
             == "After First Restorer"
         ):
             swap = self.worker.function_worker.apply_face_shaping_gpu(
-                swap, kps_ref, parameters
+                swap, _effective_crop_kps_5(), parameters
             )
             geometry_modified = True
             geometry_version += 1
@@ -3850,21 +3925,18 @@ class PipelineProcessor:
             swap_original2 = swap.clone()
             swap2 = swap.clone()
             for _ in range(restorer2_passes):
-                swap2 = self.worker.function_worker.apply_facerestorer(
+                swap2 = _call_restorer_with_shared_ref_cache(
                     swap2,
                     parameters["FaceRestorerDetType2Selection"],
                     parameters["FaceRestorerType2Selection"],
                     parameters["FaceRestorerBlend2Slider"],
                     parameters["FaceFidelityWeight2DecimalSlider"],
                     control["DetectorScoreSlider"],
-                    kps_ref,
                     slot_id=2,
                     osdface_timestep=parameters.get("OSDFaceTimestep2Slider", 399),
                     osdface_latent_strength=parameters.get(
                         "OSDFaceLatentStrength2DecimalSlider", 1.0
                     ),
-                    redetect_reference=geometry_modified,
-                    blend_dst=swapper_blend_dst,
                 )
             swap = self._apply_restorer_with_auto(
                 swap,
@@ -3893,6 +3965,7 @@ class PipelineProcessor:
             and parameters["FaceExpressionBeforeTypeSelection"]
             == "After Second Restorer"
         ):
+            _expr_target_kps = _effective_crop_kps_5()
             if parameters.get("FaceExpressionModeSelection", "Advanced") == "Recast":
                 swap = self.worker.function_worker.apply_perform_recast(
                     original_face_512,
@@ -3900,7 +3973,7 @@ class PipelineProcessor:
                     cast(dict, parameters),
                     cast(dict, control),
                     driving_kps=kps_all_crop,
-                    target_kps=kps_ref,
+                    target_kps=_expr_target_kps,
                 )
             else:
                 swap = self.worker.function_worker.apply_face_expression_restorer(
@@ -3909,6 +3982,7 @@ class PipelineProcessor:
                     cast(dict, parameters),
                     cast(dict, control),
                     driving_kps=kps_all_crop,
+                    target_kps=_expr_target_kps,
                 )
                 geometry_modified = True
                 geometry_version += 1
@@ -3932,7 +4006,7 @@ class PipelineProcessor:
                 .contiguous()
             )
             swap = self.worker.function_worker.swap_edit_face_core(
-                swap, swap, parameters, control
+                swap, swap, parameters, control, target_kps=_effective_crop_kps_5()
             )
             geometry_modified = True
             geometry_version += 1
@@ -3953,7 +4027,7 @@ class PipelineProcessor:
             == "After Second Restorer"
         ):
             swap = self.worker.function_worker.apply_face_shaping_gpu(
-                swap, kps_ref, parameters
+                swap, _effective_crop_kps_5(), parameters
             )
             geometry_modified = True
             geometry_version += 1
@@ -4331,7 +4405,7 @@ class PipelineProcessor:
                 .contiguous()
             )
             swap = self.worker.function_worker.swap_edit_face_core(
-                swap, swap, parameters, control
+                swap, swap, parameters, control, target_kps=_effective_crop_kps_5()
             )
             geometry_modified = True
             geometry_version += 1
@@ -4352,7 +4426,7 @@ class PipelineProcessor:
             == "After Texture Transfer"
         ):
             swap = self.worker.function_worker.apply_face_shaping_gpu(
-                swap, kps_ref, parameters
+                swap, _effective_crop_kps_5(), parameters
             )
             geometry_modified = True
             geometry_version += 1
@@ -4418,21 +4492,18 @@ class PipelineProcessor:
             swap_original2 = swap.clone()
             swap2 = swap.clone()
             for _ in range(restorer2_passes):
-                swap2 = self.worker.function_worker.apply_facerestorer(
+                swap2 = _call_restorer_with_shared_ref_cache(
                     swap2,
                     parameters["FaceRestorerDetType2Selection"],
                     parameters["FaceRestorerType2Selection"],
                     parameters["FaceRestorerBlend2Slider"],
                     parameters["FaceFidelityWeight2DecimalSlider"],
                     control["DetectorScoreSlider"],
-                    kps_ref,
                     slot_id=2,
                     osdface_timestep=parameters.get("OSDFaceTimestep2Slider", 399),
                     osdface_latent_strength=parameters.get(
                         "OSDFaceLatentStrength2DecimalSlider", 1.0
                     ),
-                    redetect_reference=geometry_modified,
-                    blend_dst=swapper_blend_dst,
                 )
             swap = self._apply_restorer_with_auto(
                 swap,
@@ -4648,7 +4719,7 @@ class PipelineProcessor:
         # onto an embracing or adjacent partner's face in the same aligned 512px crop.
         if neighbor_faces_kps5:
             neighbor_shield = build_neighbor_face_exclusion_mask(
-                kps_5,
+                geom_kps_5,
                 neighbor_faces_kps5,
                 tform_original,
                 mask_size=int(swap_mask.shape[-1]),
@@ -4705,7 +4776,22 @@ class PipelineProcessor:
         ):
             from app.processors import iris_color
 
-            swap = iris_color.apply(swap, parameters, self.worker)
+            _iris_kps_478 = (
+                np.array(tform(kps), dtype=np.float32)
+                if (
+                    not geometry_modified
+                    and kps is not None
+                    and len(kps) == 478
+                    and not np.all(kps == 0)
+                )
+                else None
+            )
+            swap = iris_color.apply(
+                swap,
+                parameters,
+                self.worker,
+                kps_478_crop=_iris_kps_478,
+            )
 
         # Artefacts: Jpeg
         if parameters["JPEGCompressionEnableToggle"]:

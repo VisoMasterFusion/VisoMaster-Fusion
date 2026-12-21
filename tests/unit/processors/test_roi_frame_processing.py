@@ -811,3 +811,175 @@ def test_sequential_playback_with_precomputed_face_metadata_does_not_raise_unbou
         img_tensor, control, threading.Event()
     )
     assert tuple(out_tensor.shape) == (3, h, w)
+
+
+def test_frame_worker_unpacks_typed_frame_detections_bundle_and_single_frame_stateless_delegation():
+    """FrameWorker.run unpacks 5-tuple FrameDetections (including head_bboxes) alongside
+    legacy 8/9/10-tuples, and StandardProcessor single-frame delegates to stateless run_bundle."""
+    import queue as py_queue
+    from app.processors.video_utils.sequential_detector import (
+        FrameDetections,
+        SequentialDetector,
+    )
+
+    seen_unpacks: list[tuple[object, object, object]] = []
+
+    def _run_one(task_tuple):
+        q: py_queue.Queue = py_queue.Queue()
+        q.put(task_tuple)
+        q.put(None)
+        fw = FrameWorker.__new__(FrameWorker)
+        threading.Thread.__init__(fw, name="TestBundleWorker")
+        fw.is_pool_worker = True
+        fw.frame_queue = q
+        fw.stop_event = threading.Event()
+        fw.main_window = SimpleNamespace(
+            models_processor=SimpleNamespace(device_type="cpu", gpu_id=0)
+        )
+        fw.precomputed_embeddings = None
+        fw.precomputed_face_metadata = None
+        fw.precomputed_head_bboxes = None
+        fw.parameters = {}
+        fw.local_control_state_from_feeder = {}
+        fw.process_and_emit_task = lambda: seen_unpacks.append(
+            (
+                fw.precomputed_bboxes,
+                fw.precomputed_face_metadata,
+                fw.precomputed_head_bboxes,
+            )
+        )
+        fw._cleanup_worker_caches = lambda: None
+        fw.run()
+
+    bbox = np.array([[10.0, 10.0, 90.0, 90.0]], dtype=np.float32)
+    k5 = np.zeros((1, 5, 2), dtype=np.float32)
+    hb = np.array([[5.0, 5.0, 95.0, 100.0, 0.9]], dtype=np.float32)
+    meta = [{"track_id": 3, "locked_target_id": "1", "match_status": "matched"}]
+    bundle = FrameDetections(
+        bboxes=bbox,
+        kpss_5=k5,
+        kpss=k5,
+        kpss_203=np.empty((0, 203, 2), dtype=np.float32),
+        embeddings=("Inswapper128ArcFace", [np.ones(4, dtype=np.float32)]),
+        face_metadata=meta,
+        head_bboxes=hb,
+    )
+
+    _run_one((0, None, {}, {}, bundle))
+    _run_one((1, None, {}, {}, None))  # VR180 bypass bundle
+    assert seen_unpacks[0][0] is bbox
+    assert seen_unpacks[0][1] == meta
+    assert seen_unpacks[0][2] is hb
+    assert seen_unpacks[1] == (None, None, None)
+
+    # Verify StandardProcessor single-frame delegates to stateless SequentialDetector.run_bundle
+    emb = np.ones(4, dtype=np.float32)
+    k5_sf = np.array(
+        [[[200, 200], [312, 200], [256, 256], [215, 310], [297, 310]]],
+        dtype=np.float32,
+    )
+    box_sf = np.array([[150.0, 150.0, 362.0, 362.0]], dtype=np.float32)
+    target = SimpleNamespace(
+        face_id="1",
+        display_name="Face 1",
+        assigned_kv_map=None,
+        assigned_input_faces={},
+        assigned_input_embedding={"Inswapper128ArcFace": emb},
+        get_embedding=lambda _m: emb,
+    )
+    fw_stub = SimpleNamespace(
+        run_detect=lambda *_a, **_k: (
+            box_sf.copy(),
+            k5_sf.copy(),
+            None,
+            np.array([0.95], dtype=np.float32),
+        ),
+        run_recognize_direct=lambda *_a, **_k: (emb.copy(), None),
+        run_detect_landmark=lambda *_a, **_k: (k5_sf[0].copy(), np.zeros((68, 2), dtype=np.float32), []),
+        findCosineDistance=lambda a, b: 95.0,
+        get_arcface_model=lambda _m: "Inswapper128ArcFace",
+    )
+    mw_stub = SimpleNamespace(
+        models_processor=SimpleNamespace(device="cpu", device_type="cpu"),
+        function_worker=fw_stub,
+        target_faces={"1": target},
+        default_parameters=SimpleNamespace(
+            data={
+                "SwapModelSelection": "Inswapper128",
+                "DFMModelSelection": "",
+                "FaceAdjEnableToggle": False,
+                "FaceScaleAmountSlider": 0,
+                "FaceMakeupEnableToggle": False,
+                "HairMakeupEnableToggle": False,
+                "EyeBrowsMakeupEnableToggle": False,
+                "LipsMakeupEnableToggle": False,
+                "SimilarityThresholdSlider": 50,
+            }
+        ),
+    )
+    real_seq_det = SequentialDetector(mw_stub)
+    bundle_spy_calls: list[dict] = []
+    orig_run_bundle = real_seq_det.run_bundle
+
+    def _spy_run_bundle(*args, **kwargs):
+        bundle_spy_calls.append(dict(kwargs))
+        return orig_run_bundle(*args, **kwargs)
+
+    real_seq_det.run_bundle = _spy_run_bundle  # type: ignore[method-assign]
+
+    worker_sf = FrameWorker.__new__(FrameWorker)
+    worker_sf.is_single_frame = True
+    worker_sf.frame_number = 5
+    worker_sf.is_view_face_mask = False
+    worker_sf.is_view_face_compare = False
+    worker_sf.lock = threading.Lock()
+    worker_sf._MIN_FACE_PIXELS = 20
+    worker_sf.precomputed_bboxes = None
+    worker_sf.precomputed_kpss_5 = None
+    worker_sf.precomputed_kpss = None
+    worker_sf.precomputed_kpss_203 = None
+    worker_sf.precomputed_embeddings = None
+    worker_sf.precomputed_face_metadata = None
+    worker_sf.precomputed_head_bboxes = None
+    worker_sf.parameters = {"1": dict(mw_stub.default_parameters.data)}
+    worker_sf.local_control_state_from_feeder = {}
+    worker_sf.models_processor = mw_stub.models_processor
+    worker_sf.function_worker = fw_stub
+    worker_sf.main_window = mw_stub
+    worker_sf.video_processor = SimpleNamespace(
+        state_lock=threading.Lock(), sequential_detector=real_seq_det
+    )
+    worker_sf._apply_auto_mouth = lambda params, *_a, **_k: params
+    worker_sf.swap_core = lambda img, *_a, **_k: (img, None, None)
+
+    ctrl_sf = {
+        "swap_enabled": True,
+        "edit_enabled": False,
+        "ManualRotationEnableToggle": False,
+        "ManualRotationAngleSlider": 0,
+        "DetectorModelSelection": "RetinaFace",
+        "DetectorScoreSlider": 50,
+        "MaxFacesToDetectSlider": 5,
+        "LandmarkDetectToggle": False,
+        "LandmarkDetectModelSelection": "203",
+        "DetectFromPointsToggle": False,
+        "LandmarkDetectScoreSlider": 50,
+        "LandmarkMeanEyesToggle": False,
+        "AutoRotationToggle": False,
+        "ShowAllDetectedFacesBBoxToggle": False,
+        "ShowByteTrackBBoxToggle": False,
+        "ShowLandmarksEnableToggle": False,
+        "ShowYawNetRingToggle": False,
+        "YawNetEnableToggle": False,
+        "RecognitionModelSelection": "Inswapper128ArcFace",
+        "SimilarityTypeSelection": "Opal",
+        "ForceSwapToggle": True,
+        "SwapOnlyBestMatchEnableToggle": False,
+    }
+    out_sf = StandardProcessor(worker_sf).process_standard_frame(
+        torch.zeros((3, 512, 512), dtype=torch.uint8), ctrl_sf, threading.Event()
+    )
+    assert tuple(out_sf.shape) == (3, 512, 512)
+    assert len(bundle_spy_calls) == 1
+    assert bundle_spy_calls[0]["stateless"] is True
+    assert bundle_spy_calls[0]["skip_manual_rotation"] is True
