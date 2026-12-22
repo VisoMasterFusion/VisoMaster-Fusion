@@ -96,7 +96,7 @@ The main window is divided into these main areas:
 
 ### 3.4 Loading Media
 
-Load target media from a folder, individual files, or available webcams. Load source faces separately through the Input Faces area on the left. Saved embeddings can also be loaded separately. Each source face becomes a face card that can be assigned to one or more detected faces in the target media.
+Load target media from a folder, individual files, or available webcams. Load source faces separately through the Input Faces area on the left. Saved embeddings can also be loaded separately. Each source face becomes a face card that can be assigned to one or more detected faces in the target media. Several source photos can be saved together as a Face Set and loaded again with one click (Section 15.11).
 
 ---
 
@@ -799,13 +799,38 @@ These global swap-behavior settings live in the Settings tab and affect how sour
 | **Keep Selected Input Faces / Embeddings** | Keeps the current source-face or embedding selection when switching target media. |
 | **Swap Input Face only once** | Limits swapping to the best match for each input face instead of swapping every match above the threshold. |
 | **Maximum DFM Models to use** | Sets how many DFM models can remain loaded in memory at once. |
-| **Embedding Merge Method** | Controls whether merged embeddings use **Mean** or **Median**. |
+| **Embedding Merge Method** | Controls whether merged embeddings use **Mean** or **Median**. A Face Set keeps the method it was saved with (Section 15.11). |
 
 ### 15.10 Embedding Manager
 
 The **Advanced Embedding Editor** is available from the main UI. It loads `.json` embedding files produced by the face-card system, displays each stored identity as a named card, and lets you select, reorder, rename, and save embeddings between sessions. Main actions include **Load File(s)**, **Load Additive**, **Save As**, **Save Selected**, drag-and-drop reordering, multi-select with **Select All** / **Deselect All**, sorting (**Manual**, **Original**, **A-Z**, **Z-A**), and a search filter. Undo/redo is supported through Ctrl+Z / Ctrl+Shift+Z.
 
-### 15.11 Experimental Settings
+### 15.11 Face Sets
+
+A **Face Set** is a named group of source photos. Unlike a merged embedding, it keeps the photos: they can be added, removed, or replaced later, and the denoiser extracts its K/V maps from them, as for photos selected by hand. Face Sets are in the **FaceSet** tab, next to the embedding tabs.
+
+**Saving.** Select two or more input faces (Ctrl+click), then **Save Selected Faces** in the tab, or **Save selected faces as a Face Set** in the right-click menu of an input face. Choose a name, a merge method, and the main photo. The photos are copied; the originals are not touched, and no embedding is created. Identical photos are kept only once.
+
+**Loading.** Select a target face and click a set. Its photos are added to the Input Faces list and become the whole selection of that target face, replacing the input faces and embeddings assigned before. The result is the same as selecting the same photos by hand. Click the set in use again to release it. Each target face can use a different set.
+
+**Editing.** Right-click a set:
+
+| Action | Description |
+|---|---|
+| **Edit...** | Changes the name, the merge method, the main photo, or removes photos. |
+| **Add selected input faces...** | Adds the selected input faces to the set. |
+| **Open folder** | Shows the files of the set. |
+| **Delete to recycle bin...** | Sends the set and its copies of the photos to the recycle bin, after a confirmation. |
+
+**Merge method.** A set always uses the method it was saved with, and never changes the global **Embedding Merge Method**: other target faces are not affected. When photos are added to or removed from the selection, or an embedding is assigned with it, the selection is no longer the set and follows the global setting.
+
+**Main photo.** The main photo is marked with a star in the edit window. It is the first one by default. It is for features that need a single real photo and does not change the merge.
+
+**Storage.** By default the sets are in the `face_sets` folder of the application. **Folder...** selects another one, and it is remembered. Each set is one independent subfolder with the photos and a small `faceset.json`. To use a set on another installation, copy its subfolder into the Face Sets folder there and press **Refresh**.
+
+Workspaces and jobs refer to the photos inside the set folder: keep the folder in place as long as they are needed. A job uses the merge method and photos the set had when the job was saved.
+
+### 15.12 Experimental Settings
 
 The Settings tab also contains **Experimental settings (very experimental, better don't touch)**. These controls are intended for testing and troubleshooting rather than normal day-to-day use.
 
@@ -862,6 +887,7 @@ VisoMaster Fusion has two separate model optimisation processes:
 | **DFM** | DeepFaceLive Model. A custom pretrained face swap model format from the DeepFaceLive project. DFM files are placed in `onnxmodels/dfm_models/` and selected via the DeepFaceLive (DFM) swapper option. Uses Inswapper128ArcFace for recognition. |
 | **Embedding** | A fixed-length numerical vector encoding a face's identity, produced by an ArcFace model. Multiple source images can be merged into a single embedding using Mean or Median merge (Section 15.2) for more consistent swap results. |
 | **Face Re-Aging** | A Face Swap feature that transforms the assigned source face toward a target age before swapping. |
+| **Face Set** | A named, portable group of source photos that is loaded with one click and keeps its own merge method (Section 15.11). |
 | **FaceParser** | A semantic segmentation model that labels each pixel of a face crop into anatomical classes such as background, skin, hair, lips, eyes, nose, and neck. Used by the Face Parser Mask (Section 4.5.7), Mouth Fit & Align (Section 4.5.6), Tongue/Mouth Priority in the Occluder (Section 4.5.3), and the XSeg Mouth sub-option (Section 4.5.4). |
 | **GFPGAN** | A GAN-based face restoration model. Available in standard (v1.4) and high-resolution (1024) variants as a restorer option (Section 5). Repairs compression artifacts, blurring, and detail loss on the swapped face crop. |
 | **GhostFace** | A family of lightweight face swap models (GhostFace-v1, GhostFace-v2, GhostFace-v3) available in VisoMaster Fusion. All variants use GhostArcFace for recognition. |
