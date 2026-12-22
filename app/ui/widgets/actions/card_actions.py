@@ -163,7 +163,7 @@ def clear_merged_embeddings(main_window: "MainWindow"):
     states = getattr(main_window, "embedding_tab_states", None)
     tabs = getattr(main_window, "embeddingTabs", None)
     if states and tabs is not None:
-        idx = tabs.currentIndex()
+        idx = list_view_actions.active_embedding_state_index(main_window)
         if 0 <= idx < len(states):
             states[idx]["embeddings"] = main_window.merged_embeddings
             states[idx]["filename"] = ""

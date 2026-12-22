@@ -4,6 +4,7 @@ import subprocess
 import sys
 import time
 from collections import deque
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -1343,7 +1344,10 @@ def _on_input_face_file_skipped(
 
 
 def _on_input_faces_worker_finished(
-    main_window: "MainWindow", *, generation: int | None = None
+    main_window: "MainWindow",
+    *,
+    generation: int | None = None,
+    on_loaded: Callable[[], None] | None = None,
 ) -> None:
     if not _is_current_input_faces_worker_gen(main_window, generation):
         return
@@ -1351,11 +1355,16 @@ def _on_input_faces_worker_finished(
         QtCore.QTimer.singleShot(
             10,
             partial(
-                _on_input_faces_worker_finished, main_window, generation=generation
+                _on_input_faces_worker_finished,
+                main_window,
+                generation=generation,
+                on_loaded=on_loaded,
             ),
         )
         return
     _finalize_input_faces_loading(main_window)
+    if on_loaded is not None:
+        on_loaded()
 
 
 def _add_unique_folder(folder_list: list[str], folder_path: str) -> None:
@@ -1426,7 +1435,9 @@ def _start_input_faces_worker(
     files_list=None,
     folder_keys=None,
     virtual_folder_key=None,
+    on_loaded: Callable[[], None] | None = None,
 ) -> None:
+    """Load input faces; ``on_loaded`` runs once their cards exist, unless cancelled."""
     gen = _next_input_faces_worker_gen(main_window)
     f_list = getattr(main_window, "inputFacesList", None)
     existing_keys = (
@@ -1465,7 +1476,12 @@ def _start_input_faces_worker(
     )
     if done_sig is not None:
         done_sig.connect(
-            partial(_on_input_faces_worker_finished, main_window, generation=gen)
+            partial(
+                _on_input_faces_worker_finished,
+                main_window,
+                generation=gen,
+                on_loaded=on_loaded,
+            )
         )
     worker.start()
 
@@ -3571,7 +3587,12 @@ def add_embedding_tab(
         "filename": filename or "",
     }
     main_window.embedding_tab_states.append(state)
-    index = tabs.addTab(list_widget, title)
+    # Next to the other embedding tabs, before a Face Set tab that follows them.
+    position = 1 + max(
+        (tabs.indexOf(s["list_widget"]) for s in main_window.embedding_tab_states[:-1]),
+        default=-1,
+    )
+    index = tabs.insertTab(position, list_widget, title)
     tabs.setCurrentIndex(index)
     _activate_embedding_tab(main_window, index)
     return index
@@ -3603,15 +3624,17 @@ def _activate_embedding_tab(
     main_window: "MainWindow", index: int, *, filter_after=True
 ) -> None:
     states = getattr(main_window, "embedding_tab_states", [])
-    if index < 0 or index >= len(states):
-        return
     # Qt can emit currentChanged before tabMoved; resolve by widget identity.
+    # The Face Set tab has no state: it leaves the last embedding tab active.
     by_widget = {state["list_widget"]: state for state in states}
-    states[:] = [
-        by_widget[main_window.embeddingTabs.widget(i)]
+    widgets = [
+        main_window.embeddingTabs.widget(i)
         for i in range(main_window.embeddingTabs.count())
     ]
-    state = states[index]
+    states[:] = [by_widget[widget] for widget in widgets if widget in by_widget]
+    if not 0 <= index < len(widgets) or widgets[index] not in by_widget:
+        return
+    state = by_widget[widgets[index]]
     worker = getattr(main_window, "merged_embeddings_filter_worker", None)
     if worker is not None and worker.filter_list_widget is not state["list_widget"]:
         stop_embedding_filter_worker(main_window)
@@ -3643,14 +3666,35 @@ def _activate_embedding_tab(
             QtCore.QTimer.singleShot(0, filter_active_tab)
 
 
+def active_embedding_state_index(main_window: "MainWindow") -> int:
+    """Index of the active embedding tab in ``embedding_tab_states``, or -1.
+
+    Still the last one used while the Face Set tab is displayed.
+    """
+    states = getattr(main_window, "embedding_tab_states", None) or []
+    active_list = getattr(main_window, "inputEmbeddingsList", None)
+    for i, state in enumerate(states):
+        if state["list_widget"] is active_list:
+            return i
+    return -1
+
+
 def _on_embedding_tab_changed(main_window: "MainWindow", index: int) -> None:
+    from app.ui.widgets.actions import face_set_actions
+
+    face_set_actions.on_embeddings_area_tab_changed(main_window)
     _activate_embedding_tab(main_window, index)
 
 
 def _on_embedding_tab_close(main_window: "MainWindow", index: int) -> None:
     tabs: QtWidgets.QTabWidget = main_window.embeddingTabs
     states = main_window.embedding_tab_states
-    if len(states) <= 1:
+    tab_index = index
+    index = next(
+        (i for i, s in enumerate(states) if s["list_widget"] is tabs.widget(tab_index)),
+        -1,
+    )
+    if len(states) <= 1 or index < 0:
         return
 
     stop_embedding_filter_worker(main_window)
@@ -3684,14 +3728,14 @@ def _on_embedding_tab_close(main_window: "MainWindow", index: int) -> None:
             face.calculate_assigned_input_embedding()
     tabs.blockSignals(True)
     states.pop(index)
-    tabs.removeTab(index)
+    tabs.removeTab(tab_index)
     tabs.blockSignals(False)
     try:
         state["list_widget"].deleteLater()
     except RuntimeError:
         pass
 
-    new_index = min(index, len(states) - 1)
+    new_index = tabs.indexOf(states[min(index, len(states) - 1)]["list_widget"])
     tabs.setCurrentIndex(new_index)
     _activate_embedding_tab(main_window, new_index)
 
@@ -3701,32 +3745,35 @@ def update_active_embedding_tab_title(main_window: "MainWindow") -> None:
     tabs = getattr(main_window, "embeddingTabs", None)
     if tabs is None:
         return
-    index = tabs.currentIndex()
+    index = active_embedding_state_index(main_window)
     if index < 0:
         return
-    states = main_window.embedding_tab_states
-    if index >= len(states):
-        return
-    filename = states[index].get("filename") or ""
+    state = main_window.embedding_tab_states[index]
+    filename = state.get("filename") or ""
     if filename:
         title = Path(filename).stem
     else:
         title = f"Embeddings {index + 1}"
-    tabs.setTabText(index, title)
-    tabs.setTabToolTip(index, filename or title)
+    tab_index = tabs.indexOf(state["list_widget"])
+    tabs.setTabText(tab_index, title)
+    tabs.setTabToolTip(tab_index, filename or title)
 
 
 def get_embedding_tabs_state(main_window: "MainWindow") -> dict:
     """Snapshot of open embedding tabs for workspace save."""
     states = getattr(main_window, "embedding_tab_states", None) or []
     tabs = getattr(main_window, "embeddingTabs", None)
-    active = tabs.currentIndex() if tabs is not None else 0
+    active = active_embedding_state_index(main_window) if tabs is not None else 0
+    titles = []
+    if tabs is not None:
+        # The states follow the order of the tabs, without the Face Set tab.
+        panel = getattr(main_window, "faceSetPanel", None)
+        face_set_tab = tabs.indexOf(panel) if panel is not None else -1
+        titles = [tabs.tabText(i) for i in range(tabs.count()) if i != face_set_tab]
     out = []
     for i, state in enumerate(states):
         filename = state.get("filename") or ""
-        title = ""
-        if tabs is not None and i < tabs.count():
-            title = tabs.tabText(i)
+        title = titles[i] if i < len(titles) else ""
         out.append(
             {
                 "filename": filename,
@@ -3771,11 +3818,12 @@ def reset_embedding_tabs(main_window):
         if isinstance(state.get("embeddings"), dict):
             state["embeddings"].clear()
         state["list_widget"].deleteLater()
-    while tabs.count() > 1:
-        tabs.removeTab(tabs.count() - 1)
+        tabs.removeTab(tabs.indexOf(state["list_widget"]))
     main_window.embedding_tab_states[:] = main_window.embedding_tab_states[:1]
+    first_index = tabs.indexOf(main_window.embedding_tab_states[0]["list_widget"])
+    tabs.setCurrentIndex(first_index)
     tabs.blockSignals(False)
-    _activate_embedding_tab(main_window, 0, filter_after=False)
+    _activate_embedding_tab(main_window, first_index, filter_after=False)
     card_actions.clear_merged_embeddings(main_window)
 
 
@@ -3813,8 +3861,9 @@ def _restore_embedding_tabs_contents(main_window, data):
         state = main_window.embedding_tab_states[i]
         state["embeddings"] = {}
         state["filename"] = info.get("filename") or ""
-        tabs.setTabText(i, info.get("title") or f"Embeddings {i + 1}")
-        tabs.setTabToolTip(i, state["filename"])
+        tab_index = tabs.indexOf(state["list_widget"])
+        tabs.setTabText(tab_index, info.get("title") or f"Embeddings {i + 1}")
+        tabs.setTabToolTip(tab_index, state["filename"])
     owned = set()
     for i, info in enumerate(infos):
         ids = info.get("embedding_ids", list(registry) if i == active else [])
@@ -3828,8 +3877,9 @@ def _restore_embedding_tabs_contents(main_window, data):
     state = main_window.embedding_tab_states[active]
     for eid in registry.keys() - owned:
         _place_restored_embedding(main_window, state, eid, registry[eid])
-    tabs.setCurrentIndex(active)
-    _activate_embedding_tab(main_window, active)
+    active_tab = tabs.indexOf(state["list_widget"])
+    tabs.setCurrentIndex(active_tab)
+    _activate_embedding_tab(main_window, active_tab)
 
 
 def _place_restored_embedding(main_window, state, embedding_id, button):

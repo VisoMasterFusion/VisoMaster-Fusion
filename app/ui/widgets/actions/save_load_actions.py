@@ -21,6 +21,7 @@ from app.ui.widgets import ui_workers, widget_components
 from app.ui.widgets.actions import (
     card_actions,
     control_actions,
+    face_set_actions,
     filter_actions,
     layout_actions,
     list_view_actions,
@@ -454,6 +455,8 @@ def load_last_workspace_appearance(
     except (OSError, RuntimeError) as exc:
         print(f"[WARN] Could not apply the saved theme: {exc}")
 
+    # Like the theme, the Face Sets folder is remembered without reloading the workspace.
+    face_set_actions.restore_folder(main_window, data.get("face_sets"))
     if restore_layout:
         _restore_last_workspace_layout(main_window, data)
     return bool(control.get("AutoLoadWorkspaceToggle", False))
@@ -596,7 +599,7 @@ def open_embeddings_from_file(main_window: "MainWindow"):
     tabs = getattr(main_window, "embeddingTabs", None)
     states = getattr(main_window, "embedding_tab_states", None)
     if tabs is not None and states:
-        idx = tabs.currentIndex()
+        idx = list_view_actions.active_embedding_state_index(main_window)
         if 0 <= idx < len(states):
             states[idx]["embeddings"] = main_window.merged_embeddings
             states[idx]["filename"] = main_window.loaded_embedding_filename or ""
@@ -706,7 +709,7 @@ def save_embeddings_to_file(main_window: "MainWindow", save_as=False):
         tabs = getattr(main_window, "embeddingTabs", None)
         states = getattr(main_window, "embedding_tab_states", None)
         if tabs is not None and states:
-            idx = tabs.currentIndex()
+            idx = list_view_actions.active_embedding_state_index(main_window)
             if 0 <= idx < len(states):
                 states[idx]["filename"] = embedding_filename
                 list_view_actions.update_active_embedding_tab_title(main_window)
@@ -1271,6 +1274,9 @@ def load_saved_workspace(
             list_view_actions.restore_embedding_tabs_state(
                 main_window, data.get("embedding_tabs_state", {})
             )
+
+            face_set_actions.restore_folder(main_window, data.get("face_sets"))
+            face_set_actions.restore_loaded(main_window, data.get("face_sets"))
 
             # Add target_faces
             for face_id, target_face_data in data.get("target_faces_data", {}).items():
@@ -2254,6 +2260,7 @@ def save_current_workspace(
         "last_input_media_folder_path": main_window.last_input_media_folder_path,
         "loaded_embedding_filename": main_window.loaded_embedding_filename,
         "embedding_tabs_state": list_view_actions.get_embedding_tabs_state(main_window),
+        "face_sets": face_set_actions.get_state(main_window),
         "current_widget_parameters": current_params_to_save,  # Use the safely prepared dict
         "tab_state": tab_state,  # Add the tab state to the saved data
         "window_state_data": window_state_data,

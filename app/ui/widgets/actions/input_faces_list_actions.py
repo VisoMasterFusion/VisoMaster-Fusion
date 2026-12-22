@@ -389,7 +389,11 @@ def _remove_input_face_folder_group(
 def show_input_faces_context_menu(
     main_window: "MainWindow", position: QtCore.QPoint
 ) -> None:
-    from app.ui.widgets.actions import list_view_actions, video_control_actions
+    from app.ui.widgets.actions import (
+        face_set_actions,
+        list_view_actions,
+        video_control_actions,
+    )
 
     list_widget = main_window.inputFacesList
     scan_active = video_control_actions.is_issue_scan_active(main_window)
@@ -478,6 +482,15 @@ def show_input_faces_context_menu(
                 clicked_btn.create_embedding_from_selected_faces
             )
             menu.addAction(embed_action)
+
+            face_set_action = QtGui.QAction("Save selected faces as a Face Set", menu)
+            face_set_action.setEnabled(not scan_active)
+            face_set_action.triggered.connect(
+                lambda: face_set_actions.save_selected_faces(
+                    main_window, None if clicked_btn.isChecked() else [clicked_btn]
+                )
+            )
+            menu.addAction(face_set_action)
 
             count = len(target_buttons)
             remove_label = (

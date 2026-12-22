@@ -36,6 +36,7 @@ from app.ui.widgets import ui_workers, widget_components
 from app.ui.widgets.actions import (
     card_actions,
     control_actions,
+    face_set_actions,
     layout_actions,
     list_view_actions,
     save_load_actions,
@@ -577,6 +578,7 @@ def _verify_job_face_assignments(main_window: "MainWindow", data: dict) -> None:
 
 def _load_job_target_faces_and_params(main_window: "MainWindow", data: dict):
     """Loads detected target faces, their parameters, and assignments."""
+    face_set_actions.restore_loaded(main_window, data.get("face_sets"))
     loaded_target_faces_data = data.get("target_faces_data", {})
 
     # --- Pull the default schema to sanitize against old job files ---
@@ -1674,6 +1676,7 @@ def _serialize_job_data(
         "last_input_media_folder_path": main_window.last_input_media_folder_path,
         "loaded_embedding_filename": main_window.loaded_embedding_filename,
         "embedding_tabs_state": list_view_actions.get_embedding_tabs_state(main_window),
+        "face_sets": face_set_actions.get_state(main_window),
     }
     return workspace_data
 
@@ -2105,6 +2108,7 @@ def load_job_settings(main_window: "MainWindow", job_data: dict):
                 "dropped_frames",
                 "swap_faces_enabled",
                 "edit_faces_enabled",
+                "face_sets",
             )
             job_data = {
                 **job_data,

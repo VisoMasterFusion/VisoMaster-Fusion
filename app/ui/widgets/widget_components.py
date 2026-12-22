@@ -21,10 +21,12 @@ from shiboken6 import isValid
 
 import app.helpers.miscellaneous as misc_helpers
 import app.ui.widgets.actions.common_actions as common_widget_actions
+from app.helpers import face_sets
 from app.helpers.miscellaneous import get_video_rotation
 from app.processors.face_denoiser import KV_ALIGNMENT_VERSION
 from app.ui.widgets.actions import (
     card_actions,
+    face_set_actions,
     graphics_view_actions,
     list_view_actions,
     save_load_actions,
@@ -1811,6 +1813,7 @@ class TargetFaceCardButton(CardButton):
 
         if hasattr(main_window, "refresh_iris_source_preview"):
             main_window.refresh_iris_source_preview()
+        face_set_actions.sync_active_face_set(main_window)
 
     def calculate_assigned_input_embedding(
         self,
@@ -1890,7 +1893,14 @@ class TargetFaceCardButton(CardButton):
         # worker threads never observe a half-populated or cleared dict.
         new_assigned_input_embedding: dict[str, np.ndarray] = {}
         if len(all_input_embeddings) > 0:
-            merge_method = control.get("EmbMergeMethodSelection", "Mean")
+            # A Face Set keeps the merge method it was saved with; any other
+            # selection follows the global setting.
+            face_set = face_sets.active_face_set(self.main_window, self)
+            merge_method = (
+                face_set.merge_method
+                if face_set is not None
+                else control.get("EmbMergeMethodSelection", "Mean")
+            )
             for model in all_embedding_swap_models:
                 # Gather all embeddings for the current swap model
                 embeddings_to_merge = [
@@ -1950,6 +1960,7 @@ class TargetFaceCardButton(CardButton):
         )
         if on_gui_thread:
             self._kv_bg_gen = getattr(self, "_kv_bg_gen", 0) + 1
+            face_set_actions.sync_active_face_set(main_window)
 
         if denoiser_on and (
             self.assigned_input_faces or self.assigned_merged_embeddings
