@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -121,6 +122,8 @@ def make_window(monkeypatch, tmp_path, messages):
     monkeypatch.setattr(main_ui, "VideoProcessor", _VideoProcessor)
     monkeypatch.setattr(main_ui.MainWindow, "load_last_workspace", lambda self: None)
     monkeypatch.setattr(ui_workers, "InputFacesLoaderWorker", _InputFacesLoader)
+    # Restyling the windows left by the other tests would take a minute.
+    monkeypatch.setattr(QtWidgets.QApplication, "setStyleSheet", lambda *_args: None)
     windows = []
 
     def make():
@@ -207,6 +210,13 @@ def add_target(window, face_id):
 def load_photos(window, paths):
     lva._start_input_faces_worker(window, files_list=list(paths))
     settle(window)
+
+
+def cards_from(window, folder):
+    """Input faces loaded from ``folder``."""
+    paths = sorted(str(path) for path in folder.iterdir())
+    load_photos(window, paths)
+    return cards_of(window, paths)
 
 
 def cards_of(window, paths):
@@ -805,7 +815,75 @@ def test_older_workspace_and_missing_store(window, tmp_path):
     face_set_actions.restore_loaded(window, None)
     assert window.loaded_face_sets == {}
     face_set_actions.restore_folder(window, {"folder": str(tmp_path / "gone")})
-    assert window.face_sets_folder == str(tmp_path)
+    assert window.face_sets_folder == str(tmp_path / "gone")
+
+
+def test_unavailable_folder_is_remembered_and_comes_back(
+    make_window, messages, tmp_path
+):
+    """A network share or a removable disk that is missing when VisoMaster starts."""
+    window = make_window()
+    store, away = tmp_path / "share", tmp_path / "share is off"
+    store.mkdir()
+    face_set_actions.set_store(window, str(store))
+    face_set = save_set(window, "Set", make_photos(tmp_path / "photos", 3))
+    target = add_target(window, "a")
+    target.click()
+    click_set(window, face_set)
+    workspace = tmp_path / "workspace.json"
+    save_load_actions.save_current_workspace(window, str(workspace))
+    store.rename(away)
+
+    other = make_window()
+    panel = other.faceSetPanel
+    save_load_actions.load_saved_workspace(other, str(workspace))
+    settle(other)
+    assert face_set_actions.get_store(other) == store
+    assert panel._items() == [] and panel.store_available is False
+    assert "Folder not available" in panel.hint_label.text()
+    assert str(store) in panel.hint_label.text()
+    assert not panel.hint_label.isHidden()
+
+    # Nothing is written in its place, and the next closing keeps the folder.
+    face_set_actions.save_selected_faces(other, cards_from(other, tmp_path / "photos"))
+    settle(other)
+    assert messages[-1][0] == "Face Set Not Saved" and str(store) in messages[-1][1]
+    assert not store.exists()
+    save_load_actions.save_current_workspace(other, str(workspace))
+    saved = json.loads(workspace.read_text(encoding="utf-8"))
+    assert saved["face_sets"]["folder"] == str(store)
+
+    away.rename(store)
+    panel.refresh()
+    settle(other)
+    assert [item.text().split("\n")[0] for item in panel._items()] == ["Set"]
+    assert panel.store_available and panel.hint_label.isHidden()
+    other.target_faces["a"].click()
+    click_set(other, face_set)
+    assert face_sets.active_face_set(other, other.target_faces["a"]).name == "Set"
+
+
+def test_a_folder_that_answers_late_does_not_freeze_the_window(window, monkeypatch):
+    released = threading.Event()
+    is_dir = Path.is_dir
+
+    def slow_is_dir(path, *args, **kwargs):
+        if "slow share" in str(path):
+            assert threading.current_thread() is not threading.main_thread()
+            released.wait(10)
+            return False
+        return is_dir(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "is_dir", slow_is_dir)
+    panel = window.faceSetPanel
+    start = time.monotonic()
+    face_set_actions.restore_folder(window, {"folder": "//slow share/sets"})
+    QtWidgets.QApplication.processEvents()
+    assert time.monotonic() - start < 2
+    assert "Reading" in panel.hint_label.text() and panel.store_available is None
+    released.set()
+    settle(window)
+    assert panel.store_available is False
 
 
 def test_job_keeps_the_set_of_each_face(window, tmp_path):

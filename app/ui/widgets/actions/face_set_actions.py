@@ -222,12 +222,27 @@ def set_store(main_window: "MainWindow", folder: str) -> None:
         panel.refresh()
 
 
+def is_default_store(main_window: "MainWindow") -> bool:
+    """The default folder is created with the first set: its absence is normal."""
+    return not getattr(main_window, "face_sets_folder", "")
+
+
+def _unavailable_message(store: Path) -> str:
+    return (
+        f"The Face Sets folder is not available:\n{store}\n\n"
+        "It is remembered. Reconnect it, then press Refresh, or choose another folder."
+    )
+
+
 def choose_store(main_window: "MainWindow") -> None:
     store = get_store(main_window)
+    panel = _panel(main_window)
+    # Asking the disk here could freeze the window for a network share that is off.
+    known = panel is not None and panel.store_available
     folder = QtWidgets.QFileDialog.getExistingDirectory(
         main_window,
         "Choose the folder that contains the Face Sets",
-        str(store if store.is_dir() else main_window.project_root_path),
+        str(store if known else main_window.project_root_path),
     )
     if not folder:
         return
@@ -241,14 +256,19 @@ def choose_store(main_window: "MainWindow") -> None:
 def open_folder(main_window: "MainWindow", folder: Path) -> None:
     from app.ui.widgets.actions import list_view_actions
 
-    if folder.is_dir():
-        list_view_actions._open_folder_in_file_manager(main_window, str(folder))
-    else:
-        _toast(
-            main_window,
-            "Face Sets",
-            "This folder does not exist yet. It is created with the first Face Set.",
-        )
+    def checked(exists: bool) -> None:
+        if exists:
+            list_view_actions._open_folder_in_file_manager(main_window, str(folder))
+        elif is_default_store(main_window):
+            _toast(
+                main_window,
+                "Face Sets",
+                "This folder does not exist yet. It is created with the first Face Set.",
+            )
+        else:
+            _toast(main_window, "Face Sets", f"Folder not available:\n{folder}")
+
+    run_in_background(main_window, folder.is_dir, checked)
 
 
 # ---------------------------------------------------------------------------
@@ -269,12 +289,14 @@ def restore_loaded(main_window: "MainWindow", state: Any) -> None:
 
 
 def restore_folder(main_window: "MainWindow", state: Any) -> None:
-    """Restore the store folder, unless it does not exist on this computer."""
+    """Restore the store folder, even when it is not available right now.
+
+    It can be on a network share or a removable disk: it must stay remembered, and
+    looking for it here could freeze the window. The tab reads it in the background
+    and says when it is missing.
+    """
     folder = state.get("folder") if isinstance(state, dict) else None
     if not isinstance(folder, str):
-        return
-    if folder and not os.path.isdir(folder):
-        print(f"[WARN] Face Sets folder not found, keeping the current one: {folder}")
         return
     if folder != getattr(main_window, "face_sets_folder", ""):
         set_store(main_window, folder)
@@ -492,8 +514,6 @@ def _duplicates_note(count: int) -> str:
 def save_selected_faces(
     main_window: "MainWindow", faces: Sequence[Any] | None = None
 ) -> None:
-    from app.ui.widgets.face_set_widgets import FaceSetDialog
-
     if _is_blocked(main_window, "save a Face Set"):
         return
     faces = list(faces) if faces is not None else selected_input_faces(main_window)
@@ -511,6 +531,24 @@ def save_selected_faces(
         return
 
     store = get_store(main_window)
+    if is_default_store(main_window):
+        _ask_and_save(main_window, store, faces, sources)
+        return
+
+    def checked(available: bool) -> None:
+        if available:
+            _ask_and_save(main_window, store, faces, sources)
+        else:
+            _show_error(main_window, "Face Set Not Saved", _unavailable_message(store))
+
+    run_in_background(main_window, store.is_dir, checked)
+
+
+def _ask_and_save(
+    main_window: "MainWindow", store: Path, faces: list[Any], sources: list[str]
+) -> None:
+    from app.ui.widgets.face_set_widgets import FaceSetDialog
+
     dialog = FaceSetDialog(main_window, store, faces=faces)
     if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
         return

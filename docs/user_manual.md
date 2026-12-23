@@ -826,7 +826,7 @@ A **Face Set** is a named group of source photos. Unlike a merged embedding, it 
 
 **Main photo.** The main photo is marked with a star in the edit window. It is the first one by default. It is for features that need a single real photo and does not change the merge.
 
-**Storage.** By default the sets are in the `face_sets` folder of the application. **Folder...** selects another one, and it is remembered. Each set is one independent subfolder with the photos and a small `faceset.json`. To use a set on another installation, copy its subfolder into the Face Sets folder there and press **Refresh**.
+**Storage.** By default the sets are in the `face_sets` folder of the application. **Folder...** selects another one, and it is remembered. It can be on a network share or a removable disk: when it is not available, the tab says so and the folder stays remembered; press **Refresh** once it is back. Each set is one independent subfolder with the photos and a small `faceset.json`. To use a set on another installation, copy its subfolder into the Face Sets folder there and press **Refresh**.
 
 Workspaces and jobs refer to the photos inside the set folder: keep the folder in place as long as they are needed. A job uses the merge method and photos the set had when the job was saved.
 

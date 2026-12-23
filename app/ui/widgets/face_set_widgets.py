@@ -66,6 +66,12 @@ def read_thumbnail(path: str, size: int) -> QtGui.QImage | None:
     return _to_square(image, size)
 
 
+_EMPTY_HINT = (
+    "No Face Set here yet.\n"
+    "Select several input faces (Ctrl+click), then Save Selected Faces."
+)
+
+
 class FaceSetPanel(QtWidgets.QWidget):
     """Content of the FaceSet tab: the saved sets and the store folder."""
 
@@ -73,9 +79,11 @@ class FaceSetPanel(QtWidgets.QWidget):
         super().__init__(parent)
         self.main_window = main_window
         self._listed = False
+        self.store_available: bool | None = None  # None until the folder is read
         self._generation = 0
         self._search = ""
         self._entries: dict[str, face_sets.FaceSet | face_sets.BrokenFaceSet] = {}
+        self._store: Path | None = None
 
         self.save_button = QtWidgets.QPushButton("Save Selected Faces", self)
         self.save_button.setToolTip(
@@ -122,11 +130,8 @@ class FaceSetPanel(QtWidgets.QWidget):
         self.list_widget.customContextMenuRequested.connect(self._show_context_menu)
         self.list_widget.itemClicked.connect(self._on_item_clicked)
 
-        self.hint_label = QtWidgets.QLabel(
-            "No Face Set here yet.\n"
-            "Select several input faces (Ctrl+click), then Save Selected Faces.",
-            self.list_widget,
-        )
+        self.hint_label = QtWidgets.QLabel(_EMPTY_HINT, self.list_widget)
+        self.hint_label.setWordWrap(True)
         self.hint_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         self.hint_label.setStyleSheet("color: gray;")
         self.hint_label.setAttribute(
@@ -151,8 +156,9 @@ class FaceSetPanel(QtWidgets.QWidget):
     # -- Content ---------------------------------------------------------------
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        # Nothing is read for people who never open this tab.
-        if not self._listed:
+        # Nothing is read for people who never open this tab. A folder that was missing
+        # may be back.
+        if not self._listed or self.store_available is False:
             self.refresh()
 
     def refresh(self, *_args) -> None:
@@ -161,14 +167,34 @@ class FaceSetPanel(QtWidgets.QWidget):
         generation = self._generation
         store = face_set_actions.get_store(self.main_window)
         self.folder_button.setToolTip(f"Folder of the Face Sets:\n{store}")
+        default = face_set_actions.is_default_store(self.main_window)
+        self.store_available = None
+        if store != self._store:  # Never show the sets of another folder meanwhile
+            self._store = store
+            self._entries = {}
+            self.list_widget.clear()
+        if not self._entries:
+            self.hint_label.setText("Reading the folder...")
+            self.hint_label.show()
 
-        def show(entries) -> None:
-            if isValid(self) and generation == self._generation:
-                self._show_entries(entries, generation)
+        def read():
+            # Slow, up to a minute, for a network share that is off.
+            available = default or store.is_dir()
+            return available, face_sets.list_face_sets(store) if available else []
 
-        face_set_actions.run_in_background(
-            self.main_window, partial(face_sets.list_face_sets, store), show
-        )
+        def show(found) -> None:
+            if not isValid(self) or generation != self._generation:
+                return
+            self.store_available, entries = found
+            self.hint_label.setText(
+                _EMPTY_HINT
+                if self.store_available
+                else f"Folder not available:\n{store}\n"
+                "It is remembered. Reconnect it, then press Refresh."
+            )
+            self._show_entries(entries, generation)
+
+        face_set_actions.run_in_background(self.main_window, read, show)
 
     def _show_entries(self, entries, generation: int) -> None:
         self.list_widget.clear()
