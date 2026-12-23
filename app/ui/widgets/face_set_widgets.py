@@ -115,7 +115,14 @@ class FaceSetPanel(QtWidgets.QWidget):
             button.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
             # No wider than its text: this tab is narrow in the default layout.
             width = button.fontMetrics().horizontalAdvance(button.text()) + 20
-            button.setFixedSize(min(width, button.sizeHint().width()), 22)
+            button.setMaximumWidth(min(width, button.sizeHint().width()))
+            # It gets narrower rather than keeping the whole window from shrinking.
+            button.setMinimumWidth(30)
+            button.setSizePolicy(
+                QtWidgets.QSizePolicy.Policy.Preferred,
+                QtWidgets.QSizePolicy.Policy.Fixed,
+            )
+            button.setFixedHeight(22)
 
         self.list_widget = QtWidgets.QListWidget(self)
         self.list_widget.setFlow(QtWidgets.QListView.Flow.LeftToRight)

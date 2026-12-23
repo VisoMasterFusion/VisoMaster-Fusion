@@ -1000,3 +1000,14 @@ def test_job_keeps_the_set_of_each_face(window, tmp_path):
     window.loaded_face_sets = {}
     face_set_actions.restore_loaded(window, job["face_sets"])
     assert face_sets.active_face_set(window, target).merge_method == "Median"
+
+
+def test_tab_does_not_keep_the_window_from_shrinking(window):
+    tabs, panel = window.embeddingTabs, window.faceSetPanel
+    with_panel = tabs.minimumSizeHint().width()
+    position = tabs.indexOf(panel)
+    title = tabs.tabText(position)
+    tabs.removeTab(position)
+    without_panel = tabs.minimumSizeHint().width()
+    tabs.insertTab(position, panel, title)
+    assert with_panel == without_panel
