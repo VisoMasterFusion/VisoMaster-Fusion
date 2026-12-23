@@ -24,7 +24,7 @@ import shutil
 import tempfile
 import unicodedata
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -106,14 +106,21 @@ def _name_key(name: str) -> str:
     return unicodedata.normalize("NFC", name).casefold()
 
 
-def is_name_used(store: Path, name: str, *, ignore: Path | None = None) -> bool:
+def is_name_in(
+    entries: Iterable[FaceSet | BrokenFaceSet], name: str, *, ignore: Path | None = None
+) -> bool:
+    """Look for a name in sets that are already listed, without reading the disk."""
     wanted = _name_key(clean_name(name))
     return any(
         isinstance(entry, FaceSet)
         and _name_key(entry.name) == wanted
         and (ignore is None or path_key(entry.path) != path_key(ignore))
-        for entry in list_face_sets(store)
+        for entry in entries
     )
+
+
+def is_name_used(store: Path, name: str, *, ignore: Path | None = None) -> bool:
+    return is_name_in(list_face_sets(store), name, ignore=ignore)
 
 
 # ---------------------------------------------------------------------------
@@ -263,6 +270,7 @@ def _copy_photos(
     }
     result: list[str] = []
     duplicates = 0
+    number = first_number
     for source in sources:
         path = Path(source)
         if not path.is_file():
@@ -273,8 +281,10 @@ def _copy_photos(
         if digest in by_digest:
             duplicates += 1
         else:
-            number = first_number + len(created)
-            target = folder / f"photo_{number:03d}{path.suffix.lower()}"
+            suffix = path.suffix.lower()
+            while (target := folder / f"photo_{number:03d}{suffix}").exists():
+                number += 1  # Never write over a file that is already there
+            number += 1
             created.append(target)
             shutil.copyfile(path, target)
             by_digest[digest] = target.name
@@ -394,7 +404,8 @@ def _next_photo_number(folder: Path) -> int:
     numbers = [
         int(match.group(1))
         for entry in os.listdir(folder)
-        if (match := re.match(r"photo_(\d+)\.", entry))
+        # Windows ignores the case: PHOTO_001.jpg is photo_001.jpg.
+        if (match := re.match(r"photo_(\d+)\.", entry, re.IGNORECASE))
     ]
     return max(numbers, default=0) + 1
 
@@ -420,6 +431,8 @@ def active_face_set(main_window: Any, target_face: Any) -> FaceSet | None:
         if not media_path:
             return None
         selected.add(path_key(media_path))
+    if len(selected) != len(assigned):
+        return None  # The same photo twice weighs more than in the set
     folders = {os.path.dirname(path) for path in selected}
     if len(folders) != 1:
         return None
@@ -480,12 +493,15 @@ def deserialize_loaded(entries: Any) -> dict[str, FaceSet]:
     result: dict[str, FaceSet] = {}
     for entry in entries if isinstance(entries, list) else ():
         try:
-            files = [file for file in entry["photos"] if _is_plain_file_name(file)]
+            path, photos = entry["path"], entry["photos"]
+            if not (isinstance(path, str) and path and isinstance(photos, list)):
+                raise ValueError("invalid path or photos")
+            files = [file for file in photos if _is_plain_file_name(file)]
             if not files or entry["merge_method"] not in MERGE_METHODS:
                 raise ValueError("incomplete entry")
             face_set = FaceSet(
-                path=Path(entry["path"]),
-                name=str(entry.get("name") or Path(entry["path"]).name),
+                path=Path(path),
+                name=str(entry.get("name") or Path(path).name),
                 merge_method=entry["merge_method"],
                 files=tuple(files),
             )

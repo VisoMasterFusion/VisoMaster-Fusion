@@ -308,3 +308,52 @@ def test_loaded_sets_survive_json_and_ignore_bad_entries(store, photos, capsys):
     assert active == a
     assert "Ignoring an invalid saved Face Set" in capsys.readouterr().out
     assert face_sets.deserialize_loaded(None) == {}
+
+
+def test_added_photo_never_overwrites_a_stored_one(store, photos, tmp_path):
+    face_set, _ = create_face_set(store, "Set", "Mean", photos[:1])
+    extra = make_photos(tmp_path / "more", "d.jpg")
+    stored = face_set.path / face_set.files[0]
+    capitals = face_set.path / stored.name.upper()  # As renamed by another program
+    stored.rename(capitals)
+    edit_manifest(face_set.path, photos=[capitals.name])
+    face_set = read_face_set(face_set.path)
+    content = capitals.read_bytes()
+
+    updated, removed, _ = update_face_set(
+        face_set, name="Set", merge_method="Mean", files=face_set.files, added=extra
+    )
+    assert capitals.read_bytes() == content and removed == []
+    assert updated.files == ("PHOTO_001.JPG", "photo_002.jpg")
+    assert not face_sets.missing_photos(updated)
+
+
+def test_copy_skips_a_name_already_taken(photos, tmp_path):
+    folder = tmp_path / "set"
+    folder.mkdir()
+    taken = folder / "photo_002.png"
+    taken.write_bytes(b"other")
+    created: list[Path] = []
+    names, _ = face_sets._copy_photos(folder, photos, created=created)
+    assert names == ["photo_001.jpg", "photo_003.png", "photo_004.webp"]
+    assert taken.read_bytes() == b"other" and taken not in created
+
+
+def test_same_photo_selected_twice_is_not_the_set(store, photos):
+    face_set, _ = create_face_set(store, "Set", "Mean", photos)
+    window = make_window(face_set)
+    ids = ["Set-1", "Set-2", "Set-3"]
+    assert active_face_set(window, make_target(*ids)) == face_set
+    window.input_faces["copy"] = window.input_faces[ids[0]]
+    assert active_face_set(window, make_target(*ids, "copy")) is None
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"photos": "abc"}, {"photos": None}, {"path": ""}, {"path": 3}, {"path": None}],
+)
+def test_saved_set_with_wrong_types_is_ignored(changes, capsys):
+    entry = {"path": "sets/a", "name": "A", "merge_method": "Mean", "photos": ["a.png"]}
+    assert len(face_sets.deserialize_loaded([entry])) == 1
+    assert face_sets.deserialize_loaded([{**entry, **changes}]) == {}
+    assert "[WARN]" in capsys.readouterr().out
