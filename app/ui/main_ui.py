@@ -25,8 +25,9 @@ from app.processors.models_data import (
     models_dir as global_models_dir,
 )  # For UNet model discovery
 from app.processors.models_data import trt_rtx_models
+from app.processors.utils import trt_rtx
 from app.processors.models_processor import ModelsProcessor
-from app.processors.utils import platform_support, trt_rtx
+from app.processors.utils import platform_support
 from app.processors.video_processor import VideoProcessor
 from app.processors.workers.function_worker import FunctionWorker
 from app.ui.core.main_window import Ui_MainWindow
