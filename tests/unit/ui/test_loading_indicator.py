@@ -14,12 +14,17 @@ def state(monkeypatch) -> Any:
     monkeypatch.setattr(loading_indicator, "SHOW_AFTER_SECONDS", 0)
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     parent = QtWidgets.QWidget()
+    parent.resize(800, 600)
     previews = SimpleNamespace(
         current_single_frame_worker=None, pending_single_frame_request=None
     )
     window: Any = SimpleNamespace(
         models_processor=SimpleNamespace(_models_loading=set()),
-        video_processor=SimpleNamespace(processing=False, worker_pool_manager=previews),
+        video_processor=SimpleNamespace(
+            processing=False,
+            is_processing_segments=False,
+            worker_pool_manager=previews,
+        ),
     )
     indicator = LoadingIndicator(window, parent)
     indicator._timer.stop()
@@ -69,3 +74,29 @@ def test_playback_shows_only_the_loads(state):
     assert state.indicator.current_text() == ""
     state.window.models_processor._models_loading = {"XSeg"}
     assert state.indicator.current_text() == "Loading XSeg..."
+
+
+def test_a_segment_recording_hides_the_previews_too(state):
+    state.window.video_processor.is_processing_segments = True
+    state.previews.pending_single_frame_request = {}
+    assert state.indicator.current_text() == ""
+
+
+def test_it_survives_a_window_being_built_or_closed(state):
+    state.window.models_processor = state.window.video_processor = None
+    state.indicator.refresh()
+    assert state.indicator.isHidden()
+    state.indicator._timer.start(1000)
+    state.indicator.stop()
+    assert not state.indicator._timer.isActive()
+
+
+def test_a_long_text_stays_inside_a_narrow_picture(state):
+    state.parent.resize(120, 100)
+    state.window.models_processor._models_loading = {"GFPGANv1.4", "GPENBFR2048"}
+    state.indicator.refresh()
+    assert state.indicator.text().endswith("…")
+    assert state.indicator.geometry().right() < 120
+    state.parent.resize(800, 600)
+    state.indicator.refresh()
+    assert state.indicator.text() == "Loading GFPGAN-v1.4, GPEN-2048..."

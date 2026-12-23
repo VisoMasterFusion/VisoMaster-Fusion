@@ -82,23 +82,6 @@ class FaceRestorers:
         self._osdface_alpha = None
         self._osdface_alphas_cumprod = None
 
-    def is_model_used_by_extra_slots(self, model_name: str) -> bool:
-        """Compare canonical names, including names set by UI callbacks."""
-        canonical = self.model_map.get(model_name, model_name)
-        control = self.models_processor.main_window.control
-        detailer_model = control.get("FaceDetailerRestorerTypeSelection", "GPEN-1024")
-        if (
-            control.get("FaceDetailerEnableToggle", False)
-            and isinstance(detailer_model, str)
-            and self.model_map.get(detailer_model) == canonical
-        ):
-            return True
-        with self._slot_lock:
-            return any(
-                self.model_map.get(active, active) == canonical
-                for active in self._active_extra_slots.values()
-            )
-
     def _set_active_model(self, slot_id: int, restorer_type: str | None) -> None:
         """Update ownership before releasing an unshared model, outside the lock."""
         with self._slot_lock:

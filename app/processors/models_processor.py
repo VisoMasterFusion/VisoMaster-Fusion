@@ -4380,30 +4380,54 @@ class ModelsProcessor(QtCore.QObject):
         Scans all loaded face restorer models against current UI state and unloads any that
         are not actively selected in Slot 1 or Slot 2 across any face or global configuration.
         """
-        all_restorers = set(restorer_model_mapping.values())
+        vp = getattr(self.main_window, "video_processor", None)
+        is_playing = bool(vp and getattr(vp, "processing", False))
+        loaded: dict[str, dict[str, int]] = {}
+        loading: list[tuple[str, str]] = []
         with self.model_lock:
-            loaded = [
-                name
-                for name in all_restorers
-                if isinstance(name, str)
-                and not (exclude and name in exclude)
-                and any(
-                    self.models.get(part) is not None
-                    for part in compound_models_mapping.get(name, (name,))
-                )
-            ]
+            in_progress = getattr(self, "_models_loading", None) or ()
+            for name in set(restorer_model_mapping.values()):
+                if not isinstance(name, str) or (exclude and name in exclude):
+                    continue
+                for part in compound_models_mapping.get(name, (name,)):
+                    if (session := self.models.get(part)) is not None:
+                        loaded.setdefault(name, {})[part] = id(session)
+                    elif part in in_progress:
+                        loading.append((name, part))
+
+        # A load that ends after this purge would keep its model in VRAM: it is
+        # discarded instead. A frame being played or a cache build still needs it.
+        if not is_playing and not isinstance(
+            getattr(self, "_batch_build_callbacks", None), dict
+        ):
+            for canonical_name, part in loading:
+                if not self.is_model_active_in_ui(canonical_name):
+                    with self.model_lock:
+                        epochs = self._model_unload_epochs
+                        epochs[part] = epochs.get(part, 0) + 1
+
         # Unloading waits for the inference in progress: keep model_lock free, the
         # interface needs it.
-        for canonical_name in loaded:
+        for canonical_name, sessions in loaded.items():
             if self.is_model_active_in_ui(canonical_name):
                 continue
-            vp = getattr(self.main_window, "video_processor", None)
-            is_playing = bool(vp and getattr(vp, "processing", False))
+            if is_playing:
+                if canonical_name not in self.deferred_unloads:
+                    print(
+                        f"[INFO] Restorer '{canonical_name}' is no longer active in UI. "
+                        "Deferring purge until playback stops."
+                    )
+                    self.unload_model(canonical_name)
+                continue
             print(
                 f"[INFO] Restorer '{canonical_name}' is no longer active in UI. "
-                f"{'Deferring purge until playback stops.' if is_playing else 'Purging from VRAM.'}"
+                "Purging from VRAM."
             )
-            self.unload_model(canonical_name, force_immediate=not is_playing)
+            for part, session_id in sessions.items():
+                # The user may have selected it again: spare a newer session.
+                self.unload_model(
+                    part, force_immediate=True, expected_session_id=session_id
+                )
 
     def is_model_active_in_ui(
         self, model_name: str | tuple[str, ...] | list[str]
@@ -4446,7 +4470,7 @@ class ModelsProcessor(QtCore.QObject):
         face_param_mappings: list[Any] = []
         if hasattr(params, "values"):
             has_nested_face_dicts = False
-            for face_params in params.values():
+            for face_params in list(params.values()):
                 if hasattr(face_params, "get"):
                     face_param_mappings.append(face_params)
                     has_nested_face_dicts = True
@@ -4457,8 +4481,9 @@ class ModelsProcessor(QtCore.QObject):
         if hasattr(current_widget_params, "get") and current_widget_params:
             face_param_mappings.append(current_widget_params)
 
+        # Copies: the interface can add or remove a marker meanwhile.
         if isinstance(markers, Mapping):
-            for marker_data in markers.values():
+            for marker_data in list(markers.values()):
                 if not isinstance(marker_data, Mapping):
                     continue
                 marker_ctrl = marker_data.get("control")
@@ -4467,7 +4492,7 @@ class ModelsProcessor(QtCore.QObject):
                 marker_params = marker_data.get("parameters")
                 if marker_params is not None and hasattr(marker_params, "values"):
                     has_nested_marker_faces = False
-                    for face_params in marker_params.values():
+                    for face_params in list(marker_params.values()):
                         if hasattr(face_params, "get"):
                             face_param_mappings.append(face_params)
                             has_nested_marker_faces = True

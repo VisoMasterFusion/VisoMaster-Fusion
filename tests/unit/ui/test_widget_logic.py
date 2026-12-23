@@ -1262,7 +1262,6 @@ def test_control_actions_restorer_enhancer_and_face_editor_state_changes(monkeyp
         _slot_lock=threading.RLock(),
         active_model_slot1=None,
         active_model_slot2="CodeFormer",
-        is_model_used_by_extra_slots=lambda _m: False,
     )
     fe_enh = SimpleNamespace(
         model_map={"RealEsrgan-x2-Plus": "RealEsrganx2Plus"},

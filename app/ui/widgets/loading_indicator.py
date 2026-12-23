@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 CHECK_EVERY_MS = 100
 # Seconds of work before the text appears: a quick preview must not make it blink.
 SHOW_AFTER_SECONDS = 0.4
+_MARGINS = 14  # Left and right padding of the style, with a little room
 
 _DISPLAY_NAMES = {model: label for label, model in restorer_model_mapping.items()}
 _DISPLAY_NAMES.update(
@@ -31,6 +32,7 @@ class LoadingIndicator(QtWidgets.QLabel):
         super().__init__(parent)
         self._main_window = main_window
         self._busy_since: float | None = None
+        self._shown: tuple[str, int] | None = None
         self.setObjectName("loadingIndicator")
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setTextFormat(QtCore.Qt.TextFormat.PlainText)
@@ -44,17 +46,25 @@ class LoadingIndicator(QtWidgets.QLabel):
         self._timer.timeout.connect(self.refresh)
         self._timer.start(CHECK_EVERY_MS)
 
+    def stop(self) -> None:
+        self._timer.stop()
+        self.hide()
+
     def current_text(self) -> str:
         """What the application is doing, or an empty text when it is up to date."""
-        models_processor = self._main_window.models_processor
+        models_processor = getattr(self._main_window, "models_processor", None)
         loading = tuple(getattr(models_processor, "_models_loading", None) or ())
         if loading:
             names = sorted({_DISPLAY_NAMES.get(name, name) for name in loading})
             return f"Loading {', '.join(names)}..."
-        video_processor = self._main_window.video_processor
-        if video_processor.processing:
+        video_processor = getattr(self._main_window, "video_processor", None)
+        previews = getattr(video_processor, "worker_pool_manager", None)
+        if (
+            previews is None
+            or video_processor.processing
+            or video_processor.is_processing_segments
+        ):
             return ""
-        previews = video_processor.worker_pool_manager
         worker = previews.current_single_frame_worker
         if previews.pending_single_frame_request is not None or (
             worker is not None and worker.is_alive()
@@ -73,8 +83,16 @@ class LoadingIndicator(QtWidgets.QLabel):
             self._busy_since = now
         if now - self._busy_since < SHOW_AFTER_SECONDS:
             return
-        if text != self.text():
-            self.setText(text)
-            self.adjustSize()
+        room = max(self.parentWidget().width() - 2 * self.x(), 0)
+        if self.isVisible() and (text, room) == self._shown:
+            return
+        self._shown = (text, room)
+        self.setMaximumWidth(room)
+        self.setText(
+            self.fontMetrics().elidedText(
+                text, QtCore.Qt.TextElideMode.ElideRight, max(room - _MARGINS, 0)
+            )
+        )
+        self.adjustSize()
         self.show()
         self.raise_()

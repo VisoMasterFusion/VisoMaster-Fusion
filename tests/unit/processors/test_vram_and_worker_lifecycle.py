@@ -3011,3 +3011,59 @@ def test_purge_unused_restorers_does_not_hold_the_model_lock_while_unloading():
     mp.unload_model = unload
     mp.purge_unused_restorers()
     assert lock_was_free == [True]
+
+
+def test_purge_discards_the_load_of_a_restorer_no_longer_selected():
+    mp = _bare_mp()
+    mp.main_window.current_widget_parameters = {
+        "FaceRestorerEnableToggle": True,
+        "FaceRestorerTypeSelection": "GPEN-512",
+    }
+    mp._models_loading = {"CodeFormer", "GPENBFR512", "OSDFaceUNet", "XSeg"}
+    mp._model_unload_epochs = {}
+    mp.purge_unused_restorers()
+    assert mp._model_unload_epochs == {"CodeFormer": 1, "OSDFaceUNet": 1}
+
+    mp._batch_build_callbacks = {}  # The model manager builds unselected models
+    mp.purge_unused_restorers()
+    assert mp._model_unload_epochs == {"CodeFormer": 1, "OSDFaceUNet": 1}
+
+
+def test_purge_spares_a_restorer_loaded_again_meanwhile():
+    mp = _bare_mp()
+    old, new = object(), object()
+    mp.models["GPENBFR512"] = old
+    unload_model = mp.unload_model
+
+    def reload_then_unload(name, **kwargs):
+        mp.models[name] = new
+        unload_model(name, **kwargs)
+
+    mp.unload_model = reload_then_unload
+    mp.purge_unused_restorers()
+    assert mp.models["GPENBFR512"] is new
+
+
+def test_purge_defers_a_restorer_only_once_during_playback(capsys):
+    mp = _bare_mp()
+    mp.models["GPENBFR512"] = object()
+    mp.main_window.video_processor = SimpleNamespace(
+        processing=True, current_frame_number=4
+    )
+    for _ in range(3):
+        mp.purge_unused_restorers()
+    assert mp.models["GPENBFR512"] is not None
+    assert capsys.readouterr().out.count("Deferring purge") == 1
+
+
+def test_model_liveness_reads_a_copy_of_the_markers():
+    """The interface can add a marker while another thread looks at them."""
+    mp = _bare_mp()
+
+    class Marker(dict):
+        def get(self, key, default=None):
+            mp.main_window.markers[len(mp.main_window.markers)] = {}
+            return super().get(key, default)
+
+    mp.main_window.markers = {0: Marker(control={}), 1: Marker(control={})}
+    assert mp.is_model_active_in_ui("CodeFormer") is False

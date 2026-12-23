@@ -1,8 +1,6 @@
 from typing import TYPE_CHECKING, Any, TypeGuard
 import os
 from pathlib import Path
-import threading
-import time
 import traceback
 
 import numpy as np
@@ -19,6 +17,7 @@ from app.helpers.miscellaneous import (
     resolve_detector_input_size,
     resolve_kps5_detector_mode,
 )
+from app.processors.restorer_updater import RestorerUpdater, cancel_restorer_update
 from app.processors.utils import platform_support
 from app.ui.widgets.actions import common_actions as common_widget_actions
 
@@ -93,6 +92,7 @@ def clear_gpu_memory(main_window: "MainWindow"):
     Centralized VRAM management. Stops processing, unloads all backend models,
     resets UI toggles, and clears GPU KV maps (promoted lazily on next swap/edit).
     """
+    cancel_restorer_update(main_window)
     main_window.video_processor.stop_processing(refresh_current_frame=False)
     main_window.function_worker.clear_gpu_memory()
     main_window.swapfacesButton.setChecked(False)
@@ -162,6 +162,7 @@ def change_execution_provider(
         ):
             return
 
+    cancel_restorer_update(main_window)
     main_window.video_processor.stop_processing(refresh_current_frame=False)
     main_window.function_worker.switch_providers_priority(new_provider)
 
@@ -652,11 +653,6 @@ def handle_face_mask_state_change(
     common_widget_actions.update_gpu_memory_progressbar(main_window)
 
 
-# Seconds without a new choice before a restorer is loaded.
-RESTORER_SETTLE_SECONDS = 0.3
-_restorer_update_lock = threading.Lock()
-
-
 def _selected_restorers(main_window: "MainWindow") -> dict[str, str | None]:
     """Model that each pipeline slot needs, or None while the slot is off."""
     params = main_window.current_widget_parameters
@@ -680,46 +676,20 @@ def _selected_restorers(main_window: "MainWindow") -> dict[str, str | None]:
     }
 
 
-def _update_restorers_in_background(main_window: "MainWindow") -> threading.Thread:
-    """Release the restorers no longer selected and load the selected ones.
-
-    Both can take seconds: a release waits for the picture being computed and a load
-    creates a GPU session. On the interface thread they froze the window, once per
-    restorer when several were tried in a row. Only the last choice is loaded here.
-    """
+def _update_restorers_in_background(main_window: "MainWindow") -> None:
+    """Follow the restorer lists and switches without holding the interface."""
     face_restorers = main_window.function_worker.face_restorers
-    models_processor = main_window.models_processor
-    selected = _selected_restorers(main_window)
     with face_restorers._slot_lock:
-        for attribute, model_name in selected.items():
+        for attribute, model_name in _selected_restorers(main_window).items():
             setattr(face_restorers, attribute, model_name)
-    request = main_window._restorer_update_request = object()
-
-    def outdated() -> bool:
-        return main_window._restorer_update_request is not request
-
-    def update() -> None:
-        time.sleep(RESTORER_SETTLE_SECONDS)
-        with _restorer_update_lock:
-            if outdated():
-                return
-            try:
-                # Release first, so that both models are not in VRAM together.
-                models_processor.purge_unused_restorers()
-                for model_name in dict.fromkeys(filter(None, selected.values())):
-                    if outdated():
-                        return
-                    models_processor.load_model(model_name)
-                # A preview started before the last change may have loaded its own.
-                models_processor.purge_unused_restorers()
-            except Exception as exc:
-                print(f"[ERROR] Could not change the face restorer: {exc}")
-                traceback.print_exc()
-            common_widget_actions.update_gpu_memory_progressbar(main_window)
-
-    thread = threading.Thread(target=update, name="RestorerUpdate", daemon=True)
-    thread.start()
-    return thread
+    updater = getattr(main_window, "_restorer_updater", None)
+    if updater is None:
+        updater = main_window._restorer_updater = RestorerUpdater(
+            main_window,
+            lambda: filter(None, _selected_restorers(main_window).values()),
+            lambda: common_widget_actions.update_gpu_memory_progressbar(main_window),
+        )
+    updater.request()
 
 
 def handle_restorer_state_change(

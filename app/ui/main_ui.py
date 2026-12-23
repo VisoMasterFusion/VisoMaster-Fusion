@@ -25,6 +25,10 @@ from app.processors.models_data import (
     models_dir as global_models_dir,
 )  # For UNet model discovery
 from app.processors.models_processor import ModelsProcessor
+from app.processors.restorer_updater import (
+    cancel_restorer_update,
+    close_restorer_updater,
+)
 from app.processors.utils import platform_support
 from app.processors.video_processor import VideoProcessor
 from app.processors.workers.function_worker import FunctionWorker
@@ -2343,6 +2347,10 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                 loading_dlg.close()
             except Exception:
                 pass
+        indicator = getattr(self, "loading_indicator", None)
+        if indicator is not None:
+            indicator.stop()
+        cancel_restorer_update(self)
         mp = getattr(self, "models_processor", None)
         if mp is not None:
             cancel_ev = getattr(mp, "_build_cancel_event", None)
@@ -2356,6 +2364,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                     mp.cancel_trt_build()
                 except Exception:
                     pass
+        close_restorer_updater(self)
         watcher = getattr(self, "_target_folder_watcher", None)
         if watcher is not None and hasattr(watcher, "directories"):
             try:
