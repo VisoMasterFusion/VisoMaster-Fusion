@@ -1907,7 +1907,11 @@ def clear_all_target_media(main_window: "MainWindow") -> bool:
 
 
 def clear_all_input_faces(main_window: "MainWindow") -> bool:
-    from app.ui.widgets.actions import input_faces_list_actions, video_control_actions
+    from app.ui.widgets.actions import (
+        face_set_actions,
+        input_faces_list_actions,
+        video_control_actions,
+    )
 
     if video_control_actions.block_if_issue_scan_active(main_window, "clear all faces"):
         return False
@@ -1969,6 +1973,7 @@ def clear_all_input_faces(main_window: "MainWindow") -> bool:
             input_face_button.deleteLater()
 
     main_window.input_faces.clear()
+    face_set_actions.forget_loaded(main_window)
     from app.processors import iris_color
 
     iris_color.clear_sample_cache()
@@ -3795,6 +3800,8 @@ def get_all_merged_embeddings(main_window):
 
 def reset_embedding_tabs(main_window):
     """Reset all tabs before loading a new workspace, after clearing faces."""
+    from app.ui.widgets.actions import face_set_actions
+
     stop_embedding_filter_worker(main_window)
     tabs = getattr(main_window, "embeddingTabs", None)
     if tabs is None:
@@ -3824,6 +3831,8 @@ def reset_embedding_tabs(main_window):
     tabs.setCurrentIndex(first_index)
     tabs.blockSignals(False)
     _activate_embedding_tab(main_window, first_index, filter_after=False)
+    # The signals were blocked: the search box can still be the one of the Face Sets.
+    face_set_actions.on_embeddings_area_tab_changed(main_window)
     card_actions.clear_merged_embeddings(main_window)
 
 

@@ -363,6 +363,13 @@ def restore_loaded(main_window: "MainWindow", state: Any) -> None:
     main_window.loaded_face_sets = face_sets.deserialize_loaded(entries)
 
 
+def forget_loaded(main_window: "MainWindow") -> None:
+    """The input faces are cleared: no set is loaded, or being loaded, any more."""
+    _next_request(main_window)
+    main_window.loaded_face_sets = {}
+    sync_active_face_set(main_window)
+
+
 def restore_folder(main_window: "MainWindow", state: Any) -> None:
     """Restore the store folder, even when it is not available right now.
 

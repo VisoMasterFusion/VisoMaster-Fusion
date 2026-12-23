@@ -2462,6 +2462,7 @@ class TargetFaceCardButton(CardButton):
             main_window.selected_target_face_id = None
             main_window.cur_selected_target_face_button = None
             main_window.current_kv_tensors_map = None
+            face_set_actions.sync_active_face_set(main_window)
             video_control_actions.refresh_issue_frames_for_selected_face(main_window)
         video_control_actions.update_scan_review_button_states(main_window)
         for face in faces_to_remove:

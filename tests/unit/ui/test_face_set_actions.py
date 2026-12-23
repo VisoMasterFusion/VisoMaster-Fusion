@@ -20,6 +20,7 @@ from app.helpers import face_sets, miscellaneous as misc_helpers
 from app.ui import main_ui
 from app.ui.widgets import face_set_widgets, ui_workers, widget_components
 from app.ui.widgets.actions import (
+    card_actions,
     face_set_actions,
     job_manager_actions,
     save_load_actions,
@@ -427,6 +428,19 @@ def test_highlight_follows_the_target_face(window, tmp_path):
     assert selected_sets(window) == ["Set"]
 
 
+@pytest.mark.parametrize("how", ["clear", "remove"])
+def test_highlight_goes_with_the_last_target_face(window, tmp_path, how):
+    target = add_target(window, "a")
+    target.click()
+    click_set(window, save_set(window, "Set", make_photos(tmp_path / "photos", 2)))
+    assert selected_sets(window) == ["Set"]
+    if how == "clear":
+        card_actions.clear_target_faces(window)
+    else:
+        target.remove_target_face_from_list()
+    assert not window.target_faces and selected_sets(window) == []
+
+
 def test_highlight_is_not_lost_by_a_click_beside_the_sets(window, tmp_path):
     add_target(window, "a").click()
     panel = window.faceSetPanel
@@ -483,6 +497,26 @@ def test_embedding_chosen_during_a_load_is_kept(window, tmp_path):
     settle(window)
     assert list(target.assigned_merged_embeddings) == ["e"]
     assert not target.assigned_input_faces
+
+
+@pytest.mark.parametrize(
+    "clear", [card_actions.clear_input_faces, lva.clear_all_input_faces]
+)
+def test_clearing_the_input_faces_forgets_the_sets(window, tmp_path, clear):
+    window.control["SkipClearConfirmationToggle"] = True
+    load_photos(window, make_photos(tmp_path / "photos", 1))
+    face_set = save_set(window, "Set", make_photos(tmp_path / "photos", 2, 10))
+    target = add_target(window, "a")
+    target.click()
+    face_set_actions.toggle_face_set(window, face_set.path)
+    clear(window)  # While the set is being read
+    settle(window)
+    assert not window.input_faces and not target.assigned_input_faces
+
+    click_set(window, face_set)
+    assert window.loaded_face_sets and selected_sets(window) == ["Set"]
+    clear(window)
+    assert window.loaded_face_sets == {} and selected_sets(window) == []
 
 
 def test_load_without_a_target_face_prepares_the_selection(window, messages, tmp_path):
@@ -1138,6 +1172,15 @@ def test_search_box_filters_the_displayed_tab(window, tmp_path):
     assert window.inputEmbeddingsSearchBox.placeholderText() == "Search Embeddings"
 
 
+def test_search_box_follows_the_reset_of_the_tabs(window):
+    window.embeddingTabs.setCurrentWidget(window.faceSetPanel)
+    settle(window)
+    assert window.inputEmbeddingsSearchBox.placeholderText() == "Search Face Sets"
+    lva.reset_embedding_tabs(window)  # Before a workspace or a job is loaded
+    assert window.embeddingTabs.currentWidget() is not window.faceSetPanel
+    assert window.inputEmbeddingsSearchBox.placeholderText() == "Search Embeddings"
+
+
 def test_restored_folder_is_read_when_the_tab_is_opened(window, tmp_path):
     panel = window.faceSetPanel
     save_set(window, "Old", make_photos(tmp_path / "photos", 1))
@@ -1198,6 +1241,26 @@ def test_workspace_round_trip(make_window, tmp_path):
         saved["Inswapper128ArcFace"],
         rtol=1e-6,
     )
+
+
+@pytest.mark.parametrize("restore", ["workspace", "snapshot"])
+def test_highlight_after_a_restore(window, tmp_path, restore):
+    face_set = save_set(window, "Set", make_photos(tmp_path / "photos", 2))
+    target = add_target(window, "a")
+    target.click()
+    click_set(window, face_set)
+    if restore == "workspace":
+        path = tmp_path / "workspace.json"
+        save_load_actions.save_current_workspace(window, str(path))
+        save_load_actions.load_saved_workspace(window, str(path))
+    else:
+        data = json.loads(
+            json.dumps(job_manager_actions._serialize_job_data(window), default=str)
+        )
+        job_manager_actions._restore_workspace_from_snapshot(window, data, strict=True)
+    # Before anything else asks for it.
+    assert face_sets.active_face_set(window, window.target_faces["a"]) is not None
+    assert selected_sets(window) == ["Set"]
 
 
 def test_older_workspace_and_missing_store(window, tmp_path):

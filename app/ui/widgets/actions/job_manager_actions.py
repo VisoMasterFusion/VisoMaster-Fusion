@@ -1295,6 +1295,8 @@ def load_job_workspace(main_window: "MainWindow", job_name: str):
                 "[ERROR] No target faces loaded in job, parameter widgets retain default values."
             )
 
+        face_set_actions.sync_active_face_set(main_window)
+
         # Update slider visuals after loading everything
         main_window.videoSeekSlider.update()
 
@@ -1486,6 +1488,8 @@ def _restore_workspace_from_snapshot(
             print(
                 "[ERROR] No target faces restored in snapshot, parameter widgets retain default values."
             )
+
+        face_set_actions.sync_active_face_set(main_window)
 
         # Update slider visuals after restoring everything
         main_window.videoSeekSlider.update()

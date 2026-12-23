@@ -1526,6 +1526,7 @@ def load_saved_workspace(
                     main_window.current_kv_tensors_map = getattr(
                         first_face_button, "assigned_kv_map", None
                     )
+                face_set_actions.sync_active_face_set(main_window)
 
                 video_control_actions.refresh_issue_frames_for_selected_face(
                     main_window
