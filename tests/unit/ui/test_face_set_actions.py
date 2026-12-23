@@ -12,6 +12,7 @@ from unittest.mock import MagicMock
 import cv2
 import numpy as np
 import pytest
+import shiboken6
 import torch
 from PySide6 import QtCore, QtGui, QtTest, QtWidgets
 from shiboken6 import isValid
@@ -128,9 +129,12 @@ def make_window(monkeypatch, tmp_path, messages):
     # Restyling the windows left by the other tests would take a minute.
     monkeypatch.setattr(QtWidgets.QApplication, "setStyleSheet", lambda *_args: None)
     windows = []
+    created = 0.0
 
     def make():
+        nonlocal created
         window = main_ui.MainWindow(gpu_id=0)
+        created = time.monotonic()
         window.quit_without_saving = True
         window.project_root_path = tmp_path
         window.last_workspace_path = tmp_path / "last_workspace.json"
@@ -140,7 +144,14 @@ def make_window(monkeypatch, tmp_path, messages):
     yield make
     for window in windows:
         window.close()
+    # Each window left alive slows down the next ones, and the end of the program. One of
+    # its timers runs 0.5 s after its creation and needs it.
+    while windows and time.monotonic() < created + 0.6:
+        app.processEvents()
+        time.sleep(0.01)
     app.processEvents()
+    for window in windows:
+        shiboken6.delete(window)
 
 
 @pytest.fixture
