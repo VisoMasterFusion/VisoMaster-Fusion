@@ -24,3 +24,8 @@ def test_same_values_shape_and_type(device, dtype):
         assert copy.device.type == "cpu" and copy.dtype == dtype
         assert torch.equal(copy, tensor.cpu())
         assert copy.numpy().shape == tuple(tensor.shape)
+
+
+@pytest.mark.parametrize("size", [0, 3])
+def test_a_tensor_with_gradient_gives_a_usable_array(size):
+    assert copy_to_cpu(torch.ones(size, requires_grad=True)).numpy().shape == (size,)
