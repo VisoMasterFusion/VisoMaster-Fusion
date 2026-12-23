@@ -9,6 +9,7 @@ takes seconds instead of minutes. The compiled kernels are kept in
 ``CACHE_ROOT``, one folder per model, which makes later loads faster.
 """
 
+import contextlib
 import importlib.util
 import os
 import re
@@ -22,9 +23,14 @@ EP_NAME = "NvTensorRTRTXExecutionProvider"
 PROVIDER_NAME = "TensorRT-RTX"
 CACHE_ROOT = "tensorrt-rtx-cache"
 
+SERIALIZE_LIMIT = 1_900_000_000  # bytes of weights; protobuf stops at 2 GB
+
+# Raise the number of a kind when the code that makes it changes its result: the copies
+# on users' disks are then made again. Version 1 has no mark in the file name.
+COPY_VERSIONS = {"fp16": 1, "fp16_repaired": 1, "fp32": 1, "fp32_repaired": 1}
+
 # Sizes that are variable in the file but constant in VisoMaster (512 px faces).
 # TensorRT RTX refuses these graphs, or crashes, while they are left variable.
-SERIALIZE_LIMIT = 1_900_000_000  # bytes of weights; protobuf stops at 2 GB
 FIXED_SIZES: dict[str, dict[str, int]] = {
     "XSeg": {"unk__358": 1},
     "DeoldifyArt": {"height": 384, "width": 384},
@@ -157,8 +163,7 @@ def cache_dir_for(model_name: str) -> str:
 
 def has_cache(model_name: str) -> bool:
     """Return True once ``model_name`` has been built for TensorRT RTX."""
-    cache_dir = cache_dir_for(model_name)
-    return os.path.isdir(cache_dir) and bool(os.listdir(cache_dir))
+    return not needs_build(model_name)
 
 
 def needs_build(model_name: str) -> bool:
@@ -173,20 +178,63 @@ def needs_build(model_name: str) -> bool:
     return not any(name.startswith(EP_NAME) for name in names)
 
 
+def delete_caches() -> tuple[int, int]:
+    """Deletes the caches of all models. Returns the numbers of files deleted and left."""
+    deleted = left = 0
+    root = os.path.abspath(CACHE_ROOT)
+    for model in os.listdir(root) if os.path.isdir(root) else ():
+        folder = os.path.join(root, model)
+        if not os.path.isdir(folder):
+            continue
+        for name in os.listdir(folder):
+            if not (name.startswith(EP_NAME) or name.endswith((".onnx", ".tmp"))):
+                continue  # not made here
+            try:
+                os.remove(os.path.join(folder, name))
+                deleted += 1
+            except OSError:  # open in a session, or in another VisoMaster
+                left += 1
+        with contextlib.suppress(OSError):  # not empty
+            os.rmdir(folder)
+    return deleted, left
+
+
+def _copy_path(onnx_path: str, cache_dir: str, kind: str) -> str:
+    """Where the copy goes: the name changes with the model file and the version."""
+    source = os.stat(onnx_path)
+    version = COPY_VERSIONS[kind]
+    mark = f"_v{version}" if version > 1 else ""
+    return os.path.join(
+        cache_dir, f"{kind}{mark}_{source.st_size}_{int(source.st_mtime)}.onnx"
+    )
+
+
+def _remove_copies(cache_dir: str, kind: str, keep: str | None = None) -> None:
+    """Deletes the copies of this kind that no load will use any more."""
+    made_here = re.compile(rf"{kind}(_v\d+)?_\d+_\d+\.onnx")
+    for name in os.listdir(cache_dir):
+        path = os.path.join(cache_dir, name)
+        if made_here.fullmatch(name) and path != keep:
+            with contextlib.suppress(OSError):  # still open: next time
+                os.remove(path)
+
+
 def _prepared_copy(
     onnx_path: str, cache_dir: str, kind: str, prepare: Callable[[str], Any]
 ) -> str:
     """Path of the file made by ``prepare`` from the model, on first use."""
-    source = os.stat(onnx_path)
-    copy = os.path.join(
-        cache_dir, f"{kind}_{source.st_size}_{int(source.st_mtime)}.onnx"
-    )
+    copy = _copy_path(onnx_path, cache_dir, kind)
     if not os.path.isfile(copy):
         import onnx
 
-        partial = f"{copy}.{os.getpid()}.tmp"
-        onnx.save(prepare(onnx_path), partial)
-        os.replace(partial, copy)
+        partial = f"{copy}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            onnx.save(prepare(onnx_path), partial)
+            os.replace(partial, copy)
+        finally:
+            with contextlib.suppress(OSError):  # already renamed after a success
+                os.remove(partial)
+    _remove_copies(cache_dir, kind, keep=copy)
     return copy
 
 
@@ -194,15 +242,12 @@ def _half_precision(onnx_path: str) -> Any:
     """FP16 version of the model.
 
     The classic provider converts to FP16 while building its engine; this one runs
-    the file as it is. A file that is already in FP16 is kept: converting it again
-    can give two nodes the same name.
+    the file as it is.
     """
     import onnx
     from onnxruntime.transformers.float16 import convert_float_to_float16
 
     model = onnx.load(onnx_path)
-    if mostly_fp16(model):
-        return model
     # The converter reads the shapes by serializing the model, which protobuf
     # refuses above 2 GB: read them from the graph alone, without its weights.
     weights = sum(len(tensor.raw_data) for tensor in model.graph.initializer)
@@ -235,6 +280,19 @@ def _file_in_precision(
             lambda path: repair(path, gpu_id),
         )
     if precision == "fp16":
+        # A converted copy is about half the size of the model: nothing to check then.
+        copy = _copy_path(onnx_path, cache_dir, "fp16")
+        converted = (
+            os.path.isfile(copy)
+            and os.path.getsize(copy) < 0.9 * os.path.getsize(onnx_path)
+        )
+        if not converted and mostly_fp16(
+            onnx.load(onnx_path, load_external_data=False)
+        ):
+            # Already in FP16: used directly. Converting it again can also give two
+            # nodes the same name. Earlier versions made a useless copy.
+            _remove_copies(cache_dir, "fp16")
+            return onnx_path
         return _prepared_copy(onnx_path, cache_dir, "fp16", _half_precision)
     if mostly_fp16(onnx.load(onnx_path, load_external_data=False)):
         return _prepared_copy(
@@ -269,7 +327,7 @@ def _own_output_memory(session: Any, gpu_id: int) -> Any:
         output.name: (tuple(output.shape), *_OUTPUT_TYPES[output.type])
         for output in session.get_outputs()
         if output.type in _OUTPUT_TYPES
-        and all(isinstance(size, int) for size in output.shape)
+        and all(isinstance(size, int) and size > 0 for size in output.shape)
     }
 
     class Binding(onnxruntime.IOBinding):
@@ -299,6 +357,10 @@ def _own_output_memory(session: Any, gpu_id: int) -> Any:
             super().bind_output(
                 name, device_type, device_id, element_type, shape, buffer_ptr
             )
+
+        def clear_binding_outputs(self) -> None:
+            super().clear_binding_outputs()
+            self._buffers.clear()
 
         def copy_outputs_to_cpu(self) -> list[Any]:
             buffers = list(self._buffers.values())

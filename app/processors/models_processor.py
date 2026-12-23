@@ -1957,6 +1957,23 @@ class ModelsProcessor(QtCore.QObject):
 
         return deleted_any
 
+    def delete_rtx_caches(self) -> tuple[int, int] | None:
+        """Empty the TensorRT RTX cache folder, except the files still in use.
+
+        Returns the numbers of files deleted and left, or None, without deleting
+        anything, while a model is being loaded from that folder.
+        """
+        with self.model_lock:
+            if self._rtx_builds or not self._models_loading.isdisjoint(trt_rtx_models):
+                return None
+            loaded = [n for n in trt_rtx_models if self.models.get(n) is not None]
+        # A loaded session writes its cache file again, so it is closed first.
+        if self.provider_name == trt_rtx.PROVIDER_NAME and loaded:
+            with self._force_unload_scope():
+                for name in loaded:
+                    self.unload_model(name, force_immediate=True)
+        return trt_rtx.delete_caches()
+
     def _search_cache_directory_detailed(
         self,
         *,

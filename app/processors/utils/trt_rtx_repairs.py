@@ -167,7 +167,9 @@ def codeformer(path: str, gpu_id: int = 0) -> Any:
 
     top = next(n for n in graph.node if n.op_type == "TopK")
     position = list(graph.node).index(top)
-    graph.initializer.append(numpy_helper.from_array(np.array([-1]), "code_flat"))
+    graph.initializer.append(
+        numpy_helper.from_array(np.array([-1], dtype=np.int64), "code_flat")
+    )
     graph.node.remove(product)
     lookup = [
         helper.make_node("ArgMax", [top.input[0]], ["code_2d"], axis=2, keepdims=0),
@@ -348,6 +350,13 @@ def motion_extractor(path: str, _gpu_id: int = 0) -> Any:
         ]
         for offset, node in enumerate(convolution):
             graph.node.insert(position + offset, node)
+    # The weights of the layers are now stored a second time, for the convolutions.
+    used = {name for node in graph.node for name in node.input}
+    used |= {i.name for i in graph.input}
+    unused = {product.input[1] for product in layers} - used
+    for index in reversed(range(len(graph.initializer))):
+        if graph.initializer[index].name in unused:
+            del graph.initializer[index]
     return model
 
 

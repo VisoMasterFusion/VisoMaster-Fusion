@@ -248,6 +248,10 @@ def test_outputs_are_never_left_to_the_memory_shared_by_the_sessions(monkeypatch
     buffers[0].copy_(torch.tensor([[1.0, 2.0, 3.0, 4.0]]))
     assert binding.copy_outputs_to_cpu()[0].tolist() == [[1.0, 2.0, 3.0, 4.0]]
 
+    # A cleared binding forgets its memory, and starts again.
+    binding.clear_binding_outputs()
+    assert binding._buffers == {}
+
     # Memory chosen by the caller is left alone.
     session.io_binding().bind_output("fixed", "cuda", 0, np.float32, [1, 4], 123)
     assert bound[-1] == ("fixed", "cuda", 0, np.float32, [1, 4], 123)
@@ -518,7 +522,7 @@ def test_codeformer_fidelity_input_becomes_a_list_of_one():
     np.testing.assert_array_equal(y, x / 2)
 
 
-def test_file_already_in_half_precision_is_not_converted_again(tmp_path):
+def test_file_already_in_half_precision_is_used_directly(tmp_path):
     import numpy as np
     import onnx
     from onnx import TensorProto, helper, numpy_helper
@@ -537,9 +541,16 @@ def test_file_already_in_half_precision_is_not_converted_again(tmp_path):
     source = str(tmp_path / "half.onnx")
     onnx.save(helper.make_model(graph), source)
 
-    copy = trt_rtx._half_precision(source)
+    folder = tmp_path / "cache"
+    folder.mkdir()
+    useless = trt_rtx._copy_path(source, str(folder), "fp16")
+    shutil.copy(source, useless)  # made by the first version
+    kept = {f"{trt_rtx.EP_NAME}_1_0_0", "fp32_1_2.onnx", "fp16_repaired_1_2.onnx"}
+    for name in kept:
+        (folder / name).touch()
 
-    assert [node.name for node in copy.graph.node] == [n.name for n in graph.node]
+    assert trt_rtx._file_in_precision("m", source, str(folder), "fp16") == source
+    assert set(os.listdir(folder)) == kept
 
 
 @pytest.mark.parametrize("limit", [0, 1_900_000_000])
@@ -615,6 +626,130 @@ def test_build_is_needed_until_the_engine_file_is_written(monkeypatch, tmp_path)
     assert trt_rtx.needs_build("Model")
     (tmp_path / "Model" / f"{trt_rtx.EP_NAME}_1_0_0").touch()
     assert not trt_rtx.needs_build("Model")
+
+
+def test_cache_is_not_ready_after_an_interrupted_build(monkeypatch, tmp_path):
+    monkeypatch.setattr(trt_rtx, "CACHE_ROOT", str(tmp_path))
+    (tmp_path / "Model").mkdir()
+    assert not trt_rtx.has_cache("Model")
+    (tmp_path / "Model" / "fp16_1_2.onnx").touch()
+    (tmp_path / "Model" / "fp16_1_2.onnx.12.34.tmp").touch()
+    assert not trt_rtx.has_cache("Model")
+    (tmp_path / "Model" / f"{trt_rtx.EP_NAME}_1_0_0").touch()
+    assert trt_rtx.has_cache("Model")
+
+
+def test_copy_is_made_again_only_for_a_new_version_or_model(monkeypatch, tmp_path):
+    from onnx import helper
+
+    source, folder = tmp_path / "m.onnx", tmp_path / "cache"
+    source.write_bytes(b"model")
+    os.utime(source, (100, 100))
+    folder.mkdir()
+    # The name used by the first version: its copies stay valid.
+    first = folder / "fp16_5_100.onnx"
+    first.touch()
+    others = {"fp16_repaired_5_100.onnx", "fp32_5_100.onnx", "fp16_notes.onnx", "x"}
+    for name in others:
+        (folder / name).touch()
+    made = []
+
+    def prepare(path):
+        made.append(path)
+        return helper.make_model(helper.make_graph([], "g", [], []))
+
+    def copy():
+        path = trt_rtx._prepared_copy(str(source), str(folder), "fp16", prepare)
+        assert set(os.listdir(folder)) == others | {os.path.basename(path)}
+        return os.path.basename(path)
+
+    assert copy() == first.name and made == []
+    monkeypatch.setitem(trt_rtx.COPY_VERSIONS, "fp16", 2)
+    assert copy() == copy() == "fp16_v2_5_100.onnx" and len(made) == 1
+    os.utime(source, (200, 200))
+    assert copy() == "fp16_v2_5_200.onnx" and len(made) == 2
+
+
+def test_failed_copy_leaves_nothing_behind(monkeypatch, tmp_path):
+    import threading
+
+    import onnx
+
+    source, folder = tmp_path / "m.onnx", tmp_path / "cache"
+    source.write_bytes(b"model")
+    folder.mkdir()
+    partials = []
+
+    def save(model, path):
+        partials.append(path)
+        with open(path, "wb"):
+            raise ValueError("over 2 GB")
+
+    monkeypatch.setattr(onnx, "save", save)
+
+    def attempt():
+        with pytest.raises(ValueError):
+            trt_rtx._prepared_copy(str(source), str(folder), "fp16", lambda path: None)
+
+    attempt()
+    thread = threading.Thread(target=attempt)
+    thread.start()
+    thread.join()
+    assert len(set(partials)) == 2
+    assert os.listdir(folder) == []
+
+
+def test_clearing_the_cache_keeps_the_files_in_use(monkeypatch, tmp_path):
+    root = tmp_path / "cache"
+    monkeypatch.setattr(trt_rtx, "CACHE_ROOT", str(root))
+    assert trt_rtx.delete_caches() == (0, 0)
+    engine = f"{trt_rtx.EP_NAME}_1_0_0"
+    for path in (f"A/{engine}", "A/fp16_1_2.onnx", "A/x.tmp", f"B/{engine}", "B/me.txt"):
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).touch()
+    (root / "top.onnx").touch()
+    remove = os.remove
+
+    def locked(path):
+        if path.endswith("fp16_1_2.onnx"):
+            raise PermissionError
+        remove(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "remove", locked)
+        assert trt_rtx.delete_caches() == (3, 1)
+    assert trt_rtx.delete_caches() == (1, 0)
+    assert not (root / "A").exists()
+    assert (root / "B" / "me.txt").exists() and (root / "top.onnx").exists()
+
+
+def test_clearing_the_cache_unloads_the_rtx_models_first(monkeypatch):
+    import threading
+    from contextlib import nullcontext
+
+    from app.processors.models_processor import ModelsProcessor
+
+    events = []
+    monkeypatch.setattr(
+        trt_rtx, "delete_caches", lambda: events.append("delete") or (2, 0)
+    )
+    processor = SimpleNamespace(
+        model_lock=threading.RLock(),
+        provider_name="TensorRT-RTX",
+        models={"XSeg": object(), "MODNet": None, "RetinaFace": object()},
+        _rtx_builds=["XSeg"],
+        _models_loading=set(),
+        _force_unload_scope=nullcontext,
+        unload_model=lambda name, force_immediate: events.append(name),
+    )
+    assert ModelsProcessor.delete_rtx_caches(processor) is None
+    processor._rtx_builds = []
+    processor._models_loading = {"MODNet"}
+    assert ModelsProcessor.delete_rtx_caches(processor) is None
+    assert events == []
+    processor._models_loading = {"RetinaFace"}
+    assert ModelsProcessor.delete_rtx_caches(processor) == (2, 0)
+    assert events == ["XSeg", "delete"]
 
 
 def _processor_with_recorded_window(monkeypatch, tmp_path):
