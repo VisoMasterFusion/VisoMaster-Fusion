@@ -647,13 +647,15 @@ These options can be combined. For example, preserving source structure can recr
 
 ### 15.1 Performance
 
-**Providers Priority** - selects the inference backend. The default is **TensorRT**. The four options are:
+**Providers Priority** - selects the inference backend. The default is **TensorRT**. The options are:
 
 **CUDA** - Runs models via ONNX Runtime using the GPU's CUDA cores. Straightforward and compatible with any Nvidia GPU that has CUDA installed. A good fallback if you encounter TensorRT issues.
 
 **TensorRT** - Uses ONNX Runtime with the TensorRT execution provider. On first use of each model it builds an optimized engine cache in `tensorrt-engines/`; subsequent runs load from cache and are noticeably faster than plain CUDA. The build step is automatic and a progress dialog is shown while it runs. This is the default provider.
 
 **TensorRT-Engine** - Bypasses ONNX Runtime entirely for supported models and loads pre-built `.trt` engine files. Delivers the highest throughput of the three GPU options. Engine files are built automatically on first use of this provider (requires TensorRT 10.2.0 or later, which is satisfied by the bundled install). If a pre-built engine is not available for a given model it falls back to ONNX Runtime automatically.
+
+**TensorRT-RTX** - Uses NVIDIA TensorRT for RTX. It is listed only on an RTX 30 series card or newer. Each model is prepared in a few seconds on its first use and kept in `tensorrt-rtx-cache/`; the engines of the other providers are not touched. Each model runs in the precision that was tested, shown as locked in the model manager. The models that are not faster or not safe with it stay on TensorRT-Engine.
 
 **CPU** - Runs without GPU acceleration. Works on any hardware but is significantly slower than all GPU options.
 
