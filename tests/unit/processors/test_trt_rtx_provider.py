@@ -510,3 +510,75 @@ def test_every_precision_is_fixed_with_the_rtx_provider(tmp_path):
     # Left on TensorRT: its default precision, not the user's
     assert "PerformRecastSpadeGenerator" not in trt_rtx_models
     assert processor.get_model_precision("PerformRecastSpadeGenerator") == "fp16"
+
+
+def test_build_is_needed_until_the_engine_file_is_written(monkeypatch, tmp_path):
+    monkeypatch.setattr(trt_rtx, "CACHE_ROOT", str(tmp_path))
+    assert trt_rtx.needs_build("Model")
+    (tmp_path / "Model").mkdir()
+    (tmp_path / "Model" / "fp16_1_2.onnx").touch()  # left by an interrupted build
+    assert trt_rtx.needs_build("Model")
+    (tmp_path / "Model" / f"{trt_rtx.EP_NAME}_1_0_0").touch()
+    assert not trt_rtx.needs_build("Model")
+
+
+def _processor_with_recorded_window(monkeypatch, tmp_path):
+    import threading
+
+    from app.processors.models_processor import ModelsProcessor
+
+    monkeypatch.setattr(trt_rtx, "CACHE_ROOT", str(tmp_path))
+    seen = []
+
+    def record(kind):
+        return SimpleNamespace(emit=lambda *text: seen.append((kind, *text)))
+
+    processor = SimpleNamespace(
+        _rtx_builds=[],
+        _rtx_builds_lock=threading.Lock(),
+        _batch_build_callbacks=None,
+        rtx_dialog_show=record("show"),
+        rtx_dialog_stage=record("stage"),
+        rtx_dialog_hide=record("hide"),
+    )
+
+    def window(name):
+        return ModelsProcessor._rtx_build_window(processor, name)
+
+    return processor, window, seen
+
+
+def test_build_window_stays_open_until_the_last_rtx_model(monkeypatch, tmp_path):
+    _, window, seen = _processor_with_recorded_window(monkeypatch, tmp_path)
+    with window("A") as on_stage:
+        on_stage("step")
+        with window("B"):
+            pass
+        assert ("hide",) not in seen
+    assert [event for event in seen if event[0] != "stage"] == [
+        ("show", "A"),
+        ("show", "A\nB"),
+        ("show", "A"),
+        ("hide",),
+    ]
+
+
+def test_build_window_closes_when_the_model_fails(monkeypatch, tmp_path):
+    _, window, seen = _processor_with_recorded_window(monkeypatch, tmp_path)
+    with pytest.raises(RuntimeError):
+        with window("A"):
+            raise RuntimeError
+    assert seen == [("show", "A"), ("hide",)]
+
+
+def test_no_build_window_with_a_cache_or_from_the_model_manager(monkeypatch, tmp_path):
+    processor, window, seen = _processor_with_recorded_window(monkeypatch, tmp_path)
+    (tmp_path / "A").mkdir()
+    (tmp_path / "A" / f"{trt_rtx.EP_NAME}_1_0_0").touch()
+    with window("A") as on_stage:
+        on_stage("step")
+    stages = []
+    processor._batch_build_callbacks = {"on_stage": stages.append}
+    with window("B") as on_stage:
+        on_stage("step")
+    assert seen == [] and stages == ["step"]

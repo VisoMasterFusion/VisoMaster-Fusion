@@ -179,6 +179,11 @@ class ModelsProcessor(QtCore.QObject):
     build_dialog_log = QtCore.Signal(str)  # one streamed probe log line
     build_dialog_stage = QtCore.Signal(str)  # human-readable build phase
     build_dialog_hide = QtCore.Signal()
+    # The same window for the TensorRT RTX caches. It is a second instance: several
+    # RTX models can be prepared at once, also during a classic engine build.
+    rtx_dialog_show = QtCore.Signal(str)  # names of the models being prepared
+    rtx_dialog_stage = QtCore.Signal(str)
+    rtx_dialog_hide = QtCore.Signal()
 
     # Separate subfolders inside ``trt_engine_cache_path`` so FP16, BF16, and FP32
     # engines (and their *_ctx.onnx context files) can coexist cleanly on disk.
@@ -407,6 +412,9 @@ class ModelsProcessor(QtCore.QObject):
         # --- TENSORRT BUILD PROGRESS STATE ---
         # The dialog is created lazily on first show, always in the GUI thread.
         self._trt_build_dialog: Any = None
+        self._rtx_build_dialog: Any = None
+        self._rtx_builds: list[str] = []
+        self._rtx_builds_lock = threading.Lock()
         # Set by the dialog's Cancel button; polled by the probe wait loop.
         self._build_cancel_event = threading.Event()
         # In-flight model loads (guards against GUI-thread re-entrancy while
@@ -448,6 +456,15 @@ class ModelsProcessor(QtCore.QObject):
         )
         self.build_dialog_hide.connect(
             self._on_build_dialog_hide, QtCore.Qt.ConnectionType.QueuedConnection
+        )
+        self.rtx_dialog_show.connect(
+            self._on_rtx_dialog_show, QtCore.Qt.ConnectionType.QueuedConnection
+        )
+        self.rtx_dialog_stage.connect(
+            self._on_rtx_dialog_stage, QtCore.Qt.ConnectionType.QueuedConnection
+        )
+        self.rtx_dialog_hide.connect(
+            self._on_rtx_dialog_hide, QtCore.Qt.ConnectionType.QueuedConnection
         )
         self.providers: list = self._default_providers()
         self.syncvec = torch.empty((1, 1), dtype=torch.float32, device=self.device)
@@ -556,6 +573,60 @@ class ModelsProcessor(QtCore.QObject):
     def _on_build_dialog_hide(self) -> None:
         if self._trt_build_dialog is not None:
             self._trt_build_dialog.finish()
+
+    @QtCore.Slot(str)
+    def _on_rtx_dialog_show(self, model_names: str) -> None:
+        if self._rtx_build_dialog is None:
+            from app.ui.widgets.trt_build_dialog import TrtBuildDialog
+
+            self._rtx_build_dialog = TrtBuildDialog(self.main_window)
+        # No time estimate, and build number 0: this step cannot be cancelled.
+        self._rtx_build_dialog.start_build(
+            "Building TensorRT RTX Cache",
+            f"Building TensorRT RTX cache for:\n{model_names}",
+            0.0,
+            0,
+        )
+
+    @QtCore.Slot(str)
+    def _on_rtx_dialog_stage(self, stage: str) -> None:
+        if self._rtx_build_dialog is not None:
+            self._rtx_build_dialog.set_stage(stage)
+            self._rtx_build_dialog.append_log_line(stage)
+
+    @QtCore.Slot()
+    def _on_rtx_dialog_hide(self) -> None:
+        if self._rtx_build_dialog is not None:
+            self._rtx_build_dialog.finish()
+
+    @contextmanager
+    def _rtx_build_window(self, model_name: str):
+        """Shows the build window while ``model_name`` gets its first RTX cache.
+
+        Yields the function that reports the current step. Nothing is shown once the
+        cache exists, nor from the model manager, which has its own progress area.
+        """
+        hooks = getattr(self, "_batch_build_callbacks", None)
+        if isinstance(hooks, dict):
+            on_stage = hooks.get("on_stage")
+            yield on_stage if callable(on_stage) else lambda stage: None
+            return
+        if not trt_rtx.needs_build(model_name):
+            yield lambda stage: None
+            return
+        with self._rtx_builds_lock:
+            self._rtx_builds.append(model_name)
+            self.rtx_dialog_show.emit("\n".join(self._rtx_builds))
+        try:
+            yield self.rtx_dialog_stage.emit
+        finally:
+            with self._rtx_builds_lock:
+                self._rtx_builds.remove(model_name)
+                if self._rtx_builds:
+                    self.rtx_dialog_show.emit("\n".join(self._rtx_builds))
+                    self.rtx_dialog_stage.emit("Building the TensorRT RTX engine...")
+                else:
+                    self.rtx_dialog_hide.emit()
 
     @staticmethod
     def _terminate_probe(probe_process) -> None:
@@ -3412,17 +3483,19 @@ class ModelsProcessor(QtCore.QObject):
                                 "session.disable_synchronize_execution_providers", "1"
                             )
 
-                    return trt_rtx.create_session(
-                        canonical_name,
-                        onnx_path,
-                        gpu_id_snapshot,
-                        _configure,
-                        self.cuda_ep_options,
-                        None
-                        if session_cuda_stream is None
-                        else str(int(session_cuda_stream.cuda_stream)),
-                        precision=self.get_model_precision(canonical_name),
-                    )
+                    with self._rtx_build_window(canonical_name) as on_stage:
+                        return trt_rtx.create_session(
+                            canonical_name,
+                            onnx_path,
+                            gpu_id_snapshot,
+                            _configure,
+                            self.cuda_ep_options,
+                            None
+                            if session_cuda_stream is None
+                            else str(int(session_cuda_stream.cuda_stream)),
+                            precision=self.get_model_precision(canonical_name),
+                            on_stage=on_stage,
+                        )
 
                 def _create_ort_session() -> tuple[Any, Any]:
                     nonlocal session_cuda_stream

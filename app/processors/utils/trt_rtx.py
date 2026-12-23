@@ -97,6 +97,18 @@ def has_cache(model_name: str) -> bool:
     return os.path.isdir(cache_dir) and bool(os.listdir(cache_dir))
 
 
+def needs_build(model_name: str) -> bool:
+    """True until TensorRT RTX has written its own cache file for ``model_name``.
+
+    An FP16 copy of the model alone does not count: an interrupted build leaves one.
+    """
+    try:
+        names = os.listdir(cache_dir_for(model_name))
+    except OSError:
+        return True
+    return not any(name.startswith(EP_NAME) for name in names)
+
+
 def _prepared_copy(
     onnx_path: str, cache_dir: str, kind: str, prepare: Callable[[str], Any]
 ) -> str:
@@ -239,11 +251,13 @@ def create_session(
     cuda_options: Mapping[str, Any],
     stream_handle: str | None = None,
     precision: str = "fp32",
+    on_stage: Callable[[str], None] = lambda stage: None,
 ) -> Any:
     """Opens a session on TensorRT RTX, with CUDA for the nodes it cannot run.
 
     ``configure`` applies the caller's own settings to the new session options.
     ``precision`` is the one the model computes in: fp16 or fp32.
+    ``on_stage`` receives a short text at each step, for a progress window.
     Raises when the plugin or the model cannot be used; callers fall back to CUDA.
     """
     import onnxruntime
@@ -267,7 +281,9 @@ def create_session(
         options["user_compute_stream"] = stream_handle
         cuda["user_compute_stream"] = stream_handle
 
+    on_stage(f"Preparing the {precision.upper()} model...")
     onnx_path = _file_in_precision(model_name, onnx_path, cache_dir, precision)
+    on_stage("Building the TensorRT RTX engine...")
 
     session_options = onnxruntime.SessionOptions()
     configure(session_options)
