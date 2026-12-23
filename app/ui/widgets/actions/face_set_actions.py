@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Sequence
 from functools import partial
 from pathlib import Path
@@ -980,7 +981,69 @@ def _refresh_panel(main_window) -> None:
         panel.refresh()
 
 
+# ---------------------------------------------------------------------------
+# Stored photos in the Input Faces list
+# ---------------------------------------------------------------------------
 def known_face_sets(main_window) -> list[face_sets.FaceSet | face_sets.BrokenFaceSet]:
     """The sets of the store as the tab last read them, without asking the disk."""
     panel = _panel(main_window)
     return panel.entries if panel is not None else []
+
+
+def stored_photos(main_window: "MainWindow", faces: Sequence[Any]) -> dict[str, str]:
+    """Return {photo path: set name} for the input faces stored in a Face Set.
+
+    The delete actions of the Input Faces list must not send these photos to the
+    recycle bin: the set would be damaged. Only what is already known is used, as a
+    network share that is off would freeze the window. In doubt, the photo is kept.
+    """
+    names = {
+        face_sets.path_key(entry.path): (
+            entry.name if isinstance(entry, face_sets.FaceSet) else entry.path.name
+        )
+        for entry in [
+            *known_face_sets(main_window),
+            *(getattr(main_window, "loaded_face_sets", None) or {}).values(),
+        ]
+    }
+    # Until the tab has read the store, any of its subfolders can be a set. The default
+    # one holds nothing else.
+    panel = _panel(main_window)
+    store = None
+    if panel is not None and (
+        is_default_store(main_window) or not panel.store_available
+    ):
+        store = face_sets.path_key(get_store(main_window))
+    result: dict[str, str] = {}
+    for face in faces:
+        path = getattr(face, "media_path", None)
+        if not path:
+            continue
+        folder = os.path.dirname(os.path.abspath(str(path)))
+        key = face_sets.path_key(folder)
+        if key in names:
+            result[path] = names[key]
+        elif store is not None and os.path.dirname(key) == store:
+            result[path] = os.path.basename(folder)
+    return result
+
+
+def stored_photos_note(stored: dict[str, str]) -> str:
+    """Say which photos the delete actions leave in their Face Set."""
+    if not stored:
+        return ""
+    sets = ", ".join(
+        f'"{name}" ({count})' for name, count in Counter(stored.values()).items()
+    )
+    return (
+        f"{len(stored)} photo(s) stored in a Face Set are not deleted, only removed "
+        f"from this list: {sets}.\n"
+        "To delete them, use Edit or Delete in the FaceSet tab."
+    )
+
+
+def tell_photos_kept(main_window: "MainWindow", stored: dict[str, str]) -> None:
+    if stored:
+        note = stored_photos_note(stored)
+        print(f"[INFO] {note}")
+        _toast(main_window, "Face Set Photos Kept", note)

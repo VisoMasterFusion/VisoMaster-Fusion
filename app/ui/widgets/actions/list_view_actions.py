@@ -1997,7 +1997,11 @@ def clear_all_input_faces(main_window: "MainWindow") -> bool:
 def delete_all_input_faces_to_trash(main_window: "MainWindow") -> bool:
     from send2trash import send2trash
 
-    from app.ui.widgets.actions import input_faces_list_actions, video_control_actions
+    from app.ui.widgets.actions import (
+        face_set_actions,
+        input_faces_list_actions,
+        video_control_actions,
+    )
 
     if video_control_actions.block_if_issue_scan_active(
         main_window, "delete all input faces"
@@ -2012,15 +2016,22 @@ def delete_all_input_faces_to_trash(main_window: "MainWindow") -> bool:
     if not buttons:
         return False
 
+    # The photos of the Face Sets stay on the disk; only their cards are removed.
+    stored = face_set_actions.stored_photos(main_window, buttons)
     if not main_window.control.get("SkipClearConfirmationToggle", False):
+        file_count = sum(b.media_path not in stored for b in buttons)
+        note = face_set_actions.stored_photos_note(stored)
         confirmed = _confirm_panel_clear(
             main_window,
             "Delete All Face Files",
-            f"Send {len(buttons)} file(s) from the Input Faces pane to the recycle bin?\n\n"
-            "This cannot be undone from the app (files go to the system trash).",
+            f"Send {file_count} file(s) from the Input Faces pane to the recycle bin?\n\n"
+            "This cannot be undone from the app (files go to the system trash)."
+            + (f"\n\n{note}" if note else ""),
         )
         if not confirmed:
             return False
+    else:
+        face_set_actions.tell_photos_kept(main_window, stored)
 
     clear_stop_loading_input_media(main_window, clear_list=False)
 
@@ -2033,7 +2044,7 @@ def delete_all_input_faces_to_trash(main_window: "MainWindow") -> bool:
 
     for face_key, button in list(main_window.input_faces.items()):
         path = getattr(button, "media_path", None)
-        if path and os.path.exists(path):
+        if path and path not in stored and os.path.exists(path):
             try:
                 send2trash(path)
                 print(f"[INFO] {path} has been sent to the trash.")
@@ -2087,6 +2098,7 @@ def delete_all_input_faces_to_trash(main_window: "MainWindow") -> bool:
         from app.processors import iris_color
 
         iris_color.clear_sample_cache()
+        face_set_actions.forget_loaded(main_window)
         main_window._loaded_input_face_folder_paths = []
         main_window._dropped_input_face_paths = []
         if f_list is not None and hasattr(f_list, "clear"):

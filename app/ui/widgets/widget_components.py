@@ -2980,7 +2980,10 @@ class InputFaceCardButton(CardButton):
             return
 
         # Send the file to the trash BEFORE removing KV data and the UI card
-        if os.path.exists(self.media_path):
+        stored = face_set_actions.stored_photos(main_window, [self])
+        if stored:
+            face_set_actions.tell_photos_kept(main_window, stored)
+        elif os.path.exists(self.media_path):
             try:
                 send2trash(self.media_path)
                 print(f"[INFO] {self.media_path} has been sent to the trash.")

@@ -822,9 +822,13 @@ A **Face Set** is a named group of source photos. Unlike a merged embedding, it 
 | **Open folder** | Shows the files of the set. |
 | **Delete to recycle bin...** | Sends the set and its copies of the photos to the recycle bin, after a confirmation. |
 
+One save, edit or deletion runs at a time. If a change cannot be written, for instance because the name is already used, a message says why and the window comes back with what was entered.
+
+The delete actions of the Input Faces list never delete the photos stored in a Face Set: they only remove them from the list, and say how many belong to which set. Use **Edit...** or **Delete to recycle bin...** to delete them.
+
 **Merge method.** A set always uses the method it was saved with, and never changes the global **Embedding Merge Method**: other target faces are not affected. When photos are added to or removed from the selection, or an embedding is assigned with it, the selection is no longer the set and follows the global setting.
 
-**Preview.** While the save or edit window is open, changing the merge method or removing a photo updates the picture at once, if the selected target face uses these photos. When the window is closed, the target face gets its previous selection and merge method back; an edited set is then applied with its saved changes. Move the window aside if it hides the picture.
+**Preview.** While the save or edit window is open, changing the merge method or removing a photo updates the picture at once, if the selected target face uses these photos. When the window is closed, the target face gets its previous selection and merge method back; an edited set is then applied with its saved changes. This includes a target face that uses the set plus the photos being added to it. Move the window aside if it hides the picture.
 
 **Storage.** By default the sets are in the `face_sets` folder of the application. **Folder...** selects another one, and it is remembered; **Open Folder** shows it in the file manager. It can be on a network share or a removable disk: when it is not available, the tab says so and the folder stays remembered; press **Refresh** once it is back. Each set is one independent subfolder with the photos and a small `faceset.json`. To use a set on another installation, copy its subfolder into the Face Sets folder there and press **Refresh**.
 

@@ -22,6 +22,7 @@ from app.ui.widgets import face_set_widgets, ui_workers, widget_components
 from app.ui.widgets.actions import (
     card_actions,
     face_set_actions,
+    input_faces_list_actions,
     job_manager_actions,
     save_load_actions,
 )
@@ -1113,6 +1114,81 @@ def test_failed_deletion_keeps_the_photos(window, monkeypatch, messages, tmp_pat
     settle(window)
     assert messages[-1][0] == "Face Set Not Deleted"
     assert face_sets.active_face_set(window, target) == face_set
+
+
+@pytest.fixture
+def trash(monkeypatch):
+    """Files that the Input Faces list sends to the recycle bin."""
+    import send2trash as module
+
+    files: list[str] = []
+    monkeypatch.setattr(module, "send2trash", files.append)
+    monkeypatch.setattr(input_faces_list_actions, "send2trash", files.append)
+    monkeypatch.setattr(widget_components, "send2trash", files.append)
+    return files
+
+
+@pytest.mark.parametrize("skip_confirmation", [False, True])
+@pytest.mark.parametrize("action", ["all", "selected", "card"])
+def test_delete_actions_leave_the_photos_of_the_sets(
+    window, monkeypatch, messages, trash, tmp_path, action, skip_confirmation
+):
+    asked = []
+    monkeypatch.setattr(
+        lva, "_confirm_panel_clear", lambda _mw, _t, text: asked.append(text) or True
+    )
+    window.control["SkipClearConfirmationToggle"] = skip_confirmation
+    photos = make_photos(tmp_path / "photos", 2)
+    face_set = save_set(window, "Family", photos)
+    load_photos(window, [*photos, *face_set.photo_paths])  # Not through the tab
+    messages.clear()
+
+    cards = list(window.input_faces.values())
+    if action == "all":
+        assert lva.delete_all_input_faces_to_trash(window)
+    elif action == "selected":
+        input_faces_list_actions._remove_input_face_buttons(
+            window, cards, to_trash=True
+        )
+    else:
+        for card in cards:
+            card.delete_input_face_to_trash()
+
+    assert sorted(trash) == sorted(photos)
+    assert not window.input_faces
+    if skip_confirmation or action == "card":
+        assert not asked and messages[-1][0] == "Face Set Photos Kept"
+        text = messages[-1][1]
+    else:
+        (text,) = asked
+        assert "Send 2 " in text and not messages
+    assert f'"Family" ({1 if action == "card" else 2})' in text
+
+
+def test_photos_beside_the_sets_can_be_deleted(window, trash, tmp_path):
+    """The folder of the sets can also hold ordinary folders of photos."""
+    window.control["SkipClearConfirmationToggle"] = True
+    store = tmp_path / "all photos"
+    photos = make_photos(store / "holidays", 1)
+    face_set_actions.set_store(window, str(store))
+    load_photos(window, photos)
+    cards = list(window.input_faces.values())
+    # Until the folder is read, it could be a set.
+    assert list(face_set_actions.stored_photos(window, cards)) == photos
+    window.faceSetPanel.refresh()
+    settle(window)
+    assert face_set_actions.stored_photos(window, cards) == {}
+    lva.delete_all_input_faces_to_trash(window)
+    assert trash == photos
+
+
+def test_photos_of_a_loaded_set_stay_known_after_a_change_of_folder(window, tmp_path):
+    face_set = save_set(window, "Set", make_photos(tmp_path / "photos", 2))
+    add_target(window, "a").click()
+    click_set(window, face_set)
+    face_set_actions.set_store(window, str(tmp_path / "other"))
+    stored = face_set_actions.stored_photos(window, list(window.input_faces.values()))
+    assert set(stored.values()) == {"Set"} and len(stored) == 2
 
 
 # ---------------------------------------------------------------------------
