@@ -72,6 +72,30 @@ _EMPTY_HINT = (
 )
 
 
+class _SetListWidget(QtWidgets.QListWidget):
+    """The selection shows the set in use: only a click on a set may change it."""
+
+    not_clicked = QtCore.Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)  # No selection by keyboard
+        self._pressed_row = -1
+
+    def _row_at(self, event) -> int:
+        return self.indexAt(event.position().toPoint()).row()
+
+    def mousePressEvent(self, event) -> None:
+        self._pressed_row = self._row_at(event)
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        row = self._row_at(event)
+        super().mouseReleaseEvent(event)
+        if row < 0 or row != self._pressed_row:
+            self.not_clicked.emit()
+
+
 class FaceSetPanel(QtWidgets.QWidget):
     """Content of the FaceSet tab: the saved sets and the store folder."""
 
@@ -124,7 +148,7 @@ class FaceSetPanel(QtWidgets.QWidget):
             )
             button.setFixedHeight(22)
 
-        self.list_widget = QtWidgets.QListWidget(self)
+        self.list_widget = _SetListWidget(self)
         self.list_widget.setFlow(QtWidgets.QListView.Flow.LeftToRight)
         self.list_widget.setWrapping(True)
         self.list_widget.setResizeMode(QtWidgets.QListView.ResizeMode.Adjust)
@@ -149,6 +173,9 @@ class FaceSetPanel(QtWidgets.QWidget):
         )
         self.list_widget.customContextMenuRequested.connect(self._show_context_menu)
         self.list_widget.itemClicked.connect(self._on_item_clicked)
+        self.list_widget.not_clicked.connect(
+            lambda: face_set_actions.sync_active_face_set(main_window)
+        )
 
         self.hint_label = QtWidgets.QLabel(_EMPTY_HINT, self.list_widget)
         self.hint_label.setWordWrap(True)
@@ -181,6 +208,22 @@ class FaceSetPanel(QtWidgets.QWidget):
         # may be back.
         if not self._listed or self.store_available is False:
             self.refresh()
+
+    @property
+    def entries(self) -> list[face_sets.FaceSet | face_sets.BrokenFaceSet]:
+        return list(self._entries.values())
+
+    def on_store_changed(self) -> None:
+        """Read the new folder, or wait until the tab is opened."""
+        if self.isVisible():
+            self.refresh()
+            return
+        self._generation += 1  # Drops a reading of the previous folder
+        self._listed = False
+        self.store_available = None
+        self._store = None
+        self._entries = {}
+        self.list_widget.clear()
 
     def refresh(self, *_args) -> None:
         self._listed = True
@@ -339,7 +382,8 @@ class FaceSetPanel(QtWidgets.QWidget):
     def _show_context_menu(self, position: QtCore.QPoint) -> None:
         menu = self.build_context_menu(self.list_widget.itemAt(position))
         menu.exec(self.list_widget.viewport().mapToGlobal(position))
-        menu.deleteLater()
+        if isValid(menu):
+            menu.deleteLater()
         face_set_actions.sync_active_face_set(self.main_window)
 
 
@@ -356,15 +400,14 @@ class FaceSetDialog(QtWidgets.QDialog):
     def __init__(
         self,
         main_window: "MainWindow",
-        store: Path,
         *,
         face_set: face_sets.FaceSet | None = None,
         faces: Sequence[Any] = (),
     ):
         super().__init__(main_window)
         self.main_window = main_window
-        self.store = store
         self.face_set = face_set
+        self.initial_faces = list(faces)
         self.setWindowTitle("Edit Face Set" if face_set else "Save Face Set")
         self.setWindowIcon(QtGui.QIcon(":/media/media/visomaster_small.png"))
 
@@ -513,8 +556,11 @@ class FaceSetDialog(QtWidgets.QDialog):
     def _save(self) -> None:
         try:
             name = face_sets.clean_name(self.name)
-            if face_sets.is_name_used(
-                self.store, name, ignore=self.face_set.path if self.face_set else None
+            # Only the names already read: the folder can be slow. Writing checks again.
+            if face_sets.is_name_in(
+                face_set_actions.known_face_sets(self.main_window),
+                name,
+                ignore=self.face_set.path if self.face_set else None,
             ):
                 raise face_sets.FaceSetError(
                     f'A Face Set named "{name}" already exists. Choose another name.'

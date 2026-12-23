@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from collections.abc import Callable, Sequence
 from functools import partial
 from pathlib import Path
@@ -26,6 +27,8 @@ if TYPE_CHECKING:
     from app.ui.widgets.face_set_widgets import FaceSetDialog
 
 DEFAULT_FOLDER_NAME = "face_sets"
+# Longest wait for a write when the application closes.
+CLOSE_TIMEOUT = 15.0
 
 
 # ---------------------------------------------------------------------------
@@ -42,12 +45,14 @@ class _BackgroundTask(QtCore.QObject):
         self._work = work
         self._on_done = on_done
         self._on_error = on_error
+        self._writes = writes
         self._finished.connect(
             self._deliver, QtCore.Qt.ConnectionType.QueuedConnection
         )
-        # Quitting the application waits for a write, not for a read.
+        # Python waits without limit for the other threads when it exits, and a network
+        # share that is off can block one: finish_writes waits for the writes instead.
         self._thread = threading.Thread(
-            target=self._run, name="face-set-task", daemon=not writes
+            target=self._run, name="face-set-task", daemon=True
         )
 
     def start(self) -> None:
@@ -60,6 +65,8 @@ class _BackgroundTask(QtCore.QObject):
             result = self._work()
         except Exception as exc:
             error = exc
+        if getattr(self._main_window, "_closing", False):
+            return
         try:
             self._finished.emit(result, error)
         except RuntimeError:  # The application is already gone
@@ -67,7 +74,11 @@ class _BackgroundTask(QtCore.QObject):
 
     @QtCore.Slot(object, object)
     def _deliver(self, result: Any, error: Exception | None) -> None:
+        # Already at its end: joined so that it never drops the last reference to this
+        # object, which would delete it outside the GUI thread.
+        self._thread.join()
         _running_tasks.discard(self)
+        self.deleteLater()
         if getattr(self._main_window, "_closing", False):
             return
         if error is None:
@@ -77,8 +88,28 @@ class _BackgroundTask(QtCore.QObject):
         else:
             _show_error(self._main_window, "Face Set", error)
 
+    def close(self, deadline: float) -> None:
+        """Wait for a write, then drop the task. A blocked one is left to its thread."""
+        if self._writes:
+            self._thread.join(max(0.0, deadline - time.monotonic()))
+        if not self._thread.is_alive():
+            _running_tasks.discard(self)
+            self.deleteLater()
+
 
 _running_tasks: set[_BackgroundTask] = set()
+
+
+def finish_writes(main_window: "MainWindow", timeout: float = CLOSE_TIMEOUT) -> None:
+    """Let the writes in progress finish before the application closes.
+
+    One that lasts longer is cut off. The sets stay readable: a new set only appears
+    when it is complete, and a manifest is replaced in one step after its photos.
+    """
+    deadline = time.monotonic() + timeout
+    for task in list(_running_tasks):
+        if task._main_window is main_window:
+            task.close(deadline)
 
 
 def run_in_background(
@@ -90,6 +121,47 @@ def run_in_background(
     writes: bool = False,
 ) -> None:
     _BackgroundTask(main_window, work, on_done, on_error, writes=writes).start()
+
+
+def _run_step(
+    main_window, work, on_done, on_error=None, *, writes: bool = False
+) -> None:
+    """Run one step of a save, an edit or a deletion.
+
+    The next step starts from the callback, so that the operation counts as running
+    from the first step to the last one.
+    """
+
+    def step(callback):
+        def run(value) -> None:
+            try:
+                callback(value)
+            finally:
+                main_window._face_set_steps -= 1
+
+        return run
+
+    main_window._face_set_steps = getattr(main_window, "_face_set_steps", 0) + 1
+    run_in_background(
+        main_window,
+        work,
+        step(on_done),
+        step(on_error or partial(_show_error, main_window, "Face Set")),
+        writes=writes,
+    )
+
+
+def _is_busy(main_window) -> bool:
+    """Refuse a second save, edit or deletion while a slow folder answers."""
+    if not getattr(main_window, "_face_set_steps", 0):
+        return False
+    _toast(
+        main_window,
+        "Face Sets Busy",
+        "The previous Face Set operation is not finished yet.",
+        "warning",
+    )
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -220,7 +292,7 @@ def get_store(main_window: "MainWindow") -> Path:
 def set_store(main_window: "MainWindow", folder: str) -> None:
     main_window.face_sets_folder = folder
     if (panel := _panel(main_window)) is not None:
-        panel.refresh()
+        panel.on_store_changed()
 
 
 def is_default_store(main_window: "MainWindow") -> bool:
@@ -260,7 +332,9 @@ def open_folder(main_window: "MainWindow", folder: Path) -> None:
     def checked(exists: bool) -> None:
         if exists:
             list_view_actions._open_folder_in_file_manager(main_window, str(folder))
-        elif is_default_store(main_window):
+        elif is_default_store(main_window) and face_sets.path_key(
+            folder
+        ) == face_sets.path_key(get_store(main_window)):
             _toast(
                 main_window,
                 "Face Sets",
@@ -322,6 +396,10 @@ def toggle_face_set(main_window: "MainWindow", folder: Path | str) -> None:
     load_face_set(main_window, folder)
 
 
+def _assigned_ids(target) -> tuple[list[str], list[str]]:
+    return list(target.assigned_input_faces), list(target.assigned_merged_embeddings)
+
+
 def _next_request(main_window) -> int:
     request = int(getattr(main_window, "_face_set_request", 0)) + 1
     main_window._face_set_request = request
@@ -338,7 +416,7 @@ def load_face_set(
         target = _current_target(main_window)
         targets = [target] if target else []
     # A later choice for the same face wins over a load still in progress.
-    before = [(target, list(target.assigned_input_faces)) for target in targets]
+    before = [(target, _assigned_ids(target)) for target in targets]
     request = _next_request(main_window)
 
     def read():
@@ -442,7 +520,7 @@ def _finish_loading(main_window, request, face_set, before) -> None:
     for target, assigned in before:
         if (
             main_window.target_faces.get(target.face_id) is target
-            and list(target.assigned_input_faces) == assigned
+            and _assigned_ids(target) == assigned
         ):
             _select_photos(main_window, target, selected)
     sync_active_face_set(main_window)
@@ -495,17 +573,16 @@ def selected_input_faces(main_window: "MainWindow") -> list[Any]:
     return ordered + list(checked.values())
 
 
-def _photo_sources(faces: Sequence[Any]) -> list[str]:
-    unavailable = [
-        str(face.media_path)
-        for face in faces
-        if not (face.media_path and os.path.isfile(face.media_path))
-    ]
+def _photo_paths(faces: Sequence[Any]) -> list[str]:
+    return [str(face.media_path or "") for face in faces]
+
+
+def _check_photos(paths: Sequence[str]) -> None:
+    unavailable = [path for path in paths if not os.path.isfile(path)]
     if unavailable:
         raise face_sets.FaceSetError(
             "These photos no longer exist on the disk:\n" + "\n".join(unavailable)
         )
-    return [str(face.media_path) for face in faces]
 
 
 def _duplicates_note(count: int) -> str:
@@ -515,7 +592,7 @@ def _duplicates_note(count: int) -> str:
 def save_selected_faces(
     main_window: "MainWindow", faces: Sequence[Any] | None = None
 ) -> None:
-    if _is_blocked(main_window, "save a Face Set"):
+    if _is_blocked(main_window, "save a Face Set") or _is_busy(main_window):
         return
     faces = list(faces) if faces is not None else selected_input_faces(main_window)
     if not faces:
@@ -525,24 +602,41 @@ def save_selected_faces(
             "Select the input faces to group first (Ctrl+click to select several).",
         )
         return
-    try:
-        sources = _photo_sources(faces)
-    except face_sets.FaceSetError as exc:
-        _show_error(main_window, "Face Set Not Saved", exc)
-        return
-
     store = get_store(main_window)
-    if is_default_store(main_window):
-        _ask_and_save(main_window, store, faces, sources)
-        return
+    default = is_default_store(main_window)
+    paths = _photo_paths(faces)
 
-    def checked(available: bool) -> None:
-        if available:
-            _ask_and_save(main_window, store, faces, sources)
-        else:
-            _show_error(main_window, "Face Set Not Saved", _unavailable_message(store))
+    def check() -> None:
+        _check_photos(paths)
+        if not (default or store.is_dir()):
+            raise face_sets.FaceSetError(_unavailable_message(store))
 
-    run_in_background(main_window, store.is_dir, checked)
+    _run_step(
+        main_window,
+        check,
+        lambda _checked: _ask_and_save(main_window, store, faces),
+        partial(_show_error, main_window, "Face Set Not Saved"),
+    )
+
+
+def _set_used_with(
+    main_window, target, folder: Path | str, added: Sequence[Any]
+) -> face_sets.FaceSet | None:
+    """Return the set in ``folder`` if the face uses it, alone or with ``added``.
+
+    Selecting the photos to add to a set also assigns them to the target face, which
+    then uses more than the set.
+    """
+    key = face_sets.path_key(folder)
+    active = face_sets.active_face_set(main_window, target)
+    if active is not None:
+        return active if face_sets.path_key(active.path) == key else None
+    loaded = (getattr(main_window, "loaded_face_sets", None) or {}).get(key)
+    if loaded is None or not added or target.assigned_merged_embeddings:
+        return None
+    photos = face_sets.loaded_photos(main_window, loaded).values()
+    wanted = {face.face_id for face in (*photos, *added)}
+    return loaded if photos and set(target.assigned_input_faces) == wanted else None
 
 
 class _FaceSetPreview:
@@ -561,15 +655,18 @@ class _FaceSetPreview:
         self._assigned: dict[str, Any] | None = None
         if target is None or target.assigned_merged_embeddings:
             return
-        active = face_sets.active_face_set(main_window, target)
         if dialog.face_set is not None:
-            if active is None or active.path != dialog.face_set.path:
+            used = _set_used_with(
+                main_window, target, dialog.face_set.path, dialog.initial_faces
+            )
+            if used is None:
                 return
-            self._faces = face_sets.loaded_photos(main_window, active)
-        elif {face.face_id for face in dialog.faces} != set(
+            self._faces = face_sets.loaded_photos(main_window, used)
+        elif {face.face_id for face in dialog.initial_faces} != set(
             target.assigned_input_faces
         ):
             return
+        active = face_sets.active_face_set(main_window, target)
         self._assigned = target.assigned_input_faces
         self._shown = (
             set(self._assigned),
@@ -601,6 +698,8 @@ class _FaceSetPreview:
         self._dialog.changed.disconnect(self._show)
         if self._shown != self._initial:
             self._apply(self._assigned, None)
+        # The method can be back to the initial one by itself: never leave it forced.
+        self._target.preview_merge_method = None
         self._assigned = None
 
     def _apply(self, assigned: dict[str, Any], method: str | None) -> None:
@@ -613,20 +712,56 @@ class _FaceSetPreview:
         common_widget_actions.refresh_frame(self._main_window)
 
 
-def _ask_and_save(
-    main_window: "MainWindow", store: Path, faces: list[Any], sources: list[str]
+def _ask_and_write(
+    main_window: "MainWindow",
+    dialog: "FaceSetDialog",
+    prepare: Callable[[], Callable[[], Any] | None],
+    done: Callable[[Any], None],
 ) -> None:
-    from app.ui.widgets.face_set_widgets import FaceSetDialog
+    """Show the dialog, then write what it describes in the background.
 
-    dialog = FaceSetDialog(main_window, store, faces=faces)
+    ``prepare`` reads the dialog, on the GUI thread, and returns the work to do. When
+    the write is refused, the dialog comes back as the user left it.
+    """
     preview = _FaceSetPreview(main_window, dialog)
     try:
         accepted = dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted
     finally:
         preview.close()
-    if not accepted:
+    work = prepare() if accepted else None
+    if work is None:
+        dialog.deleteLater()
         return
-    kept = [index for index, face in enumerate(faces) if face in dialog.faces]
+
+    def written(result) -> None:
+        dialog.deleteLater()
+        done(result)
+
+    def refused(error: Exception) -> None:
+        _show_error(main_window, "Face Set Not Saved", error)
+        _refresh_panel(main_window)
+        _ask_and_write(main_window, dialog, prepare, done)
+
+    _run_step(main_window, work, written, refused, writes=True)
+
+
+def _ask_and_save(main_window: "MainWindow", store: Path, faces: list[Any]) -> None:
+    from app.ui.widgets.face_set_widgets import FaceSetDialog
+
+    # A slow folder leaves time to remove input faces from the list.
+    faces = [face for face in faces if isValid(face)]
+    if not faces:
+        return
+    dialog = FaceSetDialog(main_window, faces=faces)
+
+    def prepare():
+        return partial(
+            face_sets.create_face_set,
+            store,
+            dialog.name,
+            dialog.merge_method,
+            _photo_paths(dialog.faces),
+        )
 
     def done(result) -> None:
         face_set, duplicates = result
@@ -639,81 +774,87 @@ def _ask_and_save(
             "success",
         )
 
-    run_in_background(
-        main_window,
-        partial(
-            face_sets.create_face_set,
-            store,
-            dialog.name,
-            dialog.merge_method,
-            [sources[index] for index in kept],
-        ),
-        done,
-        partial(_show_error, main_window, "Face Set Not Saved"),
-        writes=True,
-    )
+    _ask_and_write(main_window, dialog, prepare, done)
 
 
 def edit_face_set(
     main_window: "MainWindow", folder: Path | str, *, add_selected: bool = False
 ) -> None:
     """Rename a set, change its method, add or remove photos."""
-    from app.ui.widgets.face_set_widgets import FaceSetDialog
-
-    if _is_blocked(main_window, "edit a Face Set"):
+    if _is_blocked(main_window, "edit a Face Set") or _is_busy(main_window):
         return
-    try:
+    selected = selected_input_faces(main_window) if add_selected else []
+    paths = _photo_paths(selected)
+
+    def read():
         face_set = face_sets.read_face_set(folder)
         members = {face_sets.path_key(path) for path in face_set.photo_paths}
         added = [
-            face
-            for face in (selected_input_faces(main_window) if add_selected else [])
-            if face_sets.path_key(face.media_path) not in members
+            index
+            for index, path in enumerate(paths)
+            if face_sets.path_key(path) not in members
         ]
-        sources = _photo_sources(added)
-    except face_sets.FaceSetError as exc:
-        _show_error(main_window, "Face Set", exc)
-        return
-    if add_selected and not added:
-        _show_error(
-            main_window,
-            "No Faces Selected",
-            "Select the input faces to add first. They must not be in this set yet.",
-        )
-        return
+        _check_photos([paths[index] for index in added])
+        return face_set, added
 
-    dialog = FaceSetDialog(
-        main_window, get_store(main_window), face_set=face_set, faces=added
-    )
-    preview = _FaceSetPreview(main_window, dialog)
-    try:
-        accepted = dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted
-    finally:
-        preview.close()
-    if not accepted:
-        return
-    kept_added = [index for index, face in enumerate(added) if face in dialog.faces]
-    removed_count = len(face_set.files) - len(dialog.files)
-    if removed_count and not _confirm(
-        main_window,
-        "Remove Photos",
-        f'Send {removed_count} photo(s) of "{face_set.name}" to the recycle bin?\n\n'
-        "Only the copies stored in the Face Set are concerned.",
-    ):
-        return
-    def work():
-        updated, orphans, duplicates = face_sets.update_face_set(
+    def ask(found) -> None:
+        face_set, indexes = found
+        added = [selected[index] for index in indexes if isValid(selected[index])]
+        if add_selected and not added:
+            _show_error(
+                main_window,
+                "No Faces Selected",
+                "Select the input faces to add first. They must not be in this set yet.",
+            )
+            return
+        _ask_and_update(main_window, face_set, added)
+
+    _run_step(main_window, read, ask)
+
+
+def _ask_and_update(
+    main_window: "MainWindow", face_set: face_sets.FaceSet, added: list[Any]
+) -> None:
+    from app.ui.widgets.face_set_widgets import FaceSetDialog
+
+    dialog = FaceSetDialog(main_window, face_set=face_set, faces=added)
+    current = _current_target(main_window)
+
+    def prepare():
+        files = dialog.files
+        removed_count = len(face_set.files) - len(files)
+        if removed_count and not _confirm(
+            main_window,
+            "Remove Photos",
+            f'Send {removed_count} photo(s) of "{face_set.name}" to the recycle bin?'
+            "\n\nOnly the copies stored in the Face Set are concerned.",
+        ):
+            return None
+        update = partial(
+            face_sets.update_face_set,
             face_set,
             name=dialog.name,
             merge_method=dialog.merge_method,
-            files=dialog.files,
-            added=[sources[index] for index in kept_added],
+            files=files,
+            added=_photo_paths(dialog.faces),
         )
-        return updated, orphans, duplicates, _trash(orphans)
+
+        def work():
+            updated, orphans, duplicates = update()
+            return updated, orphans, duplicates, _trash(orphans)
+
+        return work
 
     def done(result) -> None:
         updated, orphans, duplicates, errors = result
         users = _target_faces_using(main_window, updated.path)
+        if (
+            current is not None
+            and current not in users
+            and main_window.target_faces.get(current.face_id) is current
+            and _set_used_with(main_window, current, updated.path, added)
+        ):
+            users.append(current)
         key = face_sets.path_key(updated.path)
         if key in (getattr(main_window, "loaded_face_sets", None) or {}):
             main_window.loaded_face_sets = {
@@ -729,13 +870,7 @@ def edit_face_set(
         elif duplicates:
             _toast(main_window, "Face Set Saved", _duplicates_note(duplicates).strip())
 
-    run_in_background(
-        main_window,
-        work,
-        done,
-        partial(_show_error, main_window, "Face Set Not Saved"),
-        writes=True,
-    )
+    _ask_and_write(main_window, dialog, prepare, done)
 
 
 # ---------------------------------------------------------------------------
@@ -744,14 +879,22 @@ def edit_face_set(
 def delete_face_set(main_window: "MainWindow", folder: Path | str, name: str) -> None:
     """Send a set to the recycle bin after a confirmation."""
     folder = Path(folder)
-    if _is_blocked(main_window, "delete a Face Set"):
+    if _is_blocked(main_window, "delete a Face Set") or _is_busy(main_window):
         return
-    if not (folder / face_sets.MANIFEST_NAME).is_file():
+
+    def ask(exists: bool) -> None:
+        if exists:
+            _confirm_and_delete(main_window, folder, name)
+            return
         _show_error(
             main_window, "Face Set", f"This Face Set no longer exists:\n{folder}"
         )
         _refresh_panel(main_window)
-        return
+
+    _run_step(main_window, (folder / face_sets.MANIFEST_NAME).is_file, ask)
+
+
+def _confirm_and_delete(main_window: "MainWindow", folder: Path, name: str) -> None:
     users = _target_faces_using(main_window, folder)
     warning = (
         f"\n\nIt is in use on {len(users)} target face(s), which will lose it."
@@ -788,7 +931,7 @@ def delete_face_set(main_window: "MainWindow", folder: Path | str, name: str) ->
             }
         _refresh_panel(main_window)
 
-    run_in_background(main_window, partial(_trash, [folder]), done, writes=True)
+    _run_step(main_window, partial(_trash, [folder]), done, writes=True)
 
 
 def _trash(paths: Sequence[Path]) -> list[str]:
@@ -828,3 +971,9 @@ def _target_faces_using(main_window, folder: Path | str) -> list[Any]:
 def _refresh_panel(main_window) -> None:
     if (panel := _panel(main_window)) is not None:
         panel.refresh()
+
+
+def known_face_sets(main_window) -> list[face_sets.FaceSet | face_sets.BrokenFaceSet]:
+    """The sets of the store as the tab last read them, without asking the disk."""
+    panel = _panel(main_window)
+    return panel.entries if panel is not None else []

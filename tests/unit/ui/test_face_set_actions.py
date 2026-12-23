@@ -13,7 +13,8 @@ import cv2
 import numpy as np
 import pytest
 import torch
-from PySide6 import QtCore, QtGui, QtWidgets
+from PySide6 import QtCore, QtGui, QtTest, QtWidgets
+from shiboken6 import isValid
 
 from app.helpers import face_sets, miscellaneous as misc_helpers
 from app.ui import main_ui
@@ -156,7 +157,7 @@ def wait_until(condition, timeout=10.0):
 def is_idle(window) -> bool:
     worker = getattr(window, "input_faces_loader_worker", None)
     return (
-        not face_set_actions._running_tasks
+        not any(t._main_window is window for t in face_set_actions._running_tasks)
         and not (worker is not None and worker.isRunning())
         and not lva._has_pending_input_face_thumbnail_work(window)
     )
@@ -426,6 +427,25 @@ def test_highlight_follows_the_target_face(window, tmp_path):
     assert selected_sets(window) == ["Set"]
 
 
+def test_highlight_is_not_lost_by_a_click_beside_the_sets(window, tmp_path):
+    add_target(window, "a").click()
+    panel = window.faceSetPanel
+    window.embeddingTabs.setCurrentWidget(panel)
+    window.show()
+    click_set(window, save_set(window, "Set", make_photos(tmp_path / "photos", 2)))
+    items = panel.list_widget
+    panel.resize(500, 300)
+    items.resize(480, 250)
+    beside = QtCore.QPoint(items.viewport().width() - 3, items.viewport().height() - 3)
+    assert items.itemAt(beside) is None
+    items.clearSelection()  # What such a click does on some platforms
+    QtTest.QTest.mouseClick(
+        items.viewport(), QtCore.Qt.MouseButton.LeftButton, pos=beside
+    )
+    assert selected_sets(window) == ["Set"]
+    assert items.focusPolicy() == QtCore.Qt.FocusPolicy.NoFocus
+
+
 def test_last_of_two_quick_clicks_wins(window, tmp_path):
     first = save_set(window, "First", make_photos(tmp_path / "photos", 2))
     second = save_set(window, "Second", make_photos(tmp_path / "photos", 2, 10))
@@ -449,6 +469,20 @@ def test_choice_made_during_a_load_is_kept(window, monkeypatch, tmp_path):
     assert [window.input_faces[i].media_path for i in target.assigned_input_faces] == (
         photos[:1]
     )
+
+
+def test_embedding_chosen_during_a_load_is_kept(window, tmp_path):
+    face_set = save_set(window, "Set", make_photos(tmp_path / "photos", 2))
+    target = add_target(window, "a")
+    lva.create_and_add_embed_button_to_list(
+        window, "embedding", {"Inswapper128ArcFace": np.ones(512)}, "e"
+    )
+    target.click()
+    face_set_actions.toggle_face_set(window, face_set.path)
+    window.merged_embeddings["e"].click()
+    settle(window)
+    assert list(target.assigned_merged_embeddings) == ["e"]
+    assert not target.assigned_input_faces
 
 
 def test_load_without_a_target_face_prepares_the_selection(window, messages, tmp_path):
@@ -660,10 +694,251 @@ def test_no_preview_for_a_face_that_does_not_use_the_photos(
     shown.clear()
     answer(lambda dialog: dialog.method_selection.setCurrentText("Median"))
     face_set_actions.edit_face_set(window, face_set.path)
+    settle(window)
     face_set_actions.save_selected_faces(window, cards_of(window, photos[2:]))
     settle(window)
     assert shown == []
     assert target.assigned_input_faces is selection
+
+
+def add_to_selection(window, monkeypatch, paths):
+    """Ctrl+click photos: the target face gets them on top of its selection."""
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            widget_components.QtWidgets.QApplication,
+            "keyboardModifiers",
+            staticmethod(lambda: QtCore.Qt.KeyboardModifier.ControlModifier),
+        )
+        for card in cards_of(window, paths):
+            card.click()
+
+
+def test_preview_leaves_no_forced_method(window, answer, tmp_path):
+    face_set = save_set(window, "Set", make_photos(tmp_path / "photos", 3))
+    target = add_target(window, "a")
+    target.click()
+    click_set(window, face_set)
+
+    def back_and_forth(dialog):
+        for method in ("Median", "Mean"):
+            dialog.method_selection.setCurrentText(method)
+            assert target.preview_merge_method == method
+
+    answer(back_and_forth)
+    face_set_actions.edit_face_set(window, face_set.path)
+    settle(window)
+    assert target.preview_merge_method is None
+
+
+@pytest.mark.parametrize("save", [False, True])
+def test_add_photos_selected_by_hand(
+    window, monkeypatch, answer, shown, tmp_path, save
+):
+    """Selecting the photos to add also assigns them to the target face."""
+    face_set = save_set(window, "Set", make_photos(tmp_path / "photos", 3), "Median")
+    extra = make_photos(tmp_path / "photos", 1, 20)
+    load_photos(window, extra)
+    target, other = add_target(window, "a"), add_target(window, "b")
+    other.click()
+    click_photos(window, monkeypatch, extra)
+    others = dict(other.assigned_input_faces)
+    target.click()
+    click_set(window, face_set)
+    add_to_selection(window, monkeypatch, extra)
+    assert face_sets.active_face_set(window, target) is None
+    selection = dict(target.assigned_input_faces)
+    cards = cards_of(window, [*face_set.photo_paths, *extra])
+    np.testing.assert_allclose(shown[-1], merged(cards, "Mean"), rtol=1e-6)
+
+    def fill(dialog):
+        np.testing.assert_allclose(shown[-1], merged(cards, "Median"), rtol=1e-6)
+        dialog.name_edit.setText("Set" if save else "")
+
+    answer(fill)
+    face_set_actions.edit_face_set(window, face_set.path, add_selected=True)
+    settle(window)
+    if save:
+        updated = face_sets.read_face_set(face_set.path)
+        assert len(updated.files) == 4
+        assert face_sets.active_face_set(window, target) == updated
+        assert selected_sets(window) == ["Set"]
+        assert not cards_of(window, extra)[0].isChecked()
+    else:
+        assert target.assigned_input_faces == selection
+        np.testing.assert_allclose(shown[-1], merged(cards, "Mean"), rtol=1e-6)
+    assert other.assigned_input_faces == others
+
+
+@pytest.fixture
+def gui_reads_nothing(monkeypatch):
+    """Reading the folder of the sets or a photo on the GUI thread fails the test."""
+
+    def forbid(owner, name):
+        original = getattr(owner, name)
+
+        def checked(*args, **kwargs):
+            assert threading.current_thread() is not threading.main_thread(), name
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, checked)
+
+    def install():
+        for name in ("read_face_set", "list_face_sets", "create_face_set"):
+            forbid(face_sets, name)
+        forbid(Path, "is_file")
+        forbid(face_set_actions.os.path, "isfile")
+
+    return install
+
+
+def test_the_window_never_waits_for_the_disk(
+    window, monkeypatch, answer, gui_reads_nothing, tmp_path
+):
+    photos = make_photos(tmp_path / "photos", 2)
+    load_photos(window, photos)
+    cards = cards_of(window, photos)
+    trashed = []
+    monkeypatch.setattr(face_set_actions, "_confirm", lambda *_: True)
+    monkeypatch.setattr(face_set_actions, "send2trash", trashed.append)
+    answer(lambda dialog: dialog.name_edit.setText("Set"))
+    gui_reads_nothing()
+
+    face_set_actions.save_selected_faces(window, cards)
+    settle(window)
+    (face_set,) = window.faceSetPanel.entries
+    answer(lambda dialog: dialog.name_edit.setText("Renamed"))
+    face_set_actions.edit_face_set(window, face_set.path)
+    settle(window)
+    assert [entry.name for entry in window.faceSetPanel.entries] == ["Renamed"]
+    face_set_actions.delete_face_set(window, face_set.path, "Renamed")
+    settle(window)
+    assert trashed == [str(face_set.path)]
+
+
+def test_dialog_is_only_read_on_the_gui_thread(window, monkeypatch, answer, tmp_path):
+    face_set = save_set(window, "Set", make_photos(tmp_path / "photos", 2))
+    for name in ("name", "merge_method", "photos"):
+        getter = getattr(face_set_widgets.FaceSetDialog, name).fget
+
+        def checked(dialog, getter=getter):
+            assert threading.current_thread() is threading.main_thread()
+            return getter(dialog)
+
+        monkeypatch.setattr(face_set_widgets.FaceSetDialog, name, property(checked))
+    answer(lambda dialog: dialog.name_edit.setText("Renamed"))
+    face_set_actions.edit_face_set(window, face_set.path)
+    settle(window)
+    assert face_sets.read_face_set(face_set.path).name == "Renamed"
+
+
+def test_refused_write_gives_the_input_back(window, messages, answer, tmp_path):
+    photos = make_photos(tmp_path / "photos", 3)
+    load_photos(window, photos)
+    save_set(window, "Set", photos)  # The tab has not read the folder yet
+    seen = []
+
+    def fill(dialog):
+        seen.append((dialog.name, dialog.merge_method, len(dialog.faces)))
+        if len(seen) == 1:
+            dialog.name_edit.setText("SET")
+            dialog.method_selection.setCurrentText("Median")
+            dialog.photo_list.setCurrentRow(0)
+            dialog._remove_current()
+        else:
+            assert messages[-1][0] == "Face Set Not Saved"
+            assert "already exists" in messages[-1][1]
+            dialog.name_edit.setText("Other")
+
+    answer(fill)
+    face_set_actions.save_selected_faces(window, cards_of(window, photos))
+    settle(window)
+    assert seen == [("", "Mean", 3), ("SET", "Median", 2)]
+    saved = {s.name: s for s in face_sets.list_face_sets(tmp_path / "face_sets")}
+    assert saved.keys() == {"Set", "Other"}
+    assert (saved["Other"].merge_method, len(saved["Other"].files)) == ("Median", 2)
+
+
+def test_one_operation_at_a_time(window, monkeypatch, messages, answer, tmp_path):
+    face_set = save_set(window, "Set", make_photos(tmp_path / "photos", 1))
+    released, opened = threading.Event(), []
+    read = face_sets.read_face_set
+
+    def slow_read(folder):
+        released.wait(10)
+        return read(folder)
+
+    monkeypatch.setattr(face_sets, "read_face_set", slow_read)
+    answer(opened.append)
+    for _ in range(2):
+        face_set_actions.edit_face_set(window, face_set.path)
+    assert messages[-1][0] == "Face Sets Busy"
+    released.set()
+    settle(window)
+    assert len(opened) == 1
+    face_set_actions.edit_face_set(window, face_set.path)
+    settle(window)
+    assert len(opened) == 2
+
+
+def test_dialogs_and_tasks_are_deleted(window, answer, tmp_path):
+    face_set = save_set(window, "Set", make_photos(tmp_path / "photos", 1))
+    dialogs = []
+    for name in ("Renamed", ""):  # Saved, then left without saving
+        answer(
+            lambda dialog, n=name: dialogs.append(dialog) or dialog.name_edit.setText(n)
+        )
+        face_set_actions.edit_face_set(window, face_set.path)
+        (task,) = [
+            t for t in face_set_actions._running_tasks if t._main_window is window
+        ]
+        settle(window)
+        assert not isValid(task)
+    assert len(dialogs) == 2 and not any(isValid(dialog) for dialog in dialogs)
+
+
+def test_closing_waits_for_a_write(window, monkeypatch, tmp_path):
+    photos = make_photos(tmp_path / "photos", 2)
+    started, delivered = threading.Event(), []
+
+    def slow_save():
+        started.set()
+        time.sleep(0.3)
+        return save_set(window, "Set", photos)
+
+    face_set_actions.run_in_background(
+        window, slow_save, delivered.append, delivered.append, writes=True
+    )
+    assert started.wait(10)
+    window.close()
+    assert [s.name for s in face_sets.list_face_sets(tmp_path / "face_sets")] == ["Set"]
+    assert not any(t._main_window is window for t in face_set_actions._running_tasks)
+    QtWidgets.QApplication.processEvents()
+    assert delivered == []
+
+
+def test_closing_does_not_wait_for_ever(window):
+    released = threading.Event()
+    for writes in (True, False):
+        face_set_actions.run_in_background(
+            window, lambda: released.wait(10), lambda _: None, writes=writes
+        )
+    tasks = [t for t in face_set_actions._running_tasks if t._main_window is window]
+    # Python would wait for a thread that is not a daemon, without limit.
+    assert len(tasks) == 2 and all(task._thread.daemon for task in tasks)
+    start = time.monotonic()
+    face_set_actions.finish_writes(window, timeout=0.2)
+    assert time.monotonic() - start < 2
+    released.set()
+    settle(window)
+
+
+def test_missing_folder_message(window, messages, tmp_path):
+    face_set_actions.open_folder(window, tmp_path / "face_sets")
+    settle(window)
+    assert "created with the first Face Set" in messages[-1][1]
+    face_set_actions.open_folder(window, tmp_path / "face_sets" / "deleted")
+    settle(window)
+    assert "not available" in messages[-1][1]
 
 
 def test_open_folder_button(window, monkeypatch, tmp_path):
@@ -682,12 +957,13 @@ def test_open_folder_button(window, monkeypatch, tmp_path):
 def test_dialog_refuses_a_used_or_empty_name(window, messages, answer, tmp_path):
     photos = make_photos(tmp_path / "photos", 1)
     save_set(window, "Set", photos)
+    window.faceSetPanel.refresh()
     load_photos(window, photos)
     for name in ("SET", "  "):
         answer(lambda dialog, name=name: dialog.name_edit.setText(name))
         face_set_actions.save_selected_faces(window, list(window.input_faces.values()))
+        settle(window)
         assert messages.pop()[0] == "Face Set Name"
-    settle(window)
     assert len(face_sets.list_face_sets(tmp_path / "face_sets")) == 1
 
 
@@ -698,6 +974,7 @@ def test_save_without_a_usable_selection(window, messages, tmp_path):
     load_photos(window, photos)
     Path(photos[0]).unlink()
     face_set_actions.save_selected_faces(window, list(window.input_faces.values()))
+    settle(window)
     title, text = messages.pop()
     assert title == "Face Set Not Saved" and photos[0] in text
 
@@ -758,6 +1035,7 @@ def test_refused_confirmation_changes_nothing(window, monkeypatch, answer, tmp_p
 
     answer(remove_first)
     face_set_actions.edit_face_set(window, face_set.path)
+    settle(window)
     face_set_actions.delete_face_set(window, face_set.path, "Set")
     settle(window)
     assert len(asked) == 2
@@ -860,6 +1138,21 @@ def test_search_box_filters_the_displayed_tab(window, tmp_path):
     assert window.inputEmbeddingsSearchBox.placeholderText() == "Search Embeddings"
 
 
+def test_restored_folder_is_read_when_the_tab_is_opened(window, tmp_path):
+    panel = window.faceSetPanel
+    save_set(window, "Old", make_photos(tmp_path / "photos", 1))
+    window.show()
+    panel.refresh()
+    settle(window)
+    face_set_actions.restore_folder(window, {"folder": str(tmp_path / "share")})
+    save_set(window, "New", make_photos(tmp_path / "photos", 1))
+    settle(window)
+    assert panel.entries == [] and panel.store_available is None
+    window.embeddingTabs.setCurrentWidget(panel)
+    settle(window)
+    assert [entry.name for entry in panel.entries] == ["New"]
+
+
 def test_broken_set_stays_visible_with_its_reason(window, messages, tmp_path):
     folder = tmp_path / "face_sets" / "damaged"
     folder.mkdir(parents=True)
@@ -936,6 +1229,7 @@ def test_unavailable_folder_is_remembered_and_comes_back(
     other = make_window()
     panel = other.faceSetPanel
     save_load_actions.load_saved_workspace(other, str(workspace))
+    panel.refresh()
     settle(other)
     assert face_set_actions.get_store(other) == store
     assert panel._items() == [] and panel.store_available is False
@@ -977,6 +1271,7 @@ def test_a_folder_that_answers_late_does_not_freeze_the_window(window, monkeypat
     panel = window.faceSetPanel
     start = time.monotonic()
     face_set_actions.restore_folder(window, {"folder": "//slow share/sets"})
+    panel.refresh()
     QtWidgets.QApplication.processEvents()
     assert time.monotonic() - start < 2
     assert "Reading" in panel.hint_label.text() and panel.store_available is None

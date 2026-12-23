@@ -2448,6 +2448,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         list_view_actions.clear_stop_loading_input_media(self, clear_list=False)
         list_view_actions.clear_stop_loading_target_media(self, clear_list=False)
         list_view_actions.wait_for_retiring_loader_workers(self)
+        face_set_actions.finish_writes(self)
 
         if self.quit_without_saving:
             print("[INFO] MainWindow: quitting without saving the workspace.")
