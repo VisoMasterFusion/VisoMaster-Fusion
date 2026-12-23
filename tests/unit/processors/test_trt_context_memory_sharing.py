@@ -247,6 +247,41 @@ def test_load_model_skips_direct_ep_context_when_trt_context_memory_sharing_enab
         assert trt_opts["trt_context_memory_sharing_enable"] is expected_sharing
 
 
+def test_rtx_load_keeps_its_precision_when_the_provider_changes_meanwhile(tmp_path):
+    """Inswapper128 runs in FP16 on RTX, and never on TensorRT."""
+    from app.processors.utils import trt_rtx
+
+    onnx_file = tmp_path / "model.onnx"
+    onnx_file.write_bytes(b"onnx")
+    mp = _make_processor(provider_name="TensorRT-RTX", cache_dir=tmp_path / "engines")
+    mp.models["Inswapper128"] = None
+    mp.models_path["Inswapper128"] = str(onnx_file)
+    mp.main_window.model_loading_signal = MagicMock()
+    mp.main_window.model_loaded_signal = MagicMock()
+    mp.cuda_ep_options = {}
+    mp._batch_build_callbacks = {}  # no build window
+
+    def _switch_provider(_model_name):
+        mp.provider_name = "TensorRT"
+        return 3
+
+    mp.get_model_opt_level = _switch_provider
+    with (
+        patch.object(trt_rtx, "create_session") as create,
+        patch(
+            "app.processors.models_processor.onnxruntime.SessionOptions",
+            return_value=SimpleNamespace(log_severity_level=3),
+        ),
+        patch(
+            "app.processors.models_processor.QtCore.QCoreApplication.instance",
+            return_value=None,
+        ),
+    ):
+        mp.load_model("Inswapper128")
+    assert mp.get_model_precision("Inswapper128") != "fp16"
+    assert create.call_args.kwargs["precision"] == "fp16"
+
+
 def test_control_action_commits_value_and_reloads_only_when_needed():
     from app.ui.widgets.actions import control_actions
 

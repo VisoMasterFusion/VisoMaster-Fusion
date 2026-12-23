@@ -580,6 +580,12 @@ class ModelsProcessor(QtCore.QObject):
             from app.ui.widgets.trt_build_dialog import TrtBuildDialog
 
             self._rtx_build_dialog = TrtBuildDialog(self.main_window)
+        if self._rtx_build_dialog.is_build_active():
+            # Another model joins or leaves: keep the elapsed time and the log.
+            self._rtx_build_dialog.model_label.setText(
+                f"Building TensorRT RTX cache for:\n{model_names}"
+            )
+            return
         # No time estimate, and build number 0: this step cannot be cancelled.
         self._rtx_build_dialog.start_build(
             "Building TensorRT RTX Cache",
@@ -598,6 +604,16 @@ class ModelsProcessor(QtCore.QObject):
     def _on_rtx_dialog_hide(self) -> None:
         if self._rtx_build_dialog is not None:
             self._rtx_build_dialog.finish()
+
+    def _build_dialog_visible(self) -> bool:
+        """True while a build window is open, for a wait loop of the GUI thread."""
+        return any(
+            dialog is not None and dialog.isVisible()
+            for dialog in (
+                getattr(self, "_trt_build_dialog", None),
+                getattr(self, "_rtx_build_dialog", None),
+            )
+        )
 
     @contextmanager
     def _rtx_build_window(self, model_name: str):
@@ -624,7 +640,6 @@ class ModelsProcessor(QtCore.QObject):
                 self._rtx_builds.remove(model_name)
                 if self._rtx_builds:
                     self.rtx_dialog_show.emit("\n".join(self._rtx_builds))
-                    self.rtx_dialog_stage.emit("Building the TensorRT RTX engine...")
                 else:
                     self.rtx_dialog_hide.emit()
 
@@ -2725,8 +2740,7 @@ class ModelsProcessor(QtCore.QObject):
             if wait_event is not None:
                 if on_gui_thread:
                     while not wait_event.is_set():
-                        dlg = getattr(self, "_trt_build_dialog", None)
-                        if dlg is not None and dlg.isVisible():
+                        if self._build_dialog_visible():
                             QtCore.QCoreApplication.processEvents()
                         else:
                             QtCore.QCoreApplication.processEvents(
@@ -2793,7 +2807,11 @@ class ModelsProcessor(QtCore.QObject):
                 "trt_engine_cache_path", "tensorrt-engines"
             )
             norm_cache_dir = os.path.normpath(cache_dir)
-            target_precision = self.get_model_precision(canonical_name)
+            target_precision = (
+                trt_rtx_models[canonical_name]
+                if is_rtx_load
+                else self.get_model_precision(canonical_name)
+            )
             model_opt_level = self.get_model_opt_level(canonical_name)
             precision_cache_dir = self.get_precision_cache_dir(
                 target_precision, norm_cache_dir
@@ -2965,8 +2983,7 @@ class ModelsProcessor(QtCore.QObject):
                             while not self._trt_build_gate.acquire(blocking=False):
                                 # Allow Cancel clicks when the build progress dialog is
                                 # visible; otherwise keep repaints alive without re-entrant input.
-                                dlg = getattr(self, "_trt_build_dialog", None)
-                                if dlg is not None and dlg.isVisible():
+                                if self._build_dialog_visible():
                                     QtCore.QCoreApplication.processEvents()
                                 else:
                                     QtCore.QCoreApplication.processEvents(
@@ -3510,7 +3527,7 @@ class ModelsProcessor(QtCore.QObject):
                             None
                             if session_cuda_stream is None
                             else str(int(session_cuda_stream.cuda_stream)),
-                            precision=self.get_model_precision(canonical_name),
+                            precision=target_precision,
                             on_stage=on_stage,
                         )
 
@@ -3601,7 +3618,7 @@ class ModelsProcessor(QtCore.QObject):
                     )
                     load_thread.start()
                     while load_thread.is_alive():
-                        if build_was_triggered:
+                        if build_was_triggered or self._build_dialog_visible():
                             QtCore.QCoreApplication.processEvents()
                         else:
                             QtCore.QCoreApplication.processEvents(

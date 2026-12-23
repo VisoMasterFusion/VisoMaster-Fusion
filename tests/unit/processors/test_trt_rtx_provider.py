@@ -812,3 +812,83 @@ def test_no_build_window_with_a_cache_or_from_the_model_manager(monkeypatch, tmp
     with window("B") as on_stage:
         on_stage("step")
     assert seen == [] and stages == ["step"]
+
+
+def test_second_rtx_build_keeps_the_elapsed_time_and_the_log(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6 import QtWidgets
+
+    from app.processors.models_processor import ModelsProcessor
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    processor = SimpleNamespace(main_window=None, _rtx_build_dialog=None)
+    ModelsProcessor._on_rtx_dialog_show(processor, "A")
+    dialog = processor._rtx_build_dialog
+    try:
+        ModelsProcessor._on_rtx_dialog_stage(processor, "step of A")
+        dialog._started_monotonic = 123.0
+        assert ModelsProcessor._build_dialog_visible(processor)
+
+        ModelsProcessor._on_rtx_dialog_show(processor, "A\nB")
+        assert dialog._started_monotonic == 123.0
+        assert dialog.log_view.toPlainText() == "step of A"
+        assert dialog.stage_label.text() == "step of A"
+        assert dialog.model_label.text().endswith("A\nB")
+
+        ModelsProcessor._on_rtx_dialog_hide(processor)
+        assert not ModelsProcessor._build_dialog_visible(processor)
+        ModelsProcessor._on_rtx_dialog_show(processor, "C")
+        assert dialog._started_monotonic != 123.0
+        assert dialog.log_view.toPlainText() == ""
+    finally:
+        dialog.finish()
+        dialog.deleteLater()
+        app.processEvents()
+
+
+def test_motion_extractor_does_not_keep_the_weights_twice(tmp_path):
+    import numpy as np
+    import onnx
+    import onnxruntime
+    from onnx import TensorProto, helper, numpy_helper
+
+    from app.processors.utils import trt_rtx_repairs
+
+    rng = np.random.default_rng(0)
+    weights = {
+        name: rng.random(shape, np.float32)
+        for name, shape in {"w0": (3, 4), "b0": 4, "w1": (4, 3), "b1": 3}.items()
+    }
+    size = [1, 2, 2, 3]
+    graph = helper.make_graph(
+        [
+            helper.make_node("MatMul", ["x", "w0"], ["a"], name="/pwconv1/MatMul"),
+            helper.make_node("Add", ["b0", "a"], ["b"]),
+            helper.make_node("MatMul", ["b", "w1"], ["c"], name="/pwconv2/MatMul"),
+            helper.make_node("Add", ["b1", "c"], ["y"]),
+        ],
+        "g",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, size)],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, size)],
+        [numpy_helper.from_array(value, name) for name, value in weights.items()],
+    )
+    source = str(tmp_path / "m.onnx")
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    model.ir_version = 8
+    onnx.save(model, source)
+
+    copy = trt_rtx_repairs.motion_extractor(source)
+    assert {i.name for i in copy.graph.initializer} == {
+        "b0",
+        "b1",
+        "linear_0_weight",
+        "linear_1_weight",
+    }
+
+    def run(file):
+        session = onnxruntime.InferenceSession(
+            file, providers=["CPUExecutionProvider"]
+        )
+        return session.run(None, {"x": np.ones(size, np.float32)})[0]
+
+    np.testing.assert_allclose(run(copy.SerializeToString()), run(source), rtol=1e-5)

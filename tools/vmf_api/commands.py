@@ -1013,11 +1013,14 @@ def _trt_building(mw, *, allow_qt_reads: bool = True) -> str | None:
     with _LOADS_LOCK:
         if _BUILDS["running"]:
             return "VisoMaster is building a TensorRT engine"
+    mp = getattr(mw, "models_processor", None)
+    # Names of the models shown in _rtx_build_dialog: readable from any thread.
+    if getattr(mp, "_rtx_builds", None):
+        return "VisoMaster is building a TensorRT RTX cache"
     if not allow_qt_reads:
         if _get_ui_state("build_dialog_visible", False):
             return "VisoMaster is building a TensorRT engine"
         return None
-    mp = getattr(mw, "models_processor", None)
     for dlg in (
         getattr(mw, "build_progress_dialog", None),
         getattr(mp, "_trt_build_dialog", None),

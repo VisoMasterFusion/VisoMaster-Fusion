@@ -140,6 +140,10 @@ class TrtBuildDialog(QtWidgets.QDialog):
             self.show()
         self.raise_()
 
+    def is_build_active(self) -> bool:
+        """True from ``start_build`` to ``finish``."""
+        return self._build_active
+
     def append_log_line(self, line: str) -> None:
         """Append one streamed probe log line to the details view."""
         self.log_view.appendPlainText(line.rstrip())
