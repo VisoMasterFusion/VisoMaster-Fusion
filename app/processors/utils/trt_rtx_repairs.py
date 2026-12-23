@@ -37,7 +37,7 @@ def _drop_unused_nodes(graph: Any) -> None:
             graph.node.remove(node)
 
 
-def _fold_constants(model: Any) -> Any:
+def _fold_constants(model: Any, gpu_id: int) -> Any:
     """Lets onnxruntime compute once everything that does not depend on the picture."""
     import onnx
     import onnxruntime
@@ -53,7 +53,9 @@ def _fold_constants(model: Any) -> Any:
         options.optimized_model_filepath = folded
         # CUDA, because the CPU provider would convert this FP16 model back to FP32.
         onnxruntime.InferenceSession(
-            source, options, providers=["CUDAExecutionProvider"]
+            source,
+            options,
+            providers=[("CUDAExecutionProvider", {"device_id": gpu_id})],
         )
         return onnx.load(folded)
 
@@ -128,7 +130,7 @@ def to_fp32(model: Any) -> Any:
     return model
 
 
-def codeformer(path: str) -> Any:
+def codeformer(path: str, gpu_id: int = 0) -> Any:
     """TensorRT RTX crashes the process on the original file.
 
     The fidelity input ``w`` becomes a list of one float instead of a double without
@@ -149,7 +151,7 @@ def codeformer(path: str) -> Any:
     for output in list(graph.output):
         if output.name != "y":
             graph.output.remove(output)
-    model = _fold_constants(model)
+    model = _fold_constants(model, gpu_id)
     graph = model.graph
 
     users = _users(graph)
@@ -251,7 +253,7 @@ def _remove_fp16_round_trips(graph: Any) -> None:
     _drop_unused_nodes(graph)
 
 
-def style_fp16(path: str) -> Any:
+def style_fp16(path: str, _gpu_id: int = 0) -> Any:
     """FP16 copy of GPEN or GFPGAN (StyleGAN decoders) that keeps the part whose
     values overflow in FP32."""
     import onnx
@@ -272,7 +274,7 @@ def style_fp16(path: str) -> Any:
     return model
 
 
-def vqfr(path: str) -> Any:
+def vqfr(path: str, _gpu_id: int = 0) -> Any:
     """FP16 copy of VQFR that keeps in FP32 everything up to the choice of the codes.
 
     Each detail comes from a fixed catalogue: a rounding error before that choice can
@@ -303,7 +305,7 @@ def vqfr(path: str) -> Any:
     return model
 
 
-def motion_extractor(path: str) -> Any:
+def motion_extractor(path: str, _gpu_id: int = 0) -> Any:
     """TensorRT RTX gives wrong values when it groups a linear layer applied to the
     last axis with what follows. The same layer as a 1x1 convolution is right."""
     import onnx
@@ -349,9 +351,10 @@ def motion_extractor(path: str) -> Any:
     return model
 
 
-# (model, precision the copy computes in) -> function that makes the copy.
-REPAIRS: dict[tuple[str, str], Callable[[str], Any]] = {
-    ("CodeFormer", "fp32"): lambda path: to_fp32(codeformer(path)),
+# (model, precision the copy computes in) -> function that makes the copy, from the path
+# of the model and the CUDA GPU to use. After a change, see trt_rtx.COPY_VERSIONS.
+REPAIRS: dict[tuple[str, str], Callable[[str, int], Any]] = {
+    ("CodeFormer", "fp32"): lambda path, gpu_id: to_fp32(codeformer(path, gpu_id)),
     ("GFPGANv1.4", "fp16"): style_fp16,
     ("GFPGAN1024", "fp16"): style_fp16,
     ("GPENBFR256", "fp16"): style_fp16,

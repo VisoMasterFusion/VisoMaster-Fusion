@@ -1,5 +1,7 @@
 """TensorRT-RTX provider: availability, provider lists and session options."""
 
+import os
+import shutil
 from types import SimpleNamespace
 
 import pytest
@@ -29,6 +31,99 @@ def test_not_offered_on_the_rtx_20_series(monkeypatch, nvidia_machine):
     monkeypatch.setattr(trt_rtx, "is_installed", lambda: True)
     monkeypatch.setattr(platform_support, "supports_trt_bf16", lambda gpu_id=0: False)
     assert "TensorRT-RTX" not in platform_support.available_execution_providers()
+
+
+def test_offered_for_the_gpu_that_visomaster_uses(monkeypatch, nvidia_machine):
+    monkeypatch.setattr(trt_rtx, "is_installed", lambda: True)
+    monkeypatch.setattr(
+        platform_support, "supports_trt_bf16", lambda gpu_id=0: gpu_id == 1
+    )
+    assert "TensorRT-RTX" not in platform_support.available_execution_providers(0)
+    assert "TensorRT-RTX" in platform_support.available_execution_providers(1)
+
+
+def test_not_installed_when_onnxruntime_cannot_load_plugins(monkeypatch):
+    import onnxruntime
+
+    monkeypatch.setattr(trt_rtx.importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(
+        onnxruntime, "register_execution_provider_library", None, raising=False
+    )
+    assert trt_rtx.is_installed()
+    monkeypatch.delattr(onnxruntime, "register_execution_provider_library")
+    assert not trt_rtx.is_installed()
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_refusal_tells_a_missing_plugin_from_an_old_gpu(monkeypatch, installed):
+    from app.processors import models_processor
+
+    monkeypatch.setattr(models_processor, "TENSORRT_AVAILABLE", True)
+    monkeypatch.setattr(models_processor, "trt", object())
+    monkeypatch.setattr(trt_rtx, "is_installed", lambda: installed)
+    monkeypatch.setattr(platform_support, "supports_trt_bf16", lambda gpu_id=0: False)
+    processor = models_processor.ModelsProcessor.__new__(
+        models_processor.ModelsProcessor
+    )
+    processor.gpu_id = 1
+    with pytest.raises(
+        RuntimeError, match="GPU 1 cannot" if installed else "not installed"
+    ):
+        processor.update_provider_configuration("TensorRT-RTX")
+
+
+def _device(**metadata):
+    return SimpleNamespace(device=SimpleNamespace(metadata=metadata))
+
+
+@pytest.mark.parametrize("key", ["LUID", "pci_bus_id"])
+def test_device_is_found_by_identity_not_by_position(key):
+    """GPU 0 is an old card that the plugin leaves out; the others are swapped."""
+    gpus = [{"LUID": None, "pci_bus_id": None, key: name} for name in "abc"]
+    devices = [_device(**{key: "c"}), _device(**{key: "b"})]
+    assert trt_rtx._match_device(devices, gpus, 1) is devices[1]
+    assert trt_rtx._match_device(devices, gpus, 2) is devices[0]
+    for gpu_id in (0, 3, -1):
+        with pytest.raises(RuntimeError, match=f"GPU {gpu_id}"):
+            trt_rtx._match_device(devices, gpus, gpu_id)
+
+
+def test_device_is_refused_when_the_match_is_not_certain():
+    unknown = {"LUID": None, "pci_bus_id": "a"}
+    with pytest.raises(RuntimeError):  # nothing in common
+        trt_rtx._match_device([_device(), _device()], [unknown, unknown], 0)
+    twins = [{"LUID": "a", "pci_bus_id": None}] * 2  # linked cards share a LUID
+    with pytest.raises(RuntimeError):
+        trt_rtx._match_device([_device(LUID="a")], twins, 0)
+    with pytest.raises(RuntimeError):  # no device at all
+        trt_rtx._match_device([], [unknown], 0)
+
+
+def test_single_gpu_needs_no_identity():
+    device = _device()
+    assert trt_rtx._match_device([device], [{"LUID": None}], 0) is device
+    with pytest.raises(RuntimeError):
+        trt_rtx._match_device([device], [{"LUID": None}], 1)
+
+
+def test_constants_are_folded_on_the_gpu_of_the_model(monkeypatch):
+    import onnx
+    import onnxruntime
+    from onnx import TensorProto, helper
+
+    from app.processors.utils import trt_rtx_repairs
+
+    asked = []
+
+    def session(source, options, providers):
+        asked.extend(providers)
+        shutil.copy(source, options.optimized_model_filepath)
+
+    monkeypatch.setattr(onnxruntime, "InferenceSession", session)
+    value = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1])
+    model = helper.make_model(helper.make_graph([], "g", [value], [value]))
+    assert isinstance(trt_rtx_repairs._fold_constants(model, 1), onnx.ModelProto)
+    assert asked == [("CUDAExecutionProvider", {"device_id": 1})]
 
 
 def test_runs_torch_on_the_gpu():

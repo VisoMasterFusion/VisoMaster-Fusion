@@ -5224,8 +5224,13 @@ class ModelsProcessor(QtCore.QObject):
                     raise RuntimeError("TensorRT is not installed.")
                 if (
                     provider_name == trt_rtx.PROVIDER_NAME
-                    and not platform_support.has_tensorrt_rtx()
+                    and not platform_support.has_tensorrt_rtx(self.gpu_id)
                 ):
+                    if trt_rtx.is_installed():
+                        raise RuntimeError(
+                            "TensorRT RTX needs an RTX 30 series card or newer: "
+                            f"GPU {self.gpu_id} cannot use it."
+                        )
                     raise RuntimeError(
                         "TensorRT RTX is not installed "
                         "(onnxruntime-ep-nv-tensorrt-rtx)."

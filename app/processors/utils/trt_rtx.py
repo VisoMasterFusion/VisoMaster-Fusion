@@ -56,11 +56,17 @@ _registered = False
 
 
 def is_installed() -> bool:
-    """True when the plugin package is present. Does not load its DLLs."""
+    """True when the plugin package is present and onnxruntime can load plugins.
+
+    Does not load the DLLs of the plugin.
+    """
     try:
-        return importlib.util.find_spec("onnxruntime_ep_nv_tensorrt_rtx") is not None
+        if importlib.util.find_spec("onnxruntime_ep_nv_tensorrt_rtx") is None:
+            return False
+        import onnxruntime
     except (ImportError, ValueError):
         return False
+    return hasattr(onnxruntime, "register_execution_provider_library")
 
 
 def _register() -> None:
@@ -77,13 +83,71 @@ def _register() -> None:
         _registered = True
 
 
+def _cuda_luid(gpu_id: int) -> str | None:
+    """Windows identifier of a CUDA GPU, written as onnxruntime does."""
+    if os.name != "nt":
+        return None
+    import ctypes
+
+    device, mask = ctypes.c_int(), ctypes.c_uint()
+    luid = ctypes.create_string_buffer(8)
+    try:
+        driver = ctypes.WinDLL("nvcuda.dll")
+        if (
+            driver.cuInit(0)
+            or driver.cuDeviceGet(ctypes.byref(device), gpu_id)
+            or driver.cuDeviceGetLuid(luid, ctypes.byref(mask), device)
+        ):
+            return None
+    except (OSError, AttributeError):
+        return None
+    return str(int.from_bytes(luid.raw, "little"))
+
+
+def _cuda_gpus() -> list[dict[str, str | None]]:
+    """What identifies each CUDA GPU in the metadata of the onnxruntime devices."""
+    import torch
+
+    gpus = []
+    for gpu_id in range(torch.cuda.device_count()):
+        gpu = torch.cuda.get_device_properties(gpu_id)
+        address = (gpu.pci_domain_id, gpu.pci_bus_id, gpu.pci_device_id)
+        gpus.append(
+            {
+                "LUID": _cuda_luid(gpu_id),  # Windows
+                "pci_bus_id": "{:04x}:{:02x}:{:02x}.0".format(*address),  # Linux
+            }
+        )
+    return gpus
+
+
+def _match_device(
+    devices: list[Any], gpus: list[dict[str, str | None]], gpu_id: int
+) -> Any:
+    """The one of ``devices`` that is the CUDA GPU ``gpu_id``.
+
+    The plugin leaves out the GPUs it does not support, so positions in the two lists
+    do not correspond. On the wrong GPU the session would use the memory of another
+    one: raises unless the match is certain.
+    """
+    if 0 <= gpu_id < len(gpus):
+        if len(devices) == len(gpus) == 1:
+            return devices[0]
+        for key, value in gpus[gpu_id].items():
+            found = [d for d in devices if d.device.metadata.get(key) == value]
+            twins = [gpu for gpu in gpus if gpu[key] == value]
+            if value is not None and len(found) == len(twins) == 1:
+                return found[0]
+    raise RuntimeError(
+        f"TensorRT RTX does not support GPU {gpu_id}, or cannot tell which one it is."
+    )
+
+
 def _gpu_device(gpu_id: int) -> Any:
     import onnxruntime
 
     devices = [d for d in onnxruntime.get_ep_devices() if d.ep_name == EP_NAME]
-    if gpu_id >= len(devices):
-        raise RuntimeError(f"TensorRT RTX does not support GPU {gpu_id} on this PC.")
-    return devices[gpu_id]
+    return _match_device(devices, _cuda_gpus(), gpu_id)
 
 
 def cache_dir_for(model_name: str) -> str:
@@ -157,14 +221,19 @@ def _half_precision(onnx_path: str) -> Any:
 
 
 def _file_in_precision(
-    model_name: str, onnx_path: str, cache_dir: str, precision: str
+    model_name: str, onnx_path: str, cache_dir: str, precision: str, gpu_id: int = 0
 ) -> str:
     """Path of a file that computes in ``precision``: this provider follows the file."""
     import onnx
 
     repair = REPAIRS.get((model_name, precision))
     if repair is not None:
-        return _prepared_copy(onnx_path, cache_dir, f"{precision}_repaired", repair)
+        return _prepared_copy(
+            onnx_path,
+            cache_dir,
+            f"{precision}_repaired",
+            lambda path: repair(path, gpu_id),
+        )
     if precision == "fp16":
         return _prepared_copy(onnx_path, cache_dir, "fp16", _half_precision)
     if mostly_fp16(onnx.load(onnx_path, load_external_data=False)):
@@ -263,6 +332,7 @@ def create_session(
     import onnxruntime
 
     _register()
+    device = _gpu_device(gpu_id)
     cache_dir = cache_dir_for(model_name)
     os.makedirs(cache_dir, exist_ok=True)
 
@@ -282,14 +352,14 @@ def create_session(
         cuda["user_compute_stream"] = stream_handle
 
     on_stage(f"Preparing the {precision.upper()} model...")
-    onnx_path = _file_in_precision(model_name, onnx_path, cache_dir, precision)
+    onnx_path = _file_in_precision(model_name, onnx_path, cache_dir, precision, gpu_id)
     on_stage("Building the TensorRT RTX engine...")
 
     session_options = onnxruntime.SessionOptions()
     configure(session_options)
     for size_name, size in FIXED_SIZES.get(model_name, {}).items():
         session_options.add_free_dimension_override_by_name(size_name, size)
-    session_options.add_provider_for_devices([_gpu_device(gpu_id)], options)
+    session_options.add_provider_for_devices([device], options)
     session_options.add_provider("CUDAExecutionProvider", cuda)
     session = onnxruntime.InferenceSession(onnx_path, sess_options=session_options)
     if EP_NAME not in session.get_providers():

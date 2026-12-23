@@ -61,14 +61,14 @@ def has_tensorrt() -> bool:
         return False
 
 
-def has_tensorrt_rtx() -> bool:
+def has_tensorrt_rtx(gpu_id: int = 0) -> bool:
     """True when the optional TensorRT RTX plugin is installed and the GPU can use it.
 
     The plugin needs Ampere or newer (sm_80+), so it leaves out the RTX 20 series.
     """
     from app.processors.utils import trt_rtx
 
-    return trt_rtx.is_installed() and supports_trt_bf16()
+    return trt_rtx.is_installed() and supports_trt_bf16(gpu_id)
 
 
 def has_coreml() -> bool:
@@ -85,7 +85,7 @@ def has_neural_engine() -> bool:
     return IS_MACOS and platform.machine() == "arm64"
 
 
-def available_execution_providers() -> list:
+def available_execution_providers(gpu_id: int = 0) -> list:
     """Execution providers usable on this machine, best first.
 
     Always ends with ``"CPU"``, which is available everywhere and is the
@@ -104,7 +104,7 @@ def available_execution_providers() -> list:
     if has_cuda():
         if has_tensorrt():
             providers.extend(["TensorRT", "TensorRT-Engine"])
-            if has_tensorrt_rtx():
+            if has_tensorrt_rtx(gpu_id):
                 providers.append("TensorRT-RTX")
         providers.append("CUDA")
     if has_coreml() and has_neural_engine():

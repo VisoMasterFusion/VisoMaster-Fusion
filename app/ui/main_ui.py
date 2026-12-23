@@ -753,6 +753,10 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         )
         self._connect_mask_show_selection_sync()
         self._setup_iris_color_widget_decorations()
+        # The layout was made before --gpu-id was known.
+        SETTINGS_LAYOUT_DATA["General"]["ProvidersPrioritySelection"]["options"] = (
+            platform_support.available_execution_providers(self.gpu_id)
+        )
         layout_actions.add_widgets_to_tab_layout(
             self,
             LAYOUT_DATA=SETTINGS_LAYOUT_DATA,
@@ -2509,7 +2513,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                     self._check_trt_engines_on_startup()
         else:
             # First launch or no workspace: Prompt for execution provider
-            options = platform_support.available_execution_providers()
+            options = platform_support.available_execution_providers(self.gpu_id)
             default_index = options.index(platform_support.default_execution_provider())
 
             prompt = (

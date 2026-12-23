@@ -125,7 +125,9 @@ def change_execution_provider(
     one rather than raising. Workspaces are portable, so a file saved on an
     NVIDIA box will ask a Mac for "TensorRT" or "CUDA"; that should not be fatal.
     """
-    supported = platform_support.available_execution_providers()
+    supported = platform_support.available_execution_providers(
+        getattr(main_window, "gpu_id", 0)
+    )
     fallback = platform_support.default_execution_provider()
 
     if new_provider is None:

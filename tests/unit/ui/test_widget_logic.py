@@ -553,7 +553,7 @@ def test_batch_control_restore_deduplicates_denoiser_provider_and_kv_recalc(
     monkeypatch.setattr(
         control_actions.platform_support,
         "available_execution_providers",
-        lambda: ["TensorRT-Engine", "CUDA", "CPU"],
+        lambda gpu_id=0: ["TensorRT-Engine", "CUDA", "CPU"],
     )
     monkeypatch.setattr(
         control_actions.platform_support,
