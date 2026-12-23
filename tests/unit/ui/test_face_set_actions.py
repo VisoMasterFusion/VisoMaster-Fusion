@@ -15,7 +15,7 @@ import pytest
 import torch
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from app.helpers import face_sets
+from app.helpers import face_sets, miscellaneous as misc_helpers
 from app.ui import main_ui
 from app.ui.widgets import face_set_widgets, ui_workers, widget_components
 from app.ui.widgets.actions import (
@@ -184,13 +184,12 @@ def make_photos(folder: Path, count: int, first_seed=0) -> list[str]:
     return paths
 
 
-def save_set(window, name, photos, method="Mean", main_index=0):
+def save_set(window, name, photos, method="Mean"):
     face_set, _ = face_sets.create_face_set(
         face_set_actions.get_store(window),
         name,
         method,
         photos,
-        main_index=main_index,
     )
     return face_set
 
@@ -349,7 +348,7 @@ def test_denoiser_maps_are_extracted_as_for_the_same_photos(
 
 
 # ---------------------------------------------------------------------------
-# Merge method and main photo
+# Merge method
 # ---------------------------------------------------------------------------
 def test_each_face_keeps_its_own_merge_method(window, monkeypatch, tmp_path):
     photos = make_photos(tmp_path / "photos", 4)
@@ -389,22 +388,6 @@ def test_changing_the_selection_leaves_the_set(window, monkeypatch, tmp_path):
     click_photos(window, monkeypatch, face_set.photo_paths[:2])
     assert face_sets.active_face_set(window, target) is None
     assert selected_sets(window) == []
-
-
-def test_main_photo_of_the_loaded_set(window, monkeypatch, tmp_path):
-    photos = make_photos(tmp_path / "photos", 3)
-    load_photos(window, photos)
-    target = add_target(window, "a")
-    assert face_sets.get_main_photo(window, target) is None
-    target.click()
-    click_photos(window, monkeypatch, photos[1:])
-    assert face_sets.get_main_photo(window, target).media_path == photos[1]
-
-    face_set = save_set(window, "Set", photos, main_index=2)
-    click_set(window, face_set)
-    main = face_sets.get_main_photo(window, target)
-    assert Path(main.media_path) == face_set.path / "photo_003.png"
-    assert main.cropped_face.shape == (112, 112, 3)
 
 
 # ---------------------------------------------------------------------------
@@ -515,7 +498,7 @@ def test_unusable_set_changes_nothing(window, messages, tmp_path, damage):
     elif damage == "manifest":
         (face_set.path / "faceset.json").write_text("{broken")
     else:
-        face_set = face_sets.FaceSet(tmp_path / "gone", "Gone", "Mean", (), "")
+        face_set = face_sets.FaceSet(tmp_path / "gone", "Gone", "Mean", ())
     target = add_target(window, "a")
     target.click()
     face_set_actions.toggle_face_set(window, face_set.path)
@@ -554,7 +537,6 @@ def test_save_selected_faces_with_the_dialog(
         assert dialog.merge_method == "Mean"
         dialog.name_edit.setText("  Élise   été ")
         dialog.method_selection.setCurrentText("Median")
-        dialog._set_main(dialog.photo_list.item(2))
         dialog.photo_list.setCurrentRow(1)
         dialog._remove_current()
 
@@ -567,12 +549,134 @@ def test_save_selected_faces_with_the_dialog(
         Path(photos[2]).read_bytes(),
         Path(photos[1]).read_bytes(),
     ]
-    assert saved.main_photo == "photo_002.png"
     assert messages[-1][0] == "Face Set Saved"
     assert not window.merged_embeddings
     assert [i.text().split("\n")[0] for i in window.faceSetPanel._items()] == [
         "Élise été"
     ]
+
+
+@pytest.fixture
+def shown(window, monkeypatch):
+    """Embedding on screen each time the picture is refreshed."""
+    pictures = []
+
+    def refresh(main_window, *_args, **_kwargs):
+        target = main_window.target_faces.get("a")
+        if target is not None and target.assigned_input_embedding:
+            pictures.append(target.assigned_input_embedding["Inswapper128ArcFace"])
+
+    monkeypatch.setattr(
+        face_set_actions.common_widget_actions, "refresh_frame", refresh
+    )
+    return pictures
+
+
+def merged(cards, method):
+    return misc_helpers.merge_embeddings(
+        [card.embedding_store["Inswapper128ArcFace"] for card in cards],
+        merge_type=method,
+    )
+
+
+@pytest.mark.parametrize("save", [False, True])
+def test_preview_while_saving(
+    window, monkeypatch, messages, answer, shown, tmp_path, save
+):
+    photos = make_photos(tmp_path / "photos", 4)
+    load_photos(window, photos)
+    target, other = add_target(window, "a"), add_target(window, "b")
+    other.click()
+    click_photos(window, monkeypatch, photos)
+    untouched = other.assigned_input_embedding
+    target.click()
+    click_photos(window, monkeypatch, photos)
+    cards = cards_of(window, photos)
+    selection, before = target.assigned_input_faces, target.assigned_input_embedding
+    shown.clear()
+
+    def fill(dialog):
+        assert shown == []  # Nothing changes when the window opens
+        dialog.method_selection.setCurrentText("Median")
+        np.testing.assert_allclose(shown[-1], merged(cards, "Median"), rtol=1e-6)
+        dialog.photo_list.setCurrentRow(0)
+        dialog._remove_current()
+        np.testing.assert_allclose(shown[-1], merged(cards[1:], "Median"), rtol=1e-6)
+        assert len(shown) == 2
+        dialog.name_edit.setText("Set" if save else "")  # An empty name is refused
+
+    answer(fill)
+    face_set_actions.save_selected_faces(window)
+    settle(window)
+    assert len(face_sets.list_face_sets(tmp_path / "face_sets")) == int(save)
+    # The face is back to what it was, on the picture too.
+    assert target.preview_merge_method is None
+    assert target.assigned_input_faces is selection
+    assert_same_embedding(target.assigned_input_embedding, before)
+    np.testing.assert_allclose(shown[-1], before["Inswapper128ArcFace"], rtol=1e-6)
+    assert window.control["EmbMergeMethodSelection"] == "Mean"
+    assert other.assigned_input_embedding is untouched
+
+
+def test_preview_while_editing_a_set(window, monkeypatch, answer, shown, tmp_path):
+    face_set = save_set(window, "Set", make_photos(tmp_path / "photos", 3), "Median")
+    extra = make_photos(tmp_path / "photos", 1, 20)
+    load_photos(window, extra)
+    target = add_target(window, "a")
+    target.click()
+    click_set(window, face_set)
+    cards = cards_of(window, face_set.photo_paths)
+    added = cards_of(window, extra)
+    added[0].setChecked(True)
+    shown.clear()
+
+    def fill(dialog):
+        # The added photo is part of the preview from the start.
+        np.testing.assert_allclose(
+            shown[-1], merged(cards + added, "Median"), rtol=1e-6
+        )
+        dialog.method_selection.setCurrentText("Mean")
+        np.testing.assert_allclose(shown[-1], merged(cards + added, "Mean"), rtol=1e-6)
+        dialog.name_edit.setText("")
+
+    answer(fill)
+    face_set_actions.edit_face_set(window, face_set.path, add_selected=True)
+    settle(window)
+    np.testing.assert_allclose(shown[-1], merged(cards, "Median"), rtol=1e-6)
+    assert face_sets.active_face_set(window, target) == face_set
+    assert selected_sets(window) == ["Set"]
+
+
+def test_no_preview_for_a_face_that_does_not_use_the_photos(
+    window, monkeypatch, answer, shown, tmp_path
+):
+    photos = make_photos(tmp_path / "photos", 4)
+    load_photos(window, photos)
+    face_set = save_set(window, "Set", photos[:3])
+    target = add_target(window, "a")
+    target.click()
+    click_photos(window, monkeypatch, photos[:2])
+    selection = target.assigned_input_faces
+    shown.clear()
+    answer(lambda dialog: dialog.method_selection.setCurrentText("Median"))
+    face_set_actions.edit_face_set(window, face_set.path)
+    face_set_actions.save_selected_faces(window, cards_of(window, photos[2:]))
+    settle(window)
+    assert shown == []
+    assert target.assigned_input_faces is selection
+
+
+def test_open_folder_button(window, monkeypatch, tmp_path):
+    opened = []
+    monkeypatch.setattr(
+        lva, "_open_folder_in_file_manager", lambda _mw, path: opened.append(path)
+    )
+    store = tmp_path / "my sets"
+    store.mkdir()
+    face_set_actions.set_store(window, str(store))
+    window.faceSetPanel.open_button.click()
+    settle(window)
+    assert opened == [str(store)]
 
 
 def test_dialog_refuses_a_used_or_empty_name(window, messages, answer, tmp_path):
@@ -619,7 +723,6 @@ def test_edit_a_set_in_use(window, monkeypatch, answer, tmp_path):
         assert (len(dialog.files), len(dialog.faces)) == (2, 1)
         dialog.name_edit.setText("Renamed")
         dialog.method_selection.setCurrentText("Median")
-        dialog._set_main(dialog.photo_list.item(2))
         dialog.photo_list.setCurrentRow(0)
         dialog._remove_current()
 
@@ -630,7 +733,6 @@ def test_edit_a_set_in_use(window, monkeypatch, answer, tmp_path):
     updated = face_sets.read_face_set(face_set.path)
     assert (updated.name, updated.merge_method) == ("Renamed", "Median")
     assert updated.files == ("photo_002.png", "photo_003.png")
-    assert updated.main_photo == "photo_003.png"
     assert trashed == ["photo_001.png"]
     # The face that used the set follows the change.
     assert face_sets.active_face_set(window, target) == updated
@@ -782,7 +884,7 @@ def test_workspace_round_trip(make_window, tmp_path):
     store.mkdir()
     face_set_actions.set_store(window, str(store))
     photos = make_photos(tmp_path / "photos", 3)
-    face_set = save_set(window, "Set", photos, "Median", main_index=1)
+    face_set = save_set(window, "Set", photos, "Median")
     target = add_target(window, "a")
     target.click()
     click_set(window, face_set)
@@ -802,9 +904,6 @@ def test_workspace_round_trip(make_window, tmp_path):
         restored.assigned_input_embedding["Inswapper128ArcFace"],
         saved["Inswapper128ArcFace"],
         rtol=1e-6,
-    )
-    assert face_sets.get_main_photo(other, restored).media_path == str(
-        face_set.path / "photo_002.png"
     )
 
 

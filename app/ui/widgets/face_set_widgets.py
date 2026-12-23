@@ -97,12 +97,25 @@ class FaceSetPanel(QtWidgets.QWidget):
         self.folder_button.clicked.connect(
             lambda: face_set_actions.choose_store(main_window)
         )
+        self.open_button = QtWidgets.QPushButton("Open Folder", self)
+        self.open_button.clicked.connect(
+            lambda: face_set_actions.open_folder(
+                main_window, face_set_actions.get_store(main_window)
+            )
+        )
         self.refresh_button = QtWidgets.QPushButton("Refresh", self)
         self.refresh_button.setToolTip("Read the folder again")
         self.refresh_button.clicked.connect(self.refresh)
-        for button in (self.save_button, self.folder_button, self.refresh_button):
+        for button in (
+            self.save_button,
+            self.folder_button,
+            self.open_button,
+            self.refresh_button,
+        ):
             button.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
-            button.setFixedHeight(22)
+            # No wider than its text: this tab is narrow in the default layout.
+            width = button.fontMetrics().horizontalAdvance(button.text()) + 20
+            button.setFixedSize(min(width, button.sizeHint().width()), 22)
 
         self.list_widget = QtWidgets.QListWidget(self)
         self.list_widget.setFlow(QtWidgets.QListView.Flow.LeftToRight)
@@ -145,6 +158,7 @@ class FaceSetPanel(QtWidgets.QWidget):
         toolbar.setSpacing(4)
         toolbar.addWidget(self.save_button)
         toolbar.addWidget(self.folder_button)
+        toolbar.addWidget(self.open_button)
         toolbar.addWidget(self.refresh_button)
         toolbar.addStretch(1)
         layout = QtWidgets.QVBoxLayout(self)
@@ -167,6 +181,7 @@ class FaceSetPanel(QtWidgets.QWidget):
         generation = self._generation
         store = face_set_actions.get_store(self.main_window)
         self.folder_button.setToolTip(f"Folder of the Face Sets:\n{store}")
+        self.open_button.setToolTip(f"Show the Face Sets folder:\n{store}")
         default = face_set_actions.is_default_store(self.main_window)
         self.store_available = None
         if store != self._store:  # Never show the sets of another folder meanwhile
@@ -211,7 +226,7 @@ class FaceSetPanel(QtWidgets.QWidget):
                 )
                 item.setToolTip(
                     f"{entry.name}\n{count} photo(s), merge method: "
-                    f"{entry.merge_method}\nMain photo: {entry.main_photo}\n"
+                    f"{entry.merge_method}\n"
                     f"{entry.path}"
                 )
             else:
@@ -223,7 +238,7 @@ class FaceSetPanel(QtWidgets.QWidget):
         face_set_actions.sync_active_face_set(self.main_window)
 
         photos = {
-            str(entry.path): entry.main_photo_path
+            str(entry.path): entry.cover_path
             for entry in entries
             if isinstance(entry, face_sets.FaceSet)
         }
@@ -322,11 +337,14 @@ class FaceSetPanel(QtWidgets.QWidget):
 
 
 class FaceSetDialog(QtWidgets.QDialog):
-    """Name, merge method, main photo and content of a new or existing set.
+    """Name, merge method and content of a new or existing set.
 
     After it is accepted: ``name``, ``merge_method``, ``files`` (photos of the existing
-    set that are kept), ``faces`` (input faces to copy), ``main_photo`` (one of them).
+    set that are kept) and ``faces`` (input faces to copy). ``changed`` is emitted when
+    the merge method or the photos change.
     """
+
+    changed = QtCore.Signal()
 
     def __init__(
         self,
@@ -363,31 +381,17 @@ class FaceSetDialog(QtWidgets.QDialog):
             QtCore.QSize(_PHOTO_ICON_SIZE + 24, _PHOTO_ICON_SIZE + 30)
         )
         self.photo_list.setMinimumSize(420, 2 * (_PHOTO_ICON_SIZE + 34))
-        self.photo_list.itemDoubleClicked.connect(self._set_main)
         self.photo_list.currentItemChanged.connect(self._update_buttons)
-        self._main_item: QtWidgets.QListWidgetItem | None = None
         # A photo is a file name of the existing set, or an input face to copy.
         self._all_photos: list[Any] = []
 
         for file in face_set.files if face_set else ():
-            item = self._add_photo(file)
-            if face_set and file == face_set.main_photo:
-                self._main_item = item
+            self._add_photo(file)
         for face in faces:
             crop = getattr(face, "cropped_face", None)
             self._add_photo(face, _bgr_to_image(crop) if crop is not None else None)
-        if self._main_item is None and self.photo_list.count():
-            self._main_item = self.photo_list.item(0)
         self._label_photos()
 
-        self.main_button = QtWidgets.QPushButton("Set as Main Photo", self)
-        self.main_button.setToolTip(
-            "Used by the features that need a single real photo.\n"
-            "It does not change the merge."
-        )
-        self.main_button.clicked.connect(
-            lambda: self._set_main(self.photo_list.currentItem())
-        )
         self.remove_button = QtWidgets.QPushButton("Remove Photo", self)
         self.remove_button.clicked.connect(self._remove_current)
         self.button_box = QtWidgets.QDialogButtonBox(
@@ -402,7 +406,6 @@ class FaceSetDialog(QtWidgets.QDialog):
         form.addRow("Name:", self.name_edit)
         form.addRow("Merge method:", self.method_selection)
         buttons = QtWidgets.QHBoxLayout()
-        buttons.addWidget(self.main_button)
         buttons.addWidget(self.remove_button)
         buttons.addStretch(1)
         layout = QtWidgets.QVBoxLayout(self)
@@ -412,6 +415,9 @@ class FaceSetDialog(QtWidgets.QDialog):
         layout.addWidget(self.button_box)
         self._update_buttons()
         self._load_thumbnails()
+        self.method_selection.currentTextChanged.connect(
+            lambda _text: self.changed.emit()
+        )
 
     # -- Photos ----------------------------------------------------------------
     def _add_photo(self, photo: Any, image: QtGui.QImage | None = None):
@@ -460,27 +466,19 @@ class FaceSetDialog(QtWidgets.QDialog):
 
     def _label_photos(self) -> None:
         for number, item in enumerate(self._photo_items(), start=1):
-            item.setText("★ Main" if item is self._main_item else str(number))
-
-    def _set_main(self, item: QtWidgets.QListWidgetItem | None) -> None:
-        if item is not None:
-            self._main_item = item
-            self._label_photos()
-            self._update_buttons()
+            item.setText(str(number))
 
     def _remove_current(self) -> None:
         row = self.photo_list.currentRow()
         if row < 0 or self.photo_list.count() <= 1:
             return
-        item = self.photo_list.takeItem(row)
-        if item is self._main_item:
-            self._main_item = self.photo_list.item(0)
+        self.photo_list.takeItem(row)
         self._label_photos()
         self._update_buttons()
+        self.changed.emit()
 
     def _update_buttons(self, *_args) -> None:
         item = self.photo_list.currentItem()
-        self.main_button.setEnabled(item is not None and item is not self._main_item)
         self.remove_button.setEnabled(item is not None and self.photo_list.count() > 1)
 
     # -- Result ----------------------------------------------------------------
@@ -493,19 +491,17 @@ class FaceSetDialog(QtWidgets.QDialog):
         return self.method_selection.currentText()
 
     @property
-    def main_photo(self) -> Any:
-        return self._photo(self._main_item) if self._main_item else None
+    def photos(self) -> list[Any]:
+        """Every photo in order: a file name of the set, or an input face."""
+        return [self._photo(item) for item in self._photo_items()]
 
     @property
     def files(self) -> list[str]:
-        return [p for p in self._photos() if isinstance(p, str)]
+        return [p for p in self.photos if isinstance(p, str)]
 
     @property
     def faces(self) -> list[Any]:
-        return [p for p in self._photos() if not isinstance(p, str)]
-
-    def _photos(self) -> list[Any]:
-        return [self._photo(item) for item in self._photo_items()]
+        return [p for p in self.photos if not isinstance(p, str)]
 
     def _save(self) -> None:
         try:

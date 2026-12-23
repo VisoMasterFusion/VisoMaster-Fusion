@@ -54,15 +54,15 @@ class FaceSet:
     name: str
     merge_method: str
     files: tuple[str, ...]  # Photo file names, in order
-    main_photo: str
 
     @property
     def photo_paths(self) -> tuple[str, ...]:
         return tuple(str(self.path / file) for file in self.files)
 
     @property
-    def main_photo_path(self) -> str:
-        return str(self.path / self.main_photo)
+    def cover_path(self) -> str:
+        """The photo that represents the set in the tab."""
+        return str(self.path / self.files[0])
 
 
 @dataclass(frozen=True)
@@ -169,15 +169,11 @@ def read_face_set(folder: Path | str) -> FaceSet:
         name = clean_name(data.get("name") or folder.name)
     except FaceSetError:
         name = folder.name
-    main_photo = data.get("main_photo")
-    if main_photo not in files.values():
-        main_photo = next(iter(files.values()))
     return FaceSet(
         path=folder,
         name=name,
         merge_method=method,
         files=tuple(files.values()),
-        main_photo=main_photo,
     )
 
 
@@ -226,7 +222,6 @@ def _manifest(face_set: FaceSet) -> dict[str, Any]:
         "format_version": FORMAT_VERSION,
         "name": face_set.name,
         "merge_method": face_set.merge_method,
-        "main_photo": face_set.main_photo,
         "photos": list(face_set.files),
     }
 
@@ -307,8 +302,6 @@ def create_face_set(
     name: str,
     merge_method: str,
     sources: Sequence[str],
-    *,
-    main_index: int = 0,
 ) -> tuple[FaceSet, int]:
     """Copy the photos ``sources`` to a new set.
 
@@ -332,7 +325,6 @@ def create_face_set(
             name=name,
             merge_method=merge_method,
             files=tuple(dict.fromkeys(copied)),
-            main_photo=copied[main_index],
         )
         _write_manifest(face_set)
         folder = _free_folder(store, name)
@@ -352,15 +344,13 @@ def update_face_set(
     name: str,
     merge_method: str,
     files: Sequence[str],
-    main_photo: str | int | None = None,
     added: Sequence[str] = (),
 ) -> tuple[FaceSet, list[Path], int]:
     """Change a set in place; its folder keeps its name so that saved paths stay valid.
 
     ``files`` lists the photos to keep, in order, and ``added`` the paths of photos to
-    copy. ``main_photo`` is one of ``files``, or the index of an added photo. Files that
-    left the set are not deleted here: they are returned so that the caller sends them
-    to the recycle bin.
+    copy. Files that left the set are not deleted here: they are returned so that the
+    caller sends them to the recycle bin.
     """
     name = clean_name(name)
     _check_method(merge_method)
@@ -379,15 +369,11 @@ def update_face_set(
             first_number=_next_photo_number(face_set.path),
             created=created,
         )
-        if isinstance(main_photo, int):
-            main_photo = copied[main_photo]
-        all_files = tuple(dict.fromkeys([*kept, *copied]))
         updated = FaceSet(
             path=face_set.path,
             name=name,
             merge_method=merge_method,
-            files=all_files,
-            main_photo=main_photo if main_photo in all_files else all_files[0],
+            files=tuple(dict.fromkeys([*kept, *copied])),
         )
         _write_manifest(updated)
     except BaseException as exc:
@@ -470,25 +456,6 @@ def loaded_photos(main_window: Any, face_set: FaceSet) -> dict[str, Any]:
     }
 
 
-def get_main_photo(main_window: Any, target_face: Any) -> Any | None:
-    """Return the input face to use where a single real photo is needed.
-
-    That is the main photo of the Face Set loaded on the target face, otherwise the
-    first input face selected for it. None when the face only uses embeddings. The
-    returned card gives ``media_path``, ``cropped_face`` and ``embedding_store``.
-    """
-    face_set = active_face_set(main_window, target_face)
-    if face_set is not None:
-        photo = loaded_photos(main_window, face_set).get(face_set.main_photo)
-        if photo is not None:
-            return photo
-    input_faces = getattr(main_window, "input_faces", None) or {}
-    for face_id in list(getattr(target_face, "assigned_input_faces", None) or ()):
-        if (face := input_faces.get(face_id)) is not None:
-            return face
-    return None
-
-
 def serialize_loaded(main_window: Any) -> list[dict[str, Any]]:
     """Describe the sets with loaded photos, for a workspace or a job."""
     loaded = getattr(main_window, "loaded_face_sets", None)
@@ -497,7 +464,6 @@ def serialize_loaded(main_window: Any) -> list[dict[str, Any]]:
             "path": str(face_set.path),
             "name": face_set.name,
             "merge_method": face_set.merge_method,
-            "main_photo": face_set.main_photo,
             "photos": list(face_set.files),
         }
         for face_set in (loaded.values() if isinstance(loaded, dict) else ())
@@ -522,9 +488,6 @@ def deserialize_loaded(entries: Any) -> dict[str, FaceSet]:
                 name=str(entry.get("name") or Path(entry["path"]).name),
                 merge_method=entry["merge_method"],
                 files=tuple(files),
-                main_photo=entry.get("main_photo")
-                if entry.get("main_photo") in files
-                else files[0],
             )
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             print(f"[WARN] Ignoring an invalid saved Face Set: {exc}")

@@ -1487,6 +1487,8 @@ class TargetFaceCardButton(CardButton):
     _kv_bg_active_lock = threading.Lock()
     _kv_bg_active_count: int = 0
     _kv_bg_pending_unload: bool = False
+    # Set only while the Face Set dialog previews a merge method on this face.
+    preview_merge_method: str | None = None
 
     def __init__(
         self,
@@ -1896,7 +1898,7 @@ class TargetFaceCardButton(CardButton):
             # A Face Set keeps the merge method it was saved with; any other
             # selection follows the global setting.
             face_set = face_sets.active_face_set(self.main_window, self)
-            merge_method = (
+            merge_method = getattr(self, "preview_merge_method", None) or (
                 face_set.merge_method
                 if face_set is not None
                 else control.get("EmbMergeMethodSelection", "Mean")

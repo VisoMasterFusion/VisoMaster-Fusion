@@ -13,7 +13,6 @@ from app.helpers.face_sets import (
     FaceSetError,
     active_face_set,
     create_face_set,
-    get_main_photo,
     list_face_sets,
     read_face_set,
     update_face_set,
@@ -43,14 +42,13 @@ def photos(tmp_path):
 # -- Saving and reading --------------------------------------------------------
 def test_round_trip_keeps_everything(store, photos):
     created, duplicates = create_face_set(
-        store, "  My   set ", "Median", photos, main_index=1
+        store, "  My   set ", "Median", photos
     )
     assert duplicates == 0
     assert read_face_set(created.path) == created
     assert created.name == "My set"
     assert created.merge_method == "Median"
     assert created.files == ("photo_001.jpg", "photo_002.png", "photo_003.webp")
-    assert created.main_photo == "photo_002.png"
     for source, path in zip(photos, created.photo_paths):
         assert Path(path).read_bytes() == Path(source).read_bytes()
 
@@ -73,11 +71,10 @@ def test_identical_photo_is_stored_once(store, photos, tmp_path):
     twin = tmp_path / "twin.jpg"
     shutil.copy(photos[0], twin)
     created, duplicates = create_face_set(
-        store, "Twins", "Mean", [*photos, str(twin)], main_index=3
+        store, "Twins", "Mean", [*photos, str(twin)]
     )
     assert duplicates == 1
     assert len(created.files) == 3
-    assert created.main_photo == "photo_001.jpg"
 
 
 def test_failed_save_leaves_nothing(store, photos, tmp_path):
@@ -181,10 +178,11 @@ def test_list_shows_damaged_sets_and_ignores_other_folders(store, photos):
     assert list_face_sets(store / "does not exist") == []
 
 
-def test_unknown_main_photo_falls_back_to_the_first(store, photos):
-    created, _ = create_face_set(store, "Main", "Mean", photos, main_index=2)
-    edit_manifest(created.path, main_photo="other.jpg")
-    assert read_face_set(created.path).main_photo == "photo_001.jpg"
+def test_sets_saved_with_a_main_photo_are_still_read(store, photos):
+    created, _ = create_face_set(store, "Old", "Mean", photos)
+    edit_manifest(created.path, main_photo="photo_002.png")
+    assert read_face_set(created.path) == created
+    assert Path(created.cover_path).name == "photo_001.jpg"
 
 
 def test_missing_photos_are_reported(store, photos):
@@ -202,13 +200,11 @@ def test_edit_keeps_the_folder_and_returns_removed_files(store, photos, tmp_path
         name="After",
         merge_method="Median",
         files=["photo_003.webp", "photo_001.jpg"],
-        main_photo=0,
         added=[*extra, photos[0]],
     )
     assert read_face_set(created.path) == updated
     assert updated.path == created.path
     assert updated.files == ("photo_003.webp", "photo_001.jpg", "photo_004.jpg")
-    assert updated.main_photo == "photo_004.jpg"
     assert (updated.name, updated.merge_method) == ("After", "Median")
     assert duplicates == 1
     # Deleting is the caller's decision
@@ -268,7 +264,7 @@ def make_target(*face_ids, embeddings=()):
 
 
 def test_set_is_active_only_for_exactly_its_photos(store, photos):
-    a, _ = create_face_set(store, "A", "Median", photos, main_index=1)
+    a, _ = create_face_set(store, "A", "Median", photos)
     b, _ = create_face_set(store, "B", "Mean", photos)
     window = make_window(a, b)
     assert active_face_set(window, make_target("A-1", "A-2", "A-3")) == a
@@ -296,24 +292,8 @@ def test_set_stays_active_without_a_photo_that_is_not_loaded(store, photos):
     assert active_face_set(window, make_target("A-1", "A-3")) == a
 
 
-def test_main_photo(store, photos):
-    a, _ = create_face_set(store, "A", "Median", photos, main_index=1)
-    window = make_window(a)
-    faces = window.input_faces
-    everything = make_target("A-1", "A-2", "A-3")
-    assert get_main_photo(window, everything) is faces["A-2"]
-    # Not the whole set: first selected photo, as for photos picked by hand
-    assert get_main_photo(window, make_target("A-3", "A-2")) is faces["A-3"]
-    assert get_main_photo(window, make_target("single")) is faces["single"]
-    assert get_main_photo(window, make_target("gone", "single")) is faces["single"]
-    assert get_main_photo(window, make_target(embeddings=["e"])) is None
-    del faces["A-2"]
-    assert get_main_photo(window, make_target("A-1", "A-3")) is faces["A-1"]
-    assert get_main_photo(SimpleNamespace(), SimpleNamespace()) is None
-
-
 def test_loaded_sets_survive_json_and_ignore_bad_entries(store, photos, capsys):
-    a, _ = create_face_set(store, "A", "Median", photos, main_index=1)
+    a, _ = create_face_set(store, "A", "Median", photos)
     b, _ = create_face_set(store, "B", "Mean", photos)
     window = make_window(a)
     window.loaded_face_sets[face_sets.path_key(b.path)] = b  # No photo loaded
@@ -325,6 +305,6 @@ def test_loaded_sets_survive_json_and_ignore_bad_entries(store, photos, capsys):
     target = make_target("A-1", "A-2", "A-3")
     active = active_face_set(window, target)
     assert active is not None
-    assert (active.merge_method, active.main_photo) == ("Median", "photo_002.png")
+    assert active == a
     assert "Ignoring an invalid saved Face Set" in capsys.readouterr().out
     assert face_sets.deserialize_loaded(None) == {}

@@ -23,6 +23,7 @@ from app.ui.widgets.actions import common_actions as common_widget_actions
 
 if TYPE_CHECKING:
     from app.ui.main_ui import MainWindow
+    from app.ui.widgets.face_set_widgets import FaceSetDialog
 
 DEFAULT_FOLDER_NAME = "face_sets"
 
@@ -544,18 +545,88 @@ def save_selected_faces(
     run_in_background(main_window, store.is_dir, checked)
 
 
+class _FaceSetPreview:
+    """Show on the picture what the dialog describes, until the dialog is closed.
+
+    Only for the selected target face, and only when it already uses the photos of the
+    dialog: any other face would change without being asked. The global merge method
+    and the selected cards are never touched.
+    """
+
+    def __init__(self, main_window: "MainWindow", dialog: "FaceSetDialog"):
+        self._main_window = main_window
+        self._dialog = dialog
+        self._target = target = _current_target(main_window)
+        self._faces: dict[str, Any] = {}  # Photos of the edited set, by file name
+        self._assigned: dict[str, Any] | None = None
+        if target is None or target.assigned_merged_embeddings:
+            return
+        active = face_sets.active_face_set(main_window, target)
+        if dialog.face_set is not None:
+            if active is None or active.path != dialog.face_set.path:
+                return
+            self._faces = face_sets.loaded_photos(main_window, active)
+        elif {face.face_id for face in dialog.faces} != set(
+            target.assigned_input_faces
+        ):
+            return
+        self._assigned = target.assigned_input_faces
+        self._shown = (
+            set(self._assigned),
+            active.merge_method
+            if active is not None
+            else main_window.control.get("EmbMergeMethodSelection", "Mean"),
+        )
+        self._initial = self._shown
+        dialog.changed.connect(self._show)
+        self._show()
+
+    def _show(self) -> None:
+        faces = [
+            self._faces.get(photo) if isinstance(photo, str) else photo
+            for photo in self._dialog.photos
+        ]
+        selected = {
+            face.face_id: face.embedding_store for face in faces if face is not None
+        }
+        wanted = (set(selected), self._dialog.merge_method)
+        if selected and wanted != self._shown:
+            self._shown = wanted
+            self._apply(selected, self._dialog.merge_method)
+
+    def close(self) -> None:
+        """Give the target face its own selection and merge method back."""
+        if self._assigned is None:
+            return
+        self._dialog.changed.disconnect(self._show)
+        if self._shown != self._initial:
+            self._apply(self._assigned, None)
+        self._assigned = None
+
+    def _apply(self, assigned: dict[str, Any], method: str | None) -> None:
+        target = self._target
+        if self._main_window.target_faces.get(target.face_id) is not target:
+            return
+        target.preview_merge_method = method
+        target.assigned_input_faces = assigned
+        target.calculate_assigned_input_embedding()
+        common_widget_actions.refresh_frame(self._main_window)
+
+
 def _ask_and_save(
     main_window: "MainWindow", store: Path, faces: list[Any], sources: list[str]
 ) -> None:
     from app.ui.widgets.face_set_widgets import FaceSetDialog
 
     dialog = FaceSetDialog(main_window, store, faces=faces)
-    if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+    preview = _FaceSetPreview(main_window, dialog)
+    try:
+        accepted = dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted
+    finally:
+        preview.close()
+    if not accepted:
         return
     kept = [index for index, face in enumerate(faces) if face in dialog.faces]
-    main_index = next(
-        (i for i, index in enumerate(kept) if faces[index] is dialog.main_photo), 0
-    )
 
     def done(result) -> None:
         face_set, duplicates = result
@@ -576,7 +647,6 @@ def _ask_and_save(
             dialog.name,
             dialog.merge_method,
             [sources[index] for index in kept],
-            main_index=main_index,
         ),
         done,
         partial(_show_error, main_window, "Face Set Not Saved"),
@@ -587,7 +657,7 @@ def _ask_and_save(
 def edit_face_set(
     main_window: "MainWindow", folder: Path | str, *, add_selected: bool = False
 ) -> None:
-    """Rename a set, change its method or main photo, add or remove photos."""
+    """Rename a set, change its method, add or remove photos."""
     from app.ui.widgets.face_set_widgets import FaceSetDialog
 
     if _is_blocked(main_window, "edit a Face Set"):
@@ -615,7 +685,12 @@ def edit_face_set(
     dialog = FaceSetDialog(
         main_window, get_store(main_window), face_set=face_set, faces=added
     )
-    if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+    preview = _FaceSetPreview(main_window, dialog)
+    try:
+        accepted = dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted
+    finally:
+        preview.close()
+    if not accepted:
         return
     kept_added = [index for index, face in enumerate(added) if face in dialog.faces]
     removed_count = len(face_set.files) - len(dialog.files)
@@ -626,22 +701,12 @@ def edit_face_set(
         "Only the copies stored in the Face Set are concerned.",
     ):
         return
-    main_photo: str | int | None = (
-        dialog.main_photo
-        if isinstance(dialog.main_photo, str)
-        else next(
-            (i for i, n in enumerate(kept_added) if added[n] is dialog.main_photo),
-            None,
-        )
-    )
-
     def work():
         updated, orphans, duplicates = face_sets.update_face_set(
             face_set,
             name=dialog.name,
             merge_method=dialog.merge_method,
             files=dialog.files,
-            main_photo=main_photo,
             added=[sources[index] for index in kept_added],
         )
         return updated, orphans, duplicates, _trash(orphans)

@@ -809,7 +809,7 @@ The **Advanced Embedding Editor** is available from the main UI. It loads `.json
 
 A **Face Set** is a named group of source photos. Unlike a merged embedding, it keeps the photos: they can be added, removed, or replaced later, and the denoiser extracts its K/V maps from them, as for photos selected by hand. Face Sets are in the **FaceSet** tab, next to the embedding tabs.
 
-**Saving.** Select two or more input faces (Ctrl+click), then **Save Selected Faces** in the tab, or **Save selected faces as a Face Set** in the right-click menu of an input face. Choose a name, a merge method, and the main photo. The photos are copied; the originals are not touched, and no embedding is created. Identical photos are kept only once.
+**Saving.** Select two or more input faces (Ctrl+click), then **Save Selected Faces** in the tab, or **Save selected faces as a Face Set** in the right-click menu of an input face. Choose a name and a merge method. The photos are copied; the originals are not touched, and no embedding is created. Identical photos are kept only once.
 
 **Loading.** Select a target face and click a set. Its photos are added to the Input Faces list and become the whole selection of that target face, replacing the input faces and embeddings assigned before. The result is the same as selecting the same photos by hand. Click the set in use again to release it. Each target face can use a different set.
 
@@ -817,16 +817,16 @@ A **Face Set** is a named group of source photos. Unlike a merged embedding, it 
 
 | Action | Description |
 |---|---|
-| **Edit...** | Changes the name, the merge method, the main photo, or removes photos. |
+| **Edit...** | Changes the name or the merge method, or removes photos. |
 | **Add selected input faces...** | Adds the selected input faces to the set. |
 | **Open folder** | Shows the files of the set. |
 | **Delete to recycle bin...** | Sends the set and its copies of the photos to the recycle bin, after a confirmation. |
 
 **Merge method.** A set always uses the method it was saved with, and never changes the global **Embedding Merge Method**: other target faces are not affected. When photos are added to or removed from the selection, or an embedding is assigned with it, the selection is no longer the set and follows the global setting.
 
-**Main photo.** The main photo is marked with a star in the edit window. It is the first one by default. It is for features that need a single real photo and does not change the merge.
+**Preview.** While the save or edit window is open, changing the merge method or removing a photo updates the picture at once, if the selected target face uses these photos. When the window is closed, the target face gets its previous selection and merge method back; an edited set is then applied with its saved changes. Move the window aside if it hides the picture.
 
-**Storage.** By default the sets are in the `face_sets` folder of the application. **Folder...** selects another one, and it is remembered. It can be on a network share or a removable disk: when it is not available, the tab says so and the folder stays remembered; press **Refresh** once it is back. Each set is one independent subfolder with the photos and a small `faceset.json`. To use a set on another installation, copy its subfolder into the Face Sets folder there and press **Refresh**.
+**Storage.** By default the sets are in the `face_sets` folder of the application. **Folder...** selects another one, and it is remembered; **Open Folder** shows it in the file manager. It can be on a network share or a removable disk: when it is not available, the tab says so and the folder stays remembered; press **Refresh** once it is back. Each set is one independent subfolder with the photos and a small `faceset.json`. To use a set on another installation, copy its subfolder into the Face Sets folder there and press **Refresh**.
 
 Workspaces and jobs refer to the photos inside the set folder: keep the folder in place as long as they are needed. A job uses the merge method and photos the set had when the job was saved.
 
