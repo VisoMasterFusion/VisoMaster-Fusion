@@ -15,11 +15,24 @@ save battery on a laptop).
 
 import os
 import sys
+from collections.abc import Callable
 
 _PROCESS_POWER_THROTTLING = 4  # PROCESS_INFORMATION_CLASS.ProcessPowerThrottling
 _PROCESS_POWER_THROTTLING_CURRENT_VERSION = 1
 _EXECUTION_SPEED = 0x1
-_IGNORE_TIMER_RESOLUTION = 0x4
+_IGNORE_TIMER_RESOLUTION = 0x4  # Windows 11 only: Windows 10 refuses the whole call
+_ERROR_INVALID_PARAMETER = 87
+
+
+def _disable(apply: Callable[[int], int]) -> tuple[bool, str]:
+    error = apply(_EXECUTION_SPEED | _IGNORE_TIMER_RESOLUTION)
+    if error == 0:
+        return True, "disabled"
+    if error == _ERROR_INVALID_PARAMETER:
+        error = apply(_EXECUTION_SPEED)
+        if error == 0:
+            return True, "disabled (execution speed only)"
+    return False, f"SetProcessInformation failed (error {error})"
 
 
 def disable_power_throttling() -> tuple[bool, str]:
@@ -53,17 +66,20 @@ def disable_power_throttling() -> tuple[bool, str]:
         ]
         kernel32.SetProcessInformation.restype = wintypes.BOOL
 
-        # ControlMask = the features we decide on, StateMask = 0: never throttled.
-        mask = _EXECUTION_SPEED | _IGNORE_TIMER_RESOLUTION
-        state = _PowerThrottlingState(_PROCESS_POWER_THROTTLING_CURRENT_VERSION, mask, 0)
-        ok = kernel32.SetProcessInformation(
-            kernel32.GetCurrentProcess(),
-            _PROCESS_POWER_THROTTLING,
-            ctypes.byref(state),
-            ctypes.sizeof(state),
-        )
-        if not ok:
-            return False, f"SetProcessInformation failed (error {ctypes.get_last_error()})"
-        return True, "disabled"
+        def apply(mask: int) -> int:
+            """Return 0, or the Windows error code."""
+            # ControlMask = the features we decide on, StateMask = 0: never throttled.
+            state = _PowerThrottlingState(
+                _PROCESS_POWER_THROTTLING_CURRENT_VERSION, mask, 0
+            )
+            ok = kernel32.SetProcessInformation(
+                kernel32.GetCurrentProcess(),
+                _PROCESS_POWER_THROTTLING,
+                ctypes.byref(state),
+                ctypes.sizeof(state),
+            )
+            return 0 if ok else ctypes.get_last_error() or -1
+
+        return _disable(apply)
     except Exception as e:
         return False, f"{type(e).__name__}: {e}"
