@@ -1223,6 +1223,18 @@ class TrtEngineManagerDialog(QtWidgets.QDialog):
         self.btn_open_folder.clicked.connect(self._open_engines_folder)
         bottom_row.addWidget(self.btn_open_folder)
 
+        self.btn_open_rtx_folder = QtWidgets.QPushButton("Open RTX Cache Folder", self)
+        self.btn_open_rtx_folder.clicked.connect(self._open_rtx_cache_folder)
+        bottom_row.addWidget(self.btn_open_rtx_folder)
+
+        self.btn_clear_rtx_cache = QtWidgets.QPushButton("Clear RTX Cache...", self)
+        self.btn_clear_rtx_cache.setToolTip(
+            f"Delete the files of {trt_rtx.CACHE_ROOT}/ for all models. They are made "
+            "again the next time each model is used."
+        )
+        self.btn_clear_rtx_cache.clicked.connect(self._on_clear_rtx_cache_clicked)
+        bottom_row.addWidget(self.btn_clear_rtx_cache)
+
         self.btn_refresh_status = QtWidgets.QPushButton("Refresh Status", self)
         self.btn_refresh_status.clicked.connect(self.refresh_all_cache_statuses)
         bottom_row.addWidget(self.btn_refresh_status)
@@ -1585,7 +1597,7 @@ class TrtEngineManagerDialog(QtWidgets.QDialog):
             return
         precision = self._pending_precisions.get(model_name, PRECISION_FP32)
 
-        if self._is_rtx_provider_active() and model_name in trt_rtx_models:
+        if self._runs_on_rtx(model_name):
             # The audit was measured on classic TensorRT: its figures and warnings
             # (Inswapper128 "Corrupt" in FP16) do not apply to TensorRT RTX.
             for column in (COL_SPEEDUP, COL_LATENCY, COL_QUALITY):
@@ -1624,7 +1636,7 @@ class TrtEngineManagerDialog(QtWidgets.QDialog):
         display_status["preferred_precision"] = self._pending_precisions.get(
             model_name, status["preferred_precision"]
         )
-        if self._is_rtx_provider_active() and model_name in trt_rtx_models:
+        if self._runs_on_rtx(model_name):
             ready = trt_rtx.has_cache(model_name)
             item.setText(
                 COL_STATUS, "✓ RTX cache ready" if ready else "RTX: built on first use"
@@ -1872,10 +1884,28 @@ class TrtEngineManagerDialog(QtWidgets.QDialog):
             == trt_rtx.PROVIDER_NAME
         )
 
+    def _runs_on_rtx(self, model_name: str) -> bool:
+        """Return True if the active provider runs ``model_name`` on TensorRT RTX."""
+        return self._is_rtx_provider_active() and model_name in trt_rtx_models
+
+    def _is_engine_ready(self, model_name: str) -> bool:
+        """Return True if the engine that the active provider would use is on disk."""
+        if self._runs_on_rtx(model_name):
+            return trt_rtx.has_cache(model_name)
+        status = self._model_statuses.get(model_name, {})
+        precision = self._pending_precisions.get(
+            model_name, status.get("preferred_precision", PRECISION_FP32)
+        )
+        return _is_precision_engine_ready(status, precision)
+
     def _refresh_provider_banner(self) -> None:
         """Show/hide the non-TensorRT provider banner and gate Build button."""
         is_trt = self._is_tensorrt_provider_active()
         self.provider_banner.setVisible(not is_trt)
+        # Also shown when another provider is active, to free the space of an old cache.
+        show_rtx = self._is_rtx_provider_active() or os.path.isdir(trt_rtx.CACHE_ROOT)
+        self.btn_open_rtx_folder.setVisible(show_rtx)
+        self.btn_clear_rtx_cache.setVisible(show_rtx)
         if not is_trt:
             active = getattr(self.models_processor, "provider_name", "Unknown")
             has_trt = platform_support.has_tensorrt() and platform_support.has_cuda()
@@ -1937,6 +1967,7 @@ class TrtEngineManagerDialog(QtWidgets.QDialog):
             )
         if was_rtx:
             self._populate_model_tree()
+            self._update_details_panel_for_item(None)
             self._apply_tree_filters()
             self._update_selection_summary()
         self._refresh_provider_banner()
@@ -2076,11 +2107,7 @@ class TrtEngineManagerDialog(QtWidgets.QDialog):
         """Check every model whose engine is not yet built in its chosen precision."""
         missing: set[str] = set()
         for entry in self._catalog:
-            status = self._model_statuses.get(entry.model_name, {})
-            pref = self._pending_precisions.get(
-                entry.model_name, status.get("preferred_precision", PRECISION_FP32)
-            )
-            if not _is_precision_engine_ready(status, pref):
+            if not self._is_engine_ready(entry.model_name):
                 missing.add(entry.model_name)
         self.set_selected_models(missing)
         self.info_status_label.setText(
@@ -2203,14 +2230,15 @@ class TrtEngineManagerDialog(QtWidgets.QDialog):
                     visible = query in haystack
 
                 if visible and only_fp16:
-                    visible = not is_model_strict_fp32(
-                        model_name, bf16_supported=self._bf16_supported
-                    )
+                    if self._runs_on_rtx(model_name):
+                        visible = trt_rtx_models[model_name] != PRECISION_FP32
+                    else:
+                        visible = not is_model_strict_fp32(
+                            model_name, bf16_supported=self._bf16_supported
+                        )
 
                 if visible and only_unbuilt:
-                    status = self._model_statuses.get(model_name, {})
-                    pref = self._pending_precisions.get(model_name, PRECISION_FP32)
-                    visible = not _is_precision_engine_ready(status, pref)
+                    visible = not self._is_engine_ready(model_name)
 
                 child.setHidden(not visible)
                 if visible:
@@ -2418,6 +2446,20 @@ class TrtEngineManagerDialog(QtWidgets.QDialog):
             f"{html.escape(audit.detailed_notes)}"
             f"{failure_html}"
         )
+        if self._runs_on_rtx(entry.model_name):
+            # The audit figures above were measured on classic TensorRT.
+            ready = trt_rtx.has_cache(entry.model_name)
+            self.details_text_label.setText(
+                f"<b>{html.escape(entry.display_name)}</b> "
+                f"(<code>{html.escape(entry.model_name)}</code>) — "
+                f"Runs on RTX in {html.escape(selected_precision.upper())}, fixed<br>"
+                f"<b>RTX cache:</b> {'Ready' if ready else 'Built on first use'} "
+                f"&nbsp;|&nbsp; <b>Dependencies:</b> {html.escape(deps_str)}<br>"
+                "<b>TensorRT caches (not used with this provider):</b> "
+                f"FP16={html.escape(str(fp16_loc))}, "
+                f"BF16={html.escape(str(bf16_loc))}, "
+                f"FP32={html.escape(str(fp32_loc))}"
+            )
 
         is_busy = self._active_worker is not None
         self.btn_delete_fp16_cache.setEnabled(
@@ -2468,6 +2510,37 @@ class TrtEngineManagerDialog(QtWidgets.QDialog):
             self.info_status_label.setText(
                 f"No {precision.upper()} cache files were found to delete for {model_name}."
             )
+
+    def _on_clear_rtx_cache_clicked(self) -> None:
+        """Confirm and delete the TensorRT RTX files of every model."""
+        reply = QtWidgets.QMessageBox.question(
+            self,
+            "Clear RTX Cache",
+            f"Delete the files of {trt_rtx.CACHE_ROOT}/ for all models?\n\n"
+            "Playback stops, the models on RTX are unloaded, and each one is prepared "
+            "again on its next use. TensorRT engines will NOT be affected.",
+            QtWidgets.QMessageBox.StandardButton.Yes
+            | QtWidgets.QMessageBox.StandardButton.No,
+            QtWidgets.QMessageBox.StandardButton.No,
+        )
+        if reply != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
+
+        vp = getattr(self.main_window, "video_processor", None)
+        if vp is not None and getattr(vp, "processing", False):
+            vp.stop_processing()
+        result = self.models_processor.delete_rtx_caches()
+        self.refresh_all_cache_statuses()
+        if result is None:
+            self.info_status_label.setText(
+                "A model is being loaded: clear the RTX cache once it is ready."
+            )
+            return
+        deleted, left = result
+        msg = f"Deleted {deleted} file(s) from {trt_rtx.CACHE_ROOT}/."
+        if left:
+            msg += f" {left} file(s) still in use were kept: restart, then clear again."
+        self.info_status_label.setText(msg)
 
     # ------------------------------------------------------------------
     # Precision Persistence
@@ -2610,6 +2683,7 @@ class TrtEngineManagerDialog(QtWidgets.QDialog):
             self.btn_select_all,
             self.btn_clear_selection,
             self.btn_refresh_status,
+            self.btn_clear_rtx_cache,
             self.btn_migrate_engines,
             self.btn_migrate_banner,
             self.btn_select_outdated,
@@ -2926,6 +3000,11 @@ class TrtEngineManagerDialog(QtWidgets.QDialog):
 
     def _open_engines_folder(self) -> None:
         folder = os.path.abspath(self.models_processor.get_base_tensorrt_cache_dir())
+        os.makedirs(folder, exist_ok=True)
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(folder))
+
+    def _open_rtx_cache_folder(self) -> None:
+        folder = os.path.abspath(trt_rtx.CACHE_ROOT)
         os.makedirs(folder, exist_ok=True)
         QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(folder))
 

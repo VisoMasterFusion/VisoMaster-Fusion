@@ -24,8 +24,9 @@ from app.helpers.typing_helper import (
 from app.processors.models_data import (
     models_dir as global_models_dir,
 )  # For UNet model discovery
+from app.processors.models_data import trt_rtx_models
 from app.processors.models_processor import ModelsProcessor
-from app.processors.utils import platform_support
+from app.processors.utils import platform_support, trt_rtx
 from app.processors.video_processor import VideoProcessor
 from app.processors.workers.function_worker import FunctionWorker
 from app.ui.core.main_window import Ui_MainWindow
@@ -1943,6 +1944,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         if mp is None or getattr(mp, "provider_name", None) not in (
             "TensorRT",
             "TensorRT-Engine",
+            trt_rtx.PROVIDER_NAME,  # many models stay on TensorRT there
         ):
             return False
 
@@ -1959,6 +1961,15 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
         if not getattr(audit, "needs_attention", False):
             return False
+        if (
+            mp.provider_name == trt_rtx.PROVIDER_NAME
+            and not audit.orphan_legacy_files
+            and all(
+                entry.model_name in trt_rtx_models
+                for entry in (*audit.outdated_entries, *audit.all_migration_candidates)
+            )
+        ):
+            return False  # engines this provider does not use
 
         bullets: list[str] = []
         if audit.outdated_entries:
@@ -2564,6 +2575,8 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                 if provider_applied and provider in ("TensorRT", "TensorRT-Engine"):
                     if not self._check_trt_engines_on_startup():
                         self._prompt_initial_trt_engine_setup(provider)
+                elif provider_applied and provider == trt_rtx.PROVIDER_NAME:
+                    self._check_trt_engines_on_startup()
 
         # Re-populate and set current selection for dynamic widgets like DenoiserUNetModelSelection
         self._populate_denoiser_unet_models()
