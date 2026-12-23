@@ -1458,7 +1458,12 @@ class FaceRestorers:
             shape=(1, 3, 512, 512),
             buffer_ptr=image.data_ptr(),
         )
-        w = np.array([fidelity_weight_value], dtype=np.double)
+        # Double in the original file, float in the copy made for TensorRT RTX
+        w_type = next(i.type for i in ort_session.get_inputs() if i.name == "w")
+        w = np.array(
+            [fidelity_weight_value],
+            dtype=np.float32 if w_type == "tensor(float)" else np.double,
+        )
         io_binding.bind_cpu_input("w", w)
         io_binding.bind_output(
             name="y",

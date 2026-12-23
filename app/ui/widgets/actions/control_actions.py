@@ -188,6 +188,7 @@ def handle_trt_context_memory_sharing_toggle(
     if getattr(models_processor, "provider_name", None) not in (
         "TensorRT",
         "TensorRT-Engine",
+        "TensorRT-RTX",
     ):
         return
 

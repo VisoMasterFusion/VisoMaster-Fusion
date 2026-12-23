@@ -31,6 +31,8 @@ nvidia-cuda-nvrtc==13.2.86
 nvidia-cudnn-cu13==9.29.0.40
 omegaconf==2.4.0
 onnx==1.23.2
+onnxruntime-ep-nv-tensorrt-rtx==0.5.1
+onnxruntime-ep-nv-tensorrt-rtx-cu13==0.5.1
 onnxruntime-gpu==1.32.0
 onnxsim==0.8.1
 opencv-python==4.14.0.94

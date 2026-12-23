@@ -268,6 +268,57 @@ def test_dialog_locks_bf16_only_models_to_fp32_when_bf16_not_supported(
     dlg.close()
 
 
+def test_dialog_fixes_every_precision_with_the_rtx_provider(qapp, tmp_path):
+    """Precisions cannot be changed or saved there, and come back with TensorRT."""
+    mw, prefs = _make_stub_main_window(tmp_path, provider_name="TensorRT-RTX")
+    prefs.set_precisions_batch({"Occluder": PRECISION_FP32})
+    before = (tmp_path / "trt_precision_preferences.json").read_text()
+
+    dialog = TrtEngineManagerDialog(cast(Any, mw))
+    try:
+        assert dialog._precision_combos == {}
+        texts = {
+            name: item.text(COL_PRECISION) for name, item in dialog._model_items.items()
+        }
+        assert all(text.endswith("(Locked)") for text in texts.values())
+        assert texts["Occluder"] == "FP16 (Locked)"
+        assert texts["GPENBFR512"] == "FP16 (Locked)"
+        assert texts["XSeg"] == "FP32 (Locked)"
+        # The TensorRT audit says nothing about a model that runs on RTX.
+        swapper = dialog._model_items["Inswapper128"]
+        assert swapper.text(COL_QUALITY) == "-"
+        assert swapper.text(COL_RECOMMENDATION) == "Runs on RTX in FP16, fixed"
+        assert dialog._model_items["RetinaFace"].text(COL_QUALITY) != "-"
+        for button in (
+            dialog.btn_precision_default,
+            dialog.btn_precision_all_bf16,
+            dialog.btn_precision_all_fp32,
+            dialog.btn_reset_opt_levels,
+            dialog.btn_save_preferences,
+            dialog.btn_build_selected,
+        ):
+            assert not button.isEnabled()
+        dialog._set_busy_ui_state(False)
+        assert not dialog.btn_save_preferences.isEnabled()
+        assert dialog.save_precision_preferences() == []
+        assert (tmp_path / "trt_precision_preferences.json").read_text() == before
+
+        def _switch(_main_window, provider):
+            mw.models_processor.provider_name = provider
+
+        with patch(
+            "app.ui.widgets.actions.control_actions.change_execution_provider", _switch
+        ):
+            dialog._on_switch_to_tensorrt_clicked()
+        combo = dialog._precision_combos["Occluder"]
+        assert combo.currentData() == PRECISION_FP32
+        assert dialog._model_items["Inswapper128"].text(COL_QUALITY) != "-"
+        assert dialog.btn_save_preferences.isEnabled()
+        assert dialog.btn_build_selected.isEnabled()
+    finally:
+        dialog.deleteLater()
+
+
 def test_dialog_shows_failure_diagnosis_and_retry_failed_selects_only_failed(
     qapp, tmp_path, monkeypatch
 ):

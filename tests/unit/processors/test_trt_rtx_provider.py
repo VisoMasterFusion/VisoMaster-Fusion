@@ -1,0 +1,512 @@
+"""TensorRT-RTX provider: availability, provider lists and session options."""
+
+from types import SimpleNamespace
+
+import pytest
+
+from app.processors.utils import platform_support, trt_rtx
+
+
+@pytest.fixture
+def nvidia_machine(monkeypatch):
+    monkeypatch.setattr(platform_support, "has_cuda", lambda: True)
+    monkeypatch.setattr(platform_support, "has_tensorrt", lambda: True)
+    monkeypatch.setattr(platform_support, "has_coreml", lambda: False)
+    monkeypatch.setattr(platform_support, "supports_trt_bf16", lambda gpu_id=0: True)
+
+
+def test_offered_after_tensorrt_only_when_installed(monkeypatch, nvidia_machine):
+    monkeypatch.setattr(trt_rtx, "is_installed", lambda: True)
+    offered = platform_support.available_execution_providers()
+    assert offered[:3] == ["TensorRT", "TensorRT-Engine", "TensorRT-RTX"]
+    assert platform_support.default_execution_provider() == "TensorRT"
+
+    monkeypatch.setattr(trt_rtx, "is_installed", lambda: False)
+    assert "TensorRT-RTX" not in platform_support.available_execution_providers()
+
+
+def test_not_offered_on_the_rtx_20_series(monkeypatch, nvidia_machine):
+    monkeypatch.setattr(trt_rtx, "is_installed", lambda: True)
+    monkeypatch.setattr(platform_support, "supports_trt_bf16", lambda gpu_id=0: False)
+    assert "TensorRT-RTX" not in platform_support.available_execution_providers()
+
+
+def test_runs_torch_on_the_gpu():
+    assert platform_support.torch_device_for_provider("TensorRT-RTX", 1) == (
+        "cuda:1",
+        "cuda",
+    )
+
+
+def _fake_onnxruntime(monkeypatch, active_providers):
+    import onnxruntime
+
+    created = {}
+
+    class Options:
+        def __init__(self):
+            self.devices, self.providers, self.fixed = [], [], {}
+
+        def add_free_dimension_override_by_name(self, name, size):
+            self.fixed[name] = size
+
+        def add_provider_for_devices(self, devices, options):
+            self.devices.append((devices, options))
+
+        def add_provider(self, name, options):
+            self.providers.append((name, options))
+
+    class Session:
+        def get_providers(self):
+            return active_providers
+
+        def get_outputs(self):
+            return []
+
+    def session(path, sess_options=None):
+        created.update(path=path, options=sess_options)
+        return Session()
+
+    monkeypatch.setattr(trt_rtx, "_register", lambda: None)
+    monkeypatch.setattr(trt_rtx, "_gpu_device", lambda gpu_id: f"gpu{gpu_id}")
+    monkeypatch.setattr(onnxruntime, "SessionOptions", Options)
+    monkeypatch.setattr(onnxruntime, "InferenceSession", session)
+    return created
+
+
+def test_session_uses_rtx_first_then_cuda_on_the_same_stream(monkeypatch, tmp_path):
+    created = _fake_onnxruntime(monkeypatch, [trt_rtx.EP_NAME, "CUDAExecutionProvider"])
+    monkeypatch.setattr(trt_rtx, "CACHE_ROOT", str(tmp_path))
+    configured = []
+    monkeypatch.setattr(trt_rtx, "_file_in_precision", lambda name, path, *_: path)
+    trt_rtx.create_session(
+        "a/b", "m.onnx", 0, configured.append, {"device_id": 0}, stream_handle="42"
+    )
+    options = created["options"]
+    assert configured == [options]
+    assert options.devices == [
+        (
+            ["gpu0"],
+            {
+                "nv_runtime_cache_path": str(tmp_path / "a_b"),
+                "enable_cuda_graph": "0",
+                "nv_persistent_context_memory": "1",
+                "user_compute_stream": "42",
+            },
+        )
+    ]
+    assert options.providers == [
+        ("CUDAExecutionProvider", {"device_id": "0", "user_compute_stream": "42"})
+    ]
+    assert (tmp_path / "a_b").is_dir()
+
+
+def test_outputs_are_never_left_to_the_memory_shared_by_the_sessions(monkeypatch):
+    import gc
+    import weakref
+
+    import numpy as np
+    import onnxruntime
+    import torch
+    from onnx import TensorProto, helper
+
+    size = [1, 4]
+    graph = helper.make_graph(
+        [
+            helper.make_node("Identity", ["x"], ["fixed"]),
+            helper.make_node("Identity", ["x"], ["dynamic"]),
+        ],
+        "g",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, size)],
+        [
+            helper.make_tensor_value_info("fixed", TensorProto.FLOAT, size),
+            helper.make_tensor_value_info("dynamic", TensorProto.FLOAT, ["n", 4]),
+        ],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    model.ir_version = 9
+    session = trt_rtx._own_output_memory(
+        onnxruntime.InferenceSession(
+            model.SerializeToString(), providers=["CPUExecutionProvider"]
+        ),
+        0,
+    )
+    session.disable_fallback()
+
+    # No GPU here: the Torch memory is on the CPU and the bindings are only recorded.
+    empty, bound, buffers = torch.empty, [], []
+
+    def cpu_empty(shape, dtype, device):
+        assert device == "cuda:0"
+        buffers.append(empty(shape, dtype=dtype))
+        return buffers[-1]
+
+    monkeypatch.setattr(torch, "empty", cpu_empty)
+    monkeypatch.setattr(
+        onnxruntime.IOBinding, "bind_output", lambda self, *args: bound.append(args)
+    )
+    binding = session.io_binding()
+    binding.bind_output("fixed", "cuda", 0)
+    assert bound == [
+        ("fixed", "cuda", 0, np.float32, (1, 4), buffers[0].data_ptr())
+    ]
+    buffers[0].copy_(torch.tensor([[1.0, 2.0, 3.0, 4.0]]))
+    assert binding.copy_outputs_to_cpu()[0].tolist() == [[1.0, 2.0, 3.0, 4.0]]
+
+    # Memory chosen by the caller is left alone.
+    session.io_binding().bind_output("fixed", "cuda", 0, np.float32, [1, 4], 123)
+    assert bound[-1] == ("fixed", "cuda", 0, np.float32, [1, 4], 123)
+
+    # Unloading the model frees it at once, without waiting for the collector.
+    gc.disable()
+    try:
+        alive = weakref.ref(session)
+        del binding, session
+        assert alive() is None
+    finally:
+        gc.enable()
+
+
+def test_session_refused_when_rtx_took_nothing(monkeypatch, tmp_path):
+    _fake_onnxruntime(monkeypatch, ["CUDAExecutionProvider"])
+    monkeypatch.setattr(trt_rtx, "CACHE_ROOT", str(tmp_path))
+    monkeypatch.setattr(trt_rtx, "_file_in_precision", lambda name, path, *_: path)
+    with pytest.raises(RuntimeError, match="did not take any part"):
+        trt_rtx.create_session("m", "m.onnx", 0, lambda options: None, {})
+
+
+def test_rtx_models_exist():
+    from app.processors.models_data import models_list, trt_rtx_models
+
+    names = {model["model_name"] for model in models_list}
+    assert set(trt_rtx_models) <= names
+    assert set(trt_rtx_models.values()) <= {"fp16", "fp32"}
+    # Also kept for the models that are left on TensorRT for now
+    assert set(trt_rtx.FIXED_SIZES) <= names
+    assert {name for name, _ in trt_rtx.REPAIRS} <= names
+
+
+def test_fixed_sizes_and_half_precision_copy(monkeypatch, tmp_path):
+    import numpy as np
+    import onnx
+    from onnx import TensorProto, helper, numpy_helper
+
+    created = _fake_onnxruntime(monkeypatch, [trt_rtx.EP_NAME])
+    monkeypatch.setattr(trt_rtx, "CACHE_ROOT", str(tmp_path / "cache"))
+    monkeypatch.setattr(trt_rtx, "FIXED_SIZES", {"m": {"height": 512}})
+    graph = helper.make_graph(
+        [helper.make_node("Mul", ["x", "w"], ["y"])],
+        "g",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, ["height"])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, ["height"])],
+        [numpy_helper.from_array(np.ones(1, np.float32), "w")],
+    )
+    source = tmp_path / "m.onnx"
+    onnx.save(helper.make_model(graph), source)
+
+    for _ in range(2):  # the second load reuses the copy
+        trt_rtx.create_session(
+            "m", str(source), 0, lambda options: None, {}, precision="fp16"
+        )
+    assert created["options"].fixed == {"height": 512}
+    assert created["path"] != str(source)
+    assert len(list((tmp_path / "cache" / "m").iterdir())) == 1
+    copy = onnx.load(created["path"])
+    assert copy.graph.initializer[0].data_type == TensorProto.FLOAT16
+    assert copy.graph.input[0].type.tensor_type.elem_type == TensorProto.FLOAT
+
+
+@pytest.mark.parametrize("in_constant_node", [False, True])
+def test_file_stored_in_half_precision_computes_in_the_asked_precision(
+    tmp_path, in_constant_node
+):
+    import numpy as np
+    import onnx
+    from onnx import TensorProto, helper, numpy_helper
+
+    graph = helper.make_graph(
+        [
+            helper.make_node("Cast", ["x"], ["h"], to=TensorProto.FLOAT16),
+            helper.make_node("Mul", ["h", "w"], ["m"]),
+            helper.make_node("Cast", ["m"], ["y"], to=TensorProto.FLOAT),
+        ],
+        "g",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1])],
+        [numpy_helper.from_array(np.array([0.1], np.float16), "w")],
+    )
+    if in_constant_node:
+        weight = graph.initializer.pop()
+        graph.node.insert(0, helper.make_node("Constant", [], ["w"], value=weight))
+    source = str(tmp_path / "m.onnx")
+
+    def weight_type(path):
+        graph = onnx.load(path).graph
+        constants = [n.attribute[0].t for n in graph.node if n.op_type == "Constant"]
+        (weight,) = (*graph.initializer, *constants)
+        return weight.data_type
+    onnx.save(helper.make_model(graph), source)
+
+    path = trt_rtx._file_in_precision("m", source, str(tmp_path), "fp32")
+    full = onnx.load(path)
+    assert weight_type(path) == TensorProto.FLOAT
+    assert {n.attribute[0].i for n in full.graph.node if n.op_type == "Cast"} == {
+        TensorProto.FLOAT
+    }
+    path = trt_rtx._file_in_precision("m", source, str(tmp_path), "fp16")
+    assert weight_type(path) == TensorProto.FLOAT16
+
+
+def test_gpen_copy_survives_values_beyond_fp16(tmp_path):
+    import numpy as np
+    import onnx
+    import onnxruntime
+    from onnx import TensorProto, helper, numpy_helper
+
+    from app.processors.utils import trt_rtx_repairs
+
+    # x / norm(x) as in GPEN: the squares do not fit in FP16
+    names = ["Mul", "Pow", "ReduceSum", "Add", "Sqrt", "Div", "Mul_1", "Conv"]
+    ops = {
+        "Mul": (["x", "scale"], "m"),
+        "Pow": (["m", "two"], "p"),
+        "ReduceSum": (["p"], "s"),
+        "Add": (["s", "eps"], "a"),
+        "Sqrt": (["a"], "r"),
+        "Div": (["one", "r"], "d"),
+        "Mul_1": (["m", "d"], "n"),
+        "Conv": (["n", "w"], "y"),
+    }
+    constants = {
+        "scale": np.array([2000], np.float32),
+        "two": np.array(2, np.float32),
+        "eps": np.array(1e-8, np.float32),
+        "one": np.array(1, np.float32),
+        "w": np.ones((1, 2, 1, 1), np.float32),
+    }
+    shape = [1, 2, 4, 4]
+
+    def info(name, dims):
+        return helper.make_tensor_value_info(name, TensorProto.FLOAT, dims)
+
+    graph = helper.make_graph(
+        [
+            helper.make_node(n.split("_")[0], ops[n][0], [ops[n][1]], name=n)
+            for n in names
+        ],
+        "g",
+        [info("x", shape), info("w", [1, 2, 1, 1])],  # weight listed as an input
+        [info("y", [1, 1, 4, 4])],
+        [numpy_helper.from_array(value, name) for name, value in constants.items()],
+    )
+    source = str(tmp_path / "gpen.onnx")
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 11)])
+    model.ir_version = 6
+    onnx.save(model, source)
+
+    repaired = trt_rtx_repairs.style_fp16(source)
+    assert [i.name for i in repaired.graph.input] == ["x"]
+    weights = {i.name: i.data_type for i in repaired.graph.initializer}
+    assert weights["w"] == TensorProto.FLOAT16
+
+    def run(file):
+        session = onnxruntime.InferenceSession(
+            file, providers=["CPUExecutionProvider"]
+        )
+        picture = np.linspace(-3, 3, 32, dtype=np.float32).reshape(shape)
+        return session.run(None, {"x": picture})[0]
+
+    np.testing.assert_allclose(
+        run(repaired.SerializeToString()), run(source), atol=2e-3
+    )
+
+
+def test_gpen_copy_keeps_the_layers_merged_by_the_model_optimizer():
+    """They have no name any more in an optimised file, and overflow in FP16."""
+    import numpy as np
+    from onnx import TensorProto, helper, numpy_helper
+
+    from app.processors.utils import trt_rtx_repairs
+
+    def info(name):
+        return helper.make_tensor_value_info(name, TensorProto.FLOAT, [1, 4])
+
+    graph = helper.make_graph(
+        [
+            helper.make_node("Gemm", ["x", "w"], ["a"]),
+            helper.make_node("LeakyRelu", ["a"], ["b"], name="/generator/style/1/Relu"),
+            helper.make_node("Gemm", ["b", "w"], ["c"]),
+            helper.make_node("LeakyRelu", ["c"], ["d"], name="/generator/conv1/Relu"),
+            helper.make_node("Mul", ["d", "n"], ["e"], name="/generator/conv1/noise/Mul"),
+            helper.make_node("Add", ["e", "bias"], ["f"]),
+            helper.make_node("Add", ["f", "noise"], ["y"]),  # GFPGAN
+        ],
+        "g",
+        [info("x")],
+        [info("y")],
+        [
+            numpy_helper.from_array(np.ones(shape, np.float32), name)
+            for name, shape in {"bias": (1, 8, 1, 1), "noise": (1, 1, 4, 4)}.items()
+        ],
+    )
+    kept = trt_rtx_repairs._fp32_nodes(graph)
+    assert [node.name in kept for node in graph.node] == [
+        True,
+        True,
+        False,
+        False,
+        True,
+        False,
+        True,
+    ]
+    assert len({node.name for node in graph.node}) == 7
+
+
+def test_vqfr_copy_chooses_its_codes_in_fp32(tmp_path):
+    import numpy as np
+    import onnx
+    from onnx import TensorProto, helper, numpy_helper
+
+    from app.processors.utils import trt_rtx_repairs
+
+    def weight(name, *shape):
+        return numpy_helper.from_array(np.ones(shape, np.float32), name)
+
+    graph = helper.make_graph(
+        [
+            helper.make_node("MatMul", ["x", "encoder"], ["scores"]),
+            helper.make_node("ArgMax", ["scores"], ["code"], axis=1, keepdims=0),
+            helper.make_node("Gather", ["catalogue", "code"], ["detail"]),
+            helper.make_node("MatMul", ["detail", "decoder"], ["y"]),
+        ],
+        "g",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2])],
+        [weight("encoder", 4, 8), weight("catalogue", 8, 4), weight("decoder", 4, 2)],
+    )
+    path = tmp_path / "vqfr.onnx"
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 11)])
+    onnx.save(model, path)
+
+    copy = trt_rtx_repairs.vqfr(str(path))
+    types = {i.name: i.data_type for i in copy.graph.initializer}
+    assert types["encoder"] == TensorProto.FLOAT
+    assert types["decoder"] == TensorProto.FLOAT16
+
+
+def test_codeformer_fidelity_input_becomes_a_list_of_one():
+    import numpy as np
+    import onnxruntime
+    from onnx import TensorProto, helper
+
+    from app.processors.utils import trt_rtx_repairs
+
+    graph = helper.make_graph(
+        [helper.make_node("Mul", ["x", "w"], ["y"])],
+        "g",
+        [
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 3]),
+            helper.make_tensor_value_info("w", TensorProto.FLOAT, []),
+        ],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 3])],
+    )
+    trt_rtx_repairs._as_list_of_one(graph, "w")
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 11)])
+    model.ir_version = 6
+    session = onnxruntime.InferenceSession(
+        model.SerializeToString(), providers=["CPUExecutionProvider"]
+    )
+
+    assert session.get_inputs()[1].shape == [1]
+    x = np.ones((2, 3), np.float32)
+    y = session.run(None, {"x": x, "w": np.array([0.5], np.float32)})[0]
+    np.testing.assert_array_equal(y, x / 2)
+
+
+def test_file_already_in_half_precision_is_not_converted_again(tmp_path):
+    import numpy as np
+    import onnx
+    from onnx import TensorProto, helper, numpy_helper
+
+    graph = helper.make_graph(
+        [
+            helper.make_node("Cast", ["x"], ["h"], name="graph_input_cast0", to=10),
+            helper.make_node("Mul", ["h", "w"], ["m"], name="mul"),
+            helper.make_node("Cast", ["m"], ["y"], name="graph_output_cast0", to=1),
+        ],
+        "g",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [3])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [3])],
+        [numpy_helper.from_array(np.ones(3, np.float16), "w")],
+    )
+    source = str(tmp_path / "half.onnx")
+    onnx.save(helper.make_model(graph), source)
+
+    copy = trt_rtx._half_precision(source)
+
+    assert [node.name for node in copy.graph.node] == [n.name for n in graph.node]
+
+
+@pytest.mark.parametrize("limit", [0, 1_900_000_000])
+def test_half_precision_keeps_cumsum_in_fp32_and_handles_large_files(
+    tmp_path, monkeypatch, limit
+):
+    """DDColor has a CumSum, which has no FP16 version; OSDFace's UNet is over 2 GB."""
+    import numpy as np
+    import onnx
+    import onnxruntime
+    from onnx import TensorProto, helper, numpy_helper
+
+    graph = helper.make_graph(
+        [
+            helper.make_node("MatMul", ["x", "w"], ["a"]),
+            helper.make_node("CumSum", ["a", "axis"], ["b"]),
+            helper.make_node("MatMul", ["b", "w"], ["y"]),
+        ],
+        "g",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 4])],
+        [
+            numpy_helper.from_array(np.eye(4, dtype=np.float32), "w"),
+            numpy_helper.from_array(np.array(1, dtype=np.int64), "axis"),
+        ],
+    )
+    source = tmp_path / "model.onnx"
+    onnx.save(
+        helper.make_model(
+            graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=8
+        ),
+        source,
+    )
+    monkeypatch.setattr(trt_rtx, "SERIALIZE_LIMIT", limit)
+
+    half = trt_rtx._half_precision(str(source))
+
+    assert {i.data_type for i in half.graph.initializer if i.name.startswith("w")} == {
+        TensorProto.FLOAT16
+    }
+    session = onnxruntime.InferenceSession(
+        half.SerializeToString(), providers=["CPUExecutionProvider"]
+    )
+    x = np.ones((2, 4), dtype=np.float32)
+    np.testing.assert_allclose(session.run(None, {"x": x})[0], np.cumsum(x, axis=1))
+
+
+def test_every_precision_is_fixed_with_the_rtx_provider(tmp_path):
+    from app.helpers.trt_precision_preferences import TrtPrecisionPreferences
+    from app.processors.models_data import trt_rtx_models
+    from app.processors.models_processor import ModelsProcessor
+
+    prefs = TrtPrecisionPreferences(str(tmp_path / "preferences.json"))
+    prefs.set_precisions_batch({"Occluder": "fp32", "PerformRecastSpadeGenerator": "fp32"})
+    processor = ModelsProcessor.__new__(ModelsProcessor)
+    processor.precision_preferences = prefs
+    processor.provider_name = "TensorRT"
+    assert processor.get_model_precision("Occluder") == "fp32"
+    assert processor.get_model_precision("PerformRecastSpadeGenerator") == "fp32"
+
+    processor.provider_name = trt_rtx.PROVIDER_NAME
+    assert processor.get_model_precision("Occluder") == trt_rtx_models["Occluder"]
+    # Left on TensorRT: its default precision, not the user's
+    assert "PerformRecastSpadeGenerator" not in trt_rtx_models
+    assert processor.get_model_precision("PerformRecastSpadeGenerator") == "fp16"

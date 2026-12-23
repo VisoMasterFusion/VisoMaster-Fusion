@@ -42,6 +42,7 @@ from torchvision.transforms import v2
 from app.processors.utils import faceutil
 from app.processors.utils import gpu_memory
 from app.processors.utils import platform_support
+from app.processors.utils import trt_rtx
 
 from PySide6 import QtCore
 
@@ -110,6 +111,7 @@ from app.processors.models_data import (
     bf16_safe_models_list,
     fp16_safe_models_list,
     trt_context_memory_sharing_models,
+    trt_rtx_models,
     tensorrt_shape_infer_models,
     trt_dynamic_shape_models,
     ARCFACE_DST,
@@ -1086,7 +1088,15 @@ class ModelsProcessor(QtCore.QObject):
         and falls back to ``fp16_safe_models_list`` for bare/headless instances.
         If ``'bf16'`` is requested on a CUDA GPU that lacks native BF16 Tensor
         Core support (compute capability < 8.0), falls back safely to ``'fp32'``.
+        With the TensorRT-RTX provider every precision is fixed: the one its
+        models were compared at, and the default one for those left on TensorRT.
         """
+        is_rtx_provider = (
+            getattr(self, "provider_name", None) == trt_rtx.PROVIDER_NAME
+        )
+        if is_rtx_provider and model_name in trt_rtx_models:
+            return trt_rtx_models[model_name]
+
         is_cuda = (
             getattr(self, "device_type", "") == "cuda" and torch.cuda.is_available()
         )
@@ -1095,7 +1105,11 @@ class ModelsProcessor(QtCore.QObject):
             if is_cuda
             else True
         )
-        prefs = getattr(self, "precision_preferences", None)
+        prefs = (
+            None
+            if is_rtx_provider
+            else getattr(self, "precision_preferences", None)
+        )
         explicit_override = None
         if prefs is not None and hasattr(prefs, "get_model_precision"):
             if hasattr(prefs, "get_explicit_override"):
@@ -2661,6 +2675,19 @@ class ModelsProcessor(QtCore.QObject):
         try:
             if onnx_path is None:
                 return None
+            # TensorRT RTX needs no engine build: drop the classic provider so that
+            # every engine-cache step below is skipped, and keep CUDA as fallback.
+            is_rtx_load = (
+                provider_name_snapshot == trt_rtx.PROVIDER_NAME
+                and canonical_name in trt_rtx_models
+            )
+            if is_rtx_load:
+                providers_snapshot = [
+                    p
+                    for p in providers_snapshot
+                    if (p[0] if isinstance(p, tuple) else p)
+                    != "TensorrtExecutionProvider"
+                ]
             is_tensorrt_load = any(
                 (p[0] if isinstance(p, tuple) else p) == "TensorrtExecutionProvider"
                 for p in providers_snapshot
@@ -3373,8 +3400,40 @@ class ModelsProcessor(QtCore.QObject):
                         session_cuda_stream = None
                         session_providers = list(model_providers)
 
+                def _create_rtx_session() -> Any:
+                    def _configure(options: Any) -> None:
+                        options.log_severity_level = 3
+                        self._configure_session_options(options, model_providers)
+                        options.add_session_config_entry(
+                            "session.use_device_allocator_for_initializers", "1"
+                        )
+                        if session_cuda_stream is not None:
+                            options.add_session_config_entry(
+                                "session.disable_synchronize_execution_providers", "1"
+                            )
+
+                    return trt_rtx.create_session(
+                        canonical_name,
+                        onnx_path,
+                        gpu_id_snapshot,
+                        _configure,
+                        self.cuda_ep_options,
+                        None
+                        if session_cuda_stream is None
+                        else str(int(session_cuda_stream.cuda_stream)),
+                        precision=self.get_model_precision(canonical_name),
+                    )
+
                 def _create_ort_session() -> tuple[Any, Any]:
                     nonlocal session_cuda_stream
+                    if is_rtx_load:
+                        try:
+                            return _create_rtx_session(), session_cuda_stream
+                        except Exception as rtx_err:
+                            print(
+                                f"[WARN] TensorRT RTX could not load {canonical_name}; "
+                                f"using CUDA instead: {rtx_err}"
+                            )
                     try:
                         return (
                             onnxruntime.InferenceSession(
@@ -4326,9 +4385,22 @@ class ModelsProcessor(QtCore.QObject):
             return bool(control.get("TrtContextMemorySharingToggle", False))
         return False
 
+    def _trt_shareable_models(self) -> list[str]:
+        """Heavy models that run on TensorRT, so can share its context memory."""
+        if self.provider_name in ("TensorRT", "TensorRT-Engine"):
+            return list(trt_context_memory_sharing_models)
+        if self.provider_name == trt_rtx.PROVIDER_NAME:
+            return [
+                name
+                for name in trt_context_memory_sharing_models
+                if name not in trt_rtx_models
+            ]
+        return []
+
     def has_mismatched_trt_shared_context_models(self, enabled: bool) -> bool:
         """Returns True if any loaded heavy TRT model does not match `enabled`."""
-        if self.provider_name not in ("TensorRT", "TensorRT-Engine"):
+        shareable = self._trt_shareable_models()
+        if not shareable:
             return False
         target_shared = bool(enabled)
         with self.model_lock:
@@ -4339,19 +4411,20 @@ class ModelsProcessor(QtCore.QObject):
                     or id(session) in self.trt_shared_context_sessions
                 )
                 != target_shared
-                for name in trt_context_memory_sharing_models
+                for name in shareable
             )
 
     def unload_mismatched_trt_shared_context_models(self, enabled: bool) -> list[str]:
         """Force-unloads loaded heavy TRT models whose context sharing state differs from `enabled`."""
-        if self.provider_name not in ("TensorRT", "TensorRT-Engine"):
+        shareable = self._trt_shareable_models()
+        if not shareable:
             return []
 
         target_shared = bool(enabled)
         with self.model_lock:
             mismatched = [
                 name
-                for name in trt_context_memory_sharing_models
+                for name in shareable
                 if (session := self.models.get(name)) is not None
                 and bool(
                     getattr(session, "_vm_trt_shared_context", False)
@@ -5073,9 +5146,17 @@ class ModelsProcessor(QtCore.QObject):
         Called exclusively by the FunctionWorker after it safely unloads active models.
         """
         match provider_name:
-            case "TensorRT" | "TensorRT-Engine":
+            case "TensorRT" | "TensorRT-Engine" | "TensorRT-RTX":
                 if not TENSORRT_AVAILABLE or trt is None:
                     raise RuntimeError("TensorRT is not installed.")
+                if (
+                    provider_name == trt_rtx.PROVIDER_NAME
+                    and not platform_support.has_tensorrt_rtx()
+                ):
+                    raise RuntimeError(
+                        "TensorRT RTX is not installed "
+                        "(onnxruntime-ep-nv-tensorrt-rtx)."
+                    )
                 providers = [
                     ("TensorrtExecutionProvider", self.trt_ep_options),
                     ("CUDAExecutionProvider", dict(self.cuda_ep_options)),

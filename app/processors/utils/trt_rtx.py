@@ -1,0 +1,281 @@
+"""TensorRT for RTX execution provider, an optional ONNX Runtime plugin.
+
+Unlike the classic TensorRT provider it is not compiled into onnxruntime: the
+``onnxruntime-ep-nv-tensorrt-rtx`` package ships a DLL that must be registered
+once per process, after which its devices are attached to the session options.
+
+Engines are generic and compiled for the GPU just in time, so the first load
+takes seconds instead of minutes. The compiled kernels are kept in
+``CACHE_ROOT``, one folder per model, which makes later loads faster.
+"""
+
+import importlib.util
+import os
+import re
+import threading
+import weakref
+from typing import Any, Callable, Mapping
+
+from app.processors.utils.trt_rtx_repairs import REPAIRS, mostly_fp16, to_fp32
+
+EP_NAME = "NvTensorRTRTXExecutionProvider"
+PROVIDER_NAME = "TensorRT-RTX"
+CACHE_ROOT = "tensorrt-rtx-cache"
+
+# Sizes that are variable in the file but constant in VisoMaster (512 px faces).
+# TensorRT RTX refuses these graphs, or crashes, while they are left variable.
+SERIALIZE_LIMIT = 1_900_000_000  # bytes of weights; protobuf stops at 2 GB
+FIXED_SIZES: dict[str, dict[str, int]] = {
+    "XSeg": {"unk__358": 1},
+    "DeoldifyArt": {"height": 384, "width": 384},
+    "DeoldifyStable": {"height": 384, "width": 384},
+    "RealEsrganx2Plus": {"batch_size": 1, "height": 512, "width": 512},
+    "RealEsrganx4Plus": {"batch_size": 1, "height": 512, "width": 512},
+    "RealEsrx4v3": {"batch_size": 1, "height": 512, "width": 512},
+    "BSRGANx2": {"batch_size": 1, "height": 512, "width": 512},
+    "BSRGANx4": {"batch_size": 1, "height": 512, "width": 512},
+    "UltraSharpx4": {"batch_size": 1, "height": 512, "width": 512},
+    "UltraMixx4": {"batch_size": 1, "height": 512, "width": 512},
+    "FaceParser": {"batch_size": 1},
+    "FaceLandmark98": {"N": 1},
+    "FaceLandmark478": {"N": 1},
+    "FaceLandmark106": {"None": 1},
+    "Inswapper128ArcFace": {"None": 1},
+    "OSDFaceVAEEncoder": {"batch": 1},
+    "OSDFaceVAEDecoder": {"batch": 1},
+    "MODNet": {"batch_size": 1, "height": 512, "width": 512},
+    "combo_relu3_3_relu3_1": {"batch_size": 1},
+    "PerformRecastWarpingModule": {"batch": 1},
+    "RefLDMVAEEncoder": {"batch_size": 1, "height": 512, "width": 512},
+    "RefLDMVAEDecoder": {"batch_size": 1, "latent_height": 64, "latent_width": 64},
+    "RefLDM_UNET_EXTERNAL_KV": {"latent_height": 64, "latent_width": 64},
+}
+
+_register_lock = threading.Lock()
+_registered = False
+
+
+def is_installed() -> bool:
+    """True when the plugin package is present. Does not load its DLLs."""
+    try:
+        return importlib.util.find_spec("onnxruntime_ep_nv_tensorrt_rtx") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _register() -> None:
+    global _registered
+    with _register_lock:
+        if _registered:
+            return
+        import onnxruntime
+        import onnxruntime_ep_nv_tensorrt_rtx as plugin
+
+        onnxruntime.register_execution_provider_library(
+            EP_NAME, plugin.get_library_path()
+        )
+        _registered = True
+
+
+def _gpu_device(gpu_id: int) -> Any:
+    import onnxruntime
+
+    devices = [d for d in onnxruntime.get_ep_devices() if d.ep_name == EP_NAME]
+    if gpu_id >= len(devices):
+        raise RuntimeError(f"TensorRT RTX does not support GPU {gpu_id} on this PC.")
+    return devices[gpu_id]
+
+
+def cache_dir_for(model_name: str) -> str:
+    folder = re.sub(r'[<>:"/\\|?*]', "_", model_name)
+    return os.path.abspath(os.path.join(CACHE_ROOT, folder))
+
+
+def has_cache(model_name: str) -> bool:
+    """Return True once ``model_name`` has been built for TensorRT RTX."""
+    cache_dir = cache_dir_for(model_name)
+    return os.path.isdir(cache_dir) and bool(os.listdir(cache_dir))
+
+
+def _prepared_copy(
+    onnx_path: str, cache_dir: str, kind: str, prepare: Callable[[str], Any]
+) -> str:
+    """Path of the file made by ``prepare`` from the model, on first use."""
+    source = os.stat(onnx_path)
+    copy = os.path.join(
+        cache_dir, f"{kind}_{source.st_size}_{int(source.st_mtime)}.onnx"
+    )
+    if not os.path.isfile(copy):
+        import onnx
+
+        partial = f"{copy}.{os.getpid()}.tmp"
+        onnx.save(prepare(onnx_path), partial)
+        os.replace(partial, copy)
+    return copy
+
+
+def _half_precision(onnx_path: str) -> Any:
+    """FP16 version of the model.
+
+    The classic provider converts to FP16 while building its engine; this one runs
+    the file as it is. A file that is already in FP16 is kept: converting it again
+    can give two nodes the same name.
+    """
+    import onnx
+    from onnxruntime.transformers.float16 import convert_float_to_float16
+
+    model = onnx.load(onnx_path)
+    if mostly_fp16(model):
+        return model
+    # The converter reads the shapes by serializing the model, which protobuf
+    # refuses above 2 GB: read them from the graph alone, without its weights.
+    weights = sum(len(tensor.raw_data) for tensor in model.graph.initializer)
+    too_big = weights > SERIALIZE_LIMIT
+    if too_big:
+        graph_only = onnx.load(onnx_path, load_external_data=False)
+        shapes = onnx.shape_inference.infer_shapes(graph_only).graph.value_info
+        del model.graph.value_info[:]
+        model.graph.value_info.extend(shapes)
+    return convert_float_to_float16(
+        model,
+        keep_io_types=True,
+        disable_shape_infer=too_big,
+        op_block_list=["Resize", "GridSample", "Range", "CumSum"],
+    )
+
+
+def _file_in_precision(
+    model_name: str, onnx_path: str, cache_dir: str, precision: str
+) -> str:
+    """Path of a file that computes in ``precision``: this provider follows the file."""
+    import onnx
+
+    repair = REPAIRS.get((model_name, precision))
+    if repair is not None:
+        return _prepared_copy(onnx_path, cache_dir, f"{precision}_repaired", repair)
+    if precision == "fp16":
+        return _prepared_copy(onnx_path, cache_dir, "fp16", _half_precision)
+    if mostly_fp16(onnx.load(onnx_path, load_external_data=False)):
+        return _prepared_copy(
+            onnx_path, cache_dir, "fp32", lambda path: to_fp32(onnx.load(path))
+        )
+    return onnx_path
+
+
+_OUTPUT_TYPES = {
+    "tensor(float)": ("float32", "float32"),
+    "tensor(float16)": ("float16", "float16"),
+    "tensor(int64)": ("int64", "int64"),
+    "tensor(int32)": ("int32", "int32"),
+}
+
+
+def _own_output_memory(session: Any, gpu_id: int) -> Any:
+    """Makes the bindings of ``session`` give every output its own Torch memory.
+
+    When the caller binds an output without a buffer, the plugin takes it from an
+    allocator shared by all its sessions. A session on another CUDA stream can still
+    be writing to that memory, so a landmark or an embedding is wrong once in a few
+    hundred calls when several threads work. Torch memory belongs to one caller.
+    """
+    import numpy as np
+    import onnxruntime
+    import torch
+
+    from app.processors.utils import platform_support
+
+    fixed = {
+        output.name: (tuple(output.shape), *_OUTPUT_TYPES[output.type])
+        for output in session.get_outputs()
+        if output.type in _OUTPUT_TYPES
+        and all(isinstance(size, int) for size in output.shape)
+    }
+
+    class Binding(onnxruntime.IOBinding):
+        def __init__(self, bound_session: Any) -> None:
+            super().__init__(bound_session)
+            self._buffers: dict[str, Any] = {}
+
+        def bind_output(
+            self,
+            name: str,
+            device_type: str = "cpu",
+            device_id: int = 0,
+            element_type: Any = None,
+            shape: Any = None,
+            buffer_ptr: Any = None,
+        ) -> None:
+            if buffer_ptr is None and device_type == "cuda" and name in fixed:
+                shape, torch_type, numpy_type = fixed[name]
+                buffer = torch.empty(
+                    shape, dtype=getattr(torch, torch_type), device=f"cuda:{gpu_id}"
+                )
+                self._buffers[name] = buffer
+                element_type = getattr(np, numpy_type)
+                buffer_ptr = buffer.data_ptr()
+            else:
+                self._buffers[name] = None
+            super().bind_output(
+                name, device_type, device_id, element_type, shape, buffer_ptr
+            )
+
+        def copy_outputs_to_cpu(self) -> list[Any]:
+            buffers = list(self._buffers.values())
+            if not buffers or any(buffer is None for buffer in buffers):
+                return super().copy_outputs_to_cpu()
+            return [platform_support.copy_to_cpu(buffer).numpy() for buffer in buffers]
+
+    # A plain reference would keep the session, and its VRAM, alive after an unload.
+    reference = weakref.ref(session)
+    session.io_binding = lambda: Binding(reference())
+    return session
+
+
+def create_session(
+    model_name: str,
+    onnx_path: str,
+    gpu_id: int,
+    configure: Callable[[Any], None],
+    cuda_options: Mapping[str, Any],
+    stream_handle: str | None = None,
+    precision: str = "fp32",
+) -> Any:
+    """Opens a session on TensorRT RTX, with CUDA for the nodes it cannot run.
+
+    ``configure`` applies the caller's own settings to the new session options.
+    ``precision`` is the one the model computes in: fp16 or fp32.
+    Raises when the plugin or the model cannot be used; callers fall back to CUDA.
+    """
+    import onnxruntime
+
+    _register()
+    cache_dir = cache_dir_for(model_name)
+    os.makedirs(cache_dir, exist_ok=True)
+
+    options = {
+        "nv_runtime_cache_path": cache_dir,
+        # On by default in the plugin, against its own documentation. A capture is
+        # global to the process and supports one thread only: with several workers,
+        # calls fail or give wrong results.
+        "enable_cuda_graph": "0",
+        # By default the working memory goes back to a pool shared by all sessions
+        # as soon as a run is queued, before it has finished on the caller's stream.
+        "nv_persistent_context_memory": "1",
+    }
+    cuda = {key: str(value) for key, value in cuda_options.items()}
+    if stream_handle is not None:
+        options["user_compute_stream"] = stream_handle
+        cuda["user_compute_stream"] = stream_handle
+
+    onnx_path = _file_in_precision(model_name, onnx_path, cache_dir, precision)
+
+    session_options = onnxruntime.SessionOptions()
+    configure(session_options)
+    for size_name, size in FIXED_SIZES.get(model_name, {}).items():
+        session_options.add_free_dimension_override_by_name(size_name, size)
+    session_options.add_provider_for_devices([_gpu_device(gpu_id)], options)
+    session_options.add_provider("CUDAExecutionProvider", cuda)
+    session = onnxruntime.InferenceSession(onnx_path, sess_options=session_options)
+    if EP_NAME not in session.get_providers():
+        raise RuntimeError(f"TensorRT RTX did not take any part of {model_name}.")
+    return _own_output_memory(session, gpu_id)

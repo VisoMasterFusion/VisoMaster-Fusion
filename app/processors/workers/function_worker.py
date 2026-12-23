@@ -25,6 +25,7 @@ from app.processors.face_mattings import FaceMattings
 from app.processors.frame_edits import FrameEdits
 from app.processors.models_data import arcface_mapping_model_dict
 from app.processors.utils import platform_support
+from app.processors.utils import trt_rtx
 
 if TYPE_CHECKING:
     from app.processors.models_processor import ModelsProcessor
@@ -136,7 +137,12 @@ class FunctionWorker:
         CUDA-only fallback sessions shrink (TRT-backed sessions are skipped in
         ``_ort_run_options`` to avoid TRT stream/BFCArena hangs).
         """
-        if self.mp.provider_name not in {"CUDA", "TensorRT", "TensorRT-Engine"}:
+        if self.mp.provider_name not in {
+            "CUDA",
+            "TensorRT",
+            "TensorRT-Engine",
+            "TensorRT-RTX",
+        }:
             return
         with self._session_locks_mutex:
             self._ort_shrink_generation += 1
@@ -153,7 +159,8 @@ class FunctionWorker:
         provider_name = self.mp.provider_name
         generation = self._ort_shrink_generation
         if (
-            provider_name not in {"CUDA", "TensorRT", "TensorRT-Engine"}
+            provider_name
+            not in {"CUDA", "TensorRT", "TensorRT-Engine", "TensorRT-RTX"}
             or generation == 0
         ):
             return None
@@ -166,7 +173,7 @@ class FunctionWorker:
             ):
                 return None
 
-        if provider_name in {"TensorRT", "TensorRT-Engine"}:
+        if provider_name in {"TensorRT", "TensorRT-Engine", "TensorRT-RTX"}:
             eligible_cuda_fallback = False
             get_providers = getattr(session, "get_providers", None)
             if callable(get_providers):
@@ -175,6 +182,7 @@ class FunctionWorker:
                     eligible_cuda_fallback = (
                         "CUDAExecutionProvider" in active_providers
                         and "TensorrtExecutionProvider" not in active_providers
+                        and trt_rtx.EP_NAME not in active_providers
                     )
                 except Exception:
                     eligible_cuda_fallback = False
