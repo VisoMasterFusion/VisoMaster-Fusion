@@ -258,6 +258,22 @@ def blocking_stream_sync(
     ev.synchronize()
 
 
+def copy_to_cpu(tensor: torch.Tensor) -> torch.Tensor:
+    """Same result as ``tensor.cpu()``, without holding up the other worker threads.
+
+    ``.cpu()`` copies into ordinary memory, and the CUDA driver makes the other threads
+    wait until all the work queued before that copy is done. A copy into pinned memory
+    is queued like any other GPU work, and only the calling thread waits for it.
+    """
+    if tensor.device.type != "cuda" or tensor.numel() == 0:
+        return tensor.cpu()
+    tensor = tensor.detach()
+    host = torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=True)
+    host.copy_(tensor, non_blocking=True)
+    blocking_stream_sync(device=tensor.device.index)
+    return host
+
+
 def sync_device(
     device_type: str, device: "int | str | torch.device | None" = None
 ) -> None:
