@@ -4382,28 +4382,28 @@ class ModelsProcessor(QtCore.QObject):
         """
         all_restorers = set(restorer_model_mapping.values())
         with self.model_lock:
-            for canonical_name in all_restorers:
-                if not isinstance(canonical_name, str):
-                    continue
-                if exclude and canonical_name in exclude:
-                    continue
-
-                if canonical_name in compound_models_mapping:
-                    is_loaded = any(
-                        self.models.get(sub) is not None
-                        for sub in compound_models_mapping[canonical_name]
-                    )
-                else:
-                    is_loaded = self.models.get(canonical_name) is not None
-
-                if is_loaded and not self.is_model_active_in_ui(canonical_name):
-                    vp = getattr(self.main_window, "video_processor", None)
-                    is_playing = bool(vp and getattr(vp, "processing", False))
-                    print(
-                        f"[INFO] Restorer '{canonical_name}' is no longer active in UI. "
-                        f"{'Deferring purge until playback stops.' if is_playing else 'Purging from VRAM.'}"
-                    )
-                    self.unload_model(canonical_name, force_immediate=not is_playing)
+            loaded = [
+                name
+                for name in all_restorers
+                if isinstance(name, str)
+                and not (exclude and name in exclude)
+                and any(
+                    self.models.get(part) is not None
+                    for part in compound_models_mapping.get(name, (name,))
+                )
+            ]
+        # Unloading waits for the inference in progress: keep model_lock free, the
+        # interface needs it.
+        for canonical_name in loaded:
+            if self.is_model_active_in_ui(canonical_name):
+                continue
+            vp = getattr(self.main_window, "video_processor", None)
+            is_playing = bool(vp and getattr(vp, "processing", False))
+            print(
+                f"[INFO] Restorer '{canonical_name}' is no longer active in UI. "
+                f"{'Deferring purge until playback stops.' if is_playing else 'Purging from VRAM.'}"
+            )
+            self.unload_model(canonical_name, force_immediate=not is_playing)
 
     def is_model_active_in_ui(
         self, model_name: str | tuple[str, ...] | list[str]

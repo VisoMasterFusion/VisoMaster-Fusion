@@ -2989,3 +2989,25 @@ def test_recording_writer_aborts_on_mid_video_producer_crash():
     pipe.stop_recording_writer()
     assert len(fatal_events) == 1
     assert drain_events == []
+
+
+def test_purge_unused_restorers_does_not_hold_the_model_lock_while_unloading():
+    """An unload waits for the running inference; the interface must not wait too."""
+    mp = _bare_mp()
+    mp.models["GPENBFR512"] = object()
+    lock_was_free = []
+
+    def unload(_name, **_kwargs):
+        def try_lock():
+            acquired = mp.model_lock.acquire(timeout=1)
+            lock_was_free.append(acquired)
+            if acquired:
+                mp.model_lock.release()
+
+        other_thread = threading.Thread(target=try_lock)
+        other_thread.start()
+        other_thread.join()
+
+    mp.unload_model = unload
+    mp.purge_unused_restorers()
+    assert lock_was_free == [True]

@@ -250,9 +250,7 @@ def test_ui_disable_of_pipeline_slot_preserves_detailer_model():
         function_worker=SimpleNamespace(face_restorers=restorers),
         models_processor=processor,
     )
-    control_actions.handle_restorer_state_change(
-        window, False, "FaceRestorerEnableToggle"
-    )
+    control_actions._update_restorers_in_background(window).join(10)
     processor.unload_model.assert_not_called()
     assert restorers.active_model_slot1 is None
     restorers.release_extra_slot(3)
