@@ -655,7 +655,7 @@ These options can be combined. For example, preserving source structure can recr
 
 **TensorRT-Engine** - Bypasses ONNX Runtime entirely for supported models and loads pre-built `.trt` engine files. Delivers the highest throughput of the three GPU options. Engine files are built automatically on first use of this provider (requires TensorRT 10.2.0 or later, which is satisfied by the bundled install). If a pre-built engine is not available for a given model it falls back to ONNX Runtime automatically.
 
-**TensorRT-RTX** - Uses NVIDIA TensorRT for RTX. It is listed only on an RTX 30 series card or newer. Each model is prepared in a few seconds on its first use and kept in `tensorrt-rtx-cache/`; the engines of the other providers are not touched. Each model runs in the precision that was tested, shown as locked in the model manager. The models that are not faster or not safe with it stay on TensorRT-Engine.
+**TensorRT-RTX** - Uses NVIDIA TensorRT for RTX. It is listed only on an RTX 30 series card or newer. Each model is prepared in a few seconds on its first use and kept in `tensorrt-rtx-cache/`; the engines of the other providers are not touched. Each model runs in the precision that was tested, shown as locked in the model manager. The models that are not faster or not safe with it stay on TensorRT. The model manager can open and clear `tensorrt-rtx-cache/`.
 
 **CPU** - Runs without GPU acceleration. Works on any hardware but is significantly slower than all GPU options.
 

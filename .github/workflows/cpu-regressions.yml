@@ -33,7 +33,7 @@ jobs:
               if not stripped or stripped.startswith('#'):
                   continue
               name = stripped.split('==')[0].strip().lower()
-              if name.startswith(('nvidia-', 'tensorrt', 'cuda-')) or name in {
+              if name.startswith(('nvidia-', 'tensorrt', 'cuda-', 'onnxruntime-ep-')) or name in {
                   'torch', 'torchvision', 'torchaudio', 'onnxruntime-gpu',
                   'pynvvideocodec'
               }:
