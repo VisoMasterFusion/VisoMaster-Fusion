@@ -578,7 +578,7 @@ class FaceDetectors:
                 vals = platform_support.copy_to_cpu(det_scale).tolist()
                 scale_x, scale_y = float(vals[0]), float(vals[1])
             else:
-                scale_x = scale_y = float(det_scale.cpu().item())
+                scale_x = scale_y = float(platform_support.copy_to_cpu(det_scale).item())
         elif isinstance(det_scale, (tuple, list)) and len(det_scale) == 2:
             scale_x, scale_y = float(det_scale[0]), float(det_scale[1])
         else:
