@@ -57,6 +57,7 @@ from app.ui.widgets.event_filters import (
     videoSeekSliderLineEditEventFilter,
 )
 from app.ui.widgets.face_editor_layout_data import FACE_EDITOR_LAYOUT_DATA
+from app.ui.widgets.loading_indicator import LoadingIndicator
 from app.ui.widgets.settings_layout_data import SETTINGS_LAYOUT_DATA
 from app.ui.widgets.swapper_layout_data import (
     MASK_SHOW_DEFAULT,
@@ -809,6 +810,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         font.setBold(True)
         self.vramProgressBar.setFont(font)
         common_widget_actions.update_gpu_memory_progressbar(self)
+        self.loading_indicator = LoadingIndicator(self, self.graphicsViewFrame)
         # Set face_swap_tab as the default focused tab
         self.tabWidget.setCurrentIndex(0)
         # widget_actions.add_groupbox_and_widgets_from_layout_map(self)
