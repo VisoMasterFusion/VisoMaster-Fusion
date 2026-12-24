@@ -28,6 +28,8 @@ import cv2
 import numpy as np
 import torch
 
+from app.processors.utils.platform_support import copy_to_cpu
+
 # MediaPipe face mesh indices, ordered around the visible opening of each eye.
 # https://github.com/google-ai-edge/mediapipe/blob/master/mediapipe/python/solutions/face_mesh_connections.py
 EYES = (
@@ -2548,7 +2550,7 @@ def tint(
         roi_t = rgb[:, y0:y1, x0:x1].detach()
         if roi_t.dtype != torch.uint8:
             roi_t = roi_t.float()
-        src_hwc = roi_t.permute(1, 2, 0).cpu().numpy()
+        src_hwc = copy_to_cpu(roi_t.permute(1, 2, 0)).numpy()
 
     src_act = src_hwc[active_mask]
     pixel_f = src_act.astype(np.float32)
@@ -2978,10 +2980,10 @@ def apply(
             uy1 = max(b[3] for b in bounds)
             roi_t = rgb[:, uy0:uy1, ux0:ux1]
             if rgb.dtype == torch.uint8:
-                roi_hwc = roi_t.detach().permute(1, 2, 0).cpu().numpy()
+                roi_hwc = copy_to_cpu(roi_t.permute(1, 2, 0)).numpy()
                 roi_u8 = roi_hwc
             else:
-                roi_hwc = roi_t.detach().float().permute(1, 2, 0).cpu().numpy()
+                roi_hwc = copy_to_cpu(roi_t.float().permute(1, 2, 0)).numpy()
                 roi_u8 = np.clip(roi_hwc, 0.0, 255.0).astype(np.uint8)
             pre_fetched_roi = (ux0, uy0, roi_hwc)
 

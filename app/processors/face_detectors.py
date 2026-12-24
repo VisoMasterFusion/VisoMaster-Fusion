@@ -11,7 +11,7 @@ if TYPE_CHECKING:
     from app.processors.models_processor import ModelsProcessor
     from app.processors.workers.function_worker import FunctionWorker
 
-from app.processors.utils import faceutil
+from app.processors.utils import faceutil, platform_support
 
 try:
     from app.processors.external.yolox.tracker.byte_tracker import BYTETracker
@@ -591,10 +591,10 @@ class FaceDetectors:
         # ----------------------------------------------------------------------
         if isinstance(det_scale, torch.Tensor):
             if det_scale.numel() == 2:
-                vals = det_scale.detach().cpu().tolist()
+                vals = platform_support.copy_to_cpu(det_scale).tolist()
                 scale_x, scale_y = float(vals[0]), float(vals[1])
             else:
-                scale_x = scale_y = float(det_scale.cpu().item())
+                scale_x = scale_y = float(platform_support.copy_to_cpu(det_scale).item())
         elif isinstance(det_scale, (tuple, list)) and len(det_scale) == 2:
             scale_x, scale_y = float(det_scale[0]), float(det_scale[1])
         else:

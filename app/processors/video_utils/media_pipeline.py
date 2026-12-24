@@ -23,6 +23,7 @@ from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 
 from app.helpers.typing_helper import ControlTypes, FacesParametersTypes
 import app.helpers.miscellaneous as misc_helpers
+from app.processors.utils import platform_support
 from app.ui.widgets.actions import (
     graphics_view_actions,
     video_control_actions,
@@ -2493,13 +2494,9 @@ class MediaPipeline(QObject):
                         )
 
                         preview_tensor = resize_gpu_chw(preview_tensor, 960)
-                    preview_bgr = (
-                        preview_tensor.flip(0)
-                        .permute(1, 2, 0)
-                        .contiguous()
-                        .cpu()
-                        .numpy()
-                    )
+                    preview_bgr = platform_support.copy_to_cpu(
+                        preview_tensor.flip(0).permute(1, 2, 0).contiguous()
+                    ).numpy()
                 else:
                     if frame.shape[0] > 960:
                         new_w = max(
