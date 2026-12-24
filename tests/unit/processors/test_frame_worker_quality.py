@@ -3462,3 +3462,91 @@ def test_collect_nearby_neighbor_kps5_deduplicates_shifted_4k_neighbor_by_bbox_i
     )
     assert len(neighbors) == 1
     assert np.allclose(neighbors[0], k5_b_refined)
+
+
+def test_recast_with_denoiser_and_original_restorer_skips_retinaface_redetect():
+    """PerformRecast preserves head pose/scale/translation, so DenoiserAfterFirst +
+    Original restorer must NOT trigger per-frame run_detect; adding FaceShaping still does."""
+    from app.processors.models_data import FFHQ_KPS
+
+    img = torch.full((3, 512, 512), 128, dtype=torch.uint8)
+    pipeline, worker = _make_pipeline_and_worker(img)
+    worker.models_processor.FFHQ_kps = FFHQ_KPS.copy()
+    worker.local_control_state_from_feeder = {"edit_enabled": True}
+    cast(Any, pipeline).get_affined_face_dim_and_swapping_latents = MagicMock(
+        side_effect=lambda original_faces, *_a, **_kw: (
+            original_faces[0],
+            None,
+            4,
+            torch.zeros((1, 512)),
+        )
+    )
+    cast(Any, pipeline)._apply_denoiser_pass = MagicMock(
+        side_effect=lambda sw, *_a, **_kw: sw
+    )
+    worker.function_worker.apply_facerestorer.side_effect = lambda sw, *_a, **_kw: (
+        sw.clone()
+    )
+    worker.function_worker.apply_perform_recast = MagicMock(
+        side_effect=lambda _drv, sw, *_a, **_kw: sw.clone()
+    )
+    worker.function_worker.apply_face_shaping_gpu.side_effect = (
+        lambda sw, *_a, **_kw: sw
+    )
+    shifted_kps = _sample_kps_5() + np.array([[5.0, -3.0]], dtype=np.float32)
+    worker.function_worker.run_detect.return_value = (
+        np.array([[100.0, 100.0, 412.0, 412.0]], dtype=np.float32),
+        np.array([shifted_kps], dtype=np.float32),
+        None,
+    )
+
+    params = _default_swapper_params(
+        FaceExpressionEnableBothToggle=True,
+        FaceExpressionModeSelection="Recast",
+        FaceExpressionBeforeTypeSelection="After First Restorer",
+        FaceExpressionLipsToggle=False,
+        FaceExpressionEyesToggle=False,
+        FaceExpressionBrowsToggle=False,
+        FaceExpressionGeneralToggle=False,
+        FaceRestorerEnableToggle=True,
+        FaceRestorerDetTypeSelection="Original",
+        FaceRestorerTypeSelection="OSDFace",
+        FaceRestorerPassSlider=1,
+        FaceRestorerAutoEnableToggle=False,
+        FaceRestorerBlendSlider=100,
+        FaceFidelityWeightDecimalSlider=0.5,
+    )
+    ctrl = {
+        "DetectorModelSelection": "RetinaFace",
+        "DetectorScoreSlider": 50,
+        "DenoiserUNetEnableBeforeRestorersToggle": True,
+        "DenoiserAfterFirstRestorerToggle": True,
+    }
+    pipeline.swap_core(
+        img,
+        _sample_kps_5(),
+        s_e=np.ones(512, dtype=np.float32),
+        t_e=np.ones(512, dtype=np.float32),
+        parameters=params,
+        control=ctrl,
+        is_perspective_crop=True,
+    )
+    assert worker.function_worker.apply_perform_recast.call_count == 1
+    assert cast(Any, pipeline)._apply_denoiser_pass.call_count == 2
+    assert worker.function_worker.run_detect.call_count == 0
+
+    # Adding a global geometry edit (FaceShaping) MUST still re-detect once for Denoiser
+    params_shaped = dict(params)
+    params_shaped["FaceShapingEnableToggle"] = True
+    params_shaped["FaceShapingPreSwapToggle"] = False
+    params_shaped["FaceEditorBeforeTypeSelection"] = "After First Restorer"
+    pipeline.swap_core(
+        img,
+        _sample_kps_5(),
+        s_e=np.ones(512, dtype=np.float32),
+        t_e=np.ones(512, dtype=np.float32),
+        parameters=params_shaped,
+        control=ctrl,
+        is_perspective_crop=True,
+    )
+    assert worker.function_worker.run_detect.call_count == 1

@@ -1259,3 +1259,43 @@ def test_vr_coresident_detector_unloads_both_and_box_only_prefers_angle0():
     assert stacked_b.shape == (2, 4)
     np.testing.assert_allclose(stacked_b[0], b0[0])
     np.testing.assert_allclose(stacked_b[1], b90_distinct[0])
+
+
+def test_prepare_detection_image_and_filter_use_cpu_scale_functional_resize_and_batched_copy():
+    """_prepare_detection_image keeps det_scale on CPU and uses v2.functional.resize;
+    _filter_detections_gpu transfers boxes/kpss/scores via platform_support.copy_many_to_cpu."""
+    from unittest.mock import patch
+    from torchvision.transforms import v2
+    from app.processors.utils import platform_support
+
+    fd = FaceDetectors.__new__(FaceDetectors)
+    fd.models_processor = SimpleNamespace(device="cpu")
+
+    img = torch.zeros((3, 480, 640), dtype=torch.uint8)
+    with patch.object(v2, "Resize", side_effect=AssertionError("should not instantiate v2.Resize")):
+        det_img, det_scale, final_size = fd._prepare_detection_image(
+            img, (320, 320), "retinaface"
+        )
+    assert final_size == (320, 320)
+    assert det_img.shape == (3, 320, 320)
+    assert det_scale.device.type == "cpu"
+    assert det_scale.numel() == 2
+
+    scores = [np.array([[0.95]], dtype=np.float32)]
+    bboxes = [np.array([[10.0, 20.0, 110.0, 120.0]], dtype=np.float32)]
+    kpss = [
+        np.array(
+            [[[30.0, 40.0], [80.0, 40.0], [55.0, 65.0], [35.0, 95.0], [75.0, 95.0]]],
+            dtype=np.float32,
+        )
+    ]
+    with patch.object(
+        platform_support, "copy_many_to_cpu", wraps=platform_support.copy_many_to_cpu
+    ) as spy_many:
+        det, kpss_out, score_out = fd._filter_detections_gpu(
+            scores, bboxes, kpss, 320, 320, det_scale, 1, use_keypoint_nms=False
+        )
+    assert spy_many.call_count == 1
+    assert det.shape == (1, 4)
+    assert kpss_out.shape == (1, 5, 2)
+    assert np.allclose(score_out, [0.95])

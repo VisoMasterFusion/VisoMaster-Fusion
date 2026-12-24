@@ -9,7 +9,6 @@ import torch
 import numpy as np
 from torchvision.transforms import v2
 from skimage import transform as trans
-import kornia.geometry.transform as kgm
 
 from app.helpers.miscellaneous import (
     resolve_detector_input_size,
@@ -332,33 +331,24 @@ class FaceRestorers:
                 atol=1e-4,
             )
             if not _is_identity_512:
-                # Push matrix to device with non_blocking=True to hide PCIe transfer latency
-                M_tensor = (
-                    torch.from_numpy(tform.params[0:2])
-                    .to(
-                        device=swapped_face_upscaled.device,
-                        dtype=torch.float32,
-                        non_blocking=True,
-                    )
-                    .unsqueeze(0)
-                )
+                m_fwd_np = np.asarray(tform.params[0:2], dtype=np.float64)
                 img_b = (
                     swapped_face_upscaled.unsqueeze(0)
                     if swapped_face_upscaled.dim() == 3
                     else swapped_face_upscaled
                 )
 
-                # Kornia allocates a new tensor here, so we own this memory space.
-                temp = kgm.warp_affine(
+                # warp_affine_fast allocates a new tensor here, so we own this memory space.
+                temp = faceutil.warp_affine_fast(
                     img_b.to(dtype=torch.float32, non_blocking=True),
-                    M_tensor,
+                    m_fwd_np,
                     dsize=(512, 512),
                     mode="bilinear",
                     padding_mode="border",
                     align_corners=True,
                 ).squeeze(0)
 
-                # Safe to perform in-place math since 'temp' is a brand new tensor from Kornia
+                # Safe to perform in-place math since 'temp' is a brand new tensor
                 temp.mul_(1.0 / 255.0)
                 did_warp = True
 
@@ -530,22 +520,16 @@ class FaceRestorers:
 
         # Invert Transform
         if did_warp and tform is not None:
-            # OPTIMIZED: Direct Inverse GPU Affine Warp with non_blocking=True
-            M_inv_tensor = (
-                torch.from_numpy(tform.inverse.params[0:2])
-                .to(device=outpred.device, dtype=torch.float32, non_blocking=True)
-                .unsqueeze(0)
-            )
-            # Correct 4D tensor unsqueeze for Kornia grid sample
+            m_inv_np = np.asarray(tform.inverse.params[0:2], dtype=np.float64)
             out_b = outpred.unsqueeze(0) if outpred.dim() == 3 else outpred
             dsize: Tuple[int, int] = (
                 swapped_face_upscaled.shape[1],
                 swapped_face_upscaled.shape[2],
             )
 
-            outpred = kgm.warp_affine(
+            outpred = faceutil.warp_affine_fast(
                 out_b,
-                M_inv_tensor,
+                m_inv_np,
                 dsize=(dsize[0], dsize[1]),
                 mode="bilinear",
                 padding_mode="border",
@@ -555,10 +539,11 @@ class FaceRestorers:
             valid_mask = faceutil.build_feathered_warp_valid_mask(
                 int(out_b.shape[-2]),
                 int(out_b.shape[-1]),
-                M_inv_tensor,
+                m_inv_np,
                 (dsize[0], dsize[1]),
                 inset=2,
                 feather=8,
+                device=outpred.device,
             )
             orig_f = swapped_face_upscaled.to(
                 device=outpred.device, dtype=outpred.dtype, non_blocking=True

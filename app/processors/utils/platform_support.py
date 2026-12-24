@@ -270,20 +270,98 @@ def blocking_stream_sync(
     ev.synchronize()
 
 
+_PINNED_STAGING_MIN_BYTES: int = 64 * 1024
+_PINNED_STAGING_MAX_BYTES: int = 8 * 1024 * 1024
+
+
+def _get_tls_pinned_staging(nbytes: int) -> torch.Tensor:
+    """Return a per-thread reusable pinned uint8 staging buffer of at least ``nbytes``."""
+    buf = getattr(_TLS, "pinned_staging", None)
+    if buf is None or buf.numel() < nbytes:
+        cap = _PINNED_STAGING_MIN_BYTES
+        while cap < nbytes and cap < _PINNED_STAGING_MAX_BYTES:
+            cap *= 2
+        cap = min(max(cap, nbytes), _PINNED_STAGING_MAX_BYTES)
+        buf = torch.empty(cap, dtype=torch.uint8, pin_memory=True)
+        _TLS.pinned_staging = buf
+    return buf
+
+
 def copy_to_cpu(tensor: torch.Tensor) -> torch.Tensor:
     """Same result as ``tensor.cpu()``, without holding up the other worker threads.
 
     ``.cpu()`` copies into ordinary memory, and the CUDA driver makes the other threads
     wait until all the work queued before that copy is done. A copy into pinned memory
     is queued like any other GPU work, and only the calling thread waits for it.
+
+    Small and medium transfers reuse a bounded per-thread pinned staging buffer and
+    return an independent pageable CPU clone, preventing variable-shape pinned host
+    allocator churn while guaranteeing zero aliasing with subsequent calls.
     """
     tensor = tensor.detach()
     if tensor.device.type != "cuda" or tensor.numel() == 0:
         return tensor.cpu()
+    if not tensor.is_contiguous():
+        tensor = tensor.contiguous()
+    nbytes = tensor.numel() * tensor.element_size()
+    if nbytes <= _PINNED_STAGING_MAX_BYTES:
+        staging = _get_tls_pinned_staging(nbytes)
+        view = staging[:nbytes].view(tensor.dtype).view(tensor.shape)
+        view.copy_(tensor, non_blocking=True)
+        blocking_stream_sync(device=tensor.device.index)
+        return view.clone()
     host = torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=True)
     host.copy_(tensor, non_blocking=True)
     blocking_stream_sync(device=tensor.device.index)
     return host
+
+
+def copy_many_to_cpu(*tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """Copy multiple tensors to CPU with a single non-spinning sync per CUDA device."""
+    results: list[torch.Tensor | None] = [None] * len(tensors)
+    cuda_items: list[tuple[int, torch.Tensor, int, int]] = []
+    offset = 0
+    for idx, raw in enumerate(tensors):
+        t = raw.detach()
+        if t.device.type != "cuda" or t.numel() == 0:
+            results[idx] = t.cpu()
+            continue
+        if not t.is_contiguous():
+            t = t.contiguous()
+        nbytes = t.numel() * t.element_size()
+        offset = (offset + 15) & ~15
+        cuda_items.append((idx, t, offset, nbytes))
+        offset += nbytes
+
+    if not cuda_items:
+        return tuple(results)  # type: ignore[arg-type]
+
+    dev_indices: set[int | None] = set()
+    if offset <= _PINNED_STAGING_MAX_BYTES:
+        staging = _get_tls_pinned_staging(offset)
+        staged_views: list[tuple[int, torch.Tensor]] = []
+        for idx, t, item_offset, nbytes in cuda_items:
+            view = staging[item_offset : item_offset + nbytes].view(t.dtype).view(t.shape)
+            view.copy_(t, non_blocking=True)
+            staged_views.append((idx, view))
+            dev_indices.add(t.device.index)
+        for dev_idx in dev_indices:
+            blocking_stream_sync(device=dev_idx)
+        for idx, view in staged_views:
+            results[idx] = view.clone()
+    else:
+        hosts: list[tuple[int, torch.Tensor]] = []
+        for idx, t, _item_offset, _nbytes in cuda_items:
+            host = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
+            host.copy_(t, non_blocking=True)
+            hosts.append((idx, host))
+            dev_indices.add(t.device.index)
+        for dev_idx in dev_indices:
+            blocking_stream_sync(device=dev_idx)
+        for idx, host in hosts:
+            results[idx] = host
+
+    return tuple(results)  # type: ignore[arg-type]
 
 
 def sync_device(
@@ -350,4 +428,6 @@ def clear_all_vram_caches(device_type: str = "") -> None:
         PerformRecast.clear_caches()
     except Exception:
         pass
+    if hasattr(_TLS, "pinned_staging"):
+        delattr(_TLS, "pinned_staging")
     empty_cache(device_type)

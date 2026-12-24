@@ -7,7 +7,7 @@ import threading
 import time
 import traceback
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -1322,6 +1322,103 @@ def _needs_input_kv_extraction(btn: Any) -> bool:
     return True
 
 
+def _get_input_face_file_sha256(btn: Any) -> str | None:
+    """Return the cached SHA-256 hex digest for an input face card's media_path."""
+    media_path = getattr(btn, "media_path", None)
+    if not media_path:
+        return None
+    try:
+        st = os.stat(media_path)
+    except OSError:
+        return None
+    norm = os.path.normcase(os.path.normpath(media_path))
+    cached = getattr(btn, "_kv_media_sha256_sig", None)
+    if (
+        isinstance(cached, tuple)
+        and len(cached) == 4
+        and cached[0] == norm
+        and cached[1] == st.st_size
+        and cached[2] == st.st_mtime_ns
+    ):
+        return cached[3]
+    try:
+        digest = face_sets._sha256(media_path)
+    except OSError:
+        return None
+    try:
+        btn._kv_media_sha256_sig = (norm, st.st_size, st.st_mtime_ns, digest)
+    except Exception:
+        pass
+    return digest
+
+
+def reuse_cached_kv_for_input_faces(
+    main_window: Any, target_btns: Sequence[Any]
+) -> int:
+    """Reuse valid v2 cached K/V maps across loaded input face cards with identical image bytes.
+
+    Filters by file size before hashing so non-duplicate cards only pay an ``os.stat``.
+    Returns the number of cards populated from an existing donor card.
+    """
+    missing = [
+        b
+        for b in target_btns
+        if _needs_input_kv_extraction(b) and getattr(b, "media_path", None)
+    ]
+    if not missing:
+        return 0
+    input_faces = getattr(main_window, "input_faces", None) or {}
+    if not input_faces:
+        return 0
+
+    missing_ids = {id(b) for b in missing}
+    donors = [
+        c
+        for c in list(input_faces.values())
+        if id(c) not in missing_ids
+        and _has_valid_cached_input_kv(c)
+        and getattr(c, "kv_alignment", None) == KV_ALIGNMENT_VERSION
+        and getattr(c, "media_path", None)
+    ]
+    if not donors:
+        return 0
+
+    missing_by_size: dict[int, list[Any]] = {}
+    for btn in missing:
+        try:
+            sz = os.stat(btn.media_path).st_size
+        except OSError:
+            continue
+        missing_by_size.setdefault(sz, []).append(btn)
+    if not missing_by_size:
+        return 0
+
+    donor_by_hash: dict[str, Any] = {}
+    for donor in donors:
+        try:
+            sz = os.stat(donor.media_path).st_size
+        except OSError:
+            continue
+        if sz not in missing_by_size:
+            continue
+        digest = _get_input_face_file_sha256(donor)
+        if digest and digest not in donor_by_hash:
+            donor_by_hash[digest] = donor
+    if not donor_by_hash:
+        return 0
+
+    reused = 0
+    for candidates in missing_by_size.values():
+        for btn in candidates:
+            digest = _get_input_face_file_sha256(btn)
+            donor = donor_by_hash.get(digest) if digest else None
+            if donor is not None:
+                btn.kv_map = donor.kv_map
+                btn.kv_alignment = donor.kv_alignment
+                reused += 1
+    return reused
+
+
 def prepare_input_face_pil_512_ffhq(
     input_face_button: Any,
     main_window: Any = None,
@@ -1996,6 +2093,7 @@ class TargetFaceCardButton(CardButton):
                     for input_face_id in self.assigned_input_faces.keys()
                     if (btn := main_window.input_faces.get(input_face_id)) is not None
                 ]
+                reuse_cached_kv_for_input_faces(main_window, assigned_btns)
                 missing_btns = [
                     btn for btn in assigned_btns if _needs_input_kv_extraction(btn)
                 ]
@@ -2046,14 +2144,21 @@ class TargetFaceCardButton(CardButton):
 
                     def _bg_extract_and_publish() -> None:
                         extracted_any = False
+                        extracted_by_hash: dict[str, dict] = {}
                         kv_lock = getattr(fw_obj, "denoiser_kv_extraction_lock", None)
                         try:
+                            reuse_cached_kv_for_input_faces(main_window, btns_snap)
                             for btn in btns_snap:
                                 if getattr(self, "_kv_bg_gen", 0) != gen or getattr(
                                     main_window, "_closing", False
                                 ):
                                     break
                                 if not _needs_input_kv_extraction(btn):
+                                    continue
+                                btn_hash = _get_input_face_file_sha256(btn)
+                                if btn_hash and btn_hash in extracted_by_hash:
+                                    btn.kv_map = extracted_by_hash[btn_hash]
+                                    btn.kv_alignment = KV_ALIGNMENT_VERSION
                                     continue
                                 print(
                                     f"[INFO] Generating K/V map for input face: {getattr(btn, 'media_path', '')}"
@@ -2077,6 +2182,8 @@ class TargetFaceCardButton(CardButton):
                                             if kv_map:
                                                 btn.kv_map = kv_map
                                                 btn.kv_alignment = KV_ALIGNMENT_VERSION
+                                                if btn_hash:
+                                                    extracted_by_hash[btn_hash] = kv_map
                                                 extracted_any = True
                                                 print(
                                                     "[INFO] Generated and cached K/V map."
@@ -2091,6 +2198,8 @@ class TargetFaceCardButton(CardButton):
                                         if kv_map:
                                             btn.kv_map = kv_map
                                             btn.kv_alignment = KV_ALIGNMENT_VERSION
+                                            if btn_hash:
+                                                extracted_by_hash[btn_hash] = kv_map
                                             extracted_any = True
                                         else:
                                             btn.kv_map = {}
@@ -2169,11 +2278,18 @@ class TargetFaceCardButton(CardButton):
                     return
 
                 extracted_new_kv = False
+                extracted_by_hash_sync: dict[str, dict] = {}
                 for input_face_button in assigned_btns:
                     if _has_valid_cached_input_kv(input_face_button):
                         all_kv_maps.append(input_face_button.kv_map)
                         continue
                     if not _needs_input_kv_extraction(input_face_button):
+                        continue
+                    btn_hash = _get_input_face_file_sha256(input_face_button)
+                    if btn_hash and btn_hash in extracted_by_hash_sync:
+                        input_face_button.kv_map = extracted_by_hash_sync[btn_hash]
+                        input_face_button.kv_alignment = KV_ALIGNMENT_VERSION
+                        all_kv_maps.append(input_face_button.kv_map)
                         continue
 
                     print(
@@ -2201,6 +2317,8 @@ class TargetFaceCardButton(CardButton):
                                     input_face_button.kv_alignment = (
                                         KV_ALIGNMENT_VERSION
                                     )
+                                    if btn_hash:
+                                        extracted_by_hash_sync[btn_hash] = kv_map
                                     all_kv_maps.append(kv_map)
                                     extracted_new_kv = True
                                     print("[INFO] Generated and cached K/V map.")
@@ -3603,7 +3721,9 @@ class CreateEmbeddingDialog(QtWidgets.QDialog):
             QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
 
             try:
+                reuse_cached_kv_for_input_faces(self.main_window, self.selected_faces)
                 extracted_new_kv = False
+                extracted_by_hash_dlg: dict[str, dict] = {}
                 for input_face in self.selected_faces:
                     if _has_valid_cached_input_kv(input_face):
                         all_kv_maps.append(input_face.kv_map)
@@ -3614,6 +3734,12 @@ class CreateEmbeddingDialog(QtWidgets.QDialog):
                             all_sources_ffhq_v2 = False
                         continue
                     if not _needs_input_kv_extraction(input_face):
+                        continue
+                    btn_hash = _get_input_face_file_sha256(input_face)
+                    if btn_hash and btn_hash in extracted_by_hash_dlg:
+                        input_face.kv_map = extracted_by_hash_dlg[btn_hash]
+                        input_face.kv_alignment = KV_ALIGNMENT_VERSION
+                        all_kv_maps.append(input_face.kv_map)
                         continue
 
                     # Generate Cache: prepare 512x512 FFHQ crop OUTSIDE denoiser_kv_extraction_lock
@@ -3645,6 +3771,8 @@ class CreateEmbeddingDialog(QtWidgets.QDialog):
                                 if kv_map:
                                     input_face.kv_map = kv_map
                                     input_face.kv_alignment = KV_ALIGNMENT_VERSION
+                                    if btn_hash:
+                                        extracted_by_hash_dlg[btn_hash] = kv_map
                                     all_kv_maps.append(kv_map)
                                     extracted_new_kv = True
                                 else:

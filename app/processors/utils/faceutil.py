@@ -247,7 +247,12 @@ def warp_affine_fast(
     B, C, src_h, src_w = src.shape
 
     if isinstance(M, torch.Tensor):
-        M_np = M.detach().cpu().numpy()
+        if M.device.type == "cuda":
+            from app.processors.utils import platform_support
+
+            M_np = platform_support.copy_to_cpu(M).numpy()
+        else:
+            M_np = M.detach().cpu().numpy()
     else:
         M_np = np.asarray(M)
     if M_np.ndim == 3:
@@ -959,11 +964,12 @@ def estimate_safe_ffhq_similarity(
 def build_feathered_warp_valid_mask(
     src_h: int,
     src_w: int,
-    m_inv: torch.Tensor,
+    m_inv: np.ndarray | torch.Tensor,
     dsize: tuple[int, int],
     *,
     inset: int = 2,
     feather: int = 8,
+    device: torch.device | str | None = None,
 ) -> torch.Tensor:
     """Build a [1, H_dst, W_dst] inverse-warped validity mask with an inward smoothstep ramp.
 
@@ -971,7 +977,10 @@ def build_feathered_warp_valid_mask(
     exact 0.0 (zero border-replicated pixel bleed), ramps smoothly 0 -> 1 strictly
     inward over ``feather`` pixels, and stays 1.0 in the interior.
     """
-    device = m_inv.device
+    if device is None:
+        device = (
+            m_inv.device if isinstance(m_inv, torch.Tensor) else torch.device("cpu")
+        )
     min_dim = min(int(src_h), int(src_w))
     safe_inset = min(int(inset), max(0, (min_dim - 2) // 4))
     safe_feather = min(int(feather), max(1, (min_dim - 2 * safe_inset) // 4))
@@ -987,7 +996,7 @@ def build_feathered_warp_valid_mask(
     rx = tx * tx * (3.0 - 2.0 * tx)
     src_mask = (ry.unsqueeze(1) * rx.unsqueeze(0)).unsqueeze(0).unsqueeze(0)
 
-    valid_mask = kgm.warp_affine(
+    valid_mask = warp_affine_fast(
         src_mask,
         m_inv,
         dsize=(int(dsize[0]), int(dsize[1])),

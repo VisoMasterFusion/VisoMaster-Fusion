@@ -2127,3 +2127,204 @@ def test_kv_alignment_tagging_invalidates_legacy_input_face_and_warns_legacy_emb
         win.input_faces_loader_worker = None
         win.close()
         app.processEvents()
+
+
+def test_workspace_kv_deduplicates_torch_load_and_save_and_skips_empty_sentinel(
+    tmp_path, monkeypatch
+):
+    """load_saved_workspace calls torch.load once per unique .pt path (sharing CPU dicts),
+    and save_current_workspace calls _save_hashed_kv_payload once per shared object while
+    registering all parent paths and skipping empty {} sentinel maps."""
+    import torch
+    from app.processors.face_denoiser import KV_ALIGNMENT_KEY, KV_ALIGNMENT_VERSION
+    from app.ui.widgets.actions import save_load_actions as real_save_load_actions
+
+    app, win = _create_isolated_main_window(monkeypatch, tmp_path)
+    try:
+        win.project_root_path = tmp_path
+        kv_dir = tmp_path / "model_assets" / "reference_kv_data"
+        kv_dir.mkdir(parents=True, exist_ok=True)
+
+        img_a = tmp_path / "photo_a.png"
+        img_b = tmp_path / "photo_b.png"
+        img_empty = tmp_path / "photo_empty.png"
+        img_a.write_bytes(b"img-a")
+        img_b.write_bytes(b"img-b")
+        img_empty.write_bytes(b"img-empty")
+
+        shared_input_pt = kv_dir / "shared_in.pt"
+        torch.save(
+            {
+                "kv_map": {"l0": {"k": torch.full((1, 2), 5.0)}},
+                KV_ALIGNMENT_KEY: KV_ALIGNMENT_VERSION,
+            },
+            shared_input_pt,
+        )
+        shared_emb_pt = kv_dir / "shared_emb.pt"
+        torch.save(
+            {
+                "kv_map_list": [{"l0": {"k": torch.full((1, 2), 7.0)}}],
+                KV_ALIGNMENT_KEY: KV_ALIGNMENT_VERSION,
+            },
+            shared_emb_pt,
+        )
+
+        ws_path = tmp_path / "dedup_ws.json"
+        ws_path.write_text(
+            json.dumps(
+                {
+                    "control": {},
+                    "input_faces_data": {
+                        "if_1": {
+                            "media_path": str(img_a),
+                            "kv_map": str(shared_input_pt),
+                        },
+                        "if_2": {
+                            "media_path": str(img_b),
+                            "kv_map": str(shared_input_pt),
+                        },
+                        "if_empty": {
+                            "media_path": str(img_empty),
+                            "kv_map": None,
+                        },
+                    },
+                    "embeddings_data": {
+                        "e_1": {
+                            "embedding_name": "Emb1",
+                            "embedding_store": {"Inswapper128ArcFace": [1.0, 0.0]},
+                            "kv_map": str(shared_emb_pt),
+                        },
+                        "e_2": {
+                            "embedding_name": "Emb2",
+                            "embedding_store": {"Inswapper128ArcFace": [0.0, 1.0]},
+                            "kv_map": str(shared_emb_pt),
+                        },
+                    },
+                    "target_medias_data": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        btn_1 = SimpleNamespace(
+            face_id="if_1",
+            media_path=str(img_a),
+            cropped_face=None,
+            kv_map=None,
+            kv_alignment=None,
+        )
+        btn_2 = SimpleNamespace(
+            face_id="if_2",
+            media_path=str(img_b),
+            cropped_face=None,
+            kv_map=None,
+            kv_alignment=None,
+        )
+        btn_empty = SimpleNamespace(
+            face_id="if_empty",
+            media_path=str(img_empty),
+            cropped_face=None,
+            kv_map={},
+            kv_alignment=KV_ALIGNMENT_VERSION,
+        )
+
+        class _PopulateFacesWorker(_NoOpLoaderWorker):
+            def run(self):
+                win.input_faces["if_1"] = btn_1
+                win.input_faces["if_2"] = btn_2
+                win.input_faces["if_empty"] = btn_empty
+
+        def _fake_add_embed(mw_arg, name, store, embedding_id=None):
+            mw_arg.merged_embeddings[embedding_id] = SimpleNamespace(
+                embedding_name=name,
+                embedding_store=store,
+                kv_map=None,
+                kv_map_list=None,
+                kv_alignment=None,
+            )
+
+        monkeypatch.setattr(
+            real_save_load_actions.ui_workers,
+            "InputFacesLoaderWorker",
+            _PopulateFacesWorker,
+        )
+        monkeypatch.setattr(
+            real_save_load_actions.list_view_actions,
+            "create_and_add_embed_button_to_list",
+            _fake_add_embed,
+        )
+        monkeypatch.setattr(
+            real_save_load_actions.list_view_actions,
+            "restore_embedding_tabs_state",
+            lambda *_a, **_k: None,
+        )
+        monkeypatch.setattr(
+            real_save_load_actions.list_view_actions,
+            "load_target_webcams",
+            lambda *_a, **_k: None,
+        )
+        monkeypatch.setattr(
+            real_save_load_actions.common_widget_actions,
+            "refresh_frame",
+            lambda *_a, **_k: None,
+        )
+
+        orig_torch_load = torch.load
+        load_calls: list[str] = []
+
+        def _spy_torch_load(path, *a, **kw):
+            load_calls.append(str(path))
+            return orig_torch_load(path, *a, **kw)
+
+        monkeypatch.setattr(real_save_load_actions.torch, "load", _spy_torch_load)
+
+        real_save_load_actions.load_saved_workspace(win, str(ws_path))
+
+        # 2 input cards + 2 embeddings sharing 2 unique .pt files => only 2 torch.load calls!
+        assert len(load_calls) == 2
+        assert btn_1.kv_map is btn_2.kv_map
+        assert (
+            win.merged_embeddings["e_1"].kv_map_list
+            is win.merged_embeddings["e_2"].kv_map_list
+        )
+
+        # Now save workspace and verify _save_hashed_kv_payload runs once per shared object
+        win.control["DenoiserUNetEnableBeforeRestorersToggle"] = True
+        orig_save_hashed = real_save_load_actions._save_hashed_kv_payload
+        save_calls: list[dict] = []
+
+        def _spy_save_hashed(*a, **kw):
+            save_calls.append(a[1])
+            return orig_save_hashed(*a, **kw)
+
+        monkeypatch.setattr(
+            real_save_load_actions, "_save_hashed_kv_payload", _spy_save_hashed
+        )
+        saved_ws = tmp_path / "saved_dedup_ws.json"
+        real_save_load_actions.save_current_workspace(win, str(saved_ws))
+
+        # 1 for shared input kv_map + 1 for shared embedding kv_map_list; empty {} skipped
+        assert len(save_calls) == 2
+        saved_data = json.loads(saved_ws.read_text(encoding="utf-8"))
+        assert (
+            saved_data["input_faces_data"]["if_1"]["kv_map"]
+            == saved_data["input_faces_data"]["if_2"]["kv_map"]
+        )
+        assert saved_data["input_faces_data"]["if_empty"]["kv_map"] is None
+        assert (
+            saved_data["embeddings_data"]["e_1"]["kv_map"]
+            == saved_data["embeddings_data"]["e_2"]["kv_map"]
+        )
+
+        # Verify both img_a and img_b were registered in kv_registry.json
+        registry = json.loads(
+            (kv_dir / "kv_registry.json").read_text(encoding="utf-8")
+        )
+        in_kv_name = Path(saved_data["input_faces_data"]["if_1"]["kv_map"]).name
+        registered = set(registry.get(in_kv_name, []))
+        assert str(img_a.resolve()) in registered
+        assert str(img_b.resolve()) in registered
+    finally:
+        win.input_faces_loader_worker = None
+        win.close()
+        app.processEvents()

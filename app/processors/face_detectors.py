@@ -272,18 +272,21 @@ class FaceDetectors:
             new_width = input_size[0]
             new_height = max(1, min(input_size[1], int(round(new_width * im_ratio))))
 
-        # Store independent [scale_x, scale_y] so rounding cannot introduce horizontal drift
+        # Store independent [scale_x, scale_y] on CPU (only consumed on host during post-scaling)
         det_scale = torch.tensor(
             [new_width / float(img_width), new_height / float(img_height)],
-            device=self.models_processor.device,
             dtype=torch.float32,
         )
 
         if new_height == img_height and new_width == img_width:
             resized_img = img
         else:
-            resize = v2.Resize((new_height, new_width), antialias=True)
-            resized_img = resize(img)
+            resized_img = v2.functional.resize(
+                img,
+                [new_height, new_width],
+                interpolation=v2.InterpolationMode.BILINEAR,
+                antialias=True,
+            )
 
         # --- OPTIMIZATION: Native Zero-Copy Padding ---
         # Calculate needed padding on the right and bottom
@@ -600,13 +603,16 @@ class FaceDetectors:
         else:
             scale_x = scale_y = float(det_scale)
 
-        det = det_boxes.cpu().numpy()
+        det_cpu, kpss_cpu, scores_cpu = platform_support.copy_many_to_cpu(
+            det_boxes, det_kpss, det_scores
+        )
+        det = det_cpu.numpy()
         det[:, [0, 2]] /= scale_x
         det[:, [1, 3]] /= scale_y
-        kpss_final = det_kpss.cpu().numpy()
+        kpss_final = kpss_cpu.numpy()
         kpss_final[:, :, 0] /= scale_x
         kpss_final[:, :, 1] /= scale_y
-        score_values = det_scores.cpu().numpy()
+        score_values = scores_cpu.numpy()
 
         return det, kpss_final, score_values
 

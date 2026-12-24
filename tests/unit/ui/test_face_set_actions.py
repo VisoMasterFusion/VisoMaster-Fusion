@@ -351,7 +351,8 @@ def test_denoiser_maps_are_extracted_as_for_the_same_photos(
     click_set(window, face_set)
     wait_until(lambda: by_set.assigned_kv_map)
 
-    assert sorted(extracted) == sorted(face_set.photo_paths)
+    # Identical photos already cached in window.input_faces are reused without re-running KVExtractor
+    assert extracted == []
     names = {path.name for path in face_set.path.iterdir()}
     assert names == {"faceset.json", *face_set.files}  # K/V maps are never stored
     for name in ("k", "v"):
@@ -359,6 +360,15 @@ def test_denoiser_maps_are_extracted_as_for_the_same_photos(
             by_set.assigned_kv_map["layer"][name],
             by_hand.assigned_kv_map["layer"][name],
         )
+
+    # A Face Set with brand-new photos (no matching cached donor card) still extracts normally
+    fresh_photos = make_photos(tmp_path / "fresh_photos", 2, first_seed=50)
+    fresh_set = save_set(window, "FreshSet", fresh_photos)
+    by_fresh = add_target(window, "c")
+    by_fresh.click()
+    click_set(window, fresh_set)
+    wait_until(lambda: by_fresh.assigned_kv_map)
+    assert sorted(extracted) == sorted(fresh_set.photo_paths)
 
 
 # ---------------------------------------------------------------------------

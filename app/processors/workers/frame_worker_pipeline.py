@@ -3213,18 +3213,28 @@ class PipelineProcessor:
 
         swap = torch.clamp(swap, 0.0, 255.0)
         geometry_modified = bool(apply_pre_swap_shaping)
+        recast_applied = False
         geometry_version: int = 1 if geometry_modified else 0
+        ref_geometry_version: int = geometry_version
         post_edit_redetected_kps: np.ndarray | None = None
-        post_edit_redetected_version: int = 0
+        post_edit_redetected_version: int = -1
 
         def _resolve_post_edit_kps_5(
             cur_swap: torch.Tensor,
+            *,
+            include_recast: bool = False,
         ) -> np.ndarray | None:
-            """Shared geometry_version-keyed 5-pt re-detection cache used by Denoiser and Restorers."""
+            """Shared version-keyed 5-pt re-detection cache used by Denoiser and Restorers."""
             nonlocal post_edit_redetected_kps, post_edit_redetected_version
-            if not geometry_modified:
+            active = (
+                (geometry_modified or recast_applied)
+                if include_recast
+                else geometry_modified
+            )
+            if not active:
                 return None
-            if post_edit_redetected_version != geometry_version:
+            req_version = ref_geometry_version if include_recast else geometry_version
+            if post_edit_redetected_version < req_version:
                 from app.helpers.miscellaneous import (
                     resolve_detector_input_size,
                     resolve_kps5_detector_mode,
@@ -3270,13 +3280,13 @@ class PipelineProcessor:
                                 post_edit_redetected_kps = cand_kps
                     except Exception:
                         post_edit_redetected_kps = None
-                post_edit_redetected_version = geometry_version
+                post_edit_redetected_version = ref_geometry_version
             return post_edit_redetected_kps
 
         def _resolve_denoiser_blend_dst(
             cur_swap: torch.Tensor,
         ) -> np.ndarray | None:
-            redetected_kps = _resolve_post_edit_kps_5(cur_swap)
+            redetected_kps = _resolve_post_edit_kps_5(cur_swap, include_recast=False)
             ffhq_kps = getattr(self.worker.models_processor, "FFHQ_kps", None)
             if ffhq_kps is None:
                 from app.processors.models_data import FFHQ_KPS
@@ -3297,10 +3307,10 @@ class PipelineProcessor:
             return None
 
         def _effective_crop_kps_5() -> np.ndarray:
-            """Return post-edit re-detected 5-pt crop landmarks if already cached for this geometry_version."""
+            """Return post-edit re-detected 5-pt crop landmarks if already cached for this version."""
             if (
-                geometry_modified
-                and post_edit_redetected_version == geometry_version
+                (geometry_modified or recast_applied)
+                and post_edit_redetected_version == ref_geometry_version
                 and post_edit_redetected_kps is not None
             ):
                 return post_edit_redetected_kps
@@ -3320,10 +3330,13 @@ class PipelineProcessor:
         ) -> torch.Tensor:
             cached_ref_kps: np.ndarray | None = None
             extra_kw: dict[str, Any] = {}
-            if geometry_modified and det_type == "Reference":
-                cached_ref_kps = _resolve_post_edit_kps_5(restorer_img)
+            needs_ref_redetect = geometry_modified or recast_applied
+            if needs_ref_redetect and det_type == "Reference":
+                cached_ref_kps = _resolve_post_edit_kps_5(
+                    restorer_img, include_recast=True
+                )
                 # Negative cache: _resolve_post_edit_kps_5 already attempted detection
-                # for this geometry_version; forward redetect_attempted=True so
+                # for this version; forward redetect_attempted=True so
                 # FaceRestorers never re-runs run_detect on every pass/slot when None.
                 extra_kw["redetect_attempted"] = True
             if cached_ref_kps is not None:
@@ -3340,7 +3353,7 @@ class PipelineProcessor:
                     slot_id=slot_id,
                     osdface_timestep=osdface_timestep,
                     osdface_latent_strength=osdface_latent_strength,
-                    redetect_reference=geometry_modified,
+                    redetect_reference=needs_ref_redetect,
                     blend_dst=swapper_blend_dst,
                     **extra_kw,
                 )
@@ -3356,7 +3369,7 @@ class PipelineProcessor:
                     slot_id=slot_id,
                     osdface_timestep=osdface_timestep,
                     osdface_latent_strength=osdface_latent_strength,
-                    redetect_reference=geometry_modified,
+                    redetect_reference=needs_ref_redetect,
                     blend_dst=swapper_blend_dst,
                 )
 
@@ -3384,6 +3397,8 @@ class PipelineProcessor:
                     driving_kps=kps_all_crop,
                     target_kps=_expr_target_kps,
                 )
+                recast_applied = True
+                ref_geometry_version += 1
             else:
                 swap = self.worker.function_worker.apply_face_expression_restorer(
                     original_face_512,
@@ -3393,8 +3408,9 @@ class PipelineProcessor:
                     driving_kps=kps_all_crop,
                     target_kps=_expr_target_kps,
                 )
-            geometry_modified = True
-            geometry_version += 1
+                geometry_modified = True
+                ref_geometry_version += 1
+                geometry_version = ref_geometry_version
 
         # Face editor beginning
         if (
@@ -3426,7 +3442,8 @@ class PipelineProcessor:
                 swap, swap, parameters, control, target_kps=_effective_crop_kps_5()
             )
             geometry_modified = True
-            geometry_version += 1
+            ref_geometry_version += 1
+            geometry_version = ref_geometry_version
 
         # --- Face Shaping (Beginning) ---
         if (
@@ -3440,7 +3457,8 @@ class PipelineProcessor:
                 swap, _effective_crop_kps_5(), parameters
             )
             geometry_modified = True
-            geometry_version += 1
+            ref_geometry_version += 1
+            geometry_version = ref_geometry_version
 
         # First Denoiser pass - Before Restorers
         # Pre-compute target-only Occluder / XSeg masks once (cached via stage flags)
@@ -3833,6 +3851,8 @@ class PipelineProcessor:
                     driving_kps=kps_all_crop,
                     target_kps=_expr_target_kps,
                 )
+                recast_applied = True
+                ref_geometry_version += 1
             else:
                 swap = self.worker.function_worker.apply_face_expression_restorer(
                     original_face_512,
@@ -3842,8 +3862,9 @@ class PipelineProcessor:
                     driving_kps=kps_all_crop,
                     target_kps=_expr_target_kps,
                 )
-            geometry_modified = True
-            geometry_version += 1
+                geometry_modified = True
+                ref_geometry_version += 1
+                geometry_version = ref_geometry_version
 
         # Face Editor (After First)
         if (
@@ -3875,7 +3896,8 @@ class PipelineProcessor:
                 target_kps=_effective_crop_kps_5(),
             )
             geometry_modified = True
-            geometry_version += 1
+            ref_geometry_version += 1
+            geometry_version = ref_geometry_version
             if swap_mask_noFP is not None:
                 if swap_mask_noFP.shape[-1] != swap.shape[-1]:
                     swap_mask = _resize_func(
@@ -3900,7 +3922,8 @@ class PipelineProcessor:
                 swap, _effective_crop_kps_5(), parameters
             )
             geometry_modified = True
-            geometry_version += 1
+            ref_geometry_version += 1
+            geometry_version = ref_geometry_version
 
         # Second Denoiser pass - After First Restorer
         if control.get("DenoiserAfterFirstRestorerToggle", False):
@@ -3975,6 +3998,8 @@ class PipelineProcessor:
                     driving_kps=kps_all_crop,
                     target_kps=_expr_target_kps,
                 )
+                recast_applied = True
+                ref_geometry_version += 1
             else:
                 swap = self.worker.function_worker.apply_face_expression_restorer(
                     original_face_512,
@@ -3984,8 +4009,9 @@ class PipelineProcessor:
                     driving_kps=kps_all_crop,
                     target_kps=_expr_target_kps,
                 )
-            geometry_modified = True
-            geometry_version += 1
+                geometry_modified = True
+                ref_geometry_version += 1
+                geometry_version = ref_geometry_version
 
         # Editor (After Second)
         if (
@@ -4009,7 +4035,8 @@ class PipelineProcessor:
                 swap, swap, parameters, control, target_kps=_effective_crop_kps_5()
             )
             geometry_modified = True
-            geometry_version += 1
+            ref_geometry_version += 1
+            geometry_version = ref_geometry_version
             if swap_mask_noFP is not None:
                 if swap_mask_noFP.shape[-1] != swap.shape[-1]:
                     swap_mask = _resize_func(
@@ -4030,7 +4057,8 @@ class PipelineProcessor:
                 swap, _effective_crop_kps_5(), parameters
             )
             geometry_modified = True
-            geometry_version += 1
+            ref_geometry_version += 1
+            geometry_version = ref_geometry_version
 
         # --- AUTO COLOR (Mask 512) ---
         # FW-QUAL-12: AutoColorEnableToggle runs here — BEFORE FaceParser mask is applied
@@ -4408,7 +4436,8 @@ class PipelineProcessor:
                 swap, swap, parameters, control, target_kps=_effective_crop_kps_5()
             )
             geometry_modified = True
-            geometry_version += 1
+            ref_geometry_version += 1
+            geometry_version = ref_geometry_version
             if swap_mask_noFP is not None:
                 if swap_mask_noFP.shape[-1] != swap.shape[-1]:
                     swap_mask = _resize_func(
@@ -4429,7 +4458,8 @@ class PipelineProcessor:
                 swap, _effective_crop_kps_5(), parameters
             )
             geometry_modified = True
-            geometry_version += 1
+            ref_geometry_version += 1
+            geometry_version = ref_geometry_version
 
         # --- COLOR CORRECTIONS ---
         if parameters["ColorEnableToggle"]:
