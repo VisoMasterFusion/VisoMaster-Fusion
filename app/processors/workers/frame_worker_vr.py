@@ -80,6 +80,10 @@ class VRProcessor:
         # Dirty-check cache for scaling transforms to prevent redundant recreations
         self._last_vr_scaling_control: dict[str, Any] | None = None
 
+        # Last 203-pt landmarks extracted inside _process_single_vr_perspective_crop_multi
+        # (used by ShowLandmarksEnableToggle to match 2D orange 203-pt overlay cascade)
+        self._last_vr_crop_kps_203: np.ndarray | None = None
+
     @staticmethod
     def _build_vr_stitch_support_mask(
         raw_alpha_1hw: torch.Tensor,
@@ -389,6 +393,7 @@ class VRProcessor:
             The second element is only populated when self.worker.is_view_face_mask is True.
             The third element is the exact transformed face mask in crop space for P2E stitching.
         """
+        self._last_vr_crop_kps_203 = None
         # VR-12 / VR-Q3: assert crop is square and non-empty (supports fixed 512/768/1024
         # as well as per-face "Auto" crop resolutions).
         crop_h, crop_w = (
@@ -588,6 +593,13 @@ class VRProcessor:
                                 print(
                                     f"[WARN] VR kps_203 EMA smoothing failed: {_ema203_err}"
                                 )
+
+            if (
+                kps_203_on_crop is not None
+                and hasattr(kps_203_on_crop, "__len__")
+                and len(kps_203_on_crop) == 203
+            ):
+                self._last_vr_crop_kps_203 = kps_203_on_crop
 
             source_kps = None
             if target_face_button:
@@ -2376,6 +2388,7 @@ class VRProcessor:
                         _crop_yawnet_deg = _yaw_res[0]
 
                 _persp_alpha_mask: torch.Tensor | None = None
+                self._last_vr_crop_kps_203 = None
                 if swap_button_is_checked_global or edit_button_is_checked_global:
                     vr_neighbor_kps5: list[np.ndarray] = []
                     for _nb_box in item_data.get("neighbor_crop_bboxes") or []:
@@ -2466,14 +2479,16 @@ class VRProcessor:
                         print(f"[ERROR] VR Face detailer pass failed: {e_fd}")
 
                 # VR-F3e: draw landmarks on perspective crop when ShowLandmarksEnableToggle is on
+                # Match Standard 2D mode (_resolve_landmarks_to_draw): only enter manual 5-pt
+                # adjustment mode on LandmarksPositionAdjEnableToggle; otherwise cascade
+                # dense kps_all -> 203-pt kps_203 -> base 5-pt kps_5.
                 _drew_crop_overlay = False
+                _k_203 = self._last_vr_crop_kps_203
+                self._last_vr_crop_kps_203 = None
                 if control.get("ShowLandmarksEnableToggle", False):
-                    _use_adj = any(
-                        item_data["params"].get(k, False)
-                        for k in (
-                            "LandmarksPositionAdjEnableToggle",
-                            "FaceAdjEnableToggle",
-                            "FaceKeypointsReplaceEnableToggle",
+                    _use_adj = bool(
+                        item_data["params"].get(
+                            "LandmarksPositionAdjEnableToggle", False
                         )
                     )
                     _k_all = item_data.get("kps_all_on_crop")
@@ -2516,6 +2531,8 @@ class VRProcessor:
                         _lm_color = (255, 0, 0)
                     elif _k_all is not None and len(_k_all) > 5:
                         _lm_pts, _lm_color = _k_all, (0, 255, 255)
+                    elif _k_203 is not None and len(_k_203) == 203:
+                        _lm_pts, _lm_color = _k_203, (0, 165, 255)
                     else:
                         _lm_pts, _lm_color = _k_5, (0, 255, 0)
                     if _lm_pts is not None:

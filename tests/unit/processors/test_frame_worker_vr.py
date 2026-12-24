@@ -2145,3 +2145,101 @@ def test_vr_tiled_gated_containment_and_legacy_list_tile_return():
         np.array([240.0, 40.0, 340.0, 140.0, 0.92], dtype=np.float32),
     ]
     assert _run_case(np.empty((0, 4), dtype=np.float32), list_boxes) == 2
+
+
+def test_vr_show_landmarks_matches_2d_cascade_with_face_adj_and_203():
+    """ShowLandmarksEnableToggle in VR matches Standard 2D mode:
+    1. FaceAdjEnableToggle / FaceKeypointsReplaceEnableToggle alone still paint dense kps_all (cyan).
+    2. LandmarksPositionAdjEnableToggle paints adjusted 5-pt landmarks (red).
+    3. When base landmark mode has <= 5 pts and Expression Restorer extracts 203 pts, paints 203 pts (orange).
+    """
+    valid_kps5 = np.array(
+        [[200, 210], [312, 210], [256, 256], [215, 310], [297, 310]],
+        dtype=np.float32,
+    )
+    dense_68 = np.linspace(180.0, 330.0, 68 * 2, dtype=np.float32).reshape(68, 2)
+    dense_203 = np.linspace(180.0, 330.0, 203 * 2, dtype=np.float32).reshape(203, 2)
+    equirect = torch.zeros((3, 360, 720), dtype=torch.uint8)
+
+    def _run_overlay(params_overrides: dict, landmark_mode: str, lm_side_effect: Any):
+        worker = _make_vr_worker()
+        vr = VRProcessor(worker)
+        worker.function_worker.run_detect.return_value = (
+            np.array([[100.0, 100.0, 200.0, 200.0, 0.95]], dtype=np.float32),
+            None,
+            None,
+        )
+        worker.function_worker.run_detect_landmark.side_effect = lm_side_effect
+        worker._find_best_target_match.return_value = (
+            _make_target_button(1),
+            _base_params(**params_overrides),
+            0.9,
+        )
+        mock_ec = MagicMock()
+        mock_ec.calculate_theta_phi_from_bbox.return_value = (0.0, 0.0)
+        mock_ec.get_perspective_crop.return_value = torch.zeros(
+            (3, 512, 512), dtype=torch.uint8
+        )
+        mock_ec.e2p_instance = MagicMock(_img_float=None)
+
+        painted: list[list[dict[str, Any]]] = []
+
+        def _spy_paint(img, data):
+            painted.append(data)
+            return img
+
+        ctrl = _base_control(
+            VR180EyeModeSelection="Single Eye",
+            ShowLandmarksEnableToggle=True,
+            LandmarkDetectModelSelection=landmark_mode,
+        )
+        with (
+            patch.object(vr_module, "EquirectangularConverter", return_value=mock_ec),
+            patch.object(vr_module, "PerspectiveConverter", return_value=MagicMock()),
+            patch.object(vr_module, "paint_landmarks_on_image", side_effect=_spy_paint),
+        ):
+            vr.process_frame_vr180(equirect, None, ctrl, threading.Event())
+        assert len(painted) == 1 and len(painted[0]) == 1
+        return painted[0][0]
+
+    # 1. FaceAdjEnableToggle + FaceKeypointsReplaceEnableToggle ON (LandmarksPositionAdj OFF)
+    #    -> MUST still paint dense 68-pt landmarks in cyan (0, 255, 255), NOT 5 red dots!
+    drawn_dense = _run_overlay(
+        {
+            "FaceAdjEnableToggle": True,
+            "FaceKeypointsReplaceEnableToggle": True,
+            "LandmarksPositionAdjEnableToggle": False,
+        },
+        "68",
+        [(valid_kps5.copy(), dense_68.copy(), None)],
+    )
+    assert drawn_dense["kps"].shape == (68, 2)
+    assert drawn_dense["color"] == (0, 255, 255)
+
+    # 2. LandmarksPositionAdjEnableToggle ON -> adjusted 5-pt landmarks in red (255, 0, 0)
+    drawn_adj = _run_overlay(
+        {
+            "LandmarksPositionAdjEnableToggle": True,
+            "EyeLeftXAmountSlider": 5.0,
+        },
+        "68",
+        [(valid_kps5.copy(), dense_68.copy(), None)],
+    )
+    assert drawn_adj["kps"].shape == (5, 2)
+    assert drawn_adj["color"] == (255, 0, 0)
+    assert float(drawn_adj["kps"][0, 0]) == pytest.approx(205.0, abs=1e-4)
+
+    # 3. 5-pt base landmark mode + FaceExpressionEnableBothToggle ON -> orange 203-pt cascade
+    drawn_203 = _run_overlay(
+        {
+            "FaceExpressionEnableBothToggle": True,
+            "LandmarksPositionAdjEnableToggle": False,
+        },
+        "5",
+        [
+            (valid_kps5.copy(), valid_kps5.copy(), None),  # Phase 1 5-pt
+            (valid_kps5.copy(), dense_203.copy(), None),  # Pre-swap 203-pt
+        ],
+    )
+    assert drawn_203["kps"].shape == (203, 2)
+    assert drawn_203["color"] == (0, 165, 255)
