@@ -24,6 +24,8 @@ from app.helpers.typing_helper import (
 from app.processors.models_data import (
     models_dir as global_models_dir,
 )  # For UNet model discovery
+from app.processors.models_data import trt_rtx_models
+from app.processors.utils import trt_rtx
 from app.processors.models_processor import ModelsProcessor
 from app.processors.utils import platform_support
 from app.processors.video_processor import VideoProcessor
@@ -753,6 +755,10 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         )
         self._connect_mask_show_selection_sync()
         self._setup_iris_color_widget_decorations()
+        # The layout was made before --gpu-id was known.
+        SETTINGS_LAYOUT_DATA["General"]["ProvidersPrioritySelection"]["options"] = (
+            platform_support.available_execution_providers(self.gpu_id)
+        )
         layout_actions.add_widgets_to_tab_layout(
             self,
             LAYOUT_DATA=SETTINGS_LAYOUT_DATA,
@@ -1939,6 +1945,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         if mp is None or getattr(mp, "provider_name", None) not in (
             "TensorRT",
             "TensorRT-Engine",
+            trt_rtx.PROVIDER_NAME,  # many models stay on TensorRT there
         ):
             return False
 
@@ -1955,6 +1962,15 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
         if not getattr(audit, "needs_attention", False):
             return False
+        if (
+            mp.provider_name == trt_rtx.PROVIDER_NAME
+            and not audit.orphan_legacy_files
+            and all(
+                entry.model_name in trt_rtx_models
+                for entry in (*audit.outdated_entries, *audit.all_migration_candidates)
+            )
+        ):
+            return False  # engines this provider does not use
 
         bullets: list[str] = []
         if audit.outdated_entries:
@@ -2509,7 +2525,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                     self._check_trt_engines_on_startup()
         else:
             # First launch or no workspace: Prompt for execution provider
-            options = platform_support.available_execution_providers()
+            options = platform_support.available_execution_providers(self.gpu_id)
             default_index = options.index(platform_support.default_execution_provider())
 
             prompt = (
@@ -2560,6 +2576,8 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                 if provider_applied and provider in ("TensorRT", "TensorRT-Engine"):
                     if not self._check_trt_engines_on_startup():
                         self._prompt_initial_trt_engine_setup(provider)
+                elif provider_applied and provider == trt_rtx.PROVIDER_NAME:
+                    self._check_trt_engines_on_startup()
 
         # Re-populate and set current selection for dynamic widgets like DenoiserUNetModelSelection
         self._populate_denoiser_unet_models()

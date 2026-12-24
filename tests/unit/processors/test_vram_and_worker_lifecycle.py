@@ -1159,6 +1159,7 @@ def test_platform_support_providers_and_torch_device_mapping(monkeypatch):
     from app.processors.utils import platform_support
 
     # 1. CUDA + TensorRT
+    monkeypatch.setattr(platform_support, "has_tensorrt_rtx", lambda gpu_id=0: False)
     monkeypatch.setattr(platform_support, "has_cuda", lambda: True)
     monkeypatch.setattr(platform_support, "has_tensorrt", lambda: True)
     monkeypatch.setattr(platform_support, "has_coreml", lambda: False)

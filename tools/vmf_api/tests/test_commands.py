@@ -166,6 +166,17 @@ class TensorRTTests(unittest.TestCase):
         )
         self.assertIn("TensorRT", commands.busy_reason(mw2))
 
+    def test_rtx_cache_build_makes_app_busy(self):
+        mw = fake_mw()
+        mw.models_processor = SimpleNamespace(_rtx_builds=[])
+        self.assertIsNone(commands.busy_reason(mw))
+        mw.models_processor._rtx_builds.append("GPENBFR512")
+        for allow_qt_reads in (True, False):
+            self.assertIn(
+                "TensorRT RTX",
+                commands.busy_reason(mw, allow_qt_reads=allow_qt_reads),
+            )
+
     def test_new_build_dialog_signals_and_log_capture(self):
         import threading
 

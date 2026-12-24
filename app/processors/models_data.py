@@ -497,6 +497,53 @@ bf16_mild_drift_models: frozenset[str] = frozenset(
     }
 )
 
+# Models that run on TensorRT RTX when the TensorRT-RTX provider is selected, with their
+# precision there. Every other model stays on classic TensorRT with its own precision. Add
+# one only after comparing its speed and its output. Several of them only work with the
+# copies made by trt_rtx_repairs.
+trt_rtx_models: dict[str, str] = {
+    "Inswapper128": "fp16",
+    "GFPGANv1.4": "fp16",
+    "GFPGAN1024": "fp16",
+    "GPENBFR256": "fp16",
+    "GPENBFR512": "fp16",
+    "GPENBFR1024": "fp16",
+    "GPENBFR2048": "fp16",
+    "CodeFormer": "fp32",
+    "FaceLandmark203": "fp32",
+    "CSCS": "fp16",
+    "CSCSArcFace": "fp16",
+    "CSCSIDArcFace": "fp16",
+    "FaceLandmark68": "fp16",
+    "FaceLandmark106": "fp16",
+    "YoloFace12nVR180": "fp16",
+    "OSDFaceVAEEncoder": "fp16",
+    "SimSwapArcFace": "fp32",
+    "FaceLandmarkORFormer98": "fp32",
+    "LivePortraitStitching": "fp32",
+    "LivePortraitStitchingEye": "fp32",
+    "LivePortraitStitchingLip": "fp32",
+    "VQFRv2": "fp16",
+    "RestoreFormerPlusPlus": "fp16",
+    "DeoldifyArt": "fp16",
+    "DeoldifyStable": "fp16",
+    "RealEsrganx2Plus": "fp16",
+    "RealEsrganx4Plus": "fp16",
+    "RealEsrx4v3": "fp16",
+    "BSRGANx2": "fp16",
+    "BSRGANx4": "fp16",
+    "UltraSharpx4": "fp16",
+    "UltraMixx4": "fp16",
+    "XSeg": "fp32",
+    "MODNet": "fp16",
+    "LivePortraitMotionExtractor": "fp32",
+    "PerformRecastWarpingModule": "fp16",
+    "RefLDMVAEEncoder": "fp16",
+    "RefLDMVAEDecoder": "fp16",
+    "Occluder": "fp16",
+    "YoloFace8n": "fp32",
+}
+
 # Heavy activation models that share a single TensorRT execution context buffer
 # (trt_context_memory_sharing_enable=True) when TrtContextMemorySharingToggle is enabled.
 # Lightweight detectors, landmarks, ArcFace, Inswapper128, Occluder, XSeg, and

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
@@ -266,6 +267,146 @@ def test_dialog_locks_bf16_only_models_to_fp32_when_bf16_not_supported(
         PRECISION_FP32,
     ]
     dlg.close()
+
+
+def test_dialog_fixes_every_precision_with_the_rtx_provider(qapp, tmp_path):
+    """Precisions cannot be changed or saved there, and come back with TensorRT."""
+    mw, prefs = _make_stub_main_window(tmp_path, provider_name="TensorRT-RTX")
+    prefs.set_precisions_batch({"Occluder": PRECISION_FP32})
+    before = (tmp_path / "trt_precision_preferences.json").read_text()
+
+    dialog = TrtEngineManagerDialog(cast(Any, mw))
+    try:
+        assert dialog._precision_combos == {}
+        texts = {
+            name: item.text(COL_PRECISION) for name, item in dialog._model_items.items()
+        }
+        assert all(text.endswith("(Locked)") for text in texts.values())
+        assert texts["Occluder"] == "FP16 (Locked)"
+        assert texts["GPENBFR512"] == "FP16 (Locked)"
+        assert texts["XSeg"] == "FP32 (Locked)"
+        # The TensorRT audit says nothing about a model that runs on RTX.
+        swapper = dialog._model_items["Inswapper128"]
+        assert swapper.text(COL_QUALITY) == "-"
+        assert swapper.text(COL_RECOMMENDATION) == "Runs on RTX in FP16, fixed"
+        assert dialog._model_items["RetinaFace"].text(COL_QUALITY) != "-"
+        for button in (
+            dialog.btn_precision_default,
+            dialog.btn_precision_all_bf16,
+            dialog.btn_precision_all_fp32,
+            dialog.btn_reset_opt_levels,
+            dialog.btn_save_preferences,
+            dialog.btn_build_selected,
+        ):
+            assert not button.isEnabled()
+        dialog._set_busy_ui_state(False)
+        assert not dialog.btn_save_preferences.isEnabled()
+        assert dialog.save_precision_preferences() == []
+        assert (tmp_path / "trt_precision_preferences.json").read_text() == before
+
+        def _switch(_main_window, provider):
+            mw.models_processor.provider_name = provider
+
+        with patch(
+            "app.ui.widgets.actions.control_actions.change_execution_provider", _switch
+        ):
+            dialog._on_switch_to_tensorrt_clicked()
+        combo = dialog._precision_combos["Occluder"]
+        assert combo.currentData() == PRECISION_FP32
+        assert dialog._model_items["Inswapper128"].text(COL_QUALITY) != "-"
+        assert dialog.btn_save_preferences.isEnabled()
+        assert dialog.btn_build_selected.isEnabled()
+    finally:
+        dialog.deleteLater()
+
+
+def test_dialog_filters_and_details_follow_the_rtx_cache(qapp, tmp_path, monkeypatch):
+    from app.processors.utils import trt_rtx
+
+    monkeypatch.setattr(trt_rtx, "CACHE_ROOT", str(tmp_path / "rtx"))
+    cache = tmp_path / "rtx" / "XSeg"
+    cache.mkdir(parents=True)
+    (cache / f"{trt_rtx.EP_NAME}_1_0_0").touch()
+    mw, _prefs = _make_stub_main_window(tmp_path, provider_name="TensorRT-RTX")
+    status = mw.models_processor.get_model_engine_cache_status
+
+    def _with_classic_engine(model_name):  # must not count for a model on RTX
+        ready = {"fp16_engine_ready": True} if model_name == "MODNet" else {}
+        return status(model_name) | ready
+
+    mw.models_processor.get_model_engine_cache_status = _with_classic_engine
+    mw.models_processor.delete_rtx_caches = MagicMock(return_value=(3, 1))
+
+    dialog = TrtEngineManagerDialog(cast(Any, mw))
+    try:
+        items = dialog._model_items
+        dialog.select_missing_models()
+        missing = set(dialog.get_selected_models())
+        assert {"MODNet", "RetinaFace"} <= missing
+        assert missing.isdisjoint({"XSeg", "AlphaFace"})
+
+        dialog.only_unbuilt_checkbox.setChecked(True)
+        assert items["XSeg"].isHidden() and items["AlphaFace"].isHidden()
+        assert not items["MODNet"].isHidden()
+        dialog.only_unbuilt_checkbox.setChecked(False)
+
+        # Inswapper128 is strict FP32 on TensorRT, and runs in FP16 on RTX.
+        dialog.only_fp16_checkbox.setChecked(True)
+        assert not items["Inswapper128"].isHidden()
+        assert items["XSeg"].isHidden()
+        dialog.only_fp16_checkbox.setChecked(False)
+
+        dialog._select_model_row("XSeg")
+        details = dialog.details_text_label.text()
+        assert "Runs on RTX in FP32, fixed" in details and "Ready" in details
+        assert "Baseline" not in details
+        dialog._select_model_row("MODNet")
+        assert "Built on first use" in dialog.details_text_label.text()
+        dialog._select_model_row("RetinaFace")
+        assert "Baseline" in dialog.details_text_label.text()
+
+        # Clearing asks first, and tells what is still in use.
+        clear = mw.models_processor.delete_rtx_caches
+        assert not dialog.btn_clear_rtx_cache.isHidden()
+        mw.video_processor = SimpleNamespace(processing=True, stop_processing=MagicMock())
+        buttons = QtWidgets.QMessageBox.StandardButton
+        with patch.object(QtWidgets.QMessageBox, "question", return_value=buttons.No):
+            dialog.btn_clear_rtx_cache.click()
+        clear.assert_not_called()
+        mw.video_processor.stop_processing.assert_not_called()
+        with patch.object(QtWidgets.QMessageBox, "question", return_value=buttons.Yes):
+            dialog.btn_clear_rtx_cache.click()
+            assert "1 file(s) still in use" in dialog.info_status_label.text()
+            clear.return_value = None
+            dialog.btn_clear_rtx_cache.click()
+            assert "being loaded" in dialog.info_status_label.text()
+        mw.video_processor.stop_processing.assert_called()
+
+        # Back to TensorRT: no row is selected, so the panel is empty.
+        with patch(
+            "app.ui.widgets.actions.control_actions.change_execution_provider",
+            lambda _mw, name: setattr(mw.models_processor, "provider_name", name),
+        ):
+            dialog._on_switch_to_tensorrt_clicked()
+        assert "Click any model row" in dialog.details_text_label.text()
+    finally:
+        dialog.deleteLater()
+
+
+def test_rtx_buttons_are_hidden_without_rtx(qapp, tmp_path, monkeypatch):
+    from app.processors.utils import trt_rtx
+
+    monkeypatch.setattr(trt_rtx, "CACHE_ROOT", str(tmp_path / "rtx"))
+    mw, _prefs = _make_stub_main_window(tmp_path)
+    dialog = TrtEngineManagerDialog(cast(Any, mw))
+    try:
+        assert dialog.btn_clear_rtx_cache.isHidden()
+        (tmp_path / "rtx").mkdir()  # left from an earlier use of the provider
+        dialog._refresh_provider_banner()
+        assert not dialog.btn_clear_rtx_cache.isHidden()
+        assert not dialog.btn_open_rtx_folder.isHidden()
+    finally:
+        dialog.deleteLater()
 
 
 def test_dialog_shows_failure_diagnosis_and_retry_failed_selects_only_failed(
@@ -811,6 +952,18 @@ def test_startup_trt_compatibility_prompt_and_order_before_faces_loader(qapp, tm
     mw_outdated.open_trt_engine_manager_dialog.assert_called_once_with(
         initial_setup=False
     )
+
+    # 3b. With TensorRT-RTX, only the models left on TensorRT count
+    mw_outdated.models_processor.provider_name = "TensorRT-RTX"
+    outdated_entry = outdated_audit.outdated_entries[0]
+    for model_name, prompted in (("GFPGANv1.4", False), ("RetinaFace", True)):
+        mw_outdated._trt_startup_audit_done = False
+        outdated_audit.outdated_entries[0] = replace(
+            outdated_entry, model_name=model_name
+        )
+        with patch("app.ui.main_ui.QtWidgets.QMessageBox"):
+            result = MainWindow._check_trt_engines_on_startup(cast(Any, mw_outdated))
+        assert result is prompted
 
     # 4. In load_saved_workspace(..., is_startup=True), startup check runs AFTER
     #    applying saved provider and BEFORE TargetMediaLoaderWorker/InputFacesLoaderWorker.

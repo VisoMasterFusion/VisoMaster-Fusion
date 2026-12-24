@@ -42,6 +42,7 @@ from torchvision.transforms import v2
 from app.processors.utils import faceutil
 from app.processors.utils import gpu_memory
 from app.processors.utils import platform_support
+from app.processors.utils import trt_rtx
 
 from PySide6 import QtCore
 
@@ -110,6 +111,7 @@ from app.processors.models_data import (
     bf16_safe_models_list,
     fp16_safe_models_list,
     trt_context_memory_sharing_models,
+    trt_rtx_models,
     tensorrt_shape_infer_models,
     trt_dynamic_shape_models,
     ARCFACE_DST,
@@ -177,6 +179,11 @@ class ModelsProcessor(QtCore.QObject):
     build_dialog_log = QtCore.Signal(str)  # one streamed probe log line
     build_dialog_stage = QtCore.Signal(str)  # human-readable build phase
     build_dialog_hide = QtCore.Signal()
+    # The same window for the TensorRT RTX caches. It is a second instance: several
+    # RTX models can be prepared at once, also during a classic engine build.
+    rtx_dialog_show = QtCore.Signal(str)  # names of the models being prepared
+    rtx_dialog_stage = QtCore.Signal(str)
+    rtx_dialog_hide = QtCore.Signal()
 
     # Separate subfolders inside ``trt_engine_cache_path`` so FP16, BF16, and FP32
     # engines (and their *_ctx.onnx context files) can coexist cleanly on disk.
@@ -405,6 +412,9 @@ class ModelsProcessor(QtCore.QObject):
         # --- TENSORRT BUILD PROGRESS STATE ---
         # The dialog is created lazily on first show, always in the GUI thread.
         self._trt_build_dialog: Any = None
+        self._rtx_build_dialog: Any = None
+        self._rtx_builds: list[str] = []
+        self._rtx_builds_lock = threading.Lock()
         # Set by the dialog's Cancel button; polled by the probe wait loop.
         self._build_cancel_event = threading.Event()
         # In-flight model loads (guards against GUI-thread re-entrancy while
@@ -446,6 +456,15 @@ class ModelsProcessor(QtCore.QObject):
         )
         self.build_dialog_hide.connect(
             self._on_build_dialog_hide, QtCore.Qt.ConnectionType.QueuedConnection
+        )
+        self.rtx_dialog_show.connect(
+            self._on_rtx_dialog_show, QtCore.Qt.ConnectionType.QueuedConnection
+        )
+        self.rtx_dialog_stage.connect(
+            self._on_rtx_dialog_stage, QtCore.Qt.ConnectionType.QueuedConnection
+        )
+        self.rtx_dialog_hide.connect(
+            self._on_rtx_dialog_hide, QtCore.Qt.ConnectionType.QueuedConnection
         )
         self.providers: list = self._default_providers()
         self.syncvec = torch.empty((1, 1), dtype=torch.float32, device=self.device)
@@ -554,6 +573,75 @@ class ModelsProcessor(QtCore.QObject):
     def _on_build_dialog_hide(self) -> None:
         if self._trt_build_dialog is not None:
             self._trt_build_dialog.finish()
+
+    @QtCore.Slot(str)
+    def _on_rtx_dialog_show(self, model_names: str) -> None:
+        if self._rtx_build_dialog is None:
+            from app.ui.widgets.trt_build_dialog import TrtBuildDialog
+
+            self._rtx_build_dialog = TrtBuildDialog(self.main_window)
+        if self._rtx_build_dialog.is_build_active():
+            # Another model joins or leaves: keep the elapsed time and the log.
+            self._rtx_build_dialog.model_label.setText(
+                f"Building TensorRT RTX cache for:\n{model_names}"
+            )
+            return
+        # No time estimate, and build number 0: this step cannot be cancelled.
+        self._rtx_build_dialog.start_build(
+            "Building TensorRT RTX Cache",
+            f"Building TensorRT RTX cache for:\n{model_names}",
+            0.0,
+            0,
+        )
+
+    @QtCore.Slot(str)
+    def _on_rtx_dialog_stage(self, stage: str) -> None:
+        if self._rtx_build_dialog is not None:
+            self._rtx_build_dialog.set_stage(stage)
+            self._rtx_build_dialog.append_log_line(stage)
+
+    @QtCore.Slot()
+    def _on_rtx_dialog_hide(self) -> None:
+        if self._rtx_build_dialog is not None:
+            self._rtx_build_dialog.finish()
+
+    def _build_dialog_visible(self) -> bool:
+        """True while a build window is open, for a wait loop of the GUI thread."""
+        return any(
+            dialog is not None and dialog.isVisible()
+            for dialog in (
+                getattr(self, "_trt_build_dialog", None),
+                getattr(self, "_rtx_build_dialog", None),
+            )
+        )
+
+    @contextmanager
+    def _rtx_build_window(self, model_name: str):
+        """Shows the build window while ``model_name`` gets its first RTX cache.
+
+        Yields the function that reports the current step. Nothing is shown once the
+        cache exists, nor from the model manager, which has its own progress area.
+        """
+        hooks = getattr(self, "_batch_build_callbacks", None)
+        if isinstance(hooks, dict):
+            on_stage = hooks.get("on_stage")
+            yield on_stage if callable(on_stage) else lambda stage: None
+            return
+        if not trt_rtx.needs_build(model_name):
+            yield lambda stage: None
+            return
+        with self._rtx_builds_lock:
+            self._rtx_builds.append(model_name)
+            self.rtx_dialog_show.emit("\n".join(self._rtx_builds))
+        try:
+            yield self.rtx_dialog_stage.emit
+        finally:
+            with self._rtx_builds_lock:
+                self._rtx_builds.remove(model_name)
+                if self._rtx_builds:
+                    self.rtx_dialog_show.emit("\n".join(self._rtx_builds))
+                else:
+                    self.rtx_dialog_hide.emit()
 
     @staticmethod
     def _terminate_probe(probe_process) -> None:
@@ -1086,7 +1174,15 @@ class ModelsProcessor(QtCore.QObject):
         and falls back to ``fp16_safe_models_list`` for bare/headless instances.
         If ``'bf16'`` is requested on a CUDA GPU that lacks native BF16 Tensor
         Core support (compute capability < 8.0), falls back safely to ``'fp32'``.
+        With the TensorRT-RTX provider every precision is fixed: the one its
+        models were compared at, and the default one for those left on TensorRT.
         """
+        is_rtx_provider = (
+            getattr(self, "provider_name", None) == trt_rtx.PROVIDER_NAME
+        )
+        if is_rtx_provider and model_name in trt_rtx_models:
+            return trt_rtx_models[model_name]
+
         is_cuda = (
             getattr(self, "device_type", "") == "cuda" and torch.cuda.is_available()
         )
@@ -1095,7 +1191,11 @@ class ModelsProcessor(QtCore.QObject):
             if is_cuda
             else True
         )
-        prefs = getattr(self, "precision_preferences", None)
+        prefs = (
+            None
+            if is_rtx_provider
+            else getattr(self, "precision_preferences", None)
+        )
         explicit_override = None
         if prefs is not None and hasattr(prefs, "get_model_precision"):
             if hasattr(prefs, "get_explicit_override"):
@@ -1872,6 +1972,23 @@ class ModelsProcessor(QtCore.QObject):
 
         return deleted_any
 
+    def delete_rtx_caches(self) -> tuple[int, int] | None:
+        """Empty the TensorRT RTX cache folder, except the files still in use.
+
+        Returns the numbers of files deleted and left, or None, without deleting
+        anything, while a model is being loaded from that folder.
+        """
+        with self.model_lock:
+            if self._rtx_builds or not self._models_loading.isdisjoint(trt_rtx_models):
+                return None
+            loaded = [n for n in trt_rtx_models if self.models.get(n) is not None]
+        # A loaded session writes its cache file again, so it is closed first.
+        if self.provider_name == trt_rtx.PROVIDER_NAME and loaded:
+            with self._force_unload_scope():
+                for name in loaded:
+                    self.unload_model(name, force_immediate=True)
+        return trt_rtx.delete_caches()
+
     def _search_cache_directory_detailed(
         self,
         *,
@@ -2623,8 +2740,7 @@ class ModelsProcessor(QtCore.QObject):
             if wait_event is not None:
                 if on_gui_thread:
                     while not wait_event.is_set():
-                        dlg = getattr(self, "_trt_build_dialog", None)
-                        if dlg is not None and dlg.isVisible():
+                        if self._build_dialog_visible():
                             QtCore.QCoreApplication.processEvents()
                         else:
                             QtCore.QCoreApplication.processEvents(
@@ -2661,6 +2777,19 @@ class ModelsProcessor(QtCore.QObject):
         try:
             if onnx_path is None:
                 return None
+            # TensorRT RTX needs no engine build: drop the classic provider so that
+            # every engine-cache step below is skipped, and keep CUDA as fallback.
+            is_rtx_load = (
+                provider_name_snapshot == trt_rtx.PROVIDER_NAME
+                and canonical_name in trt_rtx_models
+            )
+            if is_rtx_load:
+                providers_snapshot = [
+                    p
+                    for p in providers_snapshot
+                    if (p[0] if isinstance(p, tuple) else p)
+                    != "TensorrtExecutionProvider"
+                ]
             is_tensorrt_load = any(
                 (p[0] if isinstance(p, tuple) else p) == "TensorrtExecutionProvider"
                 for p in providers_snapshot
@@ -2678,7 +2807,11 @@ class ModelsProcessor(QtCore.QObject):
                 "trt_engine_cache_path", "tensorrt-engines"
             )
             norm_cache_dir = os.path.normpath(cache_dir)
-            target_precision = self.get_model_precision(canonical_name)
+            target_precision = (
+                trt_rtx_models[canonical_name]
+                if is_rtx_load
+                else self.get_model_precision(canonical_name)
+            )
             model_opt_level = self.get_model_opt_level(canonical_name)
             precision_cache_dir = self.get_precision_cache_dir(
                 target_precision, norm_cache_dir
@@ -2850,8 +2983,7 @@ class ModelsProcessor(QtCore.QObject):
                             while not self._trt_build_gate.acquire(blocking=False):
                                 # Allow Cancel clicks when the build progress dialog is
                                 # visible; otherwise keep repaints alive without re-entrant input.
-                                dlg = getattr(self, "_trt_build_dialog", None)
-                                if dlg is not None and dlg.isVisible():
+                                if self._build_dialog_visible():
                                     QtCore.QCoreApplication.processEvents()
                                 else:
                                     QtCore.QCoreApplication.processEvents(
@@ -3373,8 +3505,42 @@ class ModelsProcessor(QtCore.QObject):
                         session_cuda_stream = None
                         session_providers = list(model_providers)
 
+                def _create_rtx_session() -> Any:
+                    def _configure(options: Any) -> None:
+                        options.log_severity_level = 3
+                        self._configure_session_options(options, model_providers)
+                        options.add_session_config_entry(
+                            "session.use_device_allocator_for_initializers", "1"
+                        )
+                        if session_cuda_stream is not None:
+                            options.add_session_config_entry(
+                                "session.disable_synchronize_execution_providers", "1"
+                            )
+
+                    with self._rtx_build_window(canonical_name) as on_stage:
+                        return trt_rtx.create_session(
+                            canonical_name,
+                            onnx_path,
+                            gpu_id_snapshot,
+                            _configure,
+                            self.cuda_ep_options,
+                            None
+                            if session_cuda_stream is None
+                            else str(int(session_cuda_stream.cuda_stream)),
+                            precision=target_precision,
+                            on_stage=on_stage,
+                        )
+
                 def _create_ort_session() -> tuple[Any, Any]:
                     nonlocal session_cuda_stream
+                    if is_rtx_load:
+                        try:
+                            return _create_rtx_session(), session_cuda_stream
+                        except Exception as rtx_err:
+                            print(
+                                f"[WARN] TensorRT RTX could not load {canonical_name}; "
+                                f"using CUDA instead: {rtx_err}"
+                            )
                     try:
                         return (
                             onnxruntime.InferenceSession(
@@ -3452,7 +3618,7 @@ class ModelsProcessor(QtCore.QObject):
                     )
                     load_thread.start()
                     while load_thread.is_alive():
-                        if build_was_triggered:
+                        if build_was_triggered or self._build_dialog_visible():
                             QtCore.QCoreApplication.processEvents()
                         else:
                             QtCore.QCoreApplication.processEvents(
@@ -4326,9 +4492,22 @@ class ModelsProcessor(QtCore.QObject):
             return bool(control.get("TrtContextMemorySharingToggle", False))
         return False
 
+    def _trt_shareable_models(self) -> list[str]:
+        """Heavy models that run on TensorRT, so can share its context memory."""
+        if self.provider_name in ("TensorRT", "TensorRT-Engine"):
+            return list(trt_context_memory_sharing_models)
+        if self.provider_name == trt_rtx.PROVIDER_NAME:
+            return [
+                name
+                for name in trt_context_memory_sharing_models
+                if name not in trt_rtx_models
+            ]
+        return []
+
     def has_mismatched_trt_shared_context_models(self, enabled: bool) -> bool:
         """Returns True if any loaded heavy TRT model does not match `enabled`."""
-        if self.provider_name not in ("TensorRT", "TensorRT-Engine"):
+        shareable = self._trt_shareable_models()
+        if not shareable:
             return False
         target_shared = bool(enabled)
         with self.model_lock:
@@ -4339,19 +4518,20 @@ class ModelsProcessor(QtCore.QObject):
                     or id(session) in self.trt_shared_context_sessions
                 )
                 != target_shared
-                for name in trt_context_memory_sharing_models
+                for name in shareable
             )
 
     def unload_mismatched_trt_shared_context_models(self, enabled: bool) -> list[str]:
         """Force-unloads loaded heavy TRT models whose context sharing state differs from `enabled`."""
-        if self.provider_name not in ("TensorRT", "TensorRT-Engine"):
+        shareable = self._trt_shareable_models()
+        if not shareable:
             return []
 
         target_shared = bool(enabled)
         with self.model_lock:
             mismatched = [
                 name
-                for name in trt_context_memory_sharing_models
+                for name in shareable
                 if (session := self.models.get(name)) is not None
                 and bool(
                     getattr(session, "_vm_trt_shared_context", False)
@@ -5083,9 +5263,22 @@ class ModelsProcessor(QtCore.QObject):
         Called exclusively by the FunctionWorker after it safely unloads active models.
         """
         match provider_name:
-            case "TensorRT" | "TensorRT-Engine":
+            case "TensorRT" | "TensorRT-Engine" | "TensorRT-RTX":
                 if not TENSORRT_AVAILABLE or trt is None:
                     raise RuntimeError("TensorRT is not installed.")
+                if (
+                    provider_name == trt_rtx.PROVIDER_NAME
+                    and not platform_support.has_tensorrt_rtx(self.gpu_id)
+                ):
+                    if trt_rtx.is_installed():
+                        raise RuntimeError(
+                            "TensorRT RTX needs an RTX 30 series card or newer: "
+                            f"GPU {self.gpu_id} cannot use it."
+                        )
+                    raise RuntimeError(
+                        "TensorRT RTX is not installed "
+                        "(onnxruntime-ep-nv-tensorrt-rtx)."
+                    )
                 providers = [
                     ("TensorrtExecutionProvider", self.trt_ep_options),
                     ("CUDAExecutionProvider", dict(self.cuda_ep_options)),

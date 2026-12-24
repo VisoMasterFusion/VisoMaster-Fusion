@@ -18,6 +18,8 @@ onnxsim
 tensorrt-cu13==10.16.1.11
 tensorrt-cu13-bindings==10.16.1.11
 tensorrt-cu13-libs==10.16.1.11
+# Optional TensorRT-RTX provider (RTX 30 series or newer).
+onnxruntime-ep-nv-tensorrt-rtx==0.5.1
 # Optional GPU VRAM video decode/encode (auto-falls back to OpenCV/FFmpeg if unavailable).
 PyNvVideoCodec==3.0.0
 
