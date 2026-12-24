@@ -380,9 +380,7 @@ def _tile_border_centrality_weight(bbox_tile: np.ndarray, crop_size: int) -> flo
     return 0.60 + 0.40 * t
 
 
-def _pairwise_containment(
-    boxes_a: torch.Tensor, boxes_b: torch.Tensor
-) -> torch.Tensor:
+def _pairwise_containment(boxes_a: torch.Tensor, boxes_b: torch.Tensor) -> torch.Tensor:
     """Compute inter_area / min(area_a, area_b) matrix of shape (Na, Nb)."""
     lt = torch.maximum(boxes_a[:, None, :2], boxes_b[None, :, :2])
     rb = torch.minimum(boxes_a[:, None, 2:], boxes_b[None, :, 2:])
@@ -398,9 +396,7 @@ def _pairwise_containment(
     return inter / min_area
 
 
-def _pairwise_area_ratio(
-    boxes_a: torch.Tensor, boxes_b: torch.Tensor
-) -> torch.Tensor:
+def _pairwise_area_ratio(boxes_a: torch.Tensor, boxes_b: torch.Tensor) -> torch.Tensor:
     """Compute min(area_a, area_b) / max(area_a, area_b) matrix of shape (Na, Nb)."""
     area_a = ((boxes_a[:, 2] - boxes_a[:, 0]) * (boxes_a[:, 3] - boxes_a[:, 1])).clamp(
         min=1e-6
@@ -905,9 +901,7 @@ def detect_and_embed_vr_faces(
                 )
                 if eq_bbox is None:
                     continue
-                base_score = (
-                    float(bbox_tile[4]) if bboxes_tile.shape[1] >= 5 else 0.9
-                )
+                base_score = float(bbox_tile[4]) if bboxes_tile.shape[1] >= 5 else 0.9
                 centrality = _tile_border_centrality_weight(bbox_tile, tile_crop_size)
                 tile_found.append(
                     np.append(eq_bbox, base_score * centrality).astype(np.float32)

@@ -186,8 +186,8 @@ class FrameWorker(threading.Thread):
 
         # FW-ROBUST-05: initialize feeder state dict so worker-thread reads never see NameError
         self.local_control_state_from_feeder: dict[str, Any] = {}
-        self.precomputed_embeddings = None
-        self.precomputed_face_metadata = None
+        self.precomputed_embeddings: tuple[str, list[np.ndarray | None]] | None = None
+        self.precomputed_face_metadata: list[dict[str, Any]] | None = None
         self.precomputed_head_bboxes: np.ndarray | None = None
         self.precomputed_all_bboxes: np.ndarray | None = None
         self.precomputed_all_kpss_5: np.ndarray | None = None
@@ -340,9 +340,7 @@ class FrameWorker(threading.Thread):
                             self.precomputed_face_metadata = (
                                 detections_bundle.face_metadata
                             )
-                            self.precomputed_head_bboxes = (
-                                detections_bundle.head_bboxes
-                            )
+                            self.precomputed_head_bboxes = detections_bundle.head_bboxes
                             self.precomputed_all_bboxes = (
                                 detections_bundle.all_detected_bboxes
                             )

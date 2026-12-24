@@ -487,9 +487,7 @@ def test_sclera_wb_profile_2zone_thumbnail_and_embedding_aggregation():
         iris_profile=prof,
     )
     worker = SimpleNamespace(
-        function_worker=SimpleNamespace(
-            face_landmark_detectors=_fake_478_fld(pts)
-        ),
+        function_worker=SimpleNamespace(face_landmark_detectors=_fake_478_fld(pts)),
         main_window=SimpleNamespace(
             input_faces={},
             merged_embeddings={},
@@ -704,9 +702,7 @@ def test_parameters_dict_copy_and_deepcopy_with_temporal_state_and_profile():
 
     embed_btn = SimpleNamespace(embedding_name="Alice", iris_profile=prof)
     worker = SimpleNamespace(
-        function_worker=SimpleNamespace(
-            face_landmark_detectors=_fake_478_fld(pts)
-        ),
+        function_worker=SimpleNamespace(face_landmark_detectors=_fake_478_fld(pts)),
         main_window=SimpleNamespace(
             input_faces={},
             merged_embeddings={"emb1": embed_btn},
@@ -1299,9 +1295,7 @@ def test_tint_bfloat16_and_out_of_bounds_eye_regions():
     worker = SimpleNamespace(
         is_single_frame=True,
         video_processor=SimpleNamespace(recording=False),
-        function_worker=SimpleNamespace(
-            face_landmark_detectors=_fake_478_fld(pts)
-        ),
+        function_worker=SimpleNamespace(face_landmark_detectors=_fake_478_fld(pts)),
         main_window=SimpleNamespace(input_faces={}),
     )
     params = {
@@ -1370,9 +1364,7 @@ def test_clear_sample_cache_called_on_input_faces_clear(monkeypatch):
             cropped_face=crop_bgr,
         )
         worker = SimpleNamespace(
-            function_worker=SimpleNamespace(
-                face_landmark_detectors=_fake_478_fld(pts)
-            ),
+            function_worker=SimpleNamespace(face_landmark_detectors=_fake_478_fld(pts)),
             main_window=SimpleNamespace(input_faces={"f1": card}),
         )
         target = SimpleNamespace(assigned_input_faces={"f1": object()})

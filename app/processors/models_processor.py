@@ -4751,8 +4751,7 @@ class ModelsProcessor(QtCore.QObject):
                     auto_mouth_uses_203 = _is_truthy(
                         m.get("AutoMouthExpressionEnableToggle", False)
                     ) and (
-                        m.get("AutoMouthRestoreModeSelection", "")
-                        != "Face Parser Only"
+                        m.get("AutoMouthRestoreModeSelection", "") != "Face Parser Only"
                     )
                     if (
                         (lm_enabled and lm_sel == "203")

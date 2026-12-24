@@ -1360,8 +1360,10 @@ class FrameEdits:
                     from_points=True,
                     use_mean_eyes=use_mean_eyes,
                 )
-            if source_lmk is None or (
-                hasattr(source_lmk, "__len__") and len(source_lmk) == 0
+            if (
+                source_lmk is None
+                or not hasattr(source_lmk, "__len__")
+                or len(source_lmk) != 203
             ):
                 _, source_lmk, _ = self.function_worker.run_detect_landmark(
                     target,

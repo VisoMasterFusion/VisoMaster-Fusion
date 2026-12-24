@@ -2447,6 +2447,35 @@ def test_perform_recast_symmetric_target_203_and_crop_scale():
     # Both driving and target warps used RecastCropScaleDecimalSlider (1.5), not 2.3
     assert seen_scales == [1.5, 1.5]
 
+    # When from_points=True returns a non-empty non-203 array (e.g. 5 pts), target
+    # detection must retry with from_points=False instead of bailing out early.
+    detect_calls.clear()
+    seen_scales.clear()
+
+    def _fake_detect_short_then_203(img, bbox, det_kpss, **kwargs):
+        detect_calls.append({"det_kpss": det_kpss, **kwargs})
+        if kwargs.get("from_points"):
+            return kps5, kps5, []
+        return kps5, lmk203, []
+
+    worker.run_detect_landmark.side_effect = _fake_detect_short_then_203
+    with patch(
+        "app.processors.frame_edits.faceutil.warp_face_by_face_landmark_x",
+        side_effect=_spy_warp,
+    ):
+        edits.apply_perform_recast(
+            img,
+            img,
+            params,
+            {"LandmarkMeanEyesToggle": False},
+            driving_kps=lmk203,
+            target_kps=kps5,
+        )
+    assert len(detect_calls) == 2
+    assert detect_calls[0]["from_points"] is True
+    assert detect_calls[1]["from_points"] is False
+    assert seen_scales == [1.5, 1.5]
+
 
 def test_detect_face_landmark_203_from_points_uses_inswapper128():
     """FaceLandmark203 with 5-pt from_points=True must warp with inswapper128 (not
@@ -2939,7 +2968,9 @@ def test_frame_edits_uses_target_kps_from_points_first_with_bbox_fallback():
     seen_calls: list[dict] = []
 
     def _fake_lmk(img, bbox, det_kpss, **kwargs):
-        seen_calls.append({"from_points": kwargs.get("from_points"), "det_kpss": det_kpss})
+        seen_calls.append(
+            {"from_points": kwargs.get("from_points"), "det_kpss": det_kpss}
+        )
         if kwargs.get("from_points"):
             return [], [], []
         return kps5, lmk203, []
@@ -2954,7 +2985,9 @@ def test_frame_edits_uses_target_kps_from_points_first_with_bbox_fallback():
         "scale": torch.ones((1, 1)),
         "kp": torch.zeros((1, 21, 3)),
     }
-    worker.lp_appearance_feature_extractor.return_value = torch.zeros((1, 32, 16, 64, 64))
+    worker.lp_appearance_feature_extractor.return_value = torch.zeros(
+        (1, 32, 16, 64, 64)
+    )
     worker.lp_stitching.return_value = torch.zeros((1, 21, 3))
     worker.lp_warp_decode.return_value = torch.zeros((1, 3, 512, 512))
 
@@ -3029,7 +3062,9 @@ def test_shared_geometry_version_redetect_cache_across_denoiser_and_restorers():
     cast(Any, pipeline)._apply_denoiser_pass = MagicMock(
         side_effect=lambda sw, *_a, **_kw: sw
     )
-    worker.function_worker.apply_face_shaping_gpu.side_effect = lambda sw, *_a, **_kw: sw
+    worker.function_worker.apply_face_shaping_gpu.side_effect = lambda sw, *_a, **_kw: (
+        sw
+    )
     shifted_kps = _sample_kps_5() + np.array([[6.0, -4.0]], dtype=np.float32)
     worker.function_worker.run_detect.return_value = (
         np.array([[100.0, 100.0, 412.0, 412.0]], dtype=np.float32),
@@ -3042,7 +3077,10 @@ def test_shared_geometry_version_redetect_cache_across_denoiser_and_restorers():
     def _spy_restorer(sw, *args, **kwargs):
         restorer_calls.append(dict(kwargs))
         # Verify cached_redetected_kps skips run_detect inside FaceRestorers
-        if kwargs.get("redetect_reference") and kwargs.get("cached_redetected_kps") is None:
+        if (
+            kwargs.get("redetect_reference")
+            and kwargs.get("cached_redetected_kps") is None
+        ):
             worker.function_worker.run_detect(sw)
         return sw.clone()
 
@@ -3151,8 +3189,12 @@ def test_raw_kps5_anchors_yaw_and_restore_eyes_under_landmark_position_adj():
     assert np.allclose(seen_yaw_kps[0], raw_kps)
     assert len(seen_restore_eyes_kps) == 1
     # Must reflect raw_kps transformed by tform_original (not shifted adjusted_kps)
-    tform_adj = worker.get_face_similarity_tform(params["SwapModelSelection"], adjusted_kps)
-    expected_dst = np.hstack([raw_kps, np.ones((5, 1), dtype=np.float32)]) @ tform_adj.params[:2].T
+    tform_adj = worker.get_face_similarity_tform(
+        params["SwapModelSelection"], adjusted_kps
+    )
+    expected_dst = (
+        np.hstack([raw_kps, np.ones((5, 1), dtype=np.float32)]) @ tform_adj.params[:2].T
+    )
     assert np.allclose(seen_restore_eyes_kps[0], expected_dst, atol=1e-4)
 
 
@@ -3326,9 +3368,10 @@ def test_perform_recast_increments_geometry_version_and_iris_runs_post_swap():
         None,
     )
     restorer_calls: list[dict] = []
-    worker.function_worker.apply_facerestorer.side_effect = (
-        lambda sw, *a, **kw: (restorer_calls.append(dict(kw)), sw.clone())[1]
-    )
+    worker.function_worker.apply_facerestorer.side_effect = lambda sw, *a, **kw: (
+        restorer_calls.append(dict(kw)),
+        sw.clone(),
+    )[1]
 
     iris_calls: list[dict] = []
 
@@ -3401,7 +3444,12 @@ def test_collect_nearby_neighbor_kps5_deduplicates_shifted_4k_neighbor_by_bbox_i
     extra_bboxes = np.array(
         [
             [50.0, 50.0, 350.0, 350.0],
-            [274.0, 52.0, 572.0, 352.0],  # same face B (IoU > 0.95), shifted >5px centroid
+            [
+                274.0,
+                52.0,
+                572.0,
+                352.0,
+            ],  # same face B (IoU > 0.95), shifted >5px centroid
         ],
         dtype=np.float32,
     )

@@ -59,7 +59,9 @@ class FaceDetectors:
         """
         with self._ort_model_lock:
             loaded_models = getattr(self, "_loaded_detector_models", None)
-            models_to_unload = set(loaded_models) if loaded_models is not None else set()
+            models_to_unload = (
+                set(loaded_models) if loaded_models is not None else set()
+            )
             if self.current_detector_model:
                 models_to_unload.add(self.current_detector_model)
             if loaded_models is not None:
@@ -840,10 +842,10 @@ class FaceDetectors:
         model_name = detector["model_name"]
         # FD-RACE-01: serialise model switch without holding _ort_model_lock across
         # unload_model() (which acquires mp.model_lock -> prevents AB-BA deadlock).
-        # Avoid evicting a resident VR180 bbox-only detector when a worker runs a
-        # one-off bypass_bytetrack 5-pt crop detection (e.g. RetinaFace), and avoid
-        # evicting RetinaFace when VR180 switches into a bbox-only detector while
-        # VR180ModeEnableToggle is active (since VR perspective crops need RetinaFace).
+        # Keep a VR180 bbox-only detector and RetinaFace co-resident across repeated
+        # VR frames (since VR perspective crops / Reference restorers need RetinaFace
+        # alongside the bbox-only detector), while cleanly evicting both on a switch
+        # to any other detector or on unload_models().
         _vr_bbox_only_models = ("YoloFace11nVR180", "YoloFace12nVR180")
         with self._ort_model_lock:
             loaded_models = getattr(self, "_loaded_detector_models", None)
@@ -854,22 +856,21 @@ class FaceDetectors:
             keep_resident_vr = (
                 bypass_bytetrack
                 and prev_detector_model in _vr_bbox_only_models
-                and model_name not in _vr_bbox_only_models
+                and model_name == "RetinaFace"
             )
-            keep_retinaface_for_vr = (
-                bypass_bytetrack
-                and bool(control.get("VR180ModeEnableToggle", False))
-                and prev_detector_model == "RetinaFace"
-                and model_name in _vr_bbox_only_models
+            keep_retinaface_for_vr = model_name in _vr_bbox_only_models and (
+                "RetinaFace" in loaded_models or prev_detector_model == "RetinaFace"
             )
             models_to_keep = {model_name}
-            if (keep_resident_vr or keep_retinaface_for_vr) and prev_detector_model:
+            if keep_resident_vr and prev_detector_model:
                 models_to_keep.add(prev_detector_model)
+            if keep_retinaface_for_vr:
+                models_to_keep.add("RetinaFace")
             stale_models = set(loaded_models) - models_to_keep
             if prev_detector_model and prev_detector_model not in models_to_keep:
                 stale_models.add(prev_detector_model)
             loaded_models.difference_update(stale_models)
-            loaded_models.add(model_name)
+            loaded_models.update(models_to_keep)
             if not keep_resident_vr:
                 self.current_detector_model = model_name
         for stale_model in stale_models:
@@ -878,6 +879,8 @@ class FaceDetectors:
         if not ort_session:
             with self._ort_model_lock:
                 self._loaded_detector_models.discard(model_name)
+                if self.current_detector_model == model_name:
+                    self.current_detector_model = None
             print(
                 f"[ERROR] {model_name} model failed to load or is not available. Skipping detection."
             )

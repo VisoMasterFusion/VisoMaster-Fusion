@@ -880,7 +880,10 @@ def test_ema_expression_responsive_203_and_translated_fallback():
     params = {"1": {"FaceExpressionEnableBothToggle": True}}
     frame = np.zeros((256, 256, 3), dtype=np.uint8)
 
-    with patch(FIND_BEST_MATCH_PATH, return_value=(SimpleNamespace(face_id="1"), params["1"], 95.0)):
+    with patch(
+        FIND_BEST_MATCH_PATH,
+        return_value=(SimpleNamespace(face_id="1"), params["1"], 95.0),
+    ):
         seq["step"] = 0
         det.run(frame, ctrl, params, frame_number=0)
 
@@ -937,7 +940,9 @@ def test_run_bundle_returns_typed_frame_detections_and_stateless_preserves_state
     assert isinstance(bundle_seq, FrameDetections)
     assert bypass_flags[-1] is False
     assert bundle_seq.bboxes is not None and bundle_seq.bboxes.shape == (1, 4)
-    assert bundle_seq.head_bboxes is not None and np.allclose(bundle_seq.head_bboxes, head_box)
+    assert bundle_seq.head_bboxes is not None and np.allclose(
+        bundle_seq.head_bboxes, head_box
+    )
     assert bundle_seq.embeddings is not None and len(bundle_seq.embeddings[1]) == 1
     assert len(bundle_seq.face_metadata) == 1
     assert "tid_42" in det._smoothed_kps
@@ -959,7 +964,10 @@ def test_run_bundle_returns_typed_frame_detections_and_stateless_preserves_state
     )
     assert isinstance(bundle_stateless, FrameDetections)
     assert bypass_flags[-1] is True
-    assert bundle_stateless.bboxes is not None and bundle_stateless.bboxes.shape == (1, 4)
+    assert bundle_stateless.bboxes is not None and bundle_stateless.bboxes.shape == (
+        1,
+        4,
+    )
     assert bundle_stateless.head_bboxes is not None
     assert bundle_stateless.face_metadata[0]["track_id"] is None
     assert set(det._smoothed_kps.keys()) == set(saved_smoothed.keys())
@@ -1091,7 +1099,9 @@ def test_snapshot_restore_tracking_state_defaults_and_preserves_extra_fields():
     det._smoothed_track_missed["tid_1"] = 3
     det._last_rotation_key = (True, 90)
     det._last_smoothing_config = ("RetinaFace", True, "203", False, False)
-    det._last_frame_head_bboxes = np.array([[1.0, 2.0, 3.0, 4.0, 0.9]], dtype=np.float32)
+    det._last_frame_head_bboxes = np.array(
+        [[1.0, 2.0, 3.0, 4.0, 0.9]], dtype=np.float32
+    )
     snap = det.snapshot_tracking_state()
 
     det.reset_state()
@@ -1123,7 +1133,11 @@ def test_show_bboxes_in_playback_and_all_detected_neighbor_preservation():
 
     def _run_lm(_img, bbox, _kps, **_k):
         lm_boxes_seen.append(float(bbox[0]))
-        return k5_a.copy(), np.full((68, 2), 50.0, dtype=np.float32), np.full(68, 0.9, dtype=np.float32)
+        return (
+            k5_a.copy(),
+            np.full((68, 2), 50.0, dtype=np.float32),
+            np.full(68, 0.9, dtype=np.float32),
+        )
 
     fw = SimpleNamespace(
         run_detect=lambda *_a, **_k: (
@@ -1144,12 +1158,18 @@ def test_show_bboxes_in_playback_and_all_detected_neighbor_preservation():
     frame = np.zeros((256, 256, 3), dtype=np.uint8)
 
     # 1. show_bboxes=False: filtered output has only target A, but all_detected_* has BOTH A and B
-    ctrl_no_box = _base_control(LandmarkDetectToggle=False, ShowAllDetectedFacesBBoxToggle=False)
+    ctrl_no_box = _base_control(
+        LandmarkDetectToggle=False, ShowAllDetectedFacesBBoxToggle=False
+    )
     b1 = det.run_bundle(frame, ctrl_no_box, {}, frame_number=0)
     assert b1 is not None
     assert b1.bboxes is not None and b1.bboxes.shape == (1, 4)
     assert b1.all_detected_bboxes is not None and b1.all_detected_bboxes.shape == (2, 4)
-    assert b1.all_detected_kpss_5 is not None and b1.all_detected_kpss_5.shape == (2, 5, 2)
+    assert b1.all_detected_kpss_5 is not None and b1.all_detected_kpss_5.shape == (
+        2,
+        5,
+        2,
+    )
 
     # 2. show_bboxes=True in playback: includes unmatched B for overlay, but does NOT add B
     # to _temporal_memory or _track_identity_memory and skips Step 3 heavy landmarks for B.
@@ -1167,7 +1187,11 @@ def test_show_bboxes_in_playback_and_all_detected_neighbor_preservation():
     # Face A (10.0) ran Step 3 dense landmarks; unmatched Face B (100.0) only ran Step 2 retry
     # and was skipped in Step 3 (its dense kpss stays 5-pt fallback, while Face A got 68-pt).
     assert lm_boxes_seen.count(10.0) == 1
-    assert b2.kpss is not None and b2.kpss[0].shape == (68, 2) and b2.kpss[1].shape == (5, 2)
+    assert (
+        b2.kpss is not None
+        and b2.kpss[0].shape == (68, 2)
+        and b2.kpss[1].shape == (5, 2)
+    )
     assert len(det._temporal_memory) == 1
     assert set(det._track_identity_memory.keys()) == {11}
 
@@ -1280,7 +1304,11 @@ def test_step4_ema_drops_unrequested_203_and_caps_consecutive_203_misses():
         "2": {"FaceExpressionEnableBothToggle": True},
     }
     b0 = det.run_bundle(frame, ctrl, params_both, frame_number=0)
-    assert b0 is not None and not np.all(b0.kpss_203[0] == 0) and not np.all(b0.kpss_203[1] == 0)
+    assert (
+        b0 is not None
+        and not np.all(b0.kpss_203[0] == 0)
+        and not np.all(b0.kpss_203[1] == 0)
+    )
 
     # Frame 1: Face A disables 203 while Face B keeps it -> Face A must be ALL ZEROS
     state["shift"] = 2.0
@@ -1304,7 +1332,10 @@ def test_step4_ema_drops_unrequested_203_and_caps_consecutive_203_misses():
 
     state["shift"] += 1.0
     b_over = det.run_bundle(
-        frame, ctrl, params_b_only, frame_number=2 + SequentialDetector._MAX_203_MISS_FRAMES
+        frame,
+        ctrl,
+        params_b_only,
+        frame_number=2 + SequentialDetector._MAX_203_MISS_FRAMES,
     )
     assert b_over is not None
     assert np.all(b_over.kpss_203[1] == 0)
@@ -1316,26 +1347,26 @@ def test_cpu_roi_hrffa_passes_empty_heads_when_head_unassigned_and_m9a_params():
     (never None) when DEIMv2 already ran with no head assigned; and face_requires_203
     respects default_params when local_params_for_worker is None or int-keyed."""
     box = np.array([20.0, 20.0, 100.0, 100.0], dtype=np.float32)
-    k5 = np.array(
-        [[40, 45], [80, 45], [60, 62], [45, 82], [75, 82]], dtype=np.float32
-    )
+    k5 = np.array([[40, 45], [80, 45], [60, 62], [45, 82], [75, 82]], dtype=np.float32)
     emb = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
     t1 = SimpleNamespace(face_id="1", get_embedding=lambda _m: emb)
 
     seen_heads: list = []
+    seen_hrffa_shapes: list[tuple[int, ...]] = []
     seen_203_calls = {"n": 0}
 
-    def _run_lm(_img, _bbox, _kps, detect_mode="hrffa", head_bboxes=None, **_k):
+    def _run_lm(img, _bbox, _kps, detect_mode="hrffa", head_bboxes=None, **_k):
         if detect_mode == "hrffa":
             seen_heads.append(head_bboxes)
+            seen_hrffa_shapes.append(tuple(img.shape))
             return k5.copy(), np.full((68, 2), 50.0, dtype=np.float32), []
         if detect_mode == "203":
             seen_203_calls["n"] += 1
             return k5.copy(), np.full((203, 2), 50.0, dtype=np.float32), []
         return [], [], []
 
-    # Distant head box so assign_head_bboxes_to_faces assigns None to our face
-    distant_head = np.array([[200.0, 200.0, 250.0, 250.0, 0.9]], dtype=np.float32)
+    # Distant head box (in 640x640 det space) so assign_head_bboxes_to_faces assigns None
+    distant_head = np.array([[500.0, 500.0, 600.0, 600.0, 0.9]], dtype=np.float32)
     fw = SimpleNamespace(
         run_detect=lambda *_a, **_k: (
             np.stack([box]),
@@ -1353,29 +1384,209 @@ def test_cpu_roi_hrffa_passes_empty_heads_when_head_unassigned_and_m9a_params():
     det.main_window.default_parameters = SimpleNamespace(
         data={"FaceExpressionEnableBothToggle": True, "SimilarityThresholdSlider": 50}
     )
-    frame = np.zeros((256, 256, 3), dtype=np.uint8)
+    # 720x720 (> target_det_side == 640) ensures use_cpu_roi_detection == True!
+    frame = np.zeros((720, 720, 3), dtype=np.uint8)
     ctrl = _base_control(
         LandmarkDetectToggle=True,
         LandmarkDetectModelSelection="hrffa",
     )
 
-    # M9a: local_params_for_worker=None with default_params requiring 203 triggers BOTH
-    # preuploaded_roi hrffa AND 203 extraction.
+    # Case 1 (preuploaded_roi branch): local_params_for_worker=None with default_params
+    # requiring 203 triggers shared ROI upload -> preuploaded_roi hrffa + 203 extraction.
     bundle = det.run_bundle(frame, ctrl, None, frame_number=0)
     assert bundle is not None
-    assert len(seen_heads) >= 1
-    assert all(
-        isinstance(h, np.ndarray) and h.shape == (0, 5) for h in seen_heads
-    )
+    assert len(seen_heads) == 1
+    assert isinstance(seen_heads[0], np.ndarray) and seen_heads[0].shape == (0, 5)
+    assert seen_hrffa_shapes[0][1] < 720 and seen_hrffa_shapes[0][2] < 720
     assert seen_203_calls["n"] == 1
 
-    # Also test int-keyed local_params_for_worker with string face_id="1"
+    # Case 2 (direct use_cpu_roi_detection branch, preuploaded_roi=None): 203 disabled
+    seen_heads.clear()
+    seen_hrffa_shapes.clear()
     seen_203_calls["n"] = 0
     det.main_window.default_parameters = SimpleNamespace(
         data={"SimilarityThresholdSlider": 50}
     )
+    bundle_no_203 = det.run_bundle(
+        frame, ctrl, {"1": {"FaceExpressionEnableBothToggle": False}}, frame_number=1
+    )
+    assert bundle_no_203 is not None
+    assert len(seen_heads) == 1
+    assert isinstance(seen_heads[0], np.ndarray) and seen_heads[0].shape == (0, 5)
+    assert seen_hrffa_shapes[0][1] < 720 and seen_hrffa_shapes[0][2] < 720
+    assert seen_203_calls["n"] == 0
+
+    # Case 3: int-keyed local_params_for_worker with string face_id="1"
+    seen_203_calls["n"] = 0
     bundle2 = det.run_bundle(
-        frame, ctrl, {1: {"FaceExpressionEnableBothToggle": True}}, frame_number=1
+        frame, ctrl, {1: {"FaceExpressionEnableBothToggle": True}}, frame_number=2
     )
     assert bundle2 is not None
     assert seen_203_calls["n"] == 1
+
+
+def test_m9a_parameters_dict_preserved_and_unconfigured_face_no_203_bleed():
+    """M9a edge cases: ParametersDict._default_parameters is never stripped (whether
+    default_params is empty or non-empty), and an unconfigured face (fp_i=None) with
+    empty default_params does not bleed another face's requires_203."""
+    box_a = np.array([20.0, 20.0, 90.0, 90.0], dtype=np.float32)
+    box_b = np.array([150.0, 20.0, 220.0, 90.0], dtype=np.float32)
+    k5_a = np.array(
+        [[35, 40], [75, 40], [55, 55], [40, 72], [70, 72]], dtype=np.float32
+    )
+    k5_b = k5_a + np.array([130.0, 0.0], dtype=np.float32)
+    emb_a = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    emb_b = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+    t1 = SimpleNamespace(face_id="1", get_embedding=lambda _m: emb_a)
+    t2 = SimpleNamespace(face_id="2", get_embedding=lambda _m: emb_b)
+
+    seen_203_calls = {"n": 0}
+
+    def _run_lm(_img, _bbox, _kps, detect_mode="203", **_k):
+        if detect_mode == "203":
+            seen_203_calls["n"] += 1
+            return k5_a.copy(), np.full((203, 2), 42.0, dtype=np.float32), []
+        return [], [], []
+
+    fw = SimpleNamespace(
+        run_detect=lambda *_a, **_k: (
+            np.stack([box_a, box_b]),
+            np.stack([k5_a, k5_b]),
+            None,
+            np.array([0.95, 0.95], dtype=np.float32),
+            [11, 12],
+        ),
+        run_recognize_direct=lambda _img, kps, *_a, **_k: (
+            (emb_a.copy() if float(kps[0, 0]) < 100.0 else emb_b.copy()),
+            None,
+        ),
+        run_detect_landmark=_run_lm,
+        findCosineDistance=lambda a, b: float(np.dot(a, b) * 100.0),
+    )
+
+    frame = np.zeros((256, 256, 3), dtype=np.uint8)
+    ctrl = _base_control(LandmarkDetectToggle=False)
+
+    def _fake_match(emb, *_a, **_k):
+        if float(emb[0]) > 0.5:
+            return t1, {}, 95.0
+        return t2, {}, 95.0
+
+    # 1. ParametersDict with key ONLY in _default_parameters + empty default_params ->
+    #    must preserve _default_parameters, AND unconfigured face "2" must NOT bleed 203!
+    det = _make_detector(fw, {"1": t1, "2": t2})
+    det.main_window.default_parameters = ParametersDict({}, {})
+    pd_f1 = ParametersDict({}, {"FaceExpressionEnableBothToggle": True})
+    with patch(FIND_BEST_MATCH_PATH, side_effect=_fake_match):
+        b1 = det.run_bundle(frame, ctrl, {"1": pd_f1}, frame_number=0)
+    assert b1 is not None
+    assert seen_203_calls["n"] == 1
+    assert not np.all(b1.kpss_203[0] == 0)
+    assert np.all(b1.kpss_203[1] == 0)
+
+    # 2. Same ParametersDict with NON-EMPTY default_params (missing the 203 key) ->
+    #    must STILL preserve fp_i._default_parameters!
+    seen_203_calls["n"] = 0
+    det.main_window.default_parameters = ParametersDict(
+        {"SimilarityThresholdSlider": 50}, {"SimilarityThresholdSlider": 50}
+    )
+    b2 = det.run_bundle(frame, ctrl, {"1": pd_f1}, frame_number=1)
+    assert b2 is not None
+    assert seen_203_calls["n"] == 1
+    assert not np.all(b2.kpss_203[0] == 0)
+    assert np.all(b2.kpss_203[1] == 0)
+
+
+def test_dense_kps_203_misses_cleared_on_all_exit_paths_and_snapshotted():
+    """HIGH-3 cleanup: _dense_kps_203_misses is snapshotted/restored for offline scans
+    and cleared/popped on smoothing-config change, zero-face TTL expiry, and no-target exit."""
+    box = np.array([20.0, 20.0, 100.0, 100.0], dtype=np.float32)
+    k5 = np.array([[40, 45], [80, 45], [60, 62], [45, 82], [75, 82]], dtype=np.float32)
+    lmk_203 = np.full((203, 2), 60.0, dtype=np.float32)
+    emb = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    t1 = SimpleNamespace(face_id="1", get_embedding=lambda _m: emb)
+
+    state = {"empty": False, "miss_203": False}
+
+    def _run_det(*_a, **_k):
+        if state["empty"]:
+            return (
+                np.empty((0, 4), dtype=np.float32),
+                np.empty((0, 5, 2), dtype=np.float32),
+                None,
+                np.empty((0,), dtype=np.float32),
+                [],
+            )
+        return (
+            np.stack([box]),
+            np.stack([k5]),
+            None,
+            np.array([0.95], dtype=np.float32),
+            [11],
+        )
+
+    def _run_lm(_img, _bbox, _kps, detect_mode="203", **_k):
+        if detect_mode == "203":
+            if state["miss_203"]:
+                return [], [], []
+            return k5.copy(), lmk_203.copy(), []
+        return k5.copy(), np.full((68, 2), 50.0, dtype=np.float32), []
+
+    fw = SimpleNamespace(
+        run_detect=_run_det,
+        run_recognize_direct=lambda *_a, **_k: (emb.copy(), None),
+        run_detect_landmark=_run_lm,
+        findCosineDistance=lambda a, b: float(np.dot(a, b) * 100.0),
+    )
+    det = _make_detector(fw, {"1": t1})
+    frame = np.zeros((256, 256, 3), dtype=np.uint8)
+    params = {"1": {"FaceExpressionEnableBothToggle": True}}
+    ctrl = _base_control(
+        LandmarkDetectToggle=False,
+        LandmarkDetectModelSelection="68",
+        KPSSmoothingEnableToggle=True,
+        KPSEmaAlphaSlider=50,
+    )
+
+    def _seed_miss(start_frame: int) -> None:
+        state["empty"] = False
+        state["miss_203"] = False
+        det.run_bundle(frame, ctrl, params, frame_number=start_frame)
+        state["miss_203"] = True
+        det.run_bundle(frame, ctrl, params, frame_number=start_frame + 1)
+        assert det._dense_kps_203_misses.get("tid_11") == 1
+
+    # 1. snapshot_tracking_state / restore_tracking_state preserves _dense_kps_203_misses
+    _seed_miss(0)
+    snap = det.snapshot_tracking_state()
+    det._dense_kps_203_misses["tid_11"] = 99
+    det.restore_tracking_state(snap)
+    assert det._dense_kps_203_misses == {"tid_11": 1}
+
+    # 2. Smoothing-config change clears _dense_kps_203_misses (L1020)
+    ctrl_changed = dict(ctrl, LandmarkDetectModelSelection="98")
+    state["miss_203"] = False
+    det.run_bundle(frame, ctrl_changed, params, frame_number=2)
+    assert det._dense_kps_203_misses.get("tid_11") == 0
+    # Verify clearing even when subsequent frame has no faces
+    det.reset_state()
+    _seed_miss(10)
+    state["empty"] = True
+    det.run_bundle(frame, ctrl_changed, params, frame_number=12)
+    assert det._dense_kps_203_misses == {}
+
+    # 3. Zero-face TTL expiry pops expired track from _dense_kps_203_misses (L2030)
+    det.reset_state()
+    _seed_miss(20)
+    state["empty"] = True
+    for step in range(SequentialDetector._KPS_TRACK_TTL + 1):
+        det.run_bundle(frame, ctrl, params, frame_number=22 + step)
+    assert "tid_11" not in det._dense_kps_203_misses
+    assert "tid_11" not in det._smoothed_dense_kps_203
+
+    # 4. No-target strict early exit clears _dense_kps_203_misses (L995)
+    det.reset_state()
+    _seed_miss(40)
+    det.run_bundle(frame, ctrl, params, frame_number=42, target_faces_override={})
+    assert det._dense_kps_203_misses == {}
+    assert det._smoothed_dense_kps_203 == {}

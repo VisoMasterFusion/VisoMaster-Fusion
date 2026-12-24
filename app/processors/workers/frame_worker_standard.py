@@ -301,7 +301,11 @@ class StandardProcessor:
                 _raw_hb = _seq_meta_hb[0]["head_bboxes"]
             if _raw_hb is not None:
                 head_bboxes = np.asarray(_raw_hb, dtype=np.float32).copy()
-                if scale_applied and head_bboxes.ndim == 2 and head_bboxes.shape[1] >= 4:
+                if (
+                    scale_applied
+                    and head_bboxes.ndim == 2
+                    and head_bboxes.shape[1] >= 4
+                ):
                     head_bboxes[:, [0, 2]] *= post_rot_w / float(max(orig_rot_w, 1.0))
                     head_bboxes[:, [1, 3]] *= post_rot_h / float(max(orig_rot_h, 1.0))
         else:
@@ -546,7 +550,10 @@ class StandardProcessor:
                             else:
                                 kpss_list.append(
                                     np.zeros(
-                                        (landmark_point_counts.get(landmark_mode, 5), 2),
+                                        (
+                                            landmark_point_counts.get(landmark_mode, 5),
+                                            2,
+                                        ),
                                         dtype=np.float32,
                                     )
                                 )

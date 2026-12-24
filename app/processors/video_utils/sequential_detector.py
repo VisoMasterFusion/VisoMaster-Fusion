@@ -13,6 +13,7 @@ import torch.nn.functional as F
 from torchvision.transforms import v2
 
 from app.helpers.miscellaneous import (
+    ParametersDict,
     assign_faces_to_targets,
     find_best_target_match,
     is_detected_face_eligible_for_matching,
@@ -201,6 +202,7 @@ class SequentialDetector:
             "last_local_track_bboxes": copy.deepcopy(self._last_local_track_bboxes),
             "last_frame_face_metadata": copy.deepcopy(self._last_frame_face_metadata),
             "smoothed_track_missed": copy.deepcopy(self._smoothed_track_missed),
+            "dense_kps_203_misses": copy.deepcopy(self._dense_kps_203_misses),
             "last_rotation_key": self._last_rotation_key,
             "last_smoothing_config": self._last_smoothing_config,
             "last_frame_head_bboxes": (
@@ -225,6 +227,10 @@ class SequentialDetector:
         if "smoothed_track_missed" in snapshot:
             self._smoothed_track_missed = copy.deepcopy(
                 dict(snapshot.get("smoothed_track_missed", {}))
+            )
+        if "dense_kps_203_misses" in snapshot:
+            self._dense_kps_203_misses = copy.deepcopy(
+                dict(snapshot.get("dense_kps_203_misses", {}))
             )
         if "last_rotation_key" in snapshot:
             self._last_rotation_key = snapshot.get("last_rotation_key")
@@ -530,9 +536,7 @@ class SequentialDetector:
                 ) -> List[Tuple[int, numpy.ndarray]]:
                     if fnum is None:
                         return hist_list
-                    updated = [
-                        (hf, hd) for hf, hd in hist_list if hf != fnum
-                    ]
+                    updated = [(hf, hd) for hf, hd in hist_list if hf != fnum]
                     updated.append((int(fnum), data_arr.copy()))
                     updated.sort(key=lambda item: item[0])
                     if len(updated) > self._VR_HISTORY_MAX:
@@ -578,9 +582,7 @@ class SequentialDetector:
                             blended = (
                                 alpha_blend * cur_rays + (1.0 - alpha_blend) * pred_data
                             )
-                            b_norms = numpy.linalg.norm(
-                                blended, axis=-1, keepdims=True
-                            )
+                            b_norms = numpy.linalg.norm(blended, axis=-1, keepdims=True)
                             smoothed_rays = (
                                 blended / numpy.maximum(b_norms, 1e-8)
                             ).astype(numpy.float32)
@@ -953,9 +955,20 @@ class SequentialDetector:
 
         _dp_obj = getattr(self.main_window, "default_parameters", None)
         _dp_data = getattr(_dp_obj, "data", None)
-        default_params: Dict[str, Any] = (
-            dict(_dp_data) if isinstance(_dp_data, Mapping) else {}
-        )
+        default_params: Dict[str, Any]
+        if isinstance(_dp_obj, ParametersDict):
+            _dp_fallback = getattr(_dp_obj, "_default_parameters", None)
+            default_params = (
+                {**_dp_fallback, **_dp_obj.data}
+                if isinstance(_dp_fallback, Mapping)
+                else dict(_dp_obj.data)
+            )
+        elif isinstance(_dp_data, Mapping):
+            default_params = dict(_dp_data)
+        elif isinstance(_dp_obj, Mapping):
+            default_params = dict(_dp_obj)
+        else:
+            default_params = {}
 
         # Check if any target face (explicitly configured or falling back to default_params)
         # requires pre-swap 203-point landmarks. Evaluated per matched face in Step 3.
@@ -993,6 +1006,7 @@ class SequentialDetector:
                 self._smoothed_kps.clear()
                 self._smoothed_dense_kps.clear()
                 self._smoothed_dense_kps_203.clear()
+                self._dense_kps_203_misses.clear()
                 self._smoothed_track_missed.clear()
 
             return FrameDetections(
@@ -1018,6 +1032,7 @@ class SequentialDetector:
                 self._smoothed_kps.clear()
                 self._smoothed_dense_kps.clear()
                 self._smoothed_dense_kps_203.clear()
+                self._dense_kps_203_misses.clear()
                 self._smoothed_track_missed.clear()
             self._last_smoothing_config = smoothing_config
         detector_input_size = resolve_detector_input_size(control, str(detect_mode))
@@ -2028,6 +2043,7 @@ class SequentialDetector:
                     self._smoothed_kps.pop(tk, None)
                     self._smoothed_dense_kps.pop(tk, None)
                     self._smoothed_dense_kps_203.pop(tk, None)
+                    self._dense_kps_203_misses.pop(tk, None)
                     self._smoothed_track_missed.pop(tk, None)
                 self._last_frame_face_metadata = []
 
@@ -2105,11 +2121,22 @@ class SequentialDetector:
                         except ValueError:
                             pass
                 if isinstance(fp_i, Mapping):
-                    effective_fp_i = (
-                        {**default_params, **fp_i}
-                        if isinstance(default_params, Mapping)
-                        else fp_i
-                    )
+                    effective_fp_i: Mapping[str, Any]
+                    if isinstance(fp_i, ParametersDict):
+                        if default_params:
+                            fp_defaults = getattr(fp_i, "_default_parameters", None)
+                            merged_defaults = (
+                                {**default_params, **fp_defaults}
+                                if isinstance(fp_defaults, Mapping)
+                                else default_params
+                            )
+                            effective_fp_i = ParametersDict(fp_i.data, merged_defaults)
+                        else:
+                            effective_fp_i = fp_i
+                    else:
+                        effective_fp_i = (
+                            {**default_params, **fp_i} if default_params else fp_i
+                        )
                     face_requires_203 = self._face_params_require_203(
                         effective_fp_i, is_master_edit_active
                     )
@@ -2118,8 +2145,8 @@ class SequentialDetector:
                         self._face_params_require_203(
                             default_params, is_master_edit_active
                         )
-                        if isinstance(default_params, Mapping) and default_params
-                        else bool(requires_203)
+                        if default_params
+                        else False
                     )
             else:
                 face_requires_203 = bool(requires_203)
@@ -2402,9 +2429,7 @@ class SequentialDetector:
                         frame_face_embeddings[0],
                         [
                             e
-                            for e, keep in zip(
-                                frame_face_embeddings[1], valid_mask
-                            )
+                            for e, keep in zip(frame_face_embeddings[1], valid_mask)
                             if bool(keep)
                         ],
                     )
@@ -2511,7 +2536,10 @@ class SequentialDetector:
                         continue
 
                     meta_i = valid_face_meta[_i] if _i < len(valid_face_meta) else {}
-                    if len(target_faces) > 0 and meta_i.get("match_status") == "unmatched":
+                    if (
+                        len(target_faces) > 0
+                        and meta_i.get("match_status") == "unmatched"
+                    ):
                         continue
                     tid_i = meta_i.get("track_id")
                     track_key: Any = (
@@ -2672,9 +2700,9 @@ class SequentialDetector:
                                             new_smoothed_kps[track_key] - _prev_kps,
                                             axis=0,
                                         )
-                                        translated_203 = (
-                                            prev_203 + delta_kps5
-                                        ).astype(numpy.float32, copy=False)
+                                        translated_203 = (prev_203 + delta_kps5).astype(
+                                            numpy.float32, copy=False
+                                        )
                                         new_smoothed_dense_kps_203[track_key] = (
                                             translated_203
                                         )
@@ -2737,9 +2765,9 @@ class SequentialDetector:
                         self._smoothed_track_missed[prev_tk] = missed
                         new_smoothed_kps[prev_tk] = prev_arr
                         if prev_tk in self._smoothed_dense_kps:
-                            new_smoothed_dense_kps[prev_tk] = (
-                                self._smoothed_dense_kps[prev_tk]
-                            )
+                            new_smoothed_dense_kps[prev_tk] = self._smoothed_dense_kps[
+                                prev_tk
+                            ]
                         if prev_tk in self._smoothed_dense_kps_203:
                             new_smoothed_dense_kps_203[prev_tk] = (
                                 self._smoothed_dense_kps_203[prev_tk]

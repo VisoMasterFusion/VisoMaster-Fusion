@@ -184,7 +184,7 @@ def _make_bare_frame_worker(main_window) -> FrameWorker:
     worker._last_scaling_control = None
     worker._resize_cache = OrderedDict()
     worker_any._gabor_kernels_cache = OrderedDict()
-    worker._smoothed_kps = {}
+    worker_any._smoothed_kps = {}
     worker_any._color_stats_ema = {}
     worker.t512 = MagicMock()
     worker.t384 = MagicMock()
@@ -1709,7 +1709,10 @@ def test_vr_single_frame_skips_ema_and_iris_only_skips_pre_swap_203():
     seq_det = MagicMock()
     worker.video_processor.sequential_detector = seq_det
 
-    raw_kps = np.ones((5, 2), dtype=np.float32) * 256.0
+    raw_kps = np.array(
+        [[200, 210], [312, 210], [256, 256], [215, 310], [297, 310]],
+        dtype=np.float32,
+    )
     worker.function_worker.run_detect.return_value = (
         np.array([[100.0, 100.0, 200.0, 200.0, 0.95]], dtype=np.float32),
         None,
@@ -1742,6 +1745,8 @@ def test_vr_single_frame_skips_ema_and_iris_only_skips_pre_swap_203():
     ):
         vr.process_frame_vr180(equirect, None, ctrl, threading.Event())
 
+    # Face must actually pass Phase 1 and reach swap_core (non-vacuous check)
+    assert worker.swap_core.call_count == 1
     # Paused single-frame must not call smooth_vr_crop_landmarks
     seq_det.smooth_vr_crop_landmarks.assert_not_called()
     # IrisColor-only must not trigger pre-swap detect_mode="203"
@@ -1890,7 +1895,10 @@ def test_vr_phase1_excludes_self_duplicate_neighbors_and_retries_corrupt_landmar
     good_kps = np.array(
         [[210, 210], [300, 210], [255, 255], [220, 310], [290, 310]], dtype=np.float32
     )
-    assert VRProcessor._is_valid_phase1_kps5(good_kps, 512, target, [real_neighbor]) is True
+    assert (
+        VRProcessor._is_valid_phase1_kps5(good_kps, 512, target, [real_neighbor])
+        is True
+    )
 
     # Out-of-bounds landmarks fail
     oob_kps = good_kps + 400.0
@@ -1944,7 +1952,10 @@ def test_vr_phase1_excludes_self_duplicate_neighbors_and_retries_corrupt_landmar
         )
 
     assert worker.function_worker.run_detect_landmark.call_count == 2
-    assert "neighbor_bboxes" not in worker.function_worker.run_detect_landmark.call_args_list[1].kwargs
+    assert (
+        "neighbor_bboxes"
+        not in worker.function_worker.run_detect_landmark.call_args_list[1].kwargs
+    )
     assert worker.swap_core.call_count == 1
 
 
@@ -1962,8 +1973,14 @@ def test_vr_phase1_retry_validation_collapsed_kps_distant_bbox_and_vstack():
     neighbor = np.array([390.0, 150.0, 500.0, 360.0], dtype=np.float32)
 
     # HIGH-5: all-zero and collapsed landmarks rejected
-    assert _is_valid_phase1_kps5(np.zeros((5, 2), dtype=np.float32), 512, target, []) is False
-    assert _is_valid_phase1_kps5(np.full((5, 2), 250.0, dtype=np.float32), 512, target, []) is False
+    assert (
+        _is_valid_phase1_kps5(np.zeros((5, 2), dtype=np.float32), 512, target, [])
+        is False
+    )
+    assert (
+        _is_valid_phase1_kps5(np.full((5, 2), 250.0, dtype=np.float32), 512, target, [])
+        is False
+    )
 
     # M6: distant 8K face (~0.10 * cs) is plausible; tiny degenerate (<0.05 * cs) rejected
     distant_box = np.array([230.0, 230.0, 282.0, 282.0], dtype=np.float32)
@@ -1973,7 +1990,12 @@ def test_vr_phase1_retry_validation_collapsed_kps_distant_bbox_and_vstack():
 
     # M8: non-finite scores sanitized to 0.9 and mixed 4/5-col arrays vstack cleanly
     unpacked_nan = _unpack_detect_bboxes_with_scores(
-        (np.array([[10.0, 10.0, 50.0, 50.0]], dtype=np.float32), None, None, np.array([np.nan]))
+        (
+            np.array([[10.0, 10.0, 50.0, 50.0]], dtype=np.float32),
+            None,
+            None,
+            np.array([np.nan]),
+        )
     )
     assert unpacked_nan.shape == (1, 5)
     assert float(unpacked_nan[0, 4]) == pytest.approx(0.9, abs=1e-5)
@@ -2039,3 +2061,87 @@ def test_vr_phase1_retry_validation_collapsed_kps_distant_bbox_and_vstack():
             threading.Event(),
         )
     assert worker.swap_core.call_count == 0
+
+
+def test_vr_tiled_gated_containment_and_legacy_list_tile_return():
+    """M7: Gated containment preserves unclipped small background faces inside a large
+    foreground box while suppressing border-clipped fragments and comparable-scale nested
+    duplicates, and legacy list returns from _detect_faces_vr_tiled do not crash."""
+    valid_kps = np.array(
+        [[200, 210], [312, 210], [256, 256], [215, 310], [297, 310]],
+        dtype=np.float32,
+    )
+    equirect = torch.zeros((3, 360, 720), dtype=torch.uint8)
+    ctrl = _base_control(
+        VR180EyeModeSelection="Single Eye",
+        VR180TileDetectionToggle=True,
+    )
+
+    large_fg = np.array([100.0, 50.0, 300.0, 250.0, 0.95], dtype=np.float32)
+    small_bg_unclipped = np.array([170.0, 120.0, 220.0, 170.0, 0.90], dtype=np.float32)
+    clipped_frag = np.array([105.0, 55.0, 200.0, 150.0, 0.54], dtype=np.float32)
+    comparable_dup = np.array([120.0, 70.0, 280.0, 230.0, 0.85], dtype=np.float32)
+
+    def _run_case(eq_boxes: np.ndarray, tile_return: Any) -> int:
+        worker = _make_vr_worker()
+        vr = VRProcessor(worker)
+        worker.function_worker.run_detect.return_value = (
+            eq_boxes,
+            None,
+            None,
+        )
+        worker.function_worker.run_detect_landmark.return_value = (
+            valid_kps.copy(),
+            [],
+            None,
+        )
+        worker._find_best_target_match.return_value = (
+            _make_target_button(1),
+            _base_params(),
+            0.9,
+        )
+        mock_ec = MagicMock()
+        mock_ec.calculate_theta_phi_from_bbox.return_value = (0.0, 0.0)
+        mock_ec.get_perspective_crop.return_value = torch.zeros(
+            (3, 512, 512), dtype=torch.uint8
+        )
+        mock_ec.e2p_instance = MagicMock(_img_float=None)
+        with (
+            patch.object(vr_module, "EquirectangularConverter", return_value=mock_ec),
+            patch.object(vr_module, "PerspectiveConverter", return_value=MagicMock()),
+            patch.object(vr, "_detect_faces_vr_tiled", return_value=tile_return),
+            patch.object(
+                vr_module, "project_frame_bbox_to_perspective_crop", return_value=None
+            ),
+        ):
+            vr.process_frame_vr180(equirect, None, ctrl, threading.Event())
+        return int(worker.swap_core.call_count)
+
+    # Sub-case A (tile vs equirect): large equirect face + unclipped small bg survives;
+    # border-clipped fragment and comparable-scale nested duplicate are suppressed.
+    assert (
+        _run_case(
+            np.array([large_fg], dtype=np.float32),
+            ([small_bg_unclipped, clipped_frag, comparable_dup], [False, True, False]),
+        )
+        == 2
+    )
+
+    # Sub-case B (intra-tile, 0 equirect faces): same gating applies among tile boxes.
+    assert (
+        _run_case(
+            np.empty((0, 4), dtype=np.float32),
+            (
+                [large_fg, small_bg_unclipped, clipped_frag, comparable_dup],
+                [False, False, True, False],
+            ),
+        )
+        == 2
+    )
+
+    # Sub-case C (legacy/mock 2-element list return, not a tuple): no mis-unpacking or crash.
+    list_boxes = [
+        np.array([40.0, 40.0, 140.0, 140.0, 0.95], dtype=np.float32),
+        np.array([240.0, 40.0, 340.0, 140.0, 0.92], dtype=np.float32),
+    ]
+    assert _run_case(np.empty((0, 4), dtype=np.float32), list_boxes) == 2

@@ -895,7 +895,11 @@ def test_frame_worker_unpacks_typed_frame_detections_bundle_and_single_frame_sta
             np.array([0.95], dtype=np.float32),
         ),
         run_recognize_direct=lambda *_a, **_k: (emb.copy(), None),
-        run_detect_landmark=lambda *_a, **_k: (k5_sf[0].copy(), np.zeros((68, 2), dtype=np.float32), []),
+        run_detect_landmark=lambda *_a, **_k: (
+            k5_sf[0].copy(),
+            np.zeros((68, 2), dtype=np.float32),
+            [],
+        ),
         findCosineDistance=lambda a, b: 95.0,
         get_arcface_model=lambda _m: "Inswapper128ArcFace",
     )

@@ -931,9 +931,9 @@ def _analyze_single_eye(
         if int(np.count_nonzero(init_iris_mask)) >= 8
         else 0.0
     )
-    contrast_raw = (
-        L_map + 0.95 * np.maximum(0.0, c_iris_init - C_map)
-    ).astype(np.float32)
+    contrast_raw = (L_map + 0.95 * np.maximum(0.0, c_iris_init - C_map)).astype(
+        np.float32
+    )
     contrast_field = cv2.GaussianBlur(contrast_raw, (3, 3), 0.7)
     lid_valid_flat = np.ascontiguousarray(lid_cov > 0.52).ravel()
 
@@ -3006,7 +3006,9 @@ def apply(
                         geom = _validate_eye_geometry(points, ix, ids)
                         if geom is not None:
                             lid, center, _axis, rx_0, ry_0, _w, _ap, _vis = geom
-                            bx0, by0, bx1, by1 = _eye_roi_bounds(lid, center, rx_0, ry_0)
+                            bx0, by0, bx1, by1 = _eye_roi_bounds(
+                                lid, center, rx_0, ry_0
+                            )
                             if bx1 - bx0 >= 8 and by1 - by0 >= 8:
                                 fb_bounds.append((bx0, by0, bx1, by1))
                     if fb_bounds:
@@ -3016,7 +3018,9 @@ def apply(
                         uy1 = max(b[3] for b in fb_bounds)
                         fb_roi_t = rgb[:, uy0:uy1, ux0:ux1]
                         if rgb.dtype == torch.uint8:
-                            fb_roi_hwc = fb_roi_t.detach().permute(1, 2, 0).cpu().numpy()
+                            fb_roi_hwc = (
+                                fb_roi_t.detach().permute(1, 2, 0).cpu().numpy()
+                            )
                             fb_roi_u8 = fb_roi_hwc
                         else:
                             fb_roi_hwc = (

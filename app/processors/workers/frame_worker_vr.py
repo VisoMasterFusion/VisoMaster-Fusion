@@ -330,9 +330,7 @@ class VRProcessor:
                 )
                 if eq_bbox is None:
                     continue
-                base_score = (
-                    float(bbox_tile[4]) if bboxes_tile.shape[1] >= 5 else 0.9
-                )
+                base_score = float(bbox_tile[4]) if bboxes_tile.shape[1] >= 5 else 0.9
                 centrality = self._tile_border_centrality_weight(bbox_tile, crop_size)
                 found.append(
                     np.append(eq_bbox, base_score * centrality).astype(np.float32)
@@ -554,9 +552,7 @@ class VRProcessor:
                                 0.01,
                                 min(
                                     1.0,
-                                    float(
-                                        control_global.get("KPSEmaAlphaSlider", 35)
-                                    )
+                                    float(control_global.get("KPSEmaAlphaSlider", 35))
                                     / 100.0,
                                 ),
                             )
@@ -1014,11 +1010,13 @@ class VRProcessor:
                             kps_for_makeup_on_crop is not None
                             and kps_for_makeup_on_crop.size > 0
                         ):
-                            processed_crop_torch_rgb_uint8 = self.worker.function_worker.swap_edit_face_core_makeup(
-                                processed_crop_torch_rgb_uint8,
-                                kps_for_makeup_on_crop,
-                                cast(dict, parameters_for_face),
-                                control_global,
+                            processed_crop_torch_rgb_uint8 = (
+                                self.worker.function_worker.swap_edit_face_core_makeup(
+                                    processed_crop_torch_rgb_uint8,
+                                    kps_for_makeup_on_crop,
+                                    cast(dict, parameters_for_face),
+                                    control_global,
+                                )
                             )
                             stitch_alpha_mask = None
             except Exception as e_post:
@@ -1294,9 +1292,7 @@ class VRProcessor:
                 _top_tensor = original_equirect_tensor_for_vr[:, :_half_h, :]
                 _bottom_tensor = original_equirect_tensor_for_vr[:, _half_h:, :]
 
-                _bboxes_top = _norm_bboxes(
-                    _run_det(_top_tensor, bypass_bytetrack=True)
-                )
+                _bboxes_top = _norm_bboxes(_run_det(_top_tensor, bypass_bytetrack=True))
                 _bboxes_bottom = _norm_bboxes(
                     _run_det(_bottom_tensor, bypass_bytetrack=True)
                 )
@@ -1312,9 +1308,7 @@ class VRProcessor:
                     _pieces.append(_bboxes_top)
                 if _bboxes_bottom.ndim == 2 and _bboxes_bottom.shape[0] > 0:
                     _pieces.append(_bboxes_bottom)
-                bboxes_eq_np = (
-                    _vr_vstack_bboxes(_pieces) if _pieces else np.array([])
-                )
+                bboxes_eq_np = _vr_vstack_bboxes(_pieces) if _pieces else np.array([])
             elif _do_per_eye_detect_sbs:
                 _half_w = original_equirect_tensor_for_vr.shape[2] // 2
                 _left_tensor = original_equirect_tensor_for_vr[:, :, :_half_w]
@@ -1340,9 +1334,7 @@ class VRProcessor:
                     _pieces.append(_bboxes_left)
                 if _bboxes_right.ndim == 2 and _bboxes_right.shape[0] > 0:
                     _pieces.append(_bboxes_right)
-                bboxes_eq_np = (
-                    _vr_vstack_bboxes(_pieces) if _pieces else np.array([])
-                )
+                bboxes_eq_np = _vr_vstack_bboxes(_pieces) if _pieces else np.array([])
             else:
                 # Single Eye or non-2:1 equirect — detect on the full frame as before.
                 # VR-C6: pass bypass_bytetrack=True so concurrent VR pool workers never
@@ -1361,23 +1353,23 @@ class VRProcessor:
             # Improvement A: tiled perspective detection — catch faces missed by equirect
             if control.get("VR180TileDetectionToggle", False):
                 try:
-                    _tile_bboxes, _tile_clipped = self._detect_faces_vr_tiled(
-                        equirect_converter,
-                        control,
-                        geometry,
-                        min(512, self.VR_PERSPECTIVE_RENDER_SIZE),
-                        stop_event=stop_event,
-                        return_clipped=True,
-                    )
-                except TypeError:
-                    _tile_bboxes = self._detect_faces_vr_tiled(
-                        equirect_converter,
-                        control,
-                        geometry,
-                        min(512, self.VR_PERSPECTIVE_RENDER_SIZE),
-                        stop_event=stop_event,
-                    )
-                    _tile_clipped = [False] * len(_tile_bboxes)
+                    try:
+                        _tile_res = self._detect_faces_vr_tiled(
+                            equirect_converter,
+                            control,
+                            geometry,
+                            min(512, self.VR_PERSPECTIVE_RENDER_SIZE),
+                            stop_event=stop_event,
+                            return_clipped=True,
+                        )
+                    except TypeError:
+                        _tile_res = self._detect_faces_vr_tiled(
+                            equirect_converter,
+                            control,
+                            geometry,
+                            min(512, self.VR_PERSPECTIVE_RENDER_SIZE),
+                            stop_event=stop_event,
+                        )
                 except Exception:
                     if (
                         hasattr(equirect_converter, "e2p_instance")
@@ -1385,6 +1377,11 @@ class VRProcessor:
                     ):
                         equirect_converter.e2p_instance._img_float = None
                     raise
+                if isinstance(_tile_res, tuple) and len(_tile_res) == 2:
+                    _tile_bboxes, _tile_clipped = _tile_res
+                else:
+                    _tile_bboxes = _tile_res
+                    _tile_clipped = [False] * len(_tile_bboxes) if _tile_bboxes else []
                 if _tile_bboxes:
                     _tile_arr = np.array(_tile_bboxes, dtype=np.float32)
                     _clipped_arr = np.asarray(_tile_clipped, dtype=bool)
@@ -1463,11 +1460,8 @@ class VRProcessor:
                                 _tile_boxes_t, _eq_boxes_t
                             )
                             _clipped_t = torch.from_numpy(_clipped_arr)[:, None]
-                            _nested_dup = (
-                                _clipped_t & (_cont_tile_vs_eq >= 0.65)
-                            ) | (
-                                (_scale_tile_vs_eq >= 0.25)
-                                & (_cont_tile_vs_eq >= 0.80)
+                            _nested_dup = (_clipped_t & (_cont_tile_vs_eq >= 0.65)) | (
+                                (_scale_tile_vs_eq >= 0.25) & (_cont_tile_vs_eq >= 0.80)
                             )
                             _novel_mask = (
                                 (_iou_tile_vs_eq.max(dim=1).values < 0.35)

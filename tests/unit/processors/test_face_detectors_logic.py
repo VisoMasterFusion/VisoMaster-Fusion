@@ -1038,7 +1038,12 @@ def test_warp_face_by_face_landmark_5_fast_matches_kornia_reference():
     exact_ratio = float((fast_n == ref_n).float().mean().item())
     assert exact_ratio >= 0.995
 
-    ramp = torch.arange(256, dtype=torch.uint8).view(1, 1, 256).expand(3, 256, 256).contiguous()
+    ramp = (
+        torch.arange(256, dtype=torch.uint8)
+        .view(1, 1, 256)
+        .expand(3, 256, 256)
+        .contiguous()
+    )
     fast_r, M_r = faceutil.warp_face_by_face_landmark_5(
         ramp,
         kps5,
@@ -1073,6 +1078,7 @@ def test_vr180_yolo_detectors_honor_multi_angle_rotations_with_box_nms():
         fd = FaceDetectors(cast(Any, mp), MagicMock())
 
         call_idx = {"n": 0}
+
         # Only angle #2 (180 deg) and angle #3 (270 deg) fire on the same face box!
         def _fake_ort_run(_model_name, _session, _iob):
             idx = call_idx["n"]
@@ -1081,7 +1087,15 @@ def test_vr180_yolo_detectors_honor_multi_angle_rotations_with_box_nms():
                 # 180 deg hit: centered box (cx=320, cy=320, w=120, h=120, score=0.90) + dummy anchor
                 return [
                     np.array(
-                        [[[320.0, 0.0], [320.0, 0.0], [120.0, 0.0], [120.0, 0.0], [0.90, 0.0]]],
+                        [
+                            [
+                                [320.0, 0.0],
+                                [320.0, 0.0],
+                                [120.0, 0.0],
+                                [120.0, 0.0],
+                                [0.90, 0.0],
+                            ]
+                        ],
                         dtype=np.float32,
                     )
                 ]
@@ -1089,7 +1103,15 @@ def test_vr180_yolo_detectors_honor_multi_angle_rotations_with_box_nms():
                 # 270 deg duplicate hit on same face with slightly lower score
                 return [
                     np.array(
-                        [[[320.0, 0.0], [320.0, 0.0], [120.0, 0.0], [120.0, 0.0], [0.80, 0.0]]],
+                        [
+                            [
+                                [320.0, 0.0],
+                                [320.0, 0.0],
+                                [120.0, 0.0],
+                                [120.0, 0.0],
+                                [0.80, 0.0],
+                            ]
+                        ],
                         dtype=np.float32,
                     )
                 ]
@@ -1133,7 +1155,9 @@ def test_vr180_yolo_detectors_honor_multi_angle_rotations_with_box_nms():
 
 
 def test_vr_coresident_detector_unloads_both_and_box_only_prefers_angle0():
-    """M1 & M2: Co-resident YoloFace*VR180 + RetinaFace both unload on normal switch or
+    """M1 & M2: Co-resident YoloFace*VR180 + RetinaFace stays resident across repeated
+    VR frames (no per-frame unload thrashing), preserves RetinaFace when switching
+    between VR180 YOLO variants, unloads both on switch to another detector or
     unload_models(), and box-only multi-angle suppresses rotated duplicates overlapping angle 0."""
     unloaded: list[str] = []
     mp = SimpleNamespace(
@@ -1143,6 +1167,7 @@ def test_vr_coresident_detector_unloads_both_and_box_only_prefers_angle0():
         models={
             "RetinaFace": object(),
             "YoloFace11nVR180": object(),
+            "YoloFace12nVR180": object(),
             "SCRFD2.5g": object(),
         },
         load_model=lambda name: mp.models.get(name),
@@ -1156,7 +1181,7 @@ def test_vr_coresident_detector_unloads_both_and_box_only_prefers_angle0():
         [[[20, 20], [50, 20], [35, 35], [25, 48], [45, 48]]], dtype=np.float32
     )
     sc = np.array([0.9], dtype=np.float32)
-    for mode in ("RetinaFace", "Yolov11 VR180", "SCRFD"):
+    for mode in ("RetinaFace", "Yolov11 VR180", "Yolov12 VR180", "SCRFD"):
         fd.detector_map[mode]["function"] = lambda **_kw: (
             box.copy(),
             k5.copy(),
@@ -1164,13 +1189,46 @@ def test_vr_coresident_detector_unloads_both_and_box_only_prefers_angle0():
             sc.copy(),
         )
     img = torch.zeros((3, 128, 128), dtype=torch.uint8)
+    vr_ctrl = {"VR180ModeEnableToggle": True}
 
-    # Load YoloFace11nVR180 then co-resident RetinaFace
+    # Frame 0 equirectangular YoloFace11nVR180 -> Frame 0 crop/restorer RetinaFace
+    fd.run_detect(img, "Yolov11 VR180", bypass_bytetrack=True, control_override=vr_ctrl)
+    fd.run_detect(img, "RetinaFace", bypass_bytetrack=True, control_override=vr_ctrl)
+    assert {"YoloFace11nVR180", "RetinaFace"}.issubset(fd._loaded_detector_models)
+    assert fd.current_detector_model == "YoloFace11nVR180"
+
+    # Frame 1 repeat: equirectangular YoloFace11nVR180 -> RetinaFace must NOT unload RetinaFace
+    unloaded.clear()
+    fd.run_detect(img, "Yolov11 VR180", bypass_bytetrack=True, control_override=vr_ctrl)
+    assert unloaded == []
+    assert {"YoloFace11nVR180", "RetinaFace"}.issubset(fd._loaded_detector_models)
+    assert fd.current_detector_model == "YoloFace11nVR180"
+
+    fd.run_detect(img, "RetinaFace", bypass_bytetrack=True, control_override=vr_ctrl)
+    assert unloaded == []
+
+    # Frame 2 without bypass_bytetrack / VR180ModeEnableToggle still keeps RetinaFace co-resident
     fd.run_detect(img, "Yolov11 VR180", control_override={})
-    fd.run_detect(img, "RetinaFace", bypass_bytetrack=True, control_override={})
+    assert unloaded == []
     assert {"YoloFace11nVR180", "RetinaFace"}.issubset(fd._loaded_detector_models)
 
-    # Normal switch to SCRFD must unload BOTH co-resident models (no RetinaFace VRAM leak)
+    # Switching Yolov11 VR180 -> Yolov12 VR180 unloads only Yolov11 while keeping RetinaFace
+    unloaded.clear()
+    fd.run_detect(img, "Yolov12 VR180", bypass_bytetrack=True, control_override=vr_ctrl)
+    assert unloaded == ["YoloFace11nVR180"]
+    assert {"YoloFace12nVR180", "RetinaFace"}.issubset(fd._loaded_detector_models)
+    assert fd.current_detector_model == "YoloFace12nVR180"
+
+    # Switching in VR mode (bypass_bytetrack=True) to SCRFD must unload BOTH co-resident models
+    unloaded.clear()
+    fd.run_detect(img, "SCRFD", bypass_bytetrack=True, control_override=vr_ctrl)
+    assert "YoloFace12nVR180" in unloaded
+    assert "RetinaFace" in unloaded
+    assert fd.current_detector_model == "SCRFD2.5g"
+
+    # Normal switch to SCRFD (bypass_bytetrack=False) also unloads BOTH co-resident models
+    fd.run_detect(img, "Yolov11 VR180", control_override={})
+    fd.run_detect(img, "RetinaFace", bypass_bytetrack=True, control_override={})
     unloaded.clear()
     fd.run_detect(img, "SCRFD", control_override={})
     assert "YoloFace11nVR180" in unloaded
@@ -1190,7 +1248,10 @@ def test_vr_coresident_detector_unloads_both_and_box_only_prefers_angle0():
     b90_distinct = np.array([[350.0, 100.0, 450.0, 200.0]], dtype=np.float32)
     s_out, b_out, _k_out = FaceDetectors._filter_box_only_rotated_duplicates(
         [0, 90],
-        [np.array([[0.85]], dtype=np.float32), np.array([[0.87], [0.82]], dtype=np.float32)],
+        [
+            np.array([[0.85]], dtype=np.float32),
+            np.array([[0.87], [0.82]], dtype=np.float32),
+        ],
         [b0, np.vstack([b90_overlap, b90_distinct])],
         [k5, np.vstack([k5, k5])],
     )
