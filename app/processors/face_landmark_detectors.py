@@ -705,6 +705,9 @@ class FaceLandmarkDetectors:
         dev = torch.device(device)
         if dev.type == "mps" and dev.index is None:
             return torch.device("mps", 0)
+        if dev.type == "cuda" and dev.index is None:
+            idx = torch.cuda.current_device() if torch.cuda.is_available() else 0
+            return torch.device("cuda", idx)
         return dev
 
     def _ensure_landmark_5_anchors(
@@ -862,9 +865,22 @@ class FaceLandmarkDetectors:
             return []
 
         io_binding = model.io_binding()
+        expected_device = self._normalize_device(self.models_processor.device)
+        # Keep converted/contiguous tensors alive until after ORT finishes reading buffer_ptr.
+        bound_tensors: list[torch.Tensor] = []
 
         # Bind inputs to the model.
         for name, tensor in input_bindings.items():
+            if isinstance(tensor, torch.Tensor):
+                if (
+                    self._normalize_device(tensor.device) != expected_device
+                    or tensor.dtype != torch.float32
+                    or not tensor.is_contiguous()
+                ):
+                    tensor = tensor.to(
+                        device=expected_device, dtype=torch.float32
+                    ).contiguous()
+                bound_tensors.append(tensor)
             io_binding.bind_input(
                 name=name,
                 device_type=self.models_processor.device_type,
@@ -1317,11 +1333,15 @@ class FaceLandmarkDetectors:
         Returns a ``(478, 2)`` float32 array scaled to ``512x512`` coordinates if
         a valid face is detected, or ``None`` otherwise.
         """
-        target_device = self.models_processor.device
+        expected_device = self._normalize_device(self.models_processor.device)
         aimg = rgb_256_nchw
-        if aimg.device != target_device or aimg.dtype != torch.float32:
-            aimg = aimg.to(device=target_device, dtype=torch.float32)
-        aimg = aimg.contiguous()
+        if (
+            self._normalize_device(aimg.device) != expected_device
+            or aimg.dtype != torch.float32
+        ):
+            aimg = aimg.to(device=expected_device, dtype=torch.float32)
+        if not aimg.is_contiguous():
+            aimg = aimg.contiguous()
 
         net_outs = self._run_onnx_binding(
             "FaceLandmark478",

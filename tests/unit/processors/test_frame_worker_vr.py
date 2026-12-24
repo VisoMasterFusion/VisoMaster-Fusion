@@ -184,7 +184,7 @@ def _make_bare_frame_worker(main_window) -> FrameWorker:
     worker._last_scaling_control = None
     worker._resize_cache = OrderedDict()
     worker_any._gabor_kernels_cache = OrderedDict()
-    worker._smoothed_kps = {}
+    worker_any._smoothed_kps = {}
     worker_any._color_stats_ema = {}
     worker.t512 = MagicMock()
     worker.t384 = MagicMock()
@@ -469,7 +469,10 @@ def test_force_swap_does_not_swap_unmatched_bystander():
         None,
     )
     worker.function_worker.run_detect_landmark.return_value = (
-        np.ones((5, 2), dtype=np.float32) * 256.0,
+        np.array(
+            [[200, 210], [312, 210], [256, 256], [215, 310], [297, 310]],
+            dtype=np.float32,
+        ),
         np.ones((68, 2), dtype=np.float32) * 256.0,
         None,
     )
@@ -574,7 +577,10 @@ def test_single_eye_bypass_bytetrack_min_face_gate_and_no_dead_state():
         None,
     )
     worker.function_worker.run_detect_landmark.return_value = (
-        np.ones((5, 2), dtype=np.float32) * 256.0,
+        np.array(
+            [[200, 210], [312, 210], [256, 256], [215, 310], [297, 310]],
+            dtype=np.float32,
+        ),
         np.ones((68, 2), dtype=np.float32) * 256.0,
         None,
     )
@@ -662,7 +668,10 @@ def test_persp_alpha_mask_round_and_img_float_clear():
         None,
     )
     worker.function_worker.run_detect_landmark.return_value = (
-        np.ones((5, 2), dtype=np.float32) * 256.0,
+        np.array(
+            [[200, 210], [312, 210], [256, 256], [215, 310], [297, 310]],
+            dtype=np.float32,
+        ),
         np.ones((68, 2), dtype=np.float32) * 256.0,
         None,
     )
@@ -701,7 +710,10 @@ def test_auto_crop_resolution_computes_per_face_size():
         None,
     )
     worker.function_worker.run_detect_landmark.return_value = (
-        np.ones((5, 2), dtype=np.float32) * 256.0,
+        np.array(
+            [[200, 210], [312, 210], [256, 256], [215, 310], [297, 310]],
+            dtype=np.float32,
+        ),
         [],
         None,
     )
@@ -765,7 +777,10 @@ def test_stereo_pairing_shares_target_and_ticks_auto_mouth_once():
         (right_bbox, None, None),
     ]
 
-    kps5_left = np.ones((5, 2), dtype=np.float32) * 256.0
+    kps5_left = np.array(
+        [[200, 210], [312, 210], [256, 256], [215, 310], [297, 310]],
+        dtype=np.float32,
+    )
     worker.function_worker.run_detect_landmark.side_effect = [
         (kps5_left, np.ones((68, 2), dtype=np.float32) * 256.0, None),
         ([], [], None),
@@ -897,7 +912,10 @@ def test_swap_only_best_match_keeps_single_best_pair():
         None,
     )
     worker.function_worker.run_detect_landmark.return_value = (
-        np.ones((5, 2), dtype=np.float32) * 256.0,
+        np.array(
+            [[200, 210], [312, 210], [256, 256], [215, 310], [297, 310]],
+            dtype=np.float32,
+        ),
         [],
         None,
     )
@@ -943,7 +961,10 @@ def test_compare_view_renders_unmatched_crops_when_zero_matched():
         None,
     )
     worker.function_worker.run_detect_landmark.return_value = (
-        np.ones((5, 2), dtype=np.float32) * 256.0,
+        np.array(
+            [[200, 210], [312, 210], [256, 256], [215, 310], [297, 310]],
+            dtype=np.float32,
+        ),
         [],
         None,
     )
@@ -970,7 +991,11 @@ def test_compare_view_renders_unmatched_crops_when_zero_matched():
 def test_optional_kps_ema_smoothing_called_when_available():
     worker = _make_vr_worker()
     vr = VRProcessor(worker)
-    smoothed_kps = np.ones((5, 2), dtype=np.float32) * 200.0
+    raw_kps = np.array(
+        [[200, 210], [312, 210], [256, 256], [215, 310], [297, 310]],
+        dtype=np.float32,
+    )
+    smoothed_kps = raw_kps - 20.0
     seq_det = MagicMock()
     seq_det.smooth_vr_crop_landmarks.return_value = smoothed_kps
     worker.video_processor.sequential_detector = seq_det
@@ -981,11 +1006,15 @@ def test_optional_kps_ema_smoothing_called_when_available():
         None,
     )
     worker.function_worker.run_detect_landmark.return_value = (
-        np.ones((5, 2), dtype=np.float32) * 256.0,
+        raw_kps.copy(),
         [],
         None,
     )
-    worker._find_best_target_match.return_value = (None, None, 0.0)
+    worker._find_best_target_match.return_value = (
+        _make_target_button(1),
+        _base_params(),
+        0.9,
+    )
 
     mock_ec = MagicMock()
     mock_ec.calculate_theta_phi_from_bbox.return_value = (0.0, 0.0)
@@ -999,12 +1028,19 @@ def test_optional_kps_ema_smoothing_called_when_available():
         VR180EyeModeSelection="Single Eye", KPSSmoothingEnableToggle=True
     )
 
-    with patch.object(vr_module, "EquirectangularConverter", return_value=mock_ec):
+    with (
+        patch.object(vr_module, "EquirectangularConverter", return_value=mock_ec),
+        patch.object(vr_module, "PerspectiveConverter", return_value=MagicMock()),
+    ):
         vr.process_frame_vr180(equirect, None, ctrl, threading.Event())
 
-    seq_det.smooth_vr_crop_landmarks.assert_called_once()
+    # Recognition uses raw unsmoothed landmarks; EMA runs after Phase 2 with resolved identity_key
     rec_kps = worker.function_worker.run_recognize_direct.call_args.args[1]
-    assert np.allclose(rec_kps, smoothed_kps)
+    assert np.allclose(rec_kps, raw_kps)
+    seq_det.smooth_vr_crop_landmarks.assert_called_once()
+    assert seq_det.smooth_vr_crop_landmarks.call_args.kwargs.get("identity_key") == "1"
+    swap_kps = worker.swap_core.call_args.args[1]
+    assert np.allclose(swap_kps, smoothed_kps)
 
 
 def test_feathered_mask_not_double_blended_in_p2e_stitch():
@@ -1662,3 +1698,548 @@ def test_project_frame_bbox_to_perspective_crop_produces_tight_centered_bbox():
     assert abs(cy - 256.0) < 25.0
     assert (crop_bbox[2] - crop_bbox[0]) < 450.0
     assert (crop_bbox[3] - crop_bbox[1]) < 450.0
+
+
+def test_vr_single_frame_skips_ema_and_iris_only_skips_pre_swap_203():
+    """Paused single-frame VR refreshes must not mutate VR EMA state, and
+    IrisColorEnableToggle alone must not force redundant pre-swap 203 detection."""
+    worker = _make_vr_worker()
+    worker.is_single_frame = True
+    vr = VRProcessor(worker)
+    seq_det = MagicMock()
+    worker.video_processor.sequential_detector = seq_det
+
+    raw_kps = np.array(
+        [[200, 210], [312, 210], [256, 256], [215, 310], [297, 310]],
+        dtype=np.float32,
+    )
+    worker.function_worker.run_detect.return_value = (
+        np.array([[100.0, 100.0, 200.0, 200.0, 0.95]], dtype=np.float32),
+        None,
+        None,
+    )
+    worker.function_worker.run_detect_landmark.return_value = (raw_kps.copy(), [], None)
+    worker._find_best_target_match.return_value = (
+        _make_target_button(1),
+        _base_params(IrisColorEnableToggle=True),
+        0.9,
+    )
+
+    mock_ec = MagicMock()
+    mock_ec.calculate_theta_phi_from_bbox.return_value = (0.0, 0.0)
+    mock_ec.get_perspective_crop.return_value = torch.zeros(
+        (3, 512, 512), dtype=torch.uint8
+    )
+    mock_ec.e2p_instance = MagicMock(_img_float=None)
+
+    equirect = torch.zeros((3, 360, 720), dtype=torch.uint8)
+    ctrl = _base_control(
+        VR180EyeModeSelection="Single Eye",
+        KPSSmoothingEnableToggle=True,
+        LandmarkDetectModelSelection="68",
+    )
+
+    with (
+        patch.object(vr_module, "EquirectangularConverter", return_value=mock_ec),
+        patch.object(vr_module, "PerspectiveConverter", return_value=MagicMock()),
+    ):
+        vr.process_frame_vr180(equirect, None, ctrl, threading.Event())
+
+    # Face must actually pass Phase 1 and reach swap_core (non-vacuous check)
+    assert worker.swap_core.call_count == 1
+    # Paused single-frame must not call smooth_vr_crop_landmarks
+    seq_det.smooth_vr_crop_landmarks.assert_not_called()
+    # IrisColor-only must not trigger pre-swap detect_mode="203"
+    called_modes = [
+        c.kwargs.get("detect_mode")
+        for c in worker.function_worker.run_detect_landmark.call_args_list
+    ]
+    assert "203" not in called_modes
+
+
+def test_vr_tiled_nms_prefers_centered_box_over_clipped_edge_box_and_uses_scores():
+    """Tiled detection must request scores and weight by border centrality so a centered
+    unclipped tile detection beats a bloated edge-clipped projection of the same face."""
+    worker = _make_vr_worker()
+    vr = VRProcessor(worker)
+
+    # Tile 0: edge-clipped bloated detection with slightly higher raw score (0.88 * 0.60 = 0.528)
+    # Tile 1: centered unclipped detection with score 0.85 (0.85 * 1.0 = 0.850)
+    tile_calls = {"n": 0}
+
+    def _fake_run_detect(_tensor, *_a, **kw):
+        idx = tile_calls["n"]
+        tile_calls["n"] += 1
+        if idx == 0:
+            # Equirect pass: empty
+            return (
+                np.empty((0, 4), dtype=np.float32),
+                np.empty((0, 5, 2), dtype=np.float32),
+                None,
+                np.empty((0,), dtype=np.float32),
+            )
+        if idx == 1:
+            # Tile 0: clipped at left edge x1=0
+            return (
+                np.array([[0.0, 150.0, 260.0, 390.0]], dtype=np.float32),
+                np.zeros((1, 5, 2), dtype=np.float32),
+                None,
+                np.array([0.88], dtype=np.float32),
+            )
+        if idx == 2:
+            # Tile 1: centered unclipped
+            return (
+                np.array([[180.0, 180.0, 332.0, 332.0]], dtype=np.float32),
+                np.zeros((1, 5, 2), dtype=np.float32),
+                None,
+                np.array([0.85], dtype=np.float32),
+            )
+        return (
+            np.empty((0, 4), dtype=np.float32),
+            np.empty((0, 5, 2), dtype=np.float32),
+            None,
+            np.empty((0,), dtype=np.float32),
+        )
+
+    worker.function_worker.run_detect.side_effect = _fake_run_detect
+    mock_ec = MagicMock()
+    mock_ec.get_perspective_crop.return_value = torch.zeros(
+        (3, 512, 512), dtype=torch.uint8
+    )
+    geom = VRGeometry(frame_height=360, frame_width=720, both_eyes=False)
+
+    # First verify centrality weights directly
+    w_clipped = vr._tile_border_centrality_weight(
+        np.array([0.0, 150.0, 260.0, 390.0], dtype=np.float32), 512
+    )
+    w_centered = vr._tile_border_centrality_weight(
+        np.array([180.0, 180.0, 332.0, 332.0], dtype=np.float32), 512
+    )
+    assert w_clipped == pytest.approx(0.60, abs=1e-4)
+    assert w_centered == pytest.approx(1.0, abs=1e-4)
+
+    # Verify _detect_faces_vr_tiled attaches centrality-weighted scores from 4-tuple return_scores
+    tile_calls["n"] = 1
+    with patch.object(VRGeometry, "tile_grid", return_value=[(0.0, 0.0), (0.0, 0.0)]):
+        found = vr._detect_faces_vr_tiled(
+            mock_ec, _base_control(VR180TileDetectionToggle=True), geom, 512
+        )
+    assert len(found) == 2
+    assert found[0].shape == (5,) and found[1].shape == (5,)
+    assert float(found[0][4]) == pytest.approx(0.88 * 0.60, abs=1e-3)
+    assert float(found[1][4]) == pytest.approx(0.85 * 1.0, abs=1e-3)
+    assert float(found[1][4]) > float(found[0][4])
+
+
+def test_project_frame_bbox_to_perspective_crop_clamps_eye_boundary_seam():
+    """A left-eye SBS bbox touching x2 == eye_width (or top-eye TB touching y2 == eye_height)
+    must clamp inside the addressed eye so rays never flip to the opposite eye."""
+    from app.processors.video_utils.vr_detection import (
+        project_frame_bbox_to_perspective_crop,
+    )
+
+    geom_sbs = VRGeometry(
+        frame_height=1080,
+        frame_width=2160,
+        both_eyes=True,
+        stereo_layout="sbs",
+    )
+    # Left eye owns x in [0, 1079]; bbox touches x2 == 1080 (eye_width)
+    bbox_seam_sbs = np.array([920.0, 440.0, 1080.0, 640.0], dtype=np.float32)
+    theta, phi = geom_sbs.bbox_to_theta_phi(bbox_seam_sbs)
+    crop_bbox_sbs = project_frame_bbox_to_perspective_crop(
+        bbox_seam_sbs,
+        theta=theta,
+        phi=phi,
+        fov=60.0,
+        crop_size=512,
+        geometry=geom_sbs,
+        is_left_eye=True,
+    )
+    assert crop_bbox_sbs is not None
+    assert (crop_bbox_sbs[2] - crop_bbox_sbs[0]) < 460.0
+
+    geom_tb = VRGeometry(
+        frame_height=2160,
+        frame_width=1080,
+        both_eyes=True,
+        stereo_layout="tb",
+    )
+    # Top eye owns y in [0, 1079]; bbox touches y2 == 1080 (eye_height)
+    bbox_seam_tb = np.array([440.0, 920.0, 640.0, 1080.0], dtype=np.float32)
+    theta_tb, phi_tb = geom_tb.bbox_to_theta_phi(bbox_seam_tb)
+    crop_bbox_tb = project_frame_bbox_to_perspective_crop(
+        bbox_seam_tb,
+        theta=theta_tb,
+        phi=phi_tb,
+        fov=60.0,
+        crop_size=512,
+        geometry=geom_tb,
+        is_left_eye=True,
+    )
+    assert crop_bbox_tb is not None
+    assert (crop_bbox_tb[3] - crop_bbox_tb[1]) < 460.0
+
+
+def test_vr_phase1_excludes_self_duplicate_neighbors_and_retries_corrupt_landmarks():
+    """Duplicate detections on the same face must never mask themselves as neighbor_bboxes,
+    and out-of-bounds or neighbor-hijacked Phase 1 landmarks must trigger clean retry."""
+    target = np.array([150.0, 150.0, 360.0, 360.0], dtype=np.float32)
+    dup = np.array([165.0, 160.0, 375.0, 370.0], dtype=np.float32)
+    real_neighbor = np.array([390.0, 150.0, 500.0, 360.0], dtype=np.float32)
+
+    assert VRProcessor._is_duplicate_of_target_crop_bbox(dup, target) is True
+    assert VRProcessor._is_duplicate_of_target_crop_bbox(real_neighbor, target) is False
+
+    # Valid landmarks inside target pass
+    good_kps = np.array(
+        [[210, 210], [300, 210], [255, 255], [220, 310], [290, 310]], dtype=np.float32
+    )
+    assert (
+        VRProcessor._is_valid_phase1_kps5(good_kps, 512, target, [real_neighbor])
+        is True
+    )
+
+    # Out-of-bounds landmarks fail
+    oob_kps = good_kps + 400.0
+    assert VRProcessor._is_valid_phase1_kps5(oob_kps, 512, target, []) is False
+
+    # Neighbor-hijacked landmarks (centroid landed inside real_neighbor outside target) fail
+    hijacked_kps = np.array(
+        [[410, 210], [480, 210], [445, 255], [420, 310], [470, 310]], dtype=np.float32
+    )
+    assert (
+        VRProcessor._is_valid_phase1_kps5(hijacked_kps, 512, target, [real_neighbor])
+        is False
+    )
+
+    # End-to-end Phase 1 retry when first landmark call returns OOB landmarks
+    worker = _make_vr_worker()
+    vr = VRProcessor(worker)
+    worker.function_worker.run_detect.return_value = (
+        np.array([[100.0, 100.0, 200.0, 200.0]], dtype=np.float32),
+        None,
+        None,
+        np.array([0.95], dtype=np.float32),
+    )
+    worker.function_worker.run_detect_landmark.side_effect = [
+        (oob_kps, [], None),  # Phase 1 corrupt OOB -> rejected
+        (good_kps, [], None),  # Retry with clean _dummy_bb -> accepted!
+    ]
+    worker._find_best_target_match.return_value = (
+        _make_target_button(1),
+        _base_params(),
+        0.9,
+    )
+    mock_ec = MagicMock()
+    mock_ec.calculate_theta_phi_from_bbox.return_value = (0.0, 0.0)
+    mock_ec.get_perspective_crop.return_value = torch.zeros(
+        (3, 512, 512), dtype=torch.uint8
+    )
+    mock_ec.e2p_instance = MagicMock(_img_float=None)
+    mock_pc = MagicMock()
+
+    equirect = torch.zeros((3, 360, 720), dtype=torch.uint8)
+    with (
+        patch.object(vr_module, "EquirectangularConverter", return_value=mock_ec),
+        patch.object(vr_module, "PerspectiveConverter", return_value=mock_pc),
+    ):
+        vr.process_frame_vr180(
+            equirect,
+            None,
+            _base_control(VR180EyeModeSelection="Single Eye"),
+            threading.Event(),
+        )
+
+    assert worker.function_worker.run_detect_landmark.call_count == 2
+    assert (
+        "neighbor_bboxes"
+        not in worker.function_worker.run_detect_landmark.call_args_list[1].kwargs
+    )
+    assert worker.swap_core.call_count == 1
+
+
+def test_vr_phase1_retry_validation_collapsed_kps_distant_bbox_and_vstack():
+    """HIGH-5, M6, M7, M8: Collapsed landmarks rejected, neighbor-hijacked retry rejected,
+    distant 8K crop bbox accepted, and mixed (N,4)/(N,5) per-eye boxes vstack safely."""
+    from app.processors.video_utils.vr_detection import (
+        _is_plausible_target_crop_bbox,
+        _is_valid_phase1_kps5,
+        _unpack_detect_bboxes_with_scores,
+        _vstack_bboxes,
+    )
+
+    target = np.array([150.0, 150.0, 360.0, 360.0], dtype=np.float32)
+    neighbor = np.array([390.0, 150.0, 500.0, 360.0], dtype=np.float32)
+
+    # HIGH-5: all-zero and collapsed landmarks rejected
+    assert (
+        _is_valid_phase1_kps5(np.zeros((5, 2), dtype=np.float32), 512, target, [])
+        is False
+    )
+    assert (
+        _is_valid_phase1_kps5(np.full((5, 2), 250.0, dtype=np.float32), 512, target, [])
+        is False
+    )
+
+    # M6: distant 8K face (~0.10 * cs) is plausible; tiny degenerate (<0.05 * cs) rejected
+    distant_box = np.array([230.0, 230.0, 282.0, 282.0], dtype=np.float32)
+    assert _is_plausible_target_crop_bbox(distant_box, 512) is True
+    tiny_box = np.array([250.0, 250.0, 260.0, 260.0], dtype=np.float32)
+    assert _is_plausible_target_crop_bbox(tiny_box, 512) is False
+
+    # M8: non-finite scores sanitized to 0.9 and mixed 4/5-col arrays vstack cleanly
+    unpacked_nan = _unpack_detect_bboxes_with_scores(
+        (
+            np.array([[10.0, 10.0, 50.0, 50.0]], dtype=np.float32),
+            None,
+            None,
+            np.array([np.nan]),
+        )
+    )
+    assert unpacked_nan.shape == (1, 5)
+    assert float(unpacked_nan[0, 4]) == pytest.approx(0.9, abs=1e-5)
+    stacked = _vstack_bboxes(
+        [
+            np.array([[10.0, 10.0, 50.0, 50.0]], dtype=np.float32),
+            np.array([[100.0, 10.0, 140.0, 50.0, 0.85]], dtype=np.float32),
+        ]
+    )
+    assert stacked.shape == (2, 5)
+
+    # HIGH-5 end-to-end: retry locking onto neighbor must be rejected (no swap of neighbor!)
+    worker = _make_vr_worker()
+    vr = VRProcessor(worker)
+    hijacked_kps = np.array(
+        [[410, 210], [480, 210], [445, 255], [420, 310], [470, 310]], dtype=np.float32
+    )
+    worker.function_worker.run_detect.return_value = (
+        np.array(
+            [
+                [100.0, 100.0, 200.0, 200.0],
+                [215.0, 100.0, 315.0, 200.0],
+            ],
+            dtype=np.float32,
+        ),
+        None,
+        None,
+        np.array([0.95, 0.94], dtype=np.float32),
+    )
+    # Force face 0 Pass 1 + retry both to hijack onto neighbor; face 1 returns empty -> 0 swaps
+    worker.function_worker.run_detect_landmark.side_effect = [
+        (hijacked_kps, [], None),
+        ([], [], None),
+        (hijacked_kps, [], None),
+        ([], [], None),
+    ]
+    worker._find_best_target_match.return_value = (
+        _make_target_button(1),
+        _base_params(),
+        0.9,
+    )
+    mock_ec = MagicMock()
+    mock_ec.calculate_theta_phi_from_bbox.return_value = (0.0, 0.0)
+    mock_ec.get_perspective_crop.return_value = torch.zeros(
+        (3, 512, 512), dtype=torch.uint8
+    )
+    mock_ec.e2p_instance = MagicMock(_img_float=None)
+    mock_pc = MagicMock()
+    equirect = torch.zeros((3, 360, 720), dtype=torch.uint8)
+    with (
+        patch.object(vr_module, "EquirectangularConverter", return_value=mock_ec),
+        patch.object(vr_module, "PerspectiveConverter", return_value=mock_pc),
+        patch.object(
+            vr_module,
+            "project_frame_bbox_to_perspective_crop",
+            side_effect=[target, neighbor, target, neighbor],
+        ),
+    ):
+        vr.process_frame_vr180(
+            equirect,
+            None,
+            _base_control(VR180EyeModeSelection="Single Eye"),
+            threading.Event(),
+        )
+    assert worker.swap_core.call_count == 0
+
+
+def test_vr_tiled_gated_containment_and_legacy_list_tile_return():
+    """M7: Gated containment preserves unclipped small background faces inside a large
+    foreground box while suppressing border-clipped fragments and comparable-scale nested
+    duplicates, and legacy list returns from _detect_faces_vr_tiled do not crash."""
+    valid_kps = np.array(
+        [[200, 210], [312, 210], [256, 256], [215, 310], [297, 310]],
+        dtype=np.float32,
+    )
+    equirect = torch.zeros((3, 360, 720), dtype=torch.uint8)
+    ctrl = _base_control(
+        VR180EyeModeSelection="Single Eye",
+        VR180TileDetectionToggle=True,
+    )
+
+    large_fg = np.array([100.0, 50.0, 300.0, 250.0, 0.95], dtype=np.float32)
+    small_bg_unclipped = np.array([170.0, 120.0, 220.0, 170.0, 0.90], dtype=np.float32)
+    clipped_frag = np.array([105.0, 55.0, 200.0, 150.0, 0.54], dtype=np.float32)
+    comparable_dup = np.array([120.0, 70.0, 280.0, 230.0, 0.85], dtype=np.float32)
+
+    def _run_case(eq_boxes: np.ndarray, tile_return: Any) -> int:
+        worker = _make_vr_worker()
+        vr = VRProcessor(worker)
+        worker.function_worker.run_detect.return_value = (
+            eq_boxes,
+            None,
+            None,
+        )
+        worker.function_worker.run_detect_landmark.return_value = (
+            valid_kps.copy(),
+            [],
+            None,
+        )
+        worker._find_best_target_match.return_value = (
+            _make_target_button(1),
+            _base_params(),
+            0.9,
+        )
+        mock_ec = MagicMock()
+        mock_ec.calculate_theta_phi_from_bbox.return_value = (0.0, 0.0)
+        mock_ec.get_perspective_crop.return_value = torch.zeros(
+            (3, 512, 512), dtype=torch.uint8
+        )
+        mock_ec.e2p_instance = MagicMock(_img_float=None)
+        with (
+            patch.object(vr_module, "EquirectangularConverter", return_value=mock_ec),
+            patch.object(vr_module, "PerspectiveConverter", return_value=MagicMock()),
+            patch.object(vr, "_detect_faces_vr_tiled", return_value=tile_return),
+            patch.object(
+                vr_module, "project_frame_bbox_to_perspective_crop", return_value=None
+            ),
+        ):
+            vr.process_frame_vr180(equirect, None, ctrl, threading.Event())
+        return int(worker.swap_core.call_count)
+
+    # Sub-case A (tile vs equirect): large equirect face + unclipped small bg survives;
+    # border-clipped fragment and comparable-scale nested duplicate are suppressed.
+    assert (
+        _run_case(
+            np.array([large_fg], dtype=np.float32),
+            ([small_bg_unclipped, clipped_frag, comparable_dup], [False, True, False]),
+        )
+        == 2
+    )
+
+    # Sub-case B (intra-tile, 0 equirect faces): same gating applies among tile boxes.
+    assert (
+        _run_case(
+            np.empty((0, 4), dtype=np.float32),
+            (
+                [large_fg, small_bg_unclipped, clipped_frag, comparable_dup],
+                [False, False, True, False],
+            ),
+        )
+        == 2
+    )
+
+    # Sub-case C (legacy/mock 2-element list return, not a tuple): no mis-unpacking or crash.
+    list_boxes = [
+        np.array([40.0, 40.0, 140.0, 140.0, 0.95], dtype=np.float32),
+        np.array([240.0, 40.0, 340.0, 140.0, 0.92], dtype=np.float32),
+    ]
+    assert _run_case(np.empty((0, 4), dtype=np.float32), list_boxes) == 2
+
+
+def test_vr_show_landmarks_matches_2d_cascade_with_face_adj_and_203():
+    """ShowLandmarksEnableToggle in VR matches Standard 2D mode:
+    1. FaceAdjEnableToggle / FaceKeypointsReplaceEnableToggle alone still paint dense kps_all (cyan).
+    2. LandmarksPositionAdjEnableToggle paints adjusted 5-pt landmarks (red).
+    3. When base landmark mode has <= 5 pts and Expression Restorer extracts 203 pts, paints 203 pts (orange).
+    """
+    valid_kps5 = np.array(
+        [[200, 210], [312, 210], [256, 256], [215, 310], [297, 310]],
+        dtype=np.float32,
+    )
+    dense_68 = np.linspace(180.0, 330.0, 68 * 2, dtype=np.float32).reshape(68, 2)
+    dense_203 = np.linspace(180.0, 330.0, 203 * 2, dtype=np.float32).reshape(203, 2)
+    equirect = torch.zeros((3, 360, 720), dtype=torch.uint8)
+
+    def _run_overlay(params_overrides: dict, landmark_mode: str, lm_side_effect: Any):
+        worker = _make_vr_worker()
+        vr = VRProcessor(worker)
+        worker.function_worker.run_detect.return_value = (
+            np.array([[100.0, 100.0, 200.0, 200.0, 0.95]], dtype=np.float32),
+            None,
+            None,
+        )
+        worker.function_worker.run_detect_landmark.side_effect = lm_side_effect
+        worker._find_best_target_match.return_value = (
+            _make_target_button(1),
+            _base_params(**params_overrides),
+            0.9,
+        )
+        mock_ec = MagicMock()
+        mock_ec.calculate_theta_phi_from_bbox.return_value = (0.0, 0.0)
+        mock_ec.get_perspective_crop.return_value = torch.zeros(
+            (3, 512, 512), dtype=torch.uint8
+        )
+        mock_ec.e2p_instance = MagicMock(_img_float=None)
+
+        painted: list[list[dict[str, Any]]] = []
+
+        def _spy_paint(img, data):
+            painted.append(data)
+            return img
+
+        ctrl = _base_control(
+            VR180EyeModeSelection="Single Eye",
+            ShowLandmarksEnableToggle=True,
+            LandmarkDetectModelSelection=landmark_mode,
+        )
+        with (
+            patch.object(vr_module, "EquirectangularConverter", return_value=mock_ec),
+            patch.object(vr_module, "PerspectiveConverter", return_value=MagicMock()),
+            patch.object(vr_module, "paint_landmarks_on_image", side_effect=_spy_paint),
+        ):
+            vr.process_frame_vr180(equirect, None, ctrl, threading.Event())
+        assert len(painted) == 1 and len(painted[0]) == 1
+        return painted[0][0]
+
+    # 1. FaceAdjEnableToggle + FaceKeypointsReplaceEnableToggle ON (LandmarksPositionAdj OFF)
+    #    -> MUST still paint dense 68-pt landmarks in cyan (0, 255, 255), NOT 5 red dots!
+    drawn_dense = _run_overlay(
+        {
+            "FaceAdjEnableToggle": True,
+            "FaceKeypointsReplaceEnableToggle": True,
+            "LandmarksPositionAdjEnableToggle": False,
+        },
+        "68",
+        [(valid_kps5.copy(), dense_68.copy(), None)],
+    )
+    assert drawn_dense["kps"].shape == (68, 2)
+    assert drawn_dense["color"] == (0, 255, 255)
+
+    # 2. LandmarksPositionAdjEnableToggle ON -> adjusted 5-pt landmarks in red (255, 0, 0)
+    drawn_adj = _run_overlay(
+        {
+            "LandmarksPositionAdjEnableToggle": True,
+            "EyeLeftXAmountSlider": 5.0,
+        },
+        "68",
+        [(valid_kps5.copy(), dense_68.copy(), None)],
+    )
+    assert drawn_adj["kps"].shape == (5, 2)
+    assert drawn_adj["color"] == (255, 0, 0)
+    assert float(drawn_adj["kps"][0, 0]) == pytest.approx(205.0, abs=1e-4)
+
+    # 3. 5-pt base landmark mode + FaceExpressionEnableBothToggle ON -> orange 203-pt cascade
+    drawn_203 = _run_overlay(
+        {
+            "FaceExpressionEnableBothToggle": True,
+            "LandmarksPositionAdjEnableToggle": False,
+        },
+        "5",
+        [
+            (valid_kps5.copy(), valid_kps5.copy(), None),  # Phase 1 5-pt
+            (valid_kps5.copy(), dense_203.copy(), None),  # Pre-swap 203-pt
+        ],
+    )
+    assert drawn_203["kps"].shape == (203, 2)
+    assert drawn_203["color"] == (0, 165, 255)

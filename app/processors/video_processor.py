@@ -1287,6 +1287,10 @@ class VideoProcessor(QObject):
         # Initialize timing BEFORE starting the metronome to ensure immediate execution.
         from app.processors import iris_color
 
+        if hasattr(self, "sequential_detector") and hasattr(
+            self.sequential_detector, "reset_state"
+        ):
+            self.sequential_detector.reset_state()
         iris_color.reset_temporal_states(self.main_window)
         self.media_pipeline.last_display_schedule_time_sec = time.perf_counter()
 
@@ -5526,6 +5530,13 @@ class VideoProcessor(QObject):
         self.start_time = time.perf_counter()
 
         # 6. Clear Containers
+        if hasattr(self, "sequential_detector") and hasattr(
+            self.sequential_detector, "reset_state"
+        ):
+            self.sequential_detector.reset_state()
+        from app.processors import iris_color
+
+        iris_color.reset_temporal_states(self.main_window)
         self.frames_to_display.clear()
         self.webcam_frames_to_display.queue.clear()
         with self.frame_queue.mutex:

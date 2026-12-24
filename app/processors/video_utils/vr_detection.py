@@ -260,11 +260,24 @@ def project_frame_bbox_to_perspective_crop(
     if w_len <= 1e-9:
         return None
 
+    x_lo, x_hi = geometry.eye_x_bounds(is_left_eye)
+    if hasattr(geometry, "eye_y_bounds"):
+        y_lo, y_hi = geometry.eye_y_bounds(is_left_eye)
+    else:
+        y_lo, y_hi = 0.0, float(geometry.frame_height - 1)
+    if is_left_eye is True:
+        if getattr(geometry, "is_sbs", False):
+            x_hi = min(x_hi, float(geometry.eye_width) - 1e-3)
+        if getattr(geometry, "is_tb", False):
+            y_hi = min(y_hi, float(geometry.eye_height) - 1e-3)
+
     scale_px = 0.5 * float(max(crop_size - 1, 1))
     us: list[float] = []
     vs: list[float] = []
     for px, py in sample_pts:
-        pt_theta, pt_phi = geometry.pixel_to_theta_phi(px, py)
+        px_c = float(np.clip(px, x_lo, x_hi))
+        py_c = float(np.clip(py, y_lo, y_hi))
+        pt_theta, pt_phi = geometry.pixel_to_theta_phi(px_c, py_c)
         pt_rot_theta = math.radians(geometry.rotation_theta(pt_theta, is_left_eye))
         pt_phi_rad = math.radians(pt_phi)
         cos_phi = math.cos(pt_phi_rad)
@@ -315,6 +328,149 @@ def _is_top_bottom_mode(control: Mapping[str, Any], geometry: VRGeometry) -> boo
         getattr(geometry, "is_tb", False)
         or str(control.get("VR180EyeModeSelection", "")) == VR_EYE_MODE_TB
     )
+
+
+def _unpack_detect_bboxes_with_scores(result: Any) -> np.ndarray:
+    """Normalize run_detect tuple (3- or 4-tuple) into (N, 5) float32 array with sanitized scores."""
+    if not result:
+        return np.empty((0, 4), dtype=np.float32)
+    arr = _norm_bboxes(result[0])
+    if arr.shape[0] > 0 and arr.shape[1] == 4:
+        scores: np.ndarray | None = None
+        if len(result) >= 4 and result[3] is not None:
+            raw_scores = np.asarray(result[3], dtype=np.float32).reshape(-1)
+            if raw_scores.shape[0] == arr.shape[0]:
+                scores = np.where(
+                    np.isfinite(raw_scores), raw_scores, np.float32(0.9)
+                ).astype(np.float32, copy=False)
+        if scores is None:
+            scores = np.full((arr.shape[0],), 0.9, dtype=np.float32)
+        arr = np.hstack([arr, scores[:, np.newaxis]])
+    elif arr.shape[0] > 0 and arr.shape[1] >= 5:
+        arr = arr[:, :5].copy()
+        arr[:, 4] = np.where(np.isfinite(arr[:, 4]), arr[:, 4], np.float32(0.9))
+    return arr
+
+
+def _vstack_bboxes(pieces: Sequence[np.ndarray]) -> np.ndarray:
+    """Stack non-empty (N, 4|5) bbox arrays safely after normalizing column count to 5."""
+    normalized: list[np.ndarray] = []
+    for p in pieces:
+        if p is None:
+            continue
+        arr = _norm_bboxes(p)
+        if arr.shape[0] == 0:
+            continue
+        if arr.shape[1] == 4:
+            arr = np.hstack([arr, np.full((arr.shape[0], 1), 0.9, dtype=np.float32)])
+        elif arr.shape[1] > 5:
+            arr = arr[:, :5]
+        normalized.append(arr)
+    return np.vstack(normalized) if normalized else np.empty((0, 4), dtype=np.float32)
+
+
+def _tile_border_centrality_weight(bbox_tile: np.ndarray, crop_size: int) -> float:
+    """Return [0.60, 1.0] weight favoring centered unclipped tile detections."""
+    margin = max(0.04 * float(crop_size), 1.0)
+    x1, y1, x2, y2 = (float(v) for v in bbox_tile[:4])
+    min_clearance = min(x1, y1, float(crop_size) - x2, float(crop_size) - y2)
+    if min_clearance >= margin:
+        return 1.0
+    t = float(np.clip(min_clearance / margin, 0.0, 1.0))
+    return 0.60 + 0.40 * t
+
+
+def _pairwise_containment(boxes_a: torch.Tensor, boxes_b: torch.Tensor) -> torch.Tensor:
+    """Compute inter_area / min(area_a, area_b) matrix of shape (Na, Nb)."""
+    lt = torch.maximum(boxes_a[:, None, :2], boxes_b[None, :, :2])
+    rb = torch.minimum(boxes_a[:, None, 2:], boxes_b[None, :, 2:])
+    wh = (rb - lt).clamp(min=0.0)
+    inter = wh[:, :, 0] * wh[:, :, 1]
+    area_a = ((boxes_a[:, 2] - boxes_a[:, 0]) * (boxes_a[:, 3] - boxes_a[:, 1])).clamp(
+        min=1e-6
+    )
+    area_b = ((boxes_b[:, 2] - boxes_b[:, 0]) * (boxes_b[:, 3] - boxes_b[:, 1])).clamp(
+        min=1e-6
+    )
+    min_area = torch.minimum(area_a[:, None], area_b[None, :]).clamp(min=1e-6)
+    return inter / min_area
+
+
+def _pairwise_area_ratio(boxes_a: torch.Tensor, boxes_b: torch.Tensor) -> torch.Tensor:
+    """Compute min(area_a, area_b) / max(area_a, area_b) matrix of shape (Na, Nb)."""
+    area_a = ((boxes_a[:, 2] - boxes_a[:, 0]) * (boxes_a[:, 3] - boxes_a[:, 1])).clamp(
+        min=1e-6
+    )
+    area_b = ((boxes_b[:, 2] - boxes_b[:, 0]) * (boxes_b[:, 3] - boxes_b[:, 1])).clamp(
+        min=1e-6
+    )
+    min_area = torch.minimum(area_a[:, None], area_b[None, :])
+    max_area = torch.maximum(area_a[:, None], area_b[None, :]).clamp(min=1e-6)
+    return min_area / max_area
+
+
+def _is_plausible_target_crop_bbox(bbox: np.ndarray | None, crop_size: int) -> bool:
+    if bbox is None or len(bbox) < 4 or not np.all(np.isfinite(bbox[:4])):
+        return False
+    bw = float(bbox[2] - bbox[0])
+    bh = float(bbox[3] - bbox[1])
+    cs = float(crop_size)
+    if bw < 0.05 * cs or bh < 0.05 * cs or bw > 0.98 * cs or bh > 0.98 * cs:
+        return False
+    cx = 0.5 * float(bbox[0] + bbox[2])
+    cy = 0.5 * float(bbox[1] + bbox[3])
+    half = 0.5 * cs
+    return abs(cx - half) <= 0.30 * cs and abs(cy - half) <= 0.30 * cs
+
+
+def _is_duplicate_of_target_crop_bbox(
+    nb_box: np.ndarray, target_box: np.ndarray
+) -> bool:
+    tx1, ty1, tx2, ty2 = (float(v) for v in target_box[:4])
+    nx1, ny1, nx2, ny2 = (float(v) for v in nb_box[:4])
+    tw, th = max(tx2 - tx1, 1.0), max(ty2 - ty1, 1.0)
+    nw, nh = max(nx2 - nx1, 1.0), max(ny2 - ny1, 1.0)
+    inter = max(0.0, min(tx2, nx2) - max(tx1, nx1)) * max(
+        0.0, min(ty2, ny2) - max(ty1, ny1)
+    )
+    union = tw * th + nw * nh - inter
+    if inter / max(union, 1e-6) >= 0.50:
+        return True
+    dist = math.hypot(
+        0.5 * (tx1 + tx2) - 0.5 * (nx1 + nx2),
+        0.5 * (ty1 + ty2) - 0.5 * (ny1 + ny2),
+    )
+    return dist < 0.25 * max(tw, th)
+
+
+def _is_valid_phase1_kps5(
+    kps5: Any,
+    crop_size: int,
+    target_bbox: np.ndarray,
+    neighbor_bboxes: Sequence[np.ndarray],
+) -> bool:
+    arr = np.asarray(kps5, dtype=np.float32)
+    if arr.ndim == 3 and arr.shape[0] > 0:
+        arr = arr[0]
+    if arr.shape != (5, 2) or not np.all(np.isfinite(arr)):
+        return False
+    # Reject all-zero or collapsed/degenerate landmark sets
+    if float(np.ptp(arr[:, 0])) < 2.0 or float(np.ptp(arr[:, 1])) < 2.0:
+        return False
+    cs = float(crop_size)
+    lo, hi = -0.10 * cs, 1.10 * cs
+    if float(arr.min()) < lo or float(arr.max()) > hi:
+        return False
+    if neighbor_bboxes:
+        cx = float(arr[:, 0].mean())
+        cy = float(arr[:, 1].mean())
+        tx1, ty1, tx2, ty2 = (float(v) for v in target_bbox[:4])
+        if not ((tx1 <= cx <= tx2) and (ty1 <= cy <= ty2)):
+            for nb in neighbor_bboxes:
+                nx1, ny1, nx2, ny2 = (float(v) for v in nb[:4])
+                if (nx1 <= cx <= nx2) and (ny1 <= cy <= ny2):
+                    return False
+    return True
 
 
 def _run_nms(
@@ -457,10 +613,10 @@ def detect_and_embed_vr_faces(
     use_mean_eyes = bool(control_dict.get("LandmarkMeanEyesToggle", False))
     vr_max_fov = float(control_dict.get("VR180MaxFOVSlider", 120))
 
-    def _run_det(tensor: torch.Tensor) -> np.ndarray:
-        raw_bboxes, _, _ = runner.run_detect(
-            tensor,
-            det_mode,
+    def _run_det(
+        tensor: torch.Tensor, rotation_angles: Sequence[int] = (0,)
+    ) -> np.ndarray:
+        det_kwargs = dict(
             max_num=det_max,
             score=det_score,
             input_size=det_input_size,
@@ -468,11 +624,24 @@ def detect_and_embed_vr_faces(
             landmark_detect_mode=lm_mode,
             landmark_score=lm_score,
             from_points=False,
-            rotation_angles=[0],
+            rotation_angles=list(rotation_angles),
             use_mean_eyes=use_mean_eyes,
             bypass_bytetrack=True,
         )
-        return _norm_bboxes(raw_bboxes)
+        try:
+            res = runner.run_detect(
+                tensor,
+                det_mode,
+                return_scores=True,
+                **det_kwargs,
+            )
+        except TypeError:
+            res = runner.run_detect(
+                tensor,
+                det_mode,
+                **det_kwargs,
+            )
+        return _unpack_detect_bboxes_with_scores(res)
 
     # 1. Per-eye or full-frame detection
     if geometry.both_eyes and is_tb:
@@ -484,9 +653,7 @@ def detect_and_embed_vr_faces(
             bot_bboxes[:, 1] += half_h
             bot_bboxes[:, 3] += half_h
         pieces = [b for b in (top_bboxes, bot_bboxes) if b.shape[0] > 0]
-        bboxes_eq_np = (
-            np.vstack(pieces) if pieces else np.empty((0, 4), dtype=np.float32)
-        )
+        bboxes_eq_np = _vstack_bboxes(pieces)
     elif geometry.both_eyes:
         half_w = frame_w // 2
         left_bboxes = _run_det(img_rgb_chw[:, :, :half_w])
@@ -496,9 +663,7 @@ def detect_and_embed_vr_faces(
             right_bboxes[:, 0] += half_w
             right_bboxes[:, 2] += half_w
         pieces = [b for b in (left_bboxes, right_bboxes) if b.shape[0] > 0]
-        bboxes_eq_np = (
-            np.vstack(pieces) if pieces else np.empty((0, 4), dtype=np.float32)
-        )
+        bboxes_eq_np = _vstack_bboxes(pieces)
     else:
         bboxes_eq_np = _run_det(img_rgb_chw)
 
@@ -590,8 +755,11 @@ def detect_and_embed_vr_faces(
                 geometry,
                 is_left_eye,
             )
+            used_projected_bbox = _is_plausible_target_crop_bbox(
+                projected_bbox, crop_size
+            )
             crop_face_bbox = (
-                projected_bbox if projected_bbox is not None else fallback_crop_bbox
+                projected_bbox if used_projected_bbox else fallback_crop_bbox
             )
 
             neighbor_crop_bboxes: list[np.ndarray] = []
@@ -607,7 +775,10 @@ def detect_and_embed_vr_faces(
                     geometry,
                     is_left_eye,
                 )
-                if nb_proj is not None:
+                if nb_proj is not None and (
+                    not used_projected_bbox
+                    or not _is_duplicate_of_target_crop_bbox(nb_proj, crop_face_bbox)
+                ):
                     neighbor_crop_bboxes.append(nb_proj)
 
             lm_kwargs: dict[str, Any] = {"use_mean_eyes": use_mean_eyes}
@@ -623,16 +794,22 @@ def detect_and_embed_vr_faces(
                 from_points=False,
                 **lm_kwargs,
             )
-            if len(kps_5_raw) == 0:
+            if len(kps_5_raw) == 0 or not _is_valid_phase1_kps5(
+                kps_5_raw, crop_size, crop_face_bbox, neighbor_crop_bboxes
+            ):
                 kps_5_raw, kps_all_raw, _ = runner.run_detect_landmark(
                     img=face_crop,
-                    bbox=crop_face_bbox,
+                    bbox=fallback_crop_bbox,
                     det_kpss=[],
                     detect_mode=lm_mode,
                     score=lm_score_retry,
                     from_points=False,
-                    **lm_kwargs,
+                    use_mean_eyes=use_mean_eyes,
                 )
+                if len(kps_5_raw) == 0 or not _is_valid_phase1_kps5(
+                    kps_5_raw, crop_size, crop_face_bbox, neighbor_crop_bboxes
+                ):
+                    continue
             if len(kps_5_raw) == 0:
                 continue
 
@@ -688,6 +865,7 @@ def detect_and_embed_vr_faces(
     ) -> np.ndarray:
         tile_crop_size = min(512, _resolve_crop_resolution(control_dict, geometry))
         tile_found: list[np.ndarray] = []
+        tile_clipped: list[bool] = []
         for tile_theta, tile_phi in geometry.tile_grid(tile_fov_deg=VR_TILE_FOV_DEG):
             if is_cancelled is not None and is_cancelled():
                 return np.empty((0, 4), dtype=np.float32)
@@ -702,7 +880,15 @@ def detect_and_embed_vr_faces(
             )
             if tile_crop is None or tile_crop.numel() == 0:
                 continue
-            bboxes_tile = _run_det(tile_crop)
+            tile_rot_angles = (
+                [0, 90, 180, 270]
+                if (
+                    abs(tile_phi) > 60.0
+                    and control_dict.get("AutoRotationToggle", False)
+                )
+                else [0]
+            )
+            bboxes_tile = _run_det(tile_crop, rotation_angles=tile_rot_angles)
             for bbox_tile in bboxes_tile:
                 eq_bbox = _project_crop_bbox_to_frame(
                     bbox_tile[:4],
@@ -715,17 +901,53 @@ def detect_and_embed_vr_faces(
                 )
                 if eq_bbox is None:
                     continue
-                if bboxes_tile.shape[1] >= 5:
-                    tile_found.append(
-                        np.append(eq_bbox, float(bbox_tile[4])).astype(np.float32)
-                    )
-                else:
-                    tile_found.append(eq_bbox)
+                base_score = float(bbox_tile[4]) if bboxes_tile.shape[1] >= 5 else 0.9
+                centrality = _tile_border_centrality_weight(bbox_tile, tile_crop_size)
+                tile_found.append(
+                    np.append(eq_bbox, base_score * centrality).astype(np.float32)
+                )
+                tile_clipped.append(centrality < 1.0)
 
         if not tile_found:
             return np.empty((0, 4), dtype=np.float32)
         tile_arr = _norm_bboxes(np.array(tile_found, dtype=np.float32))
-        tile_arr = _run_nms(tile_arr, device=device, iou_threshold=0.45)
+        clipped_arr = np.asarray(tile_clipped, dtype=bool)
+        if tile_arr.shape[0] > 1:
+            tile_boxes_t = torch.from_numpy(
+                tile_arr[:, :4].astype(np.float32, copy=False)
+            )
+            tile_scores_t = (
+                torch.from_numpy(tile_arr[:, 4].astype(np.float32, copy=False)).clamp(
+                    min=1e-6
+                )
+                if tile_arr.shape[1] >= 5
+                else (
+                    (tile_boxes_t[:, 2] - tile_boxes_t[:, 0])
+                    * (tile_boxes_t[:, 3] - tile_boxes_t[:, 1])
+                ).clamp(min=0.0)
+            )
+            keep_nms = torchvision.ops.nms(
+                tile_boxes_t, tile_scores_t, iou_threshold=0.35
+            ).numpy()
+            tile_arr = tile_arr[keep_nms]
+            clipped_arr = clipped_arr[keep_nms]
+        if tile_arr.shape[0] > 1:
+            tile_boxes_t = torch.from_numpy(
+                tile_arr[:, :4].astype(np.float32, copy=False)
+            )
+            cont = _pairwise_containment(tile_boxes_t, tile_boxes_t).numpy()
+            scale_ratio = _pairwise_area_ratio(tile_boxes_t, tile_boxes_t).numpy()
+            kept_idx: list[int] = []
+            for ci in range(tile_arr.shape[0]):
+                if any(
+                    (clipped_arr[ci] and cont[ci, ki] >= 0.65)
+                    or (scale_ratio[ci, ki] >= 0.25 and cont[ci, ki] >= 0.80)
+                    for ki in kept_idx
+                ):
+                    continue
+                kept_idx.append(ci)
+            tile_arr = tile_arr[kept_idx]
+            clipped_arr = clipped_arr[kept_idx]
         if existing_eq_bboxes.shape[0] > 0 and tile_arr.shape[0] > 0:
             tile_boxes_t = torch.from_numpy(
                 tile_arr[:, :4].astype(np.float32, copy=False)
@@ -734,7 +956,15 @@ def detect_and_embed_vr_faces(
                 existing_eq_bboxes[:, :4].astype(np.float32, copy=False)
             )
             iou_mat = torchvision.ops.box_iou(tile_boxes_t, eq_boxes_t)
-            novel_mask = (iou_mat.max(dim=1).values < 0.45).numpy()
+            cont_mat = _pairwise_containment(tile_boxes_t, eq_boxes_t)
+            scale_mat = _pairwise_area_ratio(tile_boxes_t, eq_boxes_t)
+            clipped_t = torch.from_numpy(clipped_arr)[:, None]
+            nested_dup = (clipped_t & (cont_mat >= 0.65)) | (
+                (scale_mat >= 0.25) & (cont_mat >= 0.80)
+            )
+            novel_mask = (
+                (iou_mat.max(dim=1).values < 0.35) & (~nested_dup.any(dim=1))
+            ).numpy()
             return tile_arr[novel_mask]
         return tile_arr
 

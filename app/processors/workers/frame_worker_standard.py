@@ -8,7 +8,6 @@ import cv2
 import numpy as np
 import torch
 from torchvision.transforms import v2
-import kornia.geometry.transform as kgm
 
 from app.processors.models_data import landmark_point_counts
 from app.processors.utils import faceutil
@@ -165,70 +164,105 @@ class StandardProcessor:
             img = self.worker._resize_cache[_up_key](img)
             scale_applied = True
 
-            # Upscale Feeder KPS if necessary
-            if self.worker.precomputed_bboxes is not None:
-                ratio_w = new_w / img_w
-                ratio_h = new_h / img_h
-
-                self.worker.precomputed_bboxes = [
-                    b.copy() for b in self.worker.precomputed_bboxes
-                ]
-                for b in self.worker.precomputed_bboxes:
-                    b[0] *= ratio_w
-                    b[2] *= ratio_w
-                    b[1] *= ratio_h
-                    b[3] *= ratio_h
-
-                if self.worker.precomputed_kpss_5 is not None:
-                    self.worker.precomputed_kpss_5 = [
-                        k.copy() for k in self.worker.precomputed_kpss_5
-                    ]
-                    for k in self.worker.precomputed_kpss_5:
-                        k[:, 0] *= ratio_w
-                        k[:, 1] *= ratio_h
-
-                if self.worker.precomputed_kpss is not None:
-                    self.worker.precomputed_kpss = [
-                        k.copy() if k is not None else None
-                        for k in self.worker.precomputed_kpss
-                    ]
-                    for k in self.worker.precomputed_kpss:
-                        if k is not None:
-                            k[:, 0] *= ratio_w
-                            k[:, 1] *= ratio_h
-
-                if self.worker.precomputed_kpss_203 is not None:
-                    self.worker.precomputed_kpss_203 = [
-                        k.copy() if k is not None else None
-                        for k in self.worker.precomputed_kpss_203
-                    ]
-                    for k in self.worker.precomputed_kpss_203:
-                        if k is not None:
-                            k[:, 0] *= ratio_w
-                            k[:, 1] *= ratio_h
-
         # Manual Rotation
         # FW-BUG-FIX: Store pre- and post-rotation dimensions to accurately
         # reverse the affine transform later without accumulating black borders.
         pre_rot_h, pre_rot_w = img.shape[1], img.shape[2]
+        manual_rot_enabled = bool(control["ManualRotationEnableToggle"])
+        manual_rot_angle = (
+            int(control.get("ManualRotationAngleSlider", 0)) % 360
+            if manual_rot_enabled
+            else 0
+        )
 
-        if control["ManualRotationEnableToggle"]:
-            img = v2.functional.rotate(
-                img,
-                angle=control["ManualRotationAngleSlider"],
-                interpolation=v2.InterpolationMode.BILINEAR,
-                expand=True,
-            )
+        if manual_rot_enabled and manual_rot_angle != 0:
+            if manual_rot_angle in (90, 180, 270):
+                img = torch.rot90(
+                    img, k=manual_rot_angle // 90, dims=(1, 2)
+                ).contiguous()
+            else:
+                img = v2.functional.rotate(
+                    img,
+                    angle=control["ManualRotationAngleSlider"],
+                    interpolation=v2.InterpolationMode.BILINEAR,
+                    expand=True,
+                )
 
         post_rot_h, post_rot_w = img.shape[1], img.shape[2]
+
+        # Compute exact rotated-space original dimensions for scaling Feeder KPS
+        if manual_rot_angle % 180 == 90:
+            orig_rot_w, orig_rot_h = float(img_h), float(img_w)
+        elif manual_rot_angle % 180 == 0:
+            orig_rot_w, orig_rot_h = float(img_w), float(img_h)
+        else:
+            _rot_rad = math.radians(manual_rot_angle)
+            _rot_ca, _rot_sa = abs(math.cos(_rot_rad)), abs(math.sin(_rot_rad))
+            orig_rot_w = img_w * _rot_ca + img_h * _rot_sa
+            orig_rot_h = img_h * _rot_ca + img_w * _rot_sa
+
+        # Upscale Feeder KPS AFTER ManualRotation using the rotated-space dimensions
+        # (SequentialDetector outputs rotated-space coords when ManualRotation is active).
+        if scale_applied and self.worker.precomputed_bboxes is not None:
+            ratio_w = post_rot_w / float(max(orig_rot_w, 1.0))
+            ratio_h = post_rot_h / float(max(orig_rot_h, 1.0))
+
+            self.worker.precomputed_bboxes = [
+                b.copy() for b in self.worker.precomputed_bboxes
+            ]
+            for b in self.worker.precomputed_bboxes:
+                b[0] *= ratio_w
+                b[2] *= ratio_w
+                b[1] *= ratio_h
+                b[3] *= ratio_h
+
+            if self.worker.precomputed_kpss_5 is not None:
+                self.worker.precomputed_kpss_5 = [
+                    k.copy() for k in self.worker.precomputed_kpss_5
+                ]
+                for k in self.worker.precomputed_kpss_5:
+                    k[:, 0] *= ratio_w
+                    k[:, 1] *= ratio_h
+
+            if self.worker.precomputed_kpss is not None:
+                self.worker.precomputed_kpss = [
+                    k.copy() if k is not None else None
+                    for k in self.worker.precomputed_kpss
+                ]
+                for k in self.worker.precomputed_kpss:
+                    if k is not None:
+                        k[:, 0] *= ratio_w
+                        k[:, 1] *= ratio_h
+
+            if self.worker.precomputed_kpss_203 is not None:
+                self.worker.precomputed_kpss_203 = [
+                    k.copy() if k is not None else None
+                    for k in self.worker.precomputed_kpss_203
+                ]
+                for k in self.worker.precomputed_kpss_203:
+                    if k is not None:
+                        k[:, 0] *= ratio_w
+                        k[:, 1] *= ratio_h
+
+            _pre_all_b = getattr(self.worker, "precomputed_all_bboxes", None)
+            if _pre_all_b is not None and len(_pre_all_b) > 0:
+                _scaled_all_b = np.asarray(_pre_all_b, dtype=np.float32).copy()
+                _scaled_all_b[:, [0, 2]] *= ratio_w
+                _scaled_all_b[:, [1, 3]] *= ratio_h
+                self.worker.precomputed_all_bboxes = _scaled_all_b
+
+            _pre_all_k5 = getattr(self.worker, "precomputed_all_kpss_5", None)
+            if _pre_all_k5 is not None and len(_pre_all_k5) > 0:
+                _scaled_all_k5 = np.asarray(_pre_all_k5, dtype=np.float32).copy()
+                _scaled_all_k5[:, :, 0] *= ratio_w
+                _scaled_all_k5[:, :, 1] *= ratio_h
+                self.worker.precomputed_all_kpss_5 = _scaled_all_k5
 
         # --- DETECTION PHASE ---
         # The workers are now "Stateless Render Engines". They no longer track time or state.
         # They consume perfectly sequenced and EMA-smoothed detections from the Feeder thread.
 
         # FW-ARCH-FIX / C-03: Flag to know if faces were vetted by the Sequential Detector.
-        # When ManualRotation is enabled, SequentialDetector returns None so we fall through
-        # to local detection on the properly rotated image.
         is_sequentially_tracked = (
             not self.worker.is_single_frame
             and self.worker.precomputed_bboxes is not None
@@ -238,6 +272,10 @@ class StandardProcessor:
         # YawNet. Bound here rather than inside the branch that fills it because only
         # one of the paths below runs, and the YawNet block later reads it either way.
         head_bboxes = None
+        stateless_embs_pkg = None
+        stateless_face_meta = None
+        all_detected_bboxes_frame = None
+        all_detected_kpss_5_frame = None
 
         if is_sequentially_tracked:
             # 1. Primary Path (Video/Webcam): Use the sequentially precomputed detections
@@ -245,242 +283,281 @@ class StandardProcessor:
             kpss_5 = self.worker.precomputed_kpss_5
             kpss = self.worker.precomputed_kpss
             kpss_203 = self.worker.precomputed_kpss_203
+            all_detected_bboxes_frame = getattr(
+                self.worker, "precomputed_all_bboxes", None
+            )
+            all_detected_kpss_5_frame = getattr(
+                self.worker, "precomputed_all_kpss_5", None
+            )
+            _seq_meta_hb = getattr(self.worker, "precomputed_face_metadata", None)
+            _raw_hb = getattr(self.worker, "precomputed_head_bboxes", None)
+            if (
+                _raw_hb is None
+                and isinstance(_seq_meta_hb, list)
+                and _seq_meta_hb
+                and isinstance(_seq_meta_hb[0], Mapping)
+                and _seq_meta_hb[0].get("head_bboxes") is not None
+            ):
+                _raw_hb = _seq_meta_hb[0]["head_bboxes"]
+            if _raw_hb is not None:
+                head_bboxes = np.asarray(_raw_hb, dtype=np.float32).copy()
+                if (
+                    scale_applied
+                    and head_bboxes.ndim == 2
+                    and head_bboxes.shape[1] >= 4
+                ):
+                    head_bboxes[:, [0, 2]] *= post_rot_w / float(max(orig_rot_w, 1.0))
+                    head_bboxes[:, [1, 3]] *= post_rot_h / float(max(orig_rot_h, 1.0))
         else:
-            # 2. Fallback Path (Single-Frame Mode / Static Images)
-            use_landmark, landmark_mode, from_points = (
-                control.get("LandmarkDetectToggle", True),
-                control.get("LandmarkDetectModelSelection", "203"),
-                control.get("DetectFromPointsToggle", False),
+            # 2. Single-Frame / Still-Image Path: prefer unified stateless SequentialDetector
+            # so paused preview runs the exact same detection/landmark/203/head_bboxes logic
+            # as playback and recording, keeping a concise fallback for minimal test harnesses.
+            from app.processors.video_utils.sequential_detector import (
+                SequentialDetector,
             )
 
-            # Identify if 203 points are strictly required by an advanced feature
-            requires_203 = False
+            _seq_det_sf = (
+                getattr(vp, "sequential_detector", None) if vp is not None else None
+            )
+            if isinstance(_seq_det_sf, SequentialDetector):
+                _sf_bundle = _seq_det_sf.run_bundle(
+                    frame_rgb=None,
+                    frame_tensor=img,
+                    local_control_for_worker=control,
+                    local_params_for_worker=self.worker.parameters,
+                    is_master_edit_active=edit_button_is_checked_global,
+                    target_faces_override=target_faces_snapshot,
+                    frame_number=getattr(self.worker, "frame_number", -1),
+                    stateless=True,
+                    skip_manual_rotation=True,
+                )
+                if _sf_bundle is not None:
+                    bboxes = _sf_bundle.bboxes
+                    kpss_5 = _sf_bundle.kpss_5
+                    kpss = _sf_bundle.kpss
+                    kpss_203 = _sf_bundle.kpss_203
+                    head_bboxes = _sf_bundle.head_bboxes
+                    stateless_embs_pkg = _sf_bundle.embeddings
+                    stateless_face_meta = _sf_bundle.face_metadata
+                    all_detected_bboxes_frame = _sf_bundle.all_detected_bboxes
+                    all_detected_kpss_5_frame = _sf_bundle.all_detected_kpss_5
+                else:
+                    bboxes = np.empty((0, 4), dtype=np.float32)
+                    kpss_5 = np.empty((0, 5, 2), dtype=np.float32)
+                    kpss = np.empty((0, 68, 2), dtype=np.float32)
+                    kpss_203 = np.empty((0, 203, 2), dtype=np.float32)
+            else:
+                use_landmark, landmark_mode, from_points = (
+                    control.get("LandmarkDetectToggle", True),
+                    control.get("LandmarkDetectModelSelection", "203"),
+                    control.get("DetectFromPointsToggle", False),
+                )
 
-            for face_params in self.worker.parameters.values():
-                if isinstance(face_params, Mapping):
-                    is_face_editor_active = (
-                        edit_button_is_checked_global
-                        and face_params.get("FaceEditorEnableToggle", False)
-                    )
-                    is_expression_active = face_params.get(
-                        "FaceExpressionEnableBothToggle", False
-                    )
-                    is_auto_mouth_active = face_params.get(
-                        "AutoMouthExpressionEnableToggle", False
-                    )
-                    is_makeup_active = edit_button_is_checked_global and (
-                        face_params.get("FaceMakeupEnableToggle", False)
-                        or face_params.get("HairMakeupEnableToggle", False)
-                        or face_params.get("EyeBrowsMakeupEnableToggle", False)
-                        or face_params.get("LipsMakeupEnableToggle", False)
-                    )
-
-                    if (
-                        is_face_editor_active
-                        or is_expression_active
-                        or is_auto_mouth_active
-                        or is_makeup_active
+                requires_203 = False
+                for face_params in self.worker.parameters.values():
+                    if isinstance(
+                        face_params, Mapping
+                    ) and SequentialDetector._face_params_require_203(
+                        face_params, edit_button_is_checked_global
                     ):
                         requires_203 = True
                         break
 
-            # --- Strict Early Exit (No Targets in Single-Frame) ---
-            show_bboxes = control.get(
-                "ShowAllDetectedFacesBBoxToggle", False
-            ) or control.get("ShowByteTrackBBoxToggle", False)
+                show_bboxes = control.get(
+                    "ShowAllDetectedFacesBBoxToggle", False
+                ) or control.get("ShowByteTrackBBoxToggle", False)
 
-            if len(target_faces_snapshot) == 0 and not show_bboxes:
-                bboxes = np.empty((0, 4), dtype=np.float32)
-                kpss_5 = np.empty((0, 5, 2), dtype=np.float32)
-                kpss = np.empty((0, 68, 2), dtype=np.float32)
-                kpss_203 = np.empty((0, 203, 2), dtype=np.float32)
-                has_valid_dense_kpss = False
-            else:
-                # --- STEP 1: Standard detection (Respect UI Toggle) ---
-                # We pass 'use_landmark_detection=use_landmark' to allow run_detect
-                # to attempt an initial extraction. If Auto-Rotation is enabled,
-                # run_detect may bypass dense landmark extraction if the angle is too extreme.
-                detect_mode = str(control.get("DetectorModelSelection", "RetinaFace"))
-                detector_input_size = resolve_detector_input_size(control, detect_mode)
-                bboxes, kpss_5, kpss = self.worker.function_worker.run_detect(
-                    img,
-                    detect_mode,
-                    max_num=control.get("MaxFacesToDetectSlider", 20),
-                    score=control.get("DetectorScoreSlider", 50) / 100.0,
-                    input_size=detector_input_size,
-                    use_landmark_detection=use_landmark,
-                    landmark_detect_mode=landmark_mode,
-                    landmark_score=control.get("LandmarkDetectScoreSlider", 50) / 100.0,
-                    from_points=from_points,
-                    rotation_angles=[0]
-                    if not control.get("AutoRotationToggle", False)
-                    else [0, 90, 180, 270],
-                    use_mean_eyes=control.get("LandmarkMeanEyesToggle", False),
-                    previous_detections=None,
-                    bypass_bytetrack=True,
-                )
+                if len(target_faces_snapshot) == 0 and not show_bboxes:
+                    bboxes = np.empty((0, 4), dtype=np.float32)
+                    kpss_5 = np.empty((0, 5, 2), dtype=np.float32)
+                    kpss = np.empty((0, 68, 2), dtype=np.float32)
+                    kpss_203 = np.empty((0, 203, 2), dtype=np.float32)
+                    has_valid_dense_kpss = False
+                else:
+                    detect_mode = str(
+                        control.get("DetectorModelSelection", "RetinaFace")
+                    )
+                    detector_input_size = resolve_detector_input_size(
+                        control, detect_mode
+                    )
+                    bboxes, kpss_5, kpss = self.worker.function_worker.run_detect(
+                        img,
+                        detect_mode,
+                        max_num=control.get("MaxFacesToDetectSlider", 20),
+                        score=control.get("DetectorScoreSlider", 50) / 100.0,
+                        input_size=detector_input_size,
+                        use_landmark_detection=use_landmark,
+                        landmark_detect_mode=landmark_mode,
+                        landmark_score=control.get("LandmarkDetectScoreSlider", 50)
+                        / 100.0,
+                        from_points=from_points,
+                        rotation_angles=[0]
+                        if not control.get("AutoRotationToggle", False)
+                        else [0, 90, 180, 270],
+                        use_mean_eyes=control.get("LandmarkMeanEyesToggle", False),
+                        previous_detections=None,
+                        bypass_bytetrack=True,
+                    )
 
-                # FW-LOGIC-FIX: Validate if Step 1 returned actual dense landmarks (> 5 points).
-                # If run_detect aborted dense extraction due to an extreme rotation angle,
-                # 'kpss' will merely contain a fallback copy of the sparse 'kpss_5'.
-                has_valid_dense_kpss = (
-                    kpss is not None
-                    and len(kpss) == len(bboxes)
-                    and len(bboxes) > 0
-                    and kpss[0].shape[0] > 5
-                )
+                    has_valid_dense_kpss = (
+                        kpss is not None
+                        and len(kpss) == len(bboxes)
+                        and len(bboxes) > 0
+                        and (
+                            kpss[0].shape[0] > 5
+                            or (
+                                use_landmark
+                                and str(landmark_mode) == "5"
+                                and kpss[0].shape[0] == 5
+                            )
+                        )
+                    )
 
-            # --- STEP 2: 203-Landmark Extraction (Expression Restorer / Face Editor) ---
-            kpss_203 = None
-            if requires_203:
-                kpss_203_list = []
-                # LOGIC FIX: We ONLY reuse Step 1 landmarks if they are already in the 203
-                # format AND the user enabled 'from_points'. Otherwise, we MUST re-extract
-                # with 'from_points=True' to ensure geometric alignment for the Expression Restorer.
-                can_reuse_step1_203 = (
-                    has_valid_dense_kpss and landmark_mode == "203" and from_points
-                )
+                kpss_203 = None
+                if requires_203:
+                    kpss_203_list = []
+                    can_reuse_step1_203 = (
+                        has_valid_dense_kpss and landmark_mode == "203" and from_points
+                    )
 
-                if bboxes is not None and len(bboxes) > 0:
+                    if bboxes is not None and len(bboxes) > 0:
+                        for idx in range(len(bboxes)):
+                            if can_reuse_step1_203:
+                                kps_203_local = kpss[idx].copy()
+                            else:
+                                lm203_kwargs: dict[str, Any] = {
+                                    "detect_mode": "203",
+                                    "score": 0.5,
+                                    "use_mean_eyes": control.get(
+                                        "LandmarkMeanEyesToggle", False
+                                    ),
+                                    "from_points": True,
+                                }
+                                if len(bboxes) > 1:
+                                    lm203_kwargs["neighbor_bboxes"] = [
+                                        bboxes[j]
+                                        for j in range(len(bboxes))
+                                        if j != idx
+                                    ]
+                                lm_203_5, lm_203, _ = (
+                                    self.worker.function_worker.run_detect_landmark(
+                                        img,
+                                        bboxes[idx],
+                                        kpss_5[idx],
+                                        **lm203_kwargs,
+                                    )
+                                )
+                                kps_203_local = (
+                                    lm_203
+                                    if len(lm_203) > 0
+                                    else np.zeros((203, 2), dtype=np.float32)
+                                )
+
+                                if (
+                                    use_landmark
+                                    and landmark_mode == "203"
+                                    and from_points
+                                    and not has_valid_dense_kpss
+                                    and len(lm_203_5) > 0
+                                    and faceutil.validate_refined_kps5(
+                                        lm_203_5,
+                                        face_bbox=bboxes[idx],
+                                        original_kps5=kpss_5[idx],
+                                        all_face_bboxes=bboxes,
+                                        face_index=idx,
+                                    )
+                                ):
+                                    kpss_5[idx] = lm_203_5
+
+                            kpss_203_list.append(kps_203_local)
+                    kpss_203 = np.array(kpss_203_list, dtype=object)
+
+                if use_landmark and not has_valid_dense_kpss and len(bboxes) > 0:
+                    from app.processors.face_detectors import FaceDetectors
+                    from app.processors.face_landmark_detectors import (
+                        assign_head_bboxes_to_faces,
+                    )
+
+                    kpss_list = []
+                    assigned_heads_step3: list[np.ndarray | None] | None = None
+                    if landmark_mode == "hrffa":
+                        head_bboxes = (
+                            self.worker.function_worker.run_detect_head_bboxes(img)
+                        )
+                        if head_bboxes is not None and len(head_bboxes) > 0:
+                            assigned_heads_step3 = assign_head_bboxes_to_faces(
+                                head_bboxes, bboxes
+                            )
+                    lm_score_std = (
+                        float(control.get("LandmarkDetectScoreSlider", 50)) / 100.0
+                    )
+                    min_lm_score_std = max(0.20, lm_score_std * 0.5)
                     for idx in range(len(bboxes)):
-                        if can_reuse_step1_203:
-                            kps_203_local = kpss[idx].copy()
+                        if (
+                            landmark_mode == "203"
+                            and from_points
+                            and kpss_203 is not None
+                            and len(kpss_203) > idx
+                        ):
+                            kpss_list.append(kpss_203[idx])
                         else:
-                            # FORCE from_points=True: Strictly required for the geometric
-                            # alignment of advanced tools (FaceEditor, Makeup, Expressions).
-                            lm203_kwargs: dict[str, Any] = {
-                                "detect_mode": "203",
-                                "score": 0.5,
+                            face_heads_arg = head_bboxes
+                            if assigned_heads_step3 is not None:
+                                h_i = assigned_heads_step3[idx]
+                                face_heads_arg = (
+                                    np.asarray([h_i], dtype=np.float32)
+                                    if h_i is not None
+                                    else np.empty((0, 5), dtype=np.float32)
+                                )
+                            lm_std_kwargs: dict[str, Any] = {
+                                "detect_mode": landmark_mode,
+                                "score": lm_score_std,
                                 "use_mean_eyes": control.get(
                                     "LandmarkMeanEyesToggle", False
                                 ),
-                                "from_points": True,
+                                "from_points": from_points,
+                                "head_bboxes": face_heads_arg,
                             }
                             if len(bboxes) > 1:
-                                lm203_kwargs["neighbor_bboxes"] = [
+                                lm_std_kwargs["neighbor_bboxes"] = [
                                     bboxes[j] for j in range(len(bboxes)) if j != idx
                                 ]
-                            lm_203_5, lm_203, _ = (
+                            lm_std_5, lm_std, lm_std_scores = (
                                 self.worker.function_worker.run_detect_landmark(
                                     img,
                                     bboxes[idx],
                                     kpss_5[idx],
-                                    **lm203_kwargs,
+                                    **lm_std_kwargs,
                                 )
                             )
-                            kps_203_local = (
-                                lm_203
-                                if len(lm_203) > 0
-                                else np.zeros((203, 2), dtype=np.float32)
-                            )
 
-                            # If Step 1 failed and user actually requested 203 from_points
-                            # for the swap, ensure we update the Swapper's 5 points (with spatial hijack guard).
-                            if (
-                                use_landmark
-                                and landmark_mode == "203"
-                                and from_points
-                                and not has_valid_dense_kpss
-                                and len(lm_203_5) > 0
-                                and faceutil.validate_refined_kps5(
-                                    lm_203_5,
+                            if len(lm_std) > 0:
+                                kpss_list.append(lm_std)
+                                if len(
+                                    lm_std_5
+                                ) > 0 and FaceDetectors.should_replace_kps5(
+                                    landmark_mode,
+                                    lm_std_scores,
+                                    None,
+                                    refined_kps5=lm_std_5,
                                     face_bbox=bboxes[idx],
                                     original_kps5=kpss_5[idx],
                                     all_face_bboxes=bboxes,
                                     face_index=idx,
+                                    min_landmark_score=min_lm_score_std,
+                                ):
+                                    kpss_5[idx] = lm_std_5
+                            else:
+                                kpss_list.append(
+                                    np.zeros(
+                                        (
+                                            landmark_point_counts.get(landmark_mode, 5),
+                                            2,
+                                        ),
+                                        dtype=np.float32,
+                                    )
                                 )
-                            ):
-                                kpss_5[idx] = lm_203_5
-
-                        kpss_203_list.append(kps_203_local)
-                kpss_203 = np.array(kpss_203_list, dtype=object)
-
-            # --- STEP 3: Fallback for standard landmarks (UI Display & Swap Alignment) ---
-            if use_landmark and not has_valid_dense_kpss and len(bboxes) > 0:
-                from app.processors.face_detectors import FaceDetectors
-                from app.processors.face_landmark_detectors import (
-                    assign_head_bboxes_to_faces,
-                )
-
-                kpss_list = []
-                assigned_heads_step3: list[np.ndarray | None] | None = None
-                # 'hrffa' predicts on a whole-head crop, so run the head detector
-                # once per frame and assign head boxes 1-to-1 to faces.
-                if landmark_mode == "hrffa":
-                    head_bboxes = self.worker.function_worker.run_detect_head_bboxes(
-                        img
-                    )
-                    if head_bboxes is not None and len(head_bboxes) > 0:
-                        assigned_heads_step3 = assign_head_bboxes_to_faces(
-                            head_bboxes, bboxes
-                        )
-                lm_score_std = (
-                    float(control.get("LandmarkDetectScoreSlider", 50)) / 100.0
-                )
-                min_lm_score_std = max(0.20, lm_score_std * 0.5)
-                for idx in range(len(bboxes)):
-                    # Smart reuse: If Step 2 just computed 203 landmarks, use them
-                    # to avoid a redundant neural network forward pass.
-                    if (
-                        landmark_mode == "203"
-                        and from_points
-                        and kpss_203 is not None
-                        and len(kpss_203) > idx
-                    ):
-                        kpss_list.append(kpss_203[idx])
-                    else:
-                        face_heads_arg = head_bboxes
-                        if assigned_heads_step3 is not None:
-                            h_i = assigned_heads_step3[idx]
-                            face_heads_arg = (
-                                np.asarray([h_i], dtype=np.float32)
-                                if h_i is not None
-                                else np.empty((0, 5), dtype=np.float32)
-                            )
-                        lm_std_kwargs: dict[str, Any] = {
-                            "detect_mode": landmark_mode,
-                            "score": lm_score_std,
-                            "use_mean_eyes": control.get(
-                                "LandmarkMeanEyesToggle", False
-                            ),
-                            "from_points": from_points,
-                            "head_bboxes": face_heads_arg,
-                        }
-                        if len(bboxes) > 1:
-                            lm_std_kwargs["neighbor_bboxes"] = [
-                                bboxes[j] for j in range(len(bboxes)) if j != idx
-                            ]
-                        lm_std_5, lm_std, lm_std_scores = (
-                            self.worker.function_worker.run_detect_landmark(
-                                img,
-                                bboxes[idx],
-                                kpss_5[idx],
-                                **lm_std_kwargs,
-                            )
-                        )
-
-                        if len(lm_std) > 0:
-                            kpss_list.append(lm_std)
-                            if len(lm_std_5) > 0 and FaceDetectors.should_replace_kps5(
-                                landmark_mode,
-                                lm_std_scores,
-                                None,
-                                refined_kps5=lm_std_5,
-                                face_bbox=bboxes[idx],
-                                original_kps5=kpss_5[idx],
-                                all_face_bboxes=bboxes,
-                                face_index=idx,
-                                min_landmark_score=min_lm_score_std,
-                            ):
-                                kpss_5[idx] = lm_std_5
-                        else:
-                            kpss_list.append(
-                                np.zeros(
-                                    (landmark_point_counts.get(landmark_mode, 5), 2),
-                                    dtype=np.float32,
-                                )
-                            )
-                kpss = np.array(kpss_list, dtype=object)
+                    kpss = np.array(kpss_list, dtype=object)
 
         if (
             isinstance(kpss_5, np.ndarray)
@@ -496,7 +573,7 @@ class StandardProcessor:
             _precomputed_embs_pkg = (
                 getattr(self.worker, "precomputed_embeddings", None)
                 if is_sequentially_tracked
-                else None
+                else stateless_embs_pkg
             )
             _precomputed_embs_list = (
                 _precomputed_embs_pkg[1]
@@ -512,7 +589,7 @@ class StandardProcessor:
             _precomputed_face_meta = (
                 getattr(self.worker, "precomputed_face_metadata", None)
                 if is_sequentially_tracked
-                else None
+                else stateless_face_meta
             )
 
             for i in range(len(kpss_5)):
@@ -683,6 +760,9 @@ class StandardProcessor:
                     ensure_target_face_kv_map(self.worker, target_face, control)
 
                     source_kps = _extract_first_source_kps(target_face, params)
+                    raw_kps_5_before_adj = fface.get("raw_kps_5_for_neighbors")
+                    if raw_kps_5_before_adj is None and fface["kps_5"] is not None:
+                        raw_kps_5_before_adj = fface["kps_5"].copy()
 
                     fface["kps_5"] = keypoints_adjustments(
                         fface["kps_5"],
@@ -762,7 +842,10 @@ class StandardProcessor:
                     )
                     _yawnet_deg: float | None = fface.get("yawnet_deg")
                     nearby_neighbors = self._collect_nearby_neighbor_kps5(
-                        fface, det_faces_data_for_display
+                        fface,
+                        det_faces_data_for_display,
+                        extra_all_bboxes=all_detected_bboxes_frame,
+                        extra_all_kpss_5=all_detected_kpss_5_frame,
                     )
                     swap_extra_kwargs: dict[str, Any] = {}
                     if immutable_source_frame is not None:
@@ -771,6 +854,8 @@ class StandardProcessor:
                         )
                     if nearby_neighbors:
                         swap_extra_kwargs["neighbor_faces_kps5"] = nearby_neighbors
+                    if raw_kps_5_before_adj is not None:
+                        swap_extra_kwargs["raw_kps_5"] = raw_kps_5_before_adj
 
                     try:
                         img, fface["original_face"], fface["swap_mask"] = (
@@ -818,17 +903,22 @@ class StandardProcessor:
         # Undo Rotation / Scaling
         if control["ManualRotationEnableToggle"]:
             angle = control["ManualRotationAngleSlider"]
+            angle_mod_inv = int(angle) % 360
 
-            # FW-BUG-FIX 1: Reverse rotation WITH expand=True so the canvas can physically
-            # accommodate the restored dimensions (fixes the 90/270 degree crop).
-            # Then center crop to strictly restore the original tensor shape.
-            img = v2.functional.rotate(
-                img,
-                angle=-angle,
-                interpolation=v2.InterpolationMode.BILINEAR,
-                expand=True,  # CRITICAL: Was False, causing the image to be truncated
-            )
-            img = v2.functional.center_crop(img, (pre_rot_h, pre_rot_w))
+            # FW-BUG-FIX 1: Exact zero-blur rot90 inverse for 90/180/270 deg;
+            # reverse rotation WITH expand=True + center_crop for arbitrary angles.
+            if angle_mod_inv in (90, 180, 270):
+                img = torch.rot90(
+                    img, k=((-angle_mod_inv) % 360) // 90, dims=(1, 2)
+                ).contiguous()
+            elif angle_mod_inv != 0:
+                img = v2.functional.rotate(
+                    img,
+                    angle=-angle,
+                    interpolation=v2.InterpolationMode.BILINEAR,
+                    expand=True,  # CRITICAL: Was False, causing the image to be truncated
+                )
+                img = v2.functional.center_crop(img, (pre_rot_h, pre_rot_w))
 
             # FW-MATH: Reverse the affine transform on all spatial coordinates.
             rad = math.radians(angle)
@@ -1175,19 +1265,20 @@ class StandardProcessor:
                 else img[:, :, ry1:ry2, rx1:rx2]
             )
             img_b = src_slice.unsqueeze(0) if src_slice.dim() == 3 else src_slice
-            M_tensor = torch.from_numpy(M_roi).float().unsqueeze(0).to(img.device)
+            M_use = M_roi
         else:
             img_b = img.unsqueeze(0) if img.dim() == 3 else img
-            M_tensor = torch.from_numpy(M_np).float().unsqueeze(0).to(img.device)
+            M_use = M_np
 
-        # Cast only the localized ROI to float32 for Kornia
+        # Cast only the localized ROI to float32 for fast GPU affine warp
         img_b_float = img_b.float()
 
-        face_512_aligned = kgm.warp_affine(
+        face_512_aligned = faceutil.warp_affine_fast(
             img_b_float,
-            M_tensor,
+            M_use,
             dsize=(512, 512),
             mode=interp_mode,
+            padding_mode="zeros",
             align_corners=True,
         ).squeeze(0)
 
@@ -1376,293 +1467,334 @@ class StandardProcessor:
         )
 
         det_faces_data_for_display: list[dict[str, Any]] = []
+        stateless_embs_pkg_roi = None
+        stateless_face_meta_roi = None
+        all_detected_bboxes_roi = None
+        all_detected_kpss_5_roi = None
 
         if is_sequentially_tracked:
             bboxes = self.worker.precomputed_bboxes
             kpss_5 = self.worker.precomputed_kpss_5
             kpss = self.worker.precomputed_kpss
             kpss_203 = self.worker.precomputed_kpss_203
+            all_detected_bboxes_roi = getattr(
+                self.worker, "precomputed_all_bboxes", None
+            )
+            all_detected_kpss_5_roi = getattr(
+                self.worker, "precomputed_all_kpss_5", None
+            )
         else:
-            # Single-frame scrubbing / still image: run downscaled detection + ROI landmarks
+            # Single-frame scrubbing / still image: prefer unified stateless SequentialDetector
             if len(target_faces_snapshot) == 0:
                 return cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
 
-            use_landmark = control.get("LandmarkDetectToggle", True)
-            landmark_mode = control.get("LandmarkDetectModelSelection", "203")
-            from_points = control.get("DetectFromPointsToggle", False)
+            from app.processors.video_utils.sequential_detector import (
+                SequentialDetector,
+            )
 
-            requires_203 = False
+            _seq_det_roi = (
+                getattr(vp, "sequential_detector", None) if vp is not None else None
+            )
+            if isinstance(_seq_det_roi, SequentialDetector):
+                _roi_bundle = _seq_det_roi.run_bundle(
+                    frame_rgb=frame_rgb,
+                    frame_tensor=None,
+                    local_control_for_worker=control,
+                    local_params_for_worker=self.worker.parameters,
+                    is_master_edit_active=edit_button_is_checked_global,
+                    target_faces_override=target_faces_snapshot,
+                    frame_number=getattr(self.worker, "frame_number", -1),
+                    stateless=True,
+                    skip_manual_rotation=True,
+                )
+                if _roi_bundle is not None:
+                    bboxes = _roi_bundle.bboxes
+                    kpss_5 = _roi_bundle.kpss_5
+                    kpss = _roi_bundle.kpss
+                    kpss_203 = _roi_bundle.kpss_203
+                    stateless_embs_pkg_roi = _roi_bundle.embeddings
+                    stateless_face_meta_roi = _roi_bundle.face_metadata
+                    all_detected_bboxes_roi = _roi_bundle.all_detected_bboxes
+                    all_detected_kpss_5_roi = _roi_bundle.all_detected_kpss_5
+                else:
+                    bboxes = np.empty((0, 4), dtype=np.float32)
+                    kpss_5 = np.empty((0, 5, 2), dtype=np.float32)
+                    kpss = np.empty((0, 68, 2), dtype=np.float32)
+                    kpss_203 = np.empty((0, 203, 2), dtype=np.float32)
+            else:
+                use_landmark = control.get("LandmarkDetectToggle", True)
+                landmark_mode = control.get("LandmarkDetectModelSelection", "203")
+                from_points = control.get("DetectFromPointsToggle", False)
 
-            for face_params in self.worker.parameters.values():
-                if isinstance(face_params, Mapping):
-                    if (
-                        (
-                            edit_button_is_checked_global
-                            and face_params.get("FaceEditorEnableToggle", False)
-                        )
-                        or face_params.get("FaceExpressionEnableBothToggle", False)
-                        or face_params.get("AutoMouthExpressionEnableToggle", False)
-                        or (
-                            edit_button_is_checked_global
-                            and (
-                                face_params.get("FaceMakeupEnableToggle", False)
-                                or face_params.get("HairMakeupEnableToggle", False)
-                                or face_params.get("EyeBrowsMakeupEnableToggle", False)
-                                or face_params.get("LipsMakeupEnableToggle", False)
-                            )
-                        )
+                requires_203 = False
+                for face_params in self.worker.parameters.values():
+                    if isinstance(
+                        face_params, Mapping
+                    ) and SequentialDetector._face_params_require_203(
+                        face_params, edit_button_is_checked_global
                     ):
                         requires_203 = True
                         break
 
-            detect_mode = str(control.get("DetectorModelSelection", "RetinaFace"))
-            detector_input_size = resolve_detector_input_size(control, detect_mode)
-            target_det_side = (
-                640
+                detect_mode = str(control.get("DetectorModelSelection", "RetinaFace"))
+                detector_input_size = resolve_detector_input_size(control, detect_mode)
+                target_det_side = (
+                    640
+                    if (
+                        landmark_mode == "hrffa"
+                        or detect_mode not in ("RetinaFace", "SCRFD")
+                        or detector_input_size[0] >= 640
+                    )
+                    else 512
+                )
+                if max(img_h, img_w) > target_det_side:
+                    pre_scale = target_det_side / float(max(img_h, img_w))
+                    det_w = max(1, int(round(img_w * pre_scale)))
+                    det_h = max(1, int(round(img_h * pre_scale)))
+                    scale_x = det_w / float(img_w)
+                    scale_y = det_h / float(img_h)
+                    det_rgb = cv2.resize(
+                        frame_rgb, (det_w, det_h), interpolation=cv2.INTER_AREA
+                    )
+                else:
+                    scale_x = 1.0
+                    scale_y = 1.0
+                    det_rgb = frame_rgb
+
+                det_tensor = (
+                    torch.from_numpy(np.ascontiguousarray(det_rgb))
+                    .to(device, non_blocking=True)
+                    .permute(2, 0, 1)
+                    .contiguous()
+                )
+                bboxes, kpss_5, _ = self.worker.function_worker.run_detect(
+                    det_tensor,
+                    detect_mode,
+                    max_num=control.get("MaxFacesToDetectSlider", 20),
+                    score=control.get("DetectorScoreSlider", 50) / 100.0,
+                    input_size=detector_input_size,
+                    use_landmark_detection=False,
+                    from_points=from_points,
+                    rotation_angles=[0]
+                    if not control.get("AutoRotationToggle", False)
+                    else [0, 90, 180, 270],
+                    use_mean_eyes=control.get("LandmarkMeanEyesToggle", False),
+                    previous_detections=None,
+                    bypass_bytetrack=True,
+                )
+
+                if bboxes is not None and len(bboxes) > 0:
+                    bboxes = np.asarray(bboxes, dtype=np.float32).copy()
+                    kpss_5 = np.asarray(kpss_5, dtype=np.float32).copy()
+                    if scale_x != 1.0 or scale_y != 1.0:
+                        bboxes[:, [0, 2]] /= scale_x
+                        bboxes[:, [1, 3]] /= scale_y
+                        kpss_5[:, :, 0] /= scale_x
+                        kpss_5[:, :, 1] /= scale_y
+
+                head_bboxes = None
                 if (
-                    landmark_mode == "hrffa"
-                    or detect_mode not in ("RetinaFace", "SCRFD")
-                    or detector_input_size[0] >= 640
-                )
-                else 512
-            )
-            if max(img_h, img_w) > target_det_side:
-                pre_scale = target_det_side / float(max(img_h, img_w))
-                det_w = max(1, int(round(img_w * pre_scale)))
-                det_h = max(1, int(round(img_h * pre_scale)))
-                scale_x = det_w / float(img_w)
-                scale_y = det_h / float(img_h)
-                det_rgb = cv2.resize(
-                    frame_rgb, (det_w, det_h), interpolation=cv2.INTER_AREA
-                )
-            else:
-                scale_x = 1.0
-                scale_y = 1.0
-                det_rgb = frame_rgb
-
-            det_tensor = (
-                torch.from_numpy(np.ascontiguousarray(det_rgb))
-                .to(device, non_blocking=True)
-                .permute(2, 0, 1)
-                .contiguous()
-            )
-            bboxes, kpss_5, _ = self.worker.function_worker.run_detect(
-                det_tensor,
-                detect_mode,
-                max_num=control.get("MaxFacesToDetectSlider", 20),
-                score=control.get("DetectorScoreSlider", 50) / 100.0,
-                input_size=detector_input_size,
-                use_landmark_detection=False,
-                from_points=from_points,
-                rotation_angles=[0]
-                if not control.get("AutoRotationToggle", False)
-                else [0, 90, 180, 270],
-                use_mean_eyes=control.get("LandmarkMeanEyesToggle", False),
-                previous_detections=None,
-                bypass_bytetrack=True,
-            )
-
-            if bboxes is not None and len(bboxes) > 0:
-                bboxes = np.asarray(bboxes, dtype=np.float32).copy()
-                kpss_5 = np.asarray(kpss_5, dtype=np.float32).copy()
-                if scale_x != 1.0 or scale_y != 1.0:
-                    bboxes[:, [0, 2]] /= scale_x
-                    bboxes[:, [1, 3]] /= scale_y
-                    kpss_5[:, :, 0] /= scale_x
-                    kpss_5[:, :, 1] /= scale_y
-
-            head_bboxes = None
-            if (
-                use_landmark
-                and landmark_mode == "hrffa"
-                and bboxes is not None
-                and len(bboxes) > 0
-            ):
-                head_bboxes = self.worker.function_worker.run_detect_head_bboxes(
-                    det_tensor
-                )
-                if (
-                    head_bboxes is not None
-                    and len(head_bboxes) > 0
-                    and (scale_x != 1.0 or scale_y != 1.0)
+                    use_landmark
+                    and landmark_mode == "hrffa"
+                    and bboxes is not None
+                    and len(bboxes) > 0
                 ):
-                    head_bboxes = np.asarray(head_bboxes, dtype=np.float32).copy()
-                    head_bboxes[:, [0, 2]] /= scale_x
-                    head_bboxes[:, [1, 3]] /= scale_y
-
-            del det_tensor
-
-            kpss = None
-            kpss_203 = None
-            if (
-                bboxes is not None
-                and len(bboxes) > 0
-                and (requires_203 or use_landmark)
-            ):
-                from app.processors.face_detectors import FaceDetectors
-                from app.processors.face_landmark_detectors import (
-                    assign_head_bboxes_to_faces,
-                )
-
-                assigned_heads_roi: list[np.ndarray | None] | None = None
-                if head_bboxes is not None and len(head_bboxes) > 0:
-                    assigned_heads_roi = assign_head_bboxes_to_faces(
-                        head_bboxes, bboxes
+                    head_bboxes = self.worker.function_worker.run_detect_head_bboxes(
+                        det_tensor
                     )
-                lm_score_roi = (
-                    float(control.get("LandmarkDetectScoreSlider", 50)) / 100.0
-                )
-                min_lm_score_roi = max(0.20, lm_score_roi * 0.5)
+                    if (
+                        head_bboxes is not None
+                        and len(head_bboxes) > 0
+                        and (scale_x != 1.0 or scale_y != 1.0)
+                    ):
+                        head_bboxes = np.asarray(head_bboxes, dtype=np.float32).copy()
+                        head_bboxes[:, [0, 2]] /= scale_x
+                        head_bboxes[:, [1, 3]] /= scale_y
 
-                kpss_203_list = []
-                kpss_list = []
-                for idx in range(len(bboxes)):
-                    cur_bbox = bboxes[idx]
-                    cur_kps5 = kpss_5[idx]
-                    matching_heads = None
-                    if assigned_heads_roi is not None:
-                        h_i = assigned_heads_roi[idx]
-                        if h_i is not None:
-                            matching_heads = np.asarray([h_i], dtype=np.float32)
+                del det_tensor
 
-                    rx1, ry1, rx2, ry2 = faceutil.compute_face_box_roi(
-                        img_h,
-                        img_w,
-                        bbox=cur_bbox,
-                        kps=cur_kps5,
-                        scale=3.0,
-                        min_side=128,
-                        extra_boxes=matching_heads,
+                kpss = None
+                kpss_203 = None
+                if (
+                    bboxes is not None
+                    and len(bboxes) > 0
+                    and (requires_203 or use_landmark)
+                ):
+                    from app.processors.face_detectors import FaceDetectors
+                    from app.processors.face_landmark_detectors import (
+                        assign_head_bboxes_to_faces,
                     )
-                    roi_gpu = self._upload_cpu_roi(
-                        frame_rgb, rx1, ry1, rx2, ry2, device
-                    )
-                    local_bbox = self._shift_bbox(cur_bbox, -rx1, -ry1)
-                    local_kps5 = self._shift_points(cur_kps5, -rx1, -ry1)
-                    local_heads = None
-                    if matching_heads is not None:
-                        local_heads = matching_heads.copy()
-                        local_heads[:, [0, 2]] -= rx1
-                        local_heads[:, [1, 3]] -= ry1
-                    elif head_bboxes is not None and landmark_mode == "hrffa":
-                        local_heads = np.empty((0, 5), dtype=np.float32)
 
-                    local_neighbors = [
-                        self._shift_bbox(bboxes[j], -rx1, -ry1)
-                        for j in range(len(bboxes))
-                        if j != idx
-                    ]
-
-                    kps_203_local = None
-                    if requires_203:
-                        lm203_roi_kwargs: dict[str, Any] = {
-                            "detect_mode": "203",
-                            "score": 0.5,
-                            "use_mean_eyes": control.get(
-                                "LandmarkMeanEyesToggle", False
-                            ),
-                            "from_points": True,
-                        }
-                        if local_neighbors:
-                            lm203_roi_kwargs["neighbor_bboxes"] = local_neighbors
-                        lm_203_5, lm_203, _ = (
-                            self.worker.function_worker.run_detect_landmark(
-                                roi_gpu,
-                                local_bbox,
-                                local_kps5,
-                                **lm203_roi_kwargs,
-                            )
+                    assigned_heads_roi: list[np.ndarray | None] | None = None
+                    if head_bboxes is not None and len(head_bboxes) > 0:
+                        assigned_heads_roi = assign_head_bboxes_to_faces(
+                            head_bboxes, bboxes
                         )
-                        if len(lm_203) > 0:
-                            kps_203_local = self._shift_points(
-                                np.asarray(lm_203, dtype=np.float32), rx1, ry1
-                            )
-                            if (
-                                use_landmark
-                                and landmark_mode == "203"
-                                and from_points
-                                and len(lm_203_5) > 0
-                            ):
-                                cand_203_5 = self._shift_points(
-                                    np.asarray(lm_203_5, dtype=np.float32), rx1, ry1
-                                )
-                                if faceutil.validate_refined_kps5(
-                                    cand_203_5,
-                                    face_bbox=cur_bbox,
-                                    original_kps5=cur_kps5,
-                                    all_face_bboxes=bboxes,
-                                    face_index=idx,
-                                ):
-                                    kpss_5[idx] = cand_203_5
-                        else:
-                            kps_203_local = np.zeros((203, 2), dtype=np.float32)
-                        kpss_203_list.append(kps_203_local)
+                    lm_score_roi = (
+                        float(control.get("LandmarkDetectScoreSlider", 50)) / 100.0
+                    )
+                    min_lm_score_roi = max(0.20, lm_score_roi * 0.5)
 
-                    if use_landmark:
-                        if (
-                            landmark_mode == "203"
-                            and kps_203_local is not None
-                            and from_points
-                        ):
-                            kpss_list.append(kps_203_local)
-                        else:
-                            lm_std_roi_kwargs: dict[str, Any] = {
-                                "detect_mode": landmark_mode,
-                                "score": lm_score_roi,
+                    kpss_203_list = []
+                    kpss_list = []
+                    for idx in range(len(bboxes)):
+                        cur_bbox = bboxes[idx]
+                        cur_kps5 = kpss_5[idx]
+                        matching_heads = None
+                        if assigned_heads_roi is not None:
+                            h_i = assigned_heads_roi[idx]
+                            if h_i is not None:
+                                matching_heads = np.asarray([h_i], dtype=np.float32)
+
+                        rx1, ry1, rx2, ry2 = faceutil.compute_face_box_roi(
+                            img_h,
+                            img_w,
+                            bbox=cur_bbox,
+                            kps=cur_kps5,
+                            scale=3.0,
+                            min_side=128,
+                            extra_boxes=matching_heads,
+                        )
+                        roi_gpu = self._upload_cpu_roi(
+                            frame_rgb, rx1, ry1, rx2, ry2, device
+                        )
+                        local_bbox = self._shift_bbox(cur_bbox, -rx1, -ry1)
+                        local_kps5 = self._shift_points(cur_kps5, -rx1, -ry1)
+                        local_heads = None
+                        if matching_heads is not None:
+                            local_heads = matching_heads.copy()
+                            local_heads[:, [0, 2]] -= rx1
+                            local_heads[:, [1, 3]] -= ry1
+                        elif head_bboxes is not None and landmark_mode == "hrffa":
+                            local_heads = np.empty((0, 5), dtype=np.float32)
+
+                        local_neighbors = [
+                            self._shift_bbox(bboxes[j], -rx1, -ry1)
+                            for j in range(len(bboxes))
+                            if j != idx
+                        ]
+
+                        kps_203_local = None
+                        if requires_203:
+                            lm203_roi_kwargs: dict[str, Any] = {
+                                "detect_mode": "203",
+                                "score": 0.5,
                                 "use_mean_eyes": control.get(
                                     "LandmarkMeanEyesToggle", False
                                 ),
-                                "from_points": from_points,
-                                "head_bboxes": local_heads,
+                                "from_points": True,
                             }
                             if local_neighbors:
-                                lm_std_roi_kwargs["neighbor_bboxes"] = local_neighbors
-                            lm_std_5, lm_std, lm_std_scores = (
+                                lm203_roi_kwargs["neighbor_bboxes"] = local_neighbors
+                            lm_203_5, lm_203, _ = (
                                 self.worker.function_worker.run_detect_landmark(
                                     roi_gpu,
                                     local_bbox,
                                     local_kps5,
-                                    **lm_std_roi_kwargs,
+                                    **lm203_roi_kwargs,
                                 )
                             )
-                            if len(lm_std) > 0:
-                                kpss_list.append(
-                                    self._shift_points(
-                                        np.asarray(lm_std, dtype=np.float32), rx1, ry1
-                                    )
+                            if len(lm_203) > 0:
+                                kps_203_local = self._shift_points(
+                                    np.asarray(lm_203, dtype=np.float32), rx1, ry1
                                 )
-                                if len(lm_std_5) > 0:
-                                    cand_std_5 = self._shift_points(
-                                        np.asarray(lm_std_5, dtype=np.float32), rx1, ry1
+                                if (
+                                    use_landmark
+                                    and landmark_mode == "203"
+                                    and from_points
+                                    and len(lm_203_5) > 0
+                                ):
+                                    cand_203_5 = self._shift_points(
+                                        np.asarray(lm_203_5, dtype=np.float32), rx1, ry1
                                     )
-                                    if FaceDetectors.should_replace_kps5(
-                                        landmark_mode,
-                                        lm_std_scores,
-                                        None,
-                                        refined_kps5=cand_std_5,
+                                    if faceutil.validate_refined_kps5(
+                                        cand_203_5,
                                         face_bbox=cur_bbox,
                                         original_kps5=cur_kps5,
                                         all_face_bboxes=bboxes,
                                         face_index=idx,
-                                        min_landmark_score=min_lm_score_roi,
                                     ):
-                                        kpss_5[idx] = cand_std_5
+                                        kpss_5[idx] = cand_203_5
                             else:
-                                kpss_list.append(
-                                    np.zeros(
-                                        (
-                                            landmark_point_counts.get(landmark_mode, 5),
-                                            2,
-                                        ),
-                                        dtype=np.float32,
+                                kps_203_local = np.zeros((203, 2), dtype=np.float32)
+                            kpss_203_list.append(kps_203_local)
+
+                        if use_landmark:
+                            if (
+                                landmark_mode == "203"
+                                and from_points
+                                and kps_203_local is not None
+                                and isinstance(kps_203_local, np.ndarray)
+                                and kps_203_local.shape == (203, 2)
+                                and not np.all(kps_203_local == 0)
+                            ):
+                                kpss_list.append(kps_203_local)
+                            else:
+                                lm_std_roi_kwargs: dict[str, Any] = {
+                                    "detect_mode": landmark_mode,
+                                    "score": lm_score_roi,
+                                    "use_mean_eyes": control.get(
+                                        "LandmarkMeanEyesToggle", False
+                                    ),
+                                    "from_points": from_points,
+                                    "head_bboxes": local_heads,
+                                }
+                                if local_neighbors:
+                                    lm_std_roi_kwargs["neighbor_bboxes"] = (
+                                        local_neighbors
+                                    )
+                                lm_std_5, lm_std, lm_std_scores = (
+                                    self.worker.function_worker.run_detect_landmark(
+                                        roi_gpu,
+                                        local_bbox,
+                                        local_kps5,
+                                        **lm_std_roi_kwargs,
                                     )
                                 )
-                    del roi_gpu
+                                if len(lm_std) > 0:
+                                    kpss_list.append(
+                                        self._shift_points(
+                                            np.asarray(lm_std, dtype=np.float32),
+                                            rx1,
+                                            ry1,
+                                        )
+                                    )
+                                    if len(lm_std_5) > 0:
+                                        cand_std_5 = self._shift_points(
+                                            np.asarray(lm_std_5, dtype=np.float32),
+                                            rx1,
+                                            ry1,
+                                        )
+                                        if FaceDetectors.should_replace_kps5(
+                                            landmark_mode,
+                                            lm_std_scores,
+                                            None,
+                                            refined_kps5=cand_std_5,
+                                            face_bbox=cur_bbox,
+                                            original_kps5=cur_kps5,
+                                            all_face_bboxes=bboxes,
+                                            face_index=idx,
+                                            min_landmark_score=min_lm_score_roi,
+                                        ):
+                                            kpss_5[idx] = cand_std_5
+                                else:
+                                    kpss_list.append(
+                                        np.zeros(
+                                            (
+                                                landmark_point_counts.get(
+                                                    landmark_mode, 5
+                                                ),
+                                                2,
+                                            ),
+                                            dtype=np.float32,
+                                        )
+                                    )
+                        del roi_gpu
 
-                if requires_203:
-                    kpss_203 = np.array(kpss_203_list, dtype=object)
-                if use_landmark:
-                    kpss = np.array(kpss_list, dtype=object)
+                    if requires_203:
+                        kpss_203 = np.array(kpss_203_list, dtype=object)
+                    if use_landmark:
+                        kpss = np.array(kpss_list, dtype=object)
 
         # --- Recognition Pass (ROI-only GPU uploads) ---
         if (
@@ -1686,7 +1818,7 @@ class StandardProcessor:
                 _precomputed_embs_pkg = (
                     getattr(self.worker, "precomputed_embeddings", None)
                     if is_sequentially_tracked
-                    else None
+                    else stateless_embs_pkg_roi
                 )
                 reused_emb = (
                     _precomputed_embs_pkg[1][i]
@@ -1732,7 +1864,7 @@ class StandardProcessor:
                 _precomputed_face_meta_roi = (
                     getattr(self.worker, "precomputed_face_metadata", None)
                     if is_sequentially_tracked
-                    else None
+                    else stateless_face_meta_roi
                 )
                 meta_i = (
                     _precomputed_face_meta_roi[i]
@@ -1787,6 +1919,9 @@ class StandardProcessor:
             ensure_target_face_kv_map(self.worker, target_face, control)
 
             source_kps = _extract_first_source_kps(target_face, params)
+            raw_kps_5_roi_before_adj = fface.get("raw_kps_5_for_neighbors")
+            if raw_kps_5_roi_before_adj is None and fface["kps_5"] is not None:
+                raw_kps_5_roi_before_adj = fface["kps_5"].copy()
 
             fface["kps_5"] = keypoints_adjustments(
                 fface["kps_5"], cast(dict, params), source_kps=source_kps
@@ -1875,17 +2010,24 @@ class StandardProcessor:
                     frame_rgb, ux1, uy1, ux2, uy2, device
                 )
             kps_5_local = self._shift_points(fface["kps_5"], -ux1, -uy1)
+            raw_kps_5_local = self._shift_points(raw_kps_5_roi_before_adj, -ux1, -uy1)
             kps_all_local = self._shift_points(fface.get("kps_all"), -ux1, -uy1)
             kps_203_local = self._shift_points(raw_kps_203, -ux1, -uy1)
 
             nearby_neighbors_local = self._collect_nearby_neighbor_kps5(
-                fface, det_faces_data_for_display, shift_xy=(-float(ux1), -float(uy1))
+                fface,
+                det_faces_data_for_display,
+                shift_xy=(-float(ux1), -float(uy1)),
+                extra_all_bboxes=all_detected_bboxes_roi,
+                extra_all_kpss_5=all_detected_kpss_5_roi,
             )
             roi_swap_extra: dict[str, Any] = {}
             if clean_src_roi_gpu is not None:
                 roi_swap_extra["source_img_for_crop"] = clean_src_roi_gpu
             if nearby_neighbors_local:
                 roi_swap_extra["neighbor_faces_kps5"] = nearby_neighbors_local
+            if raw_kps_5_local is not None:
+                roi_swap_extra["raw_kps_5"] = raw_kps_5_local
 
             try:
                 roi_gpu, fface["original_face"], fface["swap_mask"] = (
@@ -2172,10 +2314,15 @@ class StandardProcessor:
         current_fface: dict[str, Any],
         all_ffaces: list[dict[str, Any]],
         shift_xy: tuple[float, float] = (0.0, 0.0),
+        *,
+        extra_all_bboxes: Any = None,
+        extra_all_kpss_5: Any = None,
     ) -> list[np.ndarray]:
-        """Collect unadjusted 5-pt landmarks of any OTHER face near ``current_fface``."""
-        if len(all_ffaces) <= 1:
-            return []
+        """Collect unadjusted 5-pt landmarks of any OTHER face near ``current_fface``.
+
+        Includes unmatched/filtered-out detections supplied via ``extra_all_bboxes``
+        and ``extra_all_kpss_5`` so embracing non-target partners are still protected.
+        """
         cur_bbox = current_fface.get("bbox")
         if cur_bbox is None or len(cur_bbox) < 4:
             return []
@@ -2183,7 +2330,19 @@ class StandardProcessor:
         pad = 0.5 * max(1.0, cx2 - cx1, cy2 - cy1)
         sx, sy = float(shift_xy[0]), float(shift_xy[1])
 
+        cur_kps_raw = current_fface.get("raw_kps_5_for_neighbors")
+        if cur_kps_raw is None:
+            cur_kps_raw = current_fface.get("kps_5")
+        cur_centroid: np.ndarray | None = None
+        if cur_kps_raw is not None:
+            _ck = np.asarray(cur_kps_raw, dtype=np.float32)
+            if _ck.shape == (5, 2) and np.all(np.isfinite(_ck)):
+                cur_centroid = _ck.mean(axis=0)
+
         neighbors: list[np.ndarray] = []
+        collected_centroids_raw: list[np.ndarray] = []
+        collected_bboxes_raw: list[tuple[float, float, float, float]] = []
+
         for other in all_ffaces:
             if other is current_fface:
                 continue
@@ -2202,8 +2361,77 @@ class StandardProcessor:
                 if nb_kps is not None:
                     arr = np.asarray(nb_kps, dtype=np.float32).copy()
                     if arr.shape == (5, 2) and np.all(np.isfinite(arr)):
+                        collected_centroids_raw.append(arr.mean(axis=0))
+                        collected_bboxes_raw.append(
+                            (float(ob[0]), float(ob[1]), float(ob[2]), float(ob[3]))
+                        )
                         if sx != 0.0 or sy != 0.0:
                             arr[:, 0] += sx
                             arr[:, 1] += sy
                         neighbors.append(arr)
+
+        if (
+            extra_all_bboxes is not None
+            and extra_all_kpss_5 is not None
+            and len(extra_all_bboxes) > 0
+            and len(extra_all_kpss_5) == len(extra_all_bboxes)
+        ):
+            cur_area = max(0.0, cx2 - cx1) * max(0.0, cy2 - cy1)
+            self_centroid_tol = max(5.0, 0.12 * max(cx2 - cx1, cy2 - cy1))
+            for ob, ek in zip(extra_all_bboxes, extra_all_kpss_5):
+                if ob is None or len(ob) < 4 or ek is None:
+                    continue
+                ox1, oy1, ox2, oy2 = (float(v) for v in ob[:4])
+                if not (
+                    ox2 >= (cx1 - pad)
+                    and ox1 <= (cx2 + pad)
+                    and oy2 >= (cy1 - pad)
+                    and oy1 <= (cy2 + pad)
+                ):
+                    continue
+                # Skip self by bbox IoU >= 0.70
+                ix1, iy1 = max(cx1, ox1), max(cy1, oy1)
+                ix2, iy2 = min(cx2, ox2), min(cy2, oy2)
+                inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                o_area = max(0.0, ox2 - ox1) * max(0.0, oy2 - oy1)
+                denom = cur_area + o_area - inter
+                if denom > 0.0 and (inter / denom) >= 0.70:
+                    continue
+                # Skip already-collected matched/extra neighbor by bbox IoU >= 0.70
+                dup_by_bbox = False
+                for px1, py1, px2, py2 in collected_bboxes_raw:
+                    pix1, piy1 = max(px1, ox1), max(py1, oy1)
+                    pix2, piy2 = min(px2, ox2), min(py2, oy2)
+                    p_inter = max(0.0, pix2 - pix1) * max(0.0, piy2 - piy1)
+                    p_area = max(0.0, px2 - px1) * max(0.0, py2 - py1)
+                    p_denom = p_area + o_area - p_inter
+                    if p_denom > 0.0 and (p_inter / p_denom) >= 0.70:
+                        dup_by_bbox = True
+                        break
+                if dup_by_bbox:
+                    continue
+                arr = np.asarray(ek, dtype=np.float32).copy()
+                if arr.shape != (5, 2) or not np.all(np.isfinite(arr)):
+                    continue
+                cand_c = arr.mean(axis=0)
+                cand_tol = max(5.0, 0.12 * max(ox2 - ox1, oy2 - oy1))
+                # Skip self or already-collected matched neighbor by scale-aware centroid proximity
+                if (
+                    cur_centroid is not None
+                    and float(np.linalg.norm(cand_c - cur_centroid))
+                    <= self_centroid_tol
+                ):
+                    continue
+                if any(
+                    float(np.linalg.norm(cand_c - prev_c)) <= cand_tol
+                    for prev_c in collected_centroids_raw
+                ):
+                    continue
+                collected_centroids_raw.append(cand_c)
+                collected_bboxes_raw.append((ox1, oy1, ox2, oy2))
+                if sx != 0.0 or sy != 0.0:
+                    arr[:, 0] += sx
+                    arr[:, 1] += sy
+                neighbors.append(arr)
+
         return neighbors

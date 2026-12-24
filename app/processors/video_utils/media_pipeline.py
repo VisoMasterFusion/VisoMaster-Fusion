@@ -28,6 +28,7 @@ from app.ui.widgets.actions import (
     video_control_actions,
     common_actions as common_widget_actions,
 )
+from app.processors.video_utils.sequential_detector import FrameDetections
 
 if TYPE_CHECKING:
     from app.ui.main_ui import MainWindow
@@ -1609,40 +1610,72 @@ class MediaPipeline(QObject):
                     )
                     or local_control_for_worker.get("ShowByteTrackBBoxToggle", False)
                 )
-                precomputed_face_embs = None
-                precomputed_face_meta = None
+
+                detections_bundle: FrameDetections | None = None
                 if (
                     len(self.main_window.target_faces) > 0
                     and (is_swap_active or is_edit_active)
                 ) or show_bboxes:
                     self.vp._video_had_targets = True
-                    bboxes, kpss_5, kpss, kpss_203 = self.vp.sequential_detector.run(
-                        frame_rgb=frame_rgb_cpu,
-                        local_control_for_worker=local_control_for_worker,
-                        local_params_for_worker=local_params_for_worker,
-                        is_master_edit_active=is_edit_active,
-                        frame_tensor=frame_tensor_gpu,
-                        frame_number=frame_num_to_process,
+                    run_bundle_fn = getattr(
+                        self.vp.sequential_detector, "run_bundle", None
                     )
-                    precomputed_face_embs = getattr(
-                        self.vp.sequential_detector,
-                        "_last_frame_face_embeddings",
-                        None,
-                    )
-                    precomputed_face_meta = getattr(
-                        self.vp.sequential_detector,
-                        "_last_frame_face_metadata",
-                        None,
-                    )
+                    if callable(run_bundle_fn):
+                        detections_bundle = run_bundle_fn(
+                            frame_rgb=frame_rgb_cpu,
+                            local_control_for_worker=local_control_for_worker,
+                            local_params_for_worker=local_params_for_worker,
+                            is_master_edit_active=is_edit_active,
+                            frame_tensor=frame_tensor_gpu,
+                            frame_number=frame_num_to_process,
+                        )
+                    else:
+                        bboxes, kpss_5, kpss, kpss_203 = (
+                            self.vp.sequential_detector.run(
+                                frame_rgb=frame_rgb_cpu,
+                                local_control_for_worker=local_control_for_worker,
+                                local_params_for_worker=local_params_for_worker,
+                                is_master_edit_active=is_edit_active,
+                                frame_tensor=frame_tensor_gpu,
+                                frame_number=frame_num_to_process,
+                            )
+                        )
+                        if bboxes is not None:
+                            detections_bundle = FrameDetections(
+                                bboxes=bboxes,
+                                kpss_5=kpss_5,
+                                kpss=kpss,
+                                kpss_203=kpss_203,
+                                embeddings=getattr(
+                                    self.vp.sequential_detector,
+                                    "_last_frame_face_embeddings",
+                                    None,
+                                ),
+                                face_metadata=list(
+                                    getattr(
+                                        self.vp.sequential_detector,
+                                        "_last_frame_face_metadata",
+                                        None,
+                                    )
+                                    or []
+                                ),
+                                head_bboxes=getattr(
+                                    self.vp.sequential_detector,
+                                    "_last_frame_head_bboxes",
+                                    None,
+                                ),
+                            )
                 else:
                     # N-H34: When SequentialDetector is skipped after an async cross-GPU
                     # copy on detector_stream, sync before handing frame_raw to FrameWorker.
                     if cross_gpu_copied and detector_stream is not None:
                         detector_stream.synchronize()
-                    bboxes = numpy.empty((0, 4), dtype=numpy.float32)
-                    kpss_5 = numpy.empty((0, 5, 2), dtype=numpy.float32)
-                    kpss = numpy.empty((0, 68, 2), dtype=numpy.float32)
-                    kpss_203 = numpy.empty((0, 203, 2), dtype=numpy.float32)
+                    detections_bundle = FrameDetections(
+                        bboxes=numpy.empty((0, 4), dtype=numpy.float32),
+                        kpss_5=numpy.empty((0, 5, 2), dtype=numpy.float32),
+                        kpss=numpy.empty((0, 68, 2), dtype=numpy.float32),
+                        kpss_203=numpy.empty((0, 203, 2), dtype=numpy.float32),
+                    )
 
                     if self.vp._video_had_targets:
                         self.vp.sequential_detector.reset_state()
@@ -1659,12 +1692,7 @@ class MediaPipeline(QObject):
                     frame_for_worker,
                     local_params_for_worker,
                     local_control_for_worker,
-                    bboxes,
-                    kpss_5,
-                    kpss,
-                    kpss_203,
-                    precomputed_face_embs,
-                    precomputed_face_meta,
+                    detections_bundle,
                 )
 
                 # 5. Feed WorkerPool
@@ -1751,6 +1779,7 @@ class MediaPipeline(QObject):
                 pass
         self.ui_state_is_dirty = True
         aborted_on_error = False
+        webcam_frame_counter = 0
         try:
             while self.vp.processing:
                 try:
@@ -1803,6 +1832,7 @@ class MediaPipeline(QObject):
                         time.sleep(0.05)
                         continue
                     self._webcam_consecutive_read_errors = 0
+                    webcam_frame_counter += 1
 
                     # --- ZERO-COPY PINNED RING BUFFER (BGR -> RGB) ---
                     current_shape = frame_bgr.shape
@@ -1893,37 +1923,66 @@ class MediaPipeline(QObject):
                             "ShowByteTrackBBoxToggle", False
                         )
                     )
-                    precomputed_face_embs = None
-                    precomputed_face_meta = None
+
+                    detections_bundle_wc: FrameDetections | None = None
                     if (
                         len(self.main_window.target_faces) > 0
                         and (is_swap_active or is_edit_active)
                     ) or show_bboxes:
                         self.vp._webcam_had_targets = True
-                        bboxes, kpss_5, kpss, kpss_203 = (
-                            self.vp.sequential_detector.run(
+                        run_bundle_wc = getattr(
+                            self.vp.sequential_detector, "run_bundle", None
+                        )
+                        if callable(run_bundle_wc):
+                            detections_bundle_wc = run_bundle_wc(
                                 frame_rgb=frame_rgb,
                                 local_control_for_worker=local_control_for_worker,
                                 local_params_for_worker=local_params_for_worker,
                                 is_master_edit_active=is_edit_active,
-                                frame_number=0,
+                                frame_number=webcam_frame_counter,
                             )
-                        )
-                        precomputed_face_embs = getattr(
-                            self.vp.sequential_detector,
-                            "_last_frame_face_embeddings",
-                            None,
-                        )
-                        precomputed_face_meta = getattr(
-                            self.vp.sequential_detector,
-                            "_last_frame_face_metadata",
-                            None,
-                        )
+                        else:
+                            bboxes, kpss_5, kpss, kpss_203 = (
+                                self.vp.sequential_detector.run(
+                                    frame_rgb=frame_rgb,
+                                    local_control_for_worker=local_control_for_worker,
+                                    local_params_for_worker=local_params_for_worker,
+                                    is_master_edit_active=is_edit_active,
+                                    frame_number=webcam_frame_counter,
+                                )
+                            )
+                            if bboxes is not None:
+                                detections_bundle_wc = FrameDetections(
+                                    bboxes=bboxes,
+                                    kpss_5=kpss_5,
+                                    kpss=kpss,
+                                    kpss_203=kpss_203,
+                                    embeddings=getattr(
+                                        self.vp.sequential_detector,
+                                        "_last_frame_face_embeddings",
+                                        None,
+                                    ),
+                                    face_metadata=list(
+                                        getattr(
+                                            self.vp.sequential_detector,
+                                            "_last_frame_face_metadata",
+                                            None,
+                                        )
+                                        or []
+                                    ),
+                                    head_bboxes=getattr(
+                                        self.vp.sequential_detector,
+                                        "_last_frame_head_bboxes",
+                                        None,
+                                    ),
+                                )
                     else:
-                        bboxes = numpy.empty((0, 4), dtype=numpy.float32)
-                        kpss_5 = numpy.empty((0, 5, 2), dtype=numpy.float32)
-                        kpss = numpy.empty((0, 68, 2), dtype=numpy.float32)
-                        kpss_203 = numpy.empty((0, 203, 2), dtype=numpy.float32)
+                        detections_bundle_wc = FrameDetections(
+                            bboxes=numpy.empty((0, 4), dtype=numpy.float32),
+                            kpss_5=numpy.empty((0, 5, 2), dtype=numpy.float32),
+                            kpss=numpy.empty((0, 68, 2), dtype=numpy.float32),
+                            kpss_203=numpy.empty((0, 203, 2), dtype=numpy.float32),
+                        )
 
                         if self.vp._webcam_had_targets:
                             self.vp.sequential_detector.reset_state()
@@ -1933,16 +1992,11 @@ class MediaPipeline(QObject):
                             self.vp._webcam_had_targets = False
 
                     task = (
-                        0,
+                        webcam_frame_counter,
                         frame_rgb,
                         local_params_for_worker,
                         local_control_for_worker,
-                        bboxes,
-                        kpss_5,
-                        kpss,
-                        kpss_203,
-                        precomputed_face_embs,
-                        precomputed_face_meta,
+                        detections_bundle_wc,
                     )
                     while self.vp.processing:
                         try:

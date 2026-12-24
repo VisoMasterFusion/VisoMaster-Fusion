@@ -4720,8 +4720,11 @@ class ModelsProcessor(QtCore.QObject):
         if model_name in landmark_and_companion_models:
             lp_203_toggles = (
                 "FaceExpressionEnableBothToggle",
-                "AutoMouthExpressionEnableToggle",
                 "FaceEditorEnableToggle",
+                "FaceMakeupEnableToggle",
+                "HairMakeupEnableToggle",
+                "EyeBrowsMakeupEnableToggle",
+                "LipsMakeupEnableToggle",
             )
             for m in all_mappings:
                 if not hasattr(m, "get"):
@@ -4745,8 +4748,15 @@ class ModelsProcessor(QtCore.QObject):
                     ):
                         return True
                 elif model_name == "FaceLandmark203":
-                    if (lm_enabled and lm_sel == "203") or any(
-                        _is_truthy(m.get(t, False)) for t in lp_203_toggles
+                    auto_mouth_uses_203 = _is_truthy(
+                        m.get("AutoMouthExpressionEnableToggle", False)
+                    ) and (
+                        m.get("AutoMouthRestoreModeSelection", "") != "Face Parser Only"
+                    )
+                    if (
+                        (lm_enabled and lm_sel == "203")
+                        or auto_mouth_uses_203
+                        or any(_is_truthy(m.get(t, False)) for t in lp_203_toggles)
                     ):
                         return True
                 elif model_name == "FaceLandmark478":

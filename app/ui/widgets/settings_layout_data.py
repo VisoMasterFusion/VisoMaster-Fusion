@@ -691,6 +691,8 @@ SETTINGS_LAYOUT_DATA: Any = {
             ],
             "default": "RetinaFace",
             "help": "Select the face detection model to use for detecting faces in the input image or video. 'Yolov11 VR180' and 'Yolov12 VR180' is trained for VR180 content.",
+            "exec_function": control_actions.handle_detector_setting_change,
+            "exec_function_args": ["DetectorModelSelection"],
         },
         "DetectorInputSizeSelection": {
             "level": 2,
@@ -881,6 +883,8 @@ SETTINGS_LAYOUT_DATA: Any = {
             "parentToggle": "LandmarkDetectToggle",
             "requiredToggleValue": True,
             "help": "Enable detection of faces from specified landmark points.",
+            "exec_function": control_actions.handle_detector_setting_change,
+            "exec_function_args": ["DetectFromPointsToggle"],
         },
         "LandmarkMeanEyesToggle": {
             "level": 2,
@@ -889,6 +893,8 @@ SETTINGS_LAYOUT_DATA: Any = {
             "parentToggle": "LandmarkDetectToggle",
             "requiredToggleValue": True,
             "help": "Anchor eye alignment to the rigid inner/outer eye corners with anatomical upward compensation instead of pupils/irises, preventing swap shift during blinks or gaze changes across any head tilt or rotation (supported on 98/106/203/314/478 models; 68/3d68/HRFFA always use calibrated eye corners).",
+            "exec_function": control_actions.handle_detector_setting_change,
+            "exec_function_args": ["LandmarkMeanEyesToggle"],
         },
         "ShowLandmarksEnableToggle": {
             "level": 1,

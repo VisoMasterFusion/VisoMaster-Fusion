@@ -6,28 +6,44 @@ import torch
 from app.processors import iris_color
 
 
-def _make_synthetic_478_points(open_eye: bool = True) -> np.ndarray:
-    """Build a synthetic (478, 2) 512x512 face mesh with realistic left/right eyes."""
+def _make_synthetic_478_points(
+    open_eye: bool = True,
+    *,
+    iris_rx: float = 14.0,
+    iris_ry: float = 14.0,
+    lid_rx: float = 34.0,
+    lid_ry: float | None = None,
+    center_offset: tuple[float, float] = (0.0, 0.0),
+) -> np.ndarray:
+    """Build a synthetic (478, 2) 512x512 MediaPipe face mesh with realistic left/right eyes."""
     pts = np.zeros((478, 2), dtype=np.float32)
+    eff_lid_ry = (16.0 if open_eye else 1.5) if lid_ry is None else float(lid_ry)
 
     def _populate_eye(iris_idx: int, lid_ids: tuple[int, ...], cx: float, cy: float):
-        rx, ry = 14.0, 14.0
-        pts[iris_idx] = [cx, cy]
-        pts[iris_idx + 1] = [cx + rx, cy]
-        pts[iris_idx + 2] = [cx, cy - ry]
-        pts[iris_idx + 3] = [cx - rx, cy]
-        pts[iris_idx + 4] = [cx, cy + ry]
-
-        # 16 eyelid contour points ordered around the eye opening.
-        lid_rx = 34.0
-        lid_ry = 16.0 if open_eye else 1.5
+        icx = cx + center_offset[0]
+        icy = cy + center_offset[1]
+        pts[iris_idx] = [icx, icy]
+        pts[iris_idx + 1] = [icx + iris_rx, icy]
+        pts[iris_idx + 2] = [icx, icy - iris_ry]
+        pts[iris_idx + 3] = [icx - iris_rx, icy]
+        pts[iris_idx + 4] = [icx, icy + iris_ry]
         angles = np.linspace(np.pi, -np.pi, len(lid_ids), endpoint=False)
         for pt_id, ang in zip(lid_ids, angles):
-            pts[pt_id] = [cx + lid_rx * np.cos(ang), cy - lid_ry * np.sin(ang)]
+            pts[pt_id] = [cx + lid_rx * np.cos(ang), cy - eff_lid_ry * np.sin(ang)]
 
     _populate_eye(iris_color.EYES[0][0], iris_color.EYES[0][1], 180.0, 210.0)
     _populate_eye(iris_color.EYES[1][0], iris_color.EYES[1][1], 332.0, 210.0)
     return pts
+
+
+def _fake_478_fld(pts_fn):
+    """Build a minimal FaceLandmarkDetectors stub returning 478-pt landmarks via detect_face_landmark_478_aligned."""
+
+    class _FakeFLD:
+        def detect_face_landmark_478_aligned(self, rgb_256_nchw):
+            return pts_fn(rgb_256_nchw) if callable(pts_fn) else pts_fn
+
+    return _FakeFLD()
 
 
 def test_layout_section_placed_right_after_swapper():
@@ -133,16 +149,15 @@ def test_apply_uses_gpu_landmark_detector_and_prepare_parameters_does_not_mutate
     pts = _make_synthetic_478_points(open_eye=True)
     calls = []
 
-    class FakeLandmarkDetectors:
-        def detect_face_landmark_478_aligned(self, tensor_256):
-            calls.append(tuple(tensor_256.shape))
-            return pts
+    def _on_detect(tensor_256):
+        calls.append((tuple(tensor_256.shape), tensor_256.dtype))
+        return pts
 
     worker = SimpleNamespace(
         is_single_frame=False,
         video_processor=SimpleNamespace(recording=False),
         function_worker=SimpleNamespace(
-            face_landmark_detectors=FakeLandmarkDetectors()
+            face_landmark_detectors=_fake_478_fld(_on_detect)
         ),
         main_window=SimpleNamespace(input_faces={}),
     )
@@ -152,8 +167,15 @@ def test_apply_uses_gpu_landmark_detector_and_prepare_parameters_does_not_mutate
     params["IrisColorEnableToggle"] = True
     params["IrisColorSelection"] = "Green"
 
+    # 1. When precomputed kps_478_crop is provided, apply() performs ZERO detector calls!
+    out_reused = iris_color.apply(rgb, params, worker, kps_478_crop=pts)
+    assert calls == []
+    green_reused = out_reused[:, 210, 172].tolist()
+    assert green_reused[1] > green_reused[0] and green_reused[1] > green_reused[2]
+
+    # 2. When kps_478_crop is absent, apply() falls back to FaceLandmark478 on 256x256 float32 NCHW crop.
     out = iris_color.apply(rgb, params, worker)
-    assert calls == [(1, 3, 256, 256)]
+    assert calls == [((1, 3, 256, 256), torch.float32)]
     green_px = out[:, 210, 172].tolist()
     assert green_px[1] > green_px[0] and green_px[1] > green_px[2]
 
@@ -172,10 +194,9 @@ def test_source_color_samples_cropped_face_and_caches():
     pts = _make_synthetic_478_points(open_eye=True)
     detect_calls = []
 
-    class FakeLandmarkDetectors:
-        def detect_face_landmark_478_aligned(self, tensor_256):
-            detect_calls.append(1)
-            return pts
+    def _on_detect(_tensor):
+        detect_calls.append(1)
+        return pts
 
     # BGR cropped face with blue-ish irises (in BGR, B=180, G=120, R=60).
     crop_bgr = np.full((256, 256, 3), (180, 120, 60), dtype=np.uint8)
@@ -186,7 +207,7 @@ def test_source_color_samples_cropped_face_and_caches():
     )
     worker = SimpleNamespace(
         function_worker=SimpleNamespace(
-            face_landmark_detectors=FakeLandmarkDetectors()
+            face_landmark_detectors=_fake_478_fld(_on_detect)
         ),
         main_window=SimpleNamespace(input_faces={"face1": card}),
     )
@@ -267,15 +288,11 @@ def test_auto_controls_placed_underneath_existing_options():
 
 def test_auto_fit_snaps_offset_and_oversized_iris_and_adapts_pupil():
     true_img = _make_realistic_eye_image(r_iris=14.0, r_pupil=4.0)
-    # Feed landmarks intentionally shifted (+3.0, +1.5) and oversized (+22%).
-    bad_pts = _make_synthetic_478_points(open_eye=True)
-    for ix, _ids in iris_color.EYES:
-        orig_c = bad_pts[ix].copy()
-        shifted_c = orig_c + np.array([3.0, 1.5], dtype=np.float32)
-        bad_pts[ix] = shifted_c
-        for k in range(1, 5):
-            vec = (bad_pts[ix + k] - orig_c) * 1.22
-            bad_pts[ix + k] = shifted_c + vec
+    # Feed 478 landmarks with intentionally shifted iris (+3.0, +1.5) and oversized
+    # neural iris rim (18.0 vs true r_iris=14.0).
+    bad_pts = _make_synthetic_478_points(
+        open_eye=True, iris_rx=18.0, iris_ry=18.0, center_offset=(3.0, 1.5)
+    )
 
     manual_eyes = iris_color.analyze_eyes(None, bad_pts, scale=1.0, auto_fit=False)
     auto_eyes = iris_color.analyze_eyes(true_img, bad_pts, scale=1.0, auto_fit=True)
@@ -296,6 +313,18 @@ def test_auto_fit_snaps_offset_and_oversized_iris_and_adapts_pupil():
     sx_a, sy_a = 196 - a0.x0, 210 - a0.y0
     assert a0.alpha[sy_a, sx_a] < m0.alpha[sy_m, sx_m] * 0.5
 
+    # Bright light-blue iris with lightness close to sclera must still be found via chroma contrast!
+    light_blue_img = _make_realistic_eye_image(
+        r_iris=13.5,
+        r_pupil=4.0,
+        sclera_rgb=(215, 215, 212),
+        iris_rgb=(125, 185, 232),
+    )
+    lb_eyes = iris_color.analyze_eyes(light_blue_img, bad_pts, scale=1.0, auto_fit=True)
+    assert len(lb_eyes) == 2
+    assert float(np.hypot(lb_eyes[0].cx - 180.0, lb_eyes[0].cy - 210.0)) < 2.2
+    assert abs(lb_eyes[0].rx - 13.5) < 2.0
+
     # Pupil adaptation: dilated pupil should yield larger pupil_r_ratio than constricted.
     pts_true = _make_synthetic_478_points(open_eye=True)
     constricted_img = _make_realistic_eye_image(r_iris=14.0, r_pupil=3.5)
@@ -305,6 +334,18 @@ def test_auto_fit_snaps_offset_and_oversized_iris_and_adapts_pupil():
     )
     d_eyes = iris_color.analyze_eyes(dilated_img, pts_true, scale=1.0, auto_fit=True)
     assert d_eyes[0].pupil_r_ratio > c_eyes[0].pupil_r_ratio + 0.12
+
+    # Off-center pupil (e.g. slight oblique gaze) is protected around its true dark centroid.
+    oblique_img = _make_realistic_eye_image(r_iris=14.0, r_pupil=0.0)
+    yy, xx = np.ogrid[:512, :512]
+    for cx_e in (180.0, 332.0):
+        shifted_pupil = ((xx - (cx_e + 2.0)) ** 2 + (yy - 210.0) ** 2) <= 4.5**2
+        oblique_img[shifted_pupil] = (8, 8, 8)
+    ob_eyes = iris_color.analyze_eyes(oblique_img, pts_true, scale=1.0, auto_fit=True)
+    assert len(ob_eyes) == 2
+    px_off = int(round(182.0)) - ob_eyes[0].x0
+    py_off = int(round(210.0)) - ob_eyes[0].y0
+    assert ob_eyes[0].alpha[py_off, px_off] < 0.08
 
 
 def test_color_corrector_adapts_to_scene_lighting_and_preserves_shadows_and_dim_catchlight():
@@ -446,11 +487,7 @@ def test_sclera_wb_profile_2zone_thumbnail_and_embedding_aggregation():
         iris_profile=prof,
     )
     worker = SimpleNamespace(
-        function_worker=SimpleNamespace(
-            face_landmark_detectors=SimpleNamespace(
-                detect_face_landmark_478_aligned=lambda _t: pts
-            )
-        ),
+        function_worker=SimpleNamespace(face_landmark_detectors=_fake_478_fld(pts)),
         main_window=SimpleNamespace(
             input_faces={},
             merged_embeddings={},
@@ -499,7 +536,7 @@ def test_pipeline_order_runs_iris_before_post_artefacts():
     text = pipeline_path.read_text(encoding="utf-8")
     idx_autocolor = text.index('parameters.get("EndingColorTransferEnableToggle"')
     idx_t512 = text.index("if swap.shape[-1] != 512:", idx_autocolor)
-    idx_iris = text.index("swap = iris_color.apply(swap, parameters, self.worker)")
+    idx_iris = text.index("swap = iris_color.apply(")
     idx_jpeg = text.index(
         'if parameters["JPEGCompressionEnableToggle"]:', idx_autocolor
     )
@@ -665,11 +702,7 @@ def test_parameters_dict_copy_and_deepcopy_with_temporal_state_and_profile():
 
     embed_btn = SimpleNamespace(embedding_name="Alice", iris_profile=prof)
     worker = SimpleNamespace(
-        function_worker=SimpleNamespace(
-            face_landmark_detectors=SimpleNamespace(
-                detect_face_landmark_478_aligned=lambda _t: pts
-            )
-        ),
+        function_worker=SimpleNamespace(face_landmark_detectors=_fake_478_fld(pts)),
         main_window=SimpleNamespace(
             input_faces={},
             merged_embeddings={"emb1": embed_btn},
@@ -786,7 +819,59 @@ def test_temporal_state_paused_bypass_vr_reuse_and_resets():
     iris_color.reset_temporal_states(mw)
     assert state.sclera_wb == {}
     assert state.radius_ratio == {}
+    assert state.pupil_ratio == {}
     assert state.last_frame_number is None
+
+
+def test_iris_temporal_state_ignores_out_of_order_late_frames():
+    """Lagging worker frames (e.g. frame 10 arriving after frame 20) must not wipe or regress EMA."""
+    pts = _make_synthetic_478_points(open_eye=True)
+    warm_img = _make_realistic_eye_image(
+        sclera_rgb=(242, 190, 132), iris_rgb=(110, 88, 68)
+    )
+    cool_img = _make_realistic_eye_image(
+        sclera_rgb=(176, 212, 245), iris_rgb=(110, 88, 68)
+    )
+    state = iris_color.IrisTemporalState()
+
+    iris_color.analyze_eyes(
+        warm_img,
+        pts,
+        scale=1.0,
+        auto_fit=True,
+        temporal_state=state,
+        update_temporal=True,
+        frame_number=20,
+    )
+    saved_wb = state.sclera_wb[0].copy()
+    saved_r = state.radius_ratio[0]
+    assert state.last_frame_number == 20
+
+    # Lagging worker frame 10 (10 frames behind, within 32-frame worker lag window)
+    iris_color.analyze_eyes(
+        cool_img,
+        pts,
+        scale=1.0,
+        auto_fit=True,
+        temporal_state=state,
+        update_temporal=True,
+        frame_number=10,
+    )
+    assert state.last_frame_number == 20
+    assert state.radius_ratio[0] == saved_r
+    assert np.allclose(state.sclera_wb[0], saved_wb)
+
+    # Next forward frame 21 advances smoothly from frame 20's preserved state
+    iris_color.analyze_eyes(
+        warm_img,
+        pts,
+        scale=1.0,
+        auto_fit=True,
+        temporal_state=state,
+        update_temporal=True,
+        frame_number=21,
+    )
+    assert state.last_frame_number == 21
 
 
 def test_custom_rgb_dark_continuity_and_custom_hue_warm_lighting():
@@ -864,14 +949,15 @@ def test_sample_cache_transient_failure_kps5_thumbnail_upgrade_and_single_flight
     # Now detector becomes available -> must succeed.
     calls = []
 
-    class SlowDetector:
-        def detect_face_landmark_478_aligned(self, _t):
-            calls.append(1)
-            time.sleep(0.05)
-            return pts
+    def _slow_detect(_t):
+        calls.append(1)
+        time.sleep(0.05)
+        return pts
 
     worker_ok = SimpleNamespace(
-        function_worker=SimpleNamespace(face_landmark_detectors=SlowDetector()),
+        function_worker=SimpleNamespace(
+            face_landmark_detectors=_fake_478_fld(_slow_detect)
+        ),
         main_window=SimpleNamespace(input_faces={"f1": card}),
     )
 
@@ -986,11 +1072,8 @@ def test_refresh_iris_source_preview_gating_and_batch_guard():
         },
         video_processor=SimpleNamespace(recording=False),
         function_worker=SimpleNamespace(
-            face_landmark_detectors=SimpleNamespace(
-                detect_face_landmark_478_aligned=lambda _t: (
-                    detect_calls.append(1),
-                    None,
-                )[1]
+            face_landmark_detectors=_fake_478_fld(
+                lambda _t: (detect_calls.append(1), None)[1]
             )
         ),
     )
@@ -1048,9 +1131,7 @@ def test_prepare_parameters_transient_failure_and_negative_ttl_recovery():
     # Restoring the detector immediately succeeds on the next call.
     worker_ok = SimpleNamespace(
         function_worker=SimpleNamespace(
-            face_landmark_detectors=SimpleNamespace(
-                detect_face_landmark_478_aligned=lambda _t: open_pts
-            )
+            face_landmark_detectors=_fake_478_fld(open_pts)
         ),
         main_window=SimpleNamespace(input_faces={"f1": card}),
     )
@@ -1065,13 +1146,14 @@ def test_prepare_parameters_transient_failure_and_negative_ttl_recovery():
     neg_calls: list[int] = []
     state = {"pts": closed_pts}
 
-    class SwitchableDetector:
-        def detect_face_landmark_478_aligned(self, _t):
-            neg_calls.append(1)
-            return state["pts"]
+    def _switch_detect(_t):
+        neg_calls.append(1)
+        return state["pts"]
 
     worker_sw = SimpleNamespace(
-        function_worker=SimpleNamespace(face_landmark_detectors=SwitchableDetector()),
+        function_worker=SimpleNamespace(
+            face_landmark_detectors=_fake_478_fld(_switch_detect)
+        ),
         main_window=SimpleNamespace(input_faces={"f1": card}),
     )
     assert "_iris_profile" not in iris_color.prepare_parameters(
@@ -1117,16 +1199,17 @@ def test_prepare_parameters_mid_flight_reassignment_does_not_poison_cache():
     target = SimpleNamespace(assigned_input_faces={"faceA": object()})
     switched = {"done": False}
 
-    class ReassigningDetector:
-        def detect_face_landmark_478_aligned(self, _t):
-            if not switched["done"]:
-                switched["done"] = True
-                # Simulate user switching target from Face A to Face B mid-inference.
-                target.assigned_input_faces = {"faceB": object()}
-            return pts
+    def _reassign_detect(_t):
+        if not switched["done"]:
+            switched["done"] = True
+            # Simulate user switching target from Face A to Face B mid-inference.
+            target.assigned_input_faces = {"faceB": object()}
+        return pts
 
     worker = SimpleNamespace(
-        function_worker=SimpleNamespace(face_landmark_detectors=ReassigningDetector()),
+        function_worker=SimpleNamespace(
+            face_landmark_detectors=_fake_478_fld(_reassign_detect)
+        ),
         main_window=SimpleNamespace(input_faces={"faceA": card_a, "faceB": card_b}),
     )
     params = {
@@ -1154,10 +1237,9 @@ def test_has_thumbnail_empty_encode_does_not_loop_cache_misses(monkeypatch):
 
     calls: list[int] = []
 
-    class CountingDetector:
-        def detect_face_landmark_478_aligned(self, _t):
-            calls.append(1)
-            return pts
+    def _counting_detect(_t):
+        calls.append(1)
+        return pts
 
     card = SimpleNamespace(
         face_id="f1",
@@ -1166,7 +1248,9 @@ def test_has_thumbnail_empty_encode_does_not_loop_cache_misses(monkeypatch):
         cropped_face=np.full((256, 256, 3), (180, 120, 60), dtype=np.uint8),
     )
     worker = SimpleNamespace(
-        function_worker=SimpleNamespace(face_landmark_detectors=CountingDetector()),
+        function_worker=SimpleNamespace(
+            face_landmark_detectors=_fake_478_fld(_counting_detect)
+        ),
         main_window=SimpleNamespace(input_faces={"f1": card}),
     )
     target = SimpleNamespace(assigned_input_faces={"f1": object()})
@@ -1211,11 +1295,7 @@ def test_tint_bfloat16_and_out_of_bounds_eye_regions():
     worker = SimpleNamespace(
         is_single_frame=True,
         video_processor=SimpleNamespace(recording=False),
-        function_worker=SimpleNamespace(
-            face_landmark_detectors=SimpleNamespace(
-                detect_face_landmark_478_aligned=lambda _t: pts
-            )
-        ),
+        function_worker=SimpleNamespace(face_landmark_detectors=_fake_478_fld(pts)),
         main_window=SimpleNamespace(input_faces={}),
     )
     params = {
@@ -1284,11 +1364,7 @@ def test_clear_sample_cache_called_on_input_faces_clear(monkeypatch):
             cropped_face=crop_bgr,
         )
         worker = SimpleNamespace(
-            function_worker=SimpleNamespace(
-                face_landmark_detectors=SimpleNamespace(
-                    detect_face_landmark_478_aligned=lambda _t: pts
-                )
-            ),
+            function_worker=SimpleNamespace(face_landmark_detectors=_fake_478_fld(pts)),
             main_window=SimpleNamespace(input_faces={"f1": card}),
         )
         target = SimpleNamespace(assigned_input_faces={"f1": object()})
@@ -1361,3 +1437,151 @@ def test_clear_sample_cache_called_on_input_faces_clear(monkeypatch):
     )
     assert list_view_actions.clear_all_input_faces(mw_list) is True  # type: ignore[arg-type]
     assert len(iris_color._samples) == 0
+
+
+def test_models_processor_maps_iris_color_to_478_not_203():
+    from app.processors.models_processor import ModelsProcessor
+
+    mp = ModelsProcessor.__new__(ModelsProcessor)
+    mp.main_window = SimpleNamespace(
+        control={
+            "LandmarkDetectToggle": False,
+            "LandmarkDetectModelSelection": "68",
+            "VR180ModeEnableToggle": False,
+        },
+        parameters={"t1": {"IrisColorEnableToggle": True}},
+        default_parameters=SimpleNamespace(data={}),
+        target_faces={},
+    )
+    assert mp.is_model_active_in_ui("FaceLandmark478") is True
+    assert mp.is_model_active_in_ui("FaceLandmark203") is False
+
+
+def test_detect_478_aligned_device_normalization_and_temporal_pupil_ema():
+    from app.processors.face_landmark_detectors import FaceLandmarkDetectors
+
+    pts_512 = _make_synthetic_478_points(open_eye=True)
+    pts_256_3d = np.zeros((478, 3), dtype=np.float32)
+    pts_256_3d[:, :2] = pts_512 * 0.5
+    bound_outputs: list[str] = []
+
+    score_box = {"val": 2.5}
+
+    class _FakeIOBinding:
+        def bind_input(self, **_kw):
+            pass
+
+        def bind_output(self, name, *_a, **_kw):
+            bound_outputs.append(name)
+
+        def copy_outputs_to_cpu(self):
+            return [
+                pts_256_3d.reshape(1, 1, 1, 1434),
+                np.array([score_box["val"]], dtype=np.float32),
+            ]
+
+    class _FakeSession:
+        def io_binding(self):
+            return _FakeIOBinding()
+
+    fld = FaceLandmarkDetectors.__new__(FaceLandmarkDetectors)
+    fld.models_processor = SimpleNamespace(
+        device=torch.device("cpu"),
+        device_type="cpu",
+        binding_device_id=0,
+        models={"FaceLandmark478": _FakeSession()},
+        load_model=lambda _n: _FakeSession(),
+        check_and_clear_pending_build=lambda _n: False,
+    )
+    fld.function_worker = SimpleNamespace(
+        run_ort_with_iobinding=lambda _m, _iob, **_kw: None
+    )
+
+    inp = torch.zeros((1, 3, 256, 256), dtype=torch.float32)
+    out = fld.detect_face_landmark_478_aligned(inp)
+    assert out is not None and out.shape == (478, 2)
+    assert bound_outputs == ["Identity", "Identity_1"]
+    np.testing.assert_allclose(out[468], pts_512[468], atol=1e-3)
+
+    # Low score (< 1.5) returns None
+    score_box["val"] = 0.8
+    assert fld.detect_face_landmark_478_aligned(inp) is None
+
+    # Verify temporal pupil_ratio EMA smooths frame-to-frame pupil jitter on both eyes
+    state = iris_color.IrisTemporalState()
+    img_small_p = _make_realistic_eye_image(r_iris=14.0, r_pupil=4.0)
+    img_med_p = _make_realistic_eye_image(r_iris=14.0, r_pupil=5.2)
+    e1 = iris_color.analyze_eyes(
+        img_small_p,
+        pts_512,
+        scale=1.0,
+        auto_fit=True,
+        temporal_state=state,
+        update_temporal=True,
+        frame_number=1,
+    )
+    e2_raw = iris_color.analyze_eyes(
+        img_med_p, pts_512, scale=1.0, auto_fit=True, temporal_state=None
+    )
+    e2_ema = iris_color.analyze_eyes(
+        img_med_p,
+        pts_512,
+        scale=1.0,
+        auto_fit=True,
+        temporal_state=state,
+        update_temporal=True,
+        frame_number=2,
+    )
+    assert 0 in state.pupil_ratio and 1 in state.pupil_ratio
+    assert e1[0].pupil_r_ratio < e2_ema[0].pupil_r_ratio < e2_raw[0].pupil_r_ratio
+    assert e1[1].pupil_r_ratio < e2_ema[1].pupil_r_ratio < e2_raw[1].pupil_r_ratio
+
+
+def test_478_bounds_validation_fallback_and_pale_iris_warm_sclera_contrast():
+    """HIGH-1 & M4: _is_valid_478_points rejects out-of-[0,512] points, apply() falls
+    back to _detect_from_worker when passed 478 yields empty eyes, and pale/gray iris
+    against warm sclera preserves positive luminance contrast step."""
+    good_pts = _make_synthetic_478_points(open_eye=True)
+    assert iris_color._is_valid_478_points(good_pts) is not None
+
+    oob_pts = good_pts.copy()
+    oob_pts[468] = [-10.0, 210.0]
+    assert iris_color._is_valid_478_points(oob_pts) is None
+
+    # Closed-eye precomputed 478 passes bounds check, yields empty analyze_eyes,
+    # and apply() must fall back to _detect_from_worker returning open-eye points.
+    closed_pts = _make_synthetic_478_points(open_eye=False)
+    detect_calls = []
+
+    def _on_detect(_tensor_256):
+        detect_calls.append(1)
+        return good_pts
+
+    worker = SimpleNamespace(
+        is_single_frame=False,
+        video_processor=SimpleNamespace(recording=False),
+        function_worker=SimpleNamespace(
+            face_landmark_detectors=_fake_478_fld(_on_detect)
+        ),
+        main_window=SimpleNamespace(input_faces={}),
+    )
+    rgb = torch.full((3, 512, 512), 110, dtype=torch.uint8)
+    params = dict(iris_color.DEFAULTS)
+    params["IrisColorEnableToggle"] = True
+    params["IrisColorSelection"] = "Green"
+    out = iris_color.apply(rgb, params, worker, kps_478_crop=closed_pts)
+    assert len(detect_calls) == 1
+    px = out[:, 210, 172].tolist()
+    assert px[1] > px[0] and px[1] > px[2]
+
+    # M4: Pale/gray iris (low chroma, darker) shifted by +4px vs warm/bloodshot sclera
+    # (higher chroma, brighter) must still snap toward the true shifted iris center.
+    img = np.full((512, 512, 3), (235, 175, 155), dtype=np.uint8)  # warm pinkish sclera
+    yy, xx = np.ogrid[:512, :512]
+    for cx, cy in ((184.0, 210.0), (336.0, 210.0)):
+        dist = np.hypot(xx - cx, yy - cy)
+        img[dist <= 14.0] = (115, 115, 118)  # pale gray iris (C ~ 0.005)
+        img[dist <= 4.5] = (20, 20, 22)
+    regs = iris_color.analyze_eyes(img, good_pts, scale=1.0, auto_fit=True)
+    assert len(regs) == 2
+    assert regs[0].cx > 181.5 and regs[1].cx > 333.5
