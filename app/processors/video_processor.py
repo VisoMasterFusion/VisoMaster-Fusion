@@ -31,6 +31,7 @@ from PySide6.QtCore import (
 )
 
 # Internal project imports
+from app.processors.restorer_updater import finish_restorer_update
 from app.processors.workers.frame_worker import FrameWorker
 from app.processors.video_utils.sequential_detector import SequentialDetector
 from app.processors.video_utils.worker_pool_manager import WorkerPoolManager
@@ -602,6 +603,8 @@ class VideoProcessor(QObject):
                 cancel_sf(schedule_gc=False)
             except TypeError:
                 cancel_sf()
+
+        finish_restorer_update(self.main_window)
 
         if not (self.media_capture and self.media_capture.isOpened()):
             # Attempt lazy reopen — the capture may have been released during finalization
@@ -4235,6 +4238,7 @@ class VideoProcessor(QObject):
             return
 
         print("[INFO] --- Initializing multi-segment recording... ---")
+        finish_restorer_update(self.main_window)
 
         # H-03: Refresh FPS metadata from active capture before recording segments.
         detected_fps = float(self.media_capture.get(cv2.CAP_PROP_FPS) or 0.0)
@@ -5418,6 +5422,7 @@ class VideoProcessor(QObject):
                 cancel_sf(schedule_gc=False)
             except TypeError:
                 cancel_sf()
+        finish_restorer_update(self.main_window)
 
         self._fatal_processing_error_latched = False
         self.last_processing_error = None

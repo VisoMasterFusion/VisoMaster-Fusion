@@ -28,6 +28,10 @@ from app.processors.models_data import (
 from app.processors.models_data import trt_rtx_models
 from app.processors.utils import trt_rtx
 from app.processors.models_processor import ModelsProcessor
+from app.processors.restorer_updater import (
+    cancel_restorer_update,
+    close_restorer_updater,
+)
 from app.processors.utils import platform_support
 from app.processors.video_processor import VideoProcessor
 from app.processors.workers.function_worker import FunctionWorker
@@ -61,6 +65,7 @@ from app.ui.widgets.event_filters import (
     videoSeekSliderLineEditEventFilter,
 )
 from app.ui.widgets.face_editor_layout_data import FACE_EDITOR_LAYOUT_DATA
+from app.ui.widgets.loading_indicator import LoadingIndicator
 from app.ui.widgets.settings_layout_data import SETTINGS_LAYOUT_DATA
 from app.ui.widgets.swapper_layout_data import (
     MASK_SHOW_DEFAULT,
@@ -821,6 +826,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         font.setBold(True)
         self.vramProgressBar.setFont(font)
         common_widget_actions.update_gpu_memory_progressbar(self)
+        self.loading_indicator = LoadingIndicator(self, self.graphicsViewFrame)
         # Set face_swap_tab as the default focused tab
         self.tabWidget.setCurrentIndex(0)
         # widget_actions.add_groupbox_and_widgets_from_layout_map(self)
@@ -2363,6 +2369,10 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                 loading_dlg.close()
             except Exception:
                 pass
+        indicator = getattr(self, "loading_indicator", None)
+        if indicator is not None:
+            indicator.stop()
+        cancel_restorer_update(self)
         mp = getattr(self, "models_processor", None)
         if mp is not None:
             cancel_ev = getattr(mp, "_build_cancel_event", None)
@@ -2376,6 +2386,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                     mp.cancel_trt_build()
                 except Exception:
                     pass
+        close_restorer_updater(self)
         watcher = getattr(self, "_target_folder_watcher", None)
         if watcher is not None and hasattr(watcher, "directories"):
             try:

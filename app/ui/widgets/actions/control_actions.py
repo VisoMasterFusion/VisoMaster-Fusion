@@ -17,6 +17,7 @@ from app.helpers.miscellaneous import (
     resolve_detector_input_size,
     resolve_kps5_detector_mode,
 )
+from app.processors.restorer_updater import RestorerUpdater, cancel_restorer_update
 from app.processors.utils import platform_support
 from app.ui.widgets.actions import common_actions as common_widget_actions
 
@@ -116,6 +117,7 @@ def clear_gpu_memory(main_window: "MainWindow"):
     Centralized VRAM management. Stops processing, unloads all backend models,
     resets UI toggles, and clears GPU KV maps (promoted lazily on next swap/edit).
     """
+    cancel_restorer_update(main_window)
     main_window.video_processor.stop_processing(refresh_current_frame=False)
     main_window.function_worker.clear_gpu_memory()
     main_window.swapfacesButton.setChecked(False)
@@ -187,6 +189,7 @@ def change_execution_provider(
         ):
             return
 
+    cancel_restorer_update(main_window)
     main_window.video_processor.stop_processing(refresh_current_frame=False)
     main_window.function_worker.switch_providers_priority(new_provider)
 
@@ -678,179 +681,57 @@ def handle_face_mask_state_change(
     common_widget_actions.update_gpu_memory_progressbar(main_window)
 
 
-def _other_target_faces_use_restorer(
-    main_window: "MainWindow", model_name: str, model_map: dict
-) -> bool:
-    """Return True if any non-selected target face actively uses ``model_name`` (N-M19)."""
-    all_params = getattr(main_window, "parameters", None) or {}
-    selected_id = getattr(main_window, "selected_target_face_id", None)
-    selected_key = str(selected_id) if selected_id is not None else None
-    for fid, fp in all_params.items():
-        if selected_key is not None and str(fid) == selected_key:
-            continue
-        if not hasattr(fp, "get"):
-            continue
-        if (
-            fp.get("FaceRestorerEnableToggle", False)
-            and model_map.get(fp.get("FaceRestorerTypeSelection")) == model_name
-        ) or (
-            fp.get("FaceRestorerEnable2Toggle", False)
-            and model_map.get(fp.get("FaceRestorerType2Selection")) == model_name
-        ):
-            return True
-    return False
+def _selected_restorers(main_window: "MainWindow") -> dict[str, str | None]:
+    """Model that each pipeline slot needs, or None while the slot is off."""
+    params = main_window.current_widget_parameters
+    model_map = main_window.function_worker.face_restorers.model_map
+    return {
+        attribute: model_map.get(params.get(selection))
+        if params.get(toggle, False)
+        else None
+        for attribute, toggle, selection in (
+            (
+                "active_model_slot1",
+                "FaceRestorerEnableToggle",
+                "FaceRestorerTypeSelection",
+            ),
+            (
+                "active_model_slot2",
+                "FaceRestorerEnable2Toggle",
+                "FaceRestorerType2Selection",
+            ),
+        )
+    }
+
+
+def _update_restorers_in_background(main_window: "MainWindow") -> None:
+    """Follow the restorer lists and switches without holding the interface."""
+    face_restorers = main_window.function_worker.face_restorers
+    with face_restorers._slot_lock:
+        for attribute, model_name in _selected_restorers(main_window).items():
+            setattr(face_restorers, attribute, model_name)
+    updater = getattr(main_window, "_restorer_updater", None)
+    if updater is None:
+        updater = main_window._restorer_updater = RestorerUpdater(
+            main_window,
+            lambda: filter(None, _selected_restorers(main_window).values()),
+            lambda: common_widget_actions.update_gpu_memory_progressbar(main_window),
+        )
+    updater.request()
 
 
 def handle_restorer_state_change(
     main_window: "MainWindow", new_value: bool, control_name: str
 ) -> None:
-    """Loads or unloads a specific face restorer model based on its toggle state."""
-    import contextlib
-
-    params = main_window.current_widget_parameters
-    model_map = main_window.function_worker.face_restorers.model_map
-    face_restorers_manager = main_window.function_worker.face_restorers
-    slot_lock = (
-        getattr(face_restorers_manager, "_slot_lock", None) or contextlib.nullcontext()
-    )
-
-    model_type_key = None
-    active_model_attr = None
-    other_active_model_attr = None
-
-    if control_name == "FaceRestorerEnableToggle":
-        model_type_key = "FaceRestorerTypeSelection"
-        active_model_attr = "active_model_slot1"
-        other_active_model_attr = "active_model_slot2"
-    elif control_name == "FaceRestorerEnable2Toggle":
-        model_type_key = "FaceRestorerType2Selection"
-        active_model_attr = "active_model_slot2"
-        other_active_model_attr = "active_model_slot1"
-
-    if not model_type_key:
-        return
-
-    model_type = params.get(model_type_key)
-    model_to_change = model_map.get(model_type)
-
-    if model_to_change:
-        if new_value:
-            with slot_lock:
-                other_model = (
-                    getattr(face_restorers_manager, other_active_model_attr, None)
-                    if other_active_model_attr
-                    else None
-                )
-            if model_to_change == other_model:
-                print(
-                    f"[WARN] Model '{model_to_change}' is already loaded by the other restorer slot. Skipping redundant load."
-                )
-            else:
-                main_window.models_processor.load_model(model_to_change)
-
-            if active_model_attr:
-                with slot_lock:
-                    setattr(
-                        face_restorers_manager,
-                        active_model_attr,
-                        model_to_change,
-                    )
-        else:
-            with slot_lock:
-                other_model = (
-                    getattr(face_restorers_manager, other_active_model_attr, None)
-                    if other_active_model_attr
-                    else None
-                )
-            used_by_other_face = _other_target_faces_use_restorer(
-                main_window, model_to_change, model_map
-            )
-            if (
-                model_to_change != other_model
-                and not used_by_other_face
-                and not face_restorers_manager.is_model_used_by_extra_slots(
-                    model_to_change
-                )
-            ):
-                main_window.models_processor.unload_model(model_to_change)
-            else:
-                print(
-                    f"[WARN] Model '{model_to_change}' is still in use by another slot/face. Skipping unload."
-                )
-            if active_model_attr and not used_by_other_face:
-                with slot_lock:
-                    setattr(face_restorers_manager, active_model_attr, None)
-
-    common_widget_actions.update_gpu_memory_progressbar(main_window)
+    """Loads or releases a face restorer when its slot is switched on or off."""
+    _update_restorers_in_background(main_window)
 
 
 def handle_model_selection_change(
     main_window: "MainWindow", new_model_type: str, control_name: str
 ) -> None:
-    """Unloads the old model and loads the new one when a selection dropdown changes."""
-    import contextlib
-
-    params = main_window.current_widget_parameters
-    model_map = main_window.function_worker.face_restorers.model_map
-    face_restorers_manager = main_window.function_worker.face_restorers
-    slot_lock = (
-        getattr(face_restorers_manager, "_slot_lock", None) or contextlib.nullcontext()
-    )
-
-    is_enabled = False
-    active_model_attr = None
-    old_model_name = None
-    other_active_model_attr = None
-
-    with slot_lock:
-        if control_name == "FaceRestorerTypeSelection":
-            is_enabled = params.get("FaceRestorerEnableToggle", False)
-            active_model_attr = "active_model_slot1"
-            old_model_name = face_restorers_manager.active_model_slot1
-            other_active_model_attr = "active_model_slot2"
-        elif control_name == "FaceRestorerType2Selection":
-            is_enabled = params.get("FaceRestorerEnable2Toggle", False)
-            active_model_attr = "active_model_slot2"
-            old_model_name = face_restorers_manager.active_model_slot2
-            other_active_model_attr = "active_model_slot1"
-
-        new_model_name = model_map.get(new_model_type)
-
-        other_model = (
-            getattr(face_restorers_manager, other_active_model_attr, None)
-            if other_active_model_attr
-            else None
-        )
-
-    if (
-        old_model_name
-        and old_model_name != new_model_name
-        and old_model_name != other_model
-        and not _other_target_faces_use_restorer(main_window, old_model_name, model_map)
-        and not face_restorers_manager.is_model_used_by_extra_slots(old_model_name)
-    ):
-        main_window.models_processor.unload_model(old_model_name)
-
-    if is_enabled and new_model_name:
-        if new_model_name != other_model:
-            main_window.models_processor.load_model(new_model_name)
-        else:
-            print(
-                f"[WARN] Model '{new_model_name}' is already loaded by the other restorer slot. Skipping redundant load."
-            )
-
-        if active_model_attr:
-            with slot_lock:
-                setattr(
-                    face_restorers_manager,
-                    active_model_attr,
-                    new_model_name,
-                )
-    elif active_model_attr:
-        with slot_lock:
-            setattr(face_restorers_manager, active_model_attr, None)
-
-    common_widget_actions.update_gpu_memory_progressbar(main_window)
+    """Loads the restorer chosen in a list and releases the previous one."""
+    _update_restorers_in_background(main_window)
 
 
 def handle_face_detailer_change(

@@ -656,9 +656,9 @@ def test_face_restorers_active_slot_tracking_and_gpen_codeformer_resizing():
 
     # Auxiliary slot 3 tracks independently and can be released; slots < 3 raise ValueError
     fr._set_active_model(3, "GFPGAN-v1.4")
-    assert fr.is_model_used_by_extra_slots("GFPGANv1.4") is True
+    assert fr._active_extra_slots == {3: "GFPGAN-v1.4"}
     fr.release_extra_slot(3)
-    assert fr.is_model_used_by_extra_slots("GFPGANv1.4") is False
+    assert fr._active_extra_slots == {}
     assert "GFPGANv1.4" in unloaded
     with pytest.raises(ValueError):
         fr.release_extra_slot(1)

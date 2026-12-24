@@ -1,4 +1,5 @@
 import threading
+import time
 from collections import OrderedDict, defaultdict
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -235,10 +236,11 @@ def test_canonical_names_set_by_ui_are_shared_and_extra_slot_is_released():
     processor.unload_model.assert_not_called()
     restorers.release_extra_slot(3)
     processor.unload_model.assert_called_once_with("CodeFormer")
-    assert not restorers.is_model_used_by_extra_slots("CodeFormer")
+    assert not restorers._active_extra_slots
 
 
 def test_ui_disable_of_pipeline_slot_preserves_detailer_model():
+    """The real purge keeps the detailer's restorer when its pipeline slot goes off."""
     # Follow the application import order: UI action/layout modules are cyclic.
     from app.ui.main_ui import control_actions
 
@@ -246,17 +248,32 @@ def test_ui_disable_of_pipeline_slot_preserves_detailer_model():
     _select(restorers, "GPEN-1024", 1)
     _select(restorers, "GPEN-1024", 3)
     window = SimpleNamespace(
+        control={
+            "FaceDetailerEnableToggle": True,
+            "FaceDetailerRestorerTypeSelection": "GPEN-1024",
+        },
         current_widget_parameters={"FaceRestorerTypeSelection": "GPEN-1024"},
         function_worker=SimpleNamespace(face_restorers=restorers),
         models_processor=processor,
+        default_parameters={},
+        parameters={},
+        gpu_memory_update_signal=MagicMock(),
     )
-    control_actions.handle_restorer_state_change(
-        window, False, "FaceRestorerEnableToggle"
+    processor.main_window = window
+    processor.model_lock = threading.RLock()
+    processor.models = {"GPENBFR1024": object(), "CodeFormer": object()}
+    processor._models_loading = set()
+    processor.is_model_active_in_ui.side_effect = lambda model: (
+        ModelsProcessor.is_model_active_in_ui(processor, model)
     )
-    processor.unload_model.assert_not_called()
+    processor.purge_unused_restorers.side_effect = lambda: (
+        ModelsProcessor.purge_unused_restorers(processor)
+    )
+    control_actions._update_restorers_in_background(window)
+    while window._restorer_updater.pending:
+        time.sleep(0.01)
+    assert [c.args[0] for c in processor.unload_model.call_args_list] == ["CodeFormer"]
     assert restorers.active_model_slot1 is None
-    restorers.release_extra_slot(3)
-    processor.unload_model.assert_called_once_with("GPENBFR1024")
 
 
 def test_ui_detailer_disable_updates_liveness_before_release():

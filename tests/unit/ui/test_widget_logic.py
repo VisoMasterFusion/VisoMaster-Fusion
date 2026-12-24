@@ -1262,7 +1262,6 @@ def test_control_actions_restorer_enhancer_and_face_editor_state_changes(monkeyp
         _slot_lock=threading.RLock(),
         active_model_slot1=None,
         active_model_slot2="CodeFormer",
-        is_model_used_by_extra_slots=lambda _m: False,
     )
     fe_enh = SimpleNamespace(
         model_map={"RealEsrgan-x2-Plus": "RealEsrganx2Plus"},
@@ -1298,27 +1297,7 @@ def test_control_actions_restorer_enhancer_and_face_editor_state_changes(monkeyp
     )
 
     with patch.object(control_actions, "common_widget_actions"):
-        # 1. Restorer slot 1 shares CodeFormer with slot 2 -> skip redundant load & skip unload
-        control_actions.handle_restorer_state_change(
-            cast(Any, mw), True, "FaceRestorerEnableToggle"
-        )
-        assert loaded == []
-        assert fr_mgr.active_model_slot1 == "CodeFormer"
-
-        control_actions.handle_restorer_state_change(
-            cast(Any, mw), False, "FaceRestorerEnableToggle"
-        )
-        assert unloaded == []
-        assert fr_mgr.active_model_slot1 is None
-
-        # Unshared slot 2 disable -> unloads CodeFormer
-        control_actions.handle_restorer_state_change(
-            cast(Any, mw), False, "FaceRestorerEnable2Toggle"
-        )
-        assert unloaded == ["CodeFormer"]
-        assert fr_mgr.active_model_slot2 is None
-
-        # 2. Frame enhancer enable loads selected model; disable unloads via manager
+        # Frame enhancer enable loads selected model; disable unloads via manager
         control_actions.handle_frame_enhancer_state_change(
             cast(Any, mw), True, "FrameEnhancerEnableToggle"
         )

@@ -9,6 +9,10 @@ import numpy
 import torch
 from PySide6.QtCore import QObject, QTimer
 
+from app.processors.restorer_updater import (
+    finish_restorer_update,
+    is_restorer_update_pending,
+)
 from app.processors.workers.frame_worker import FrameWorker
 from app.helpers.typing_helper import ControlTypes, FacesParametersTypes
 from app.processors.video_utils.recovery_session import exit_on_cuda_error
@@ -455,6 +459,9 @@ class WorkerPoolManager(QObject):
         current_worker = self.current_single_frame_worker
         if current_worker is not None and current_worker.is_alive():
             return  # Still busy, wait for the next timer tick
+        if is_restorer_update_pending(self.main_window):
+            self.single_frame_handoff_timer.setInterval(15)
+            return  # The old restorer is still in VRAM
 
         request = self.pending_single_frame_request
         self.pending_single_frame_request = None
@@ -555,6 +562,7 @@ class WorkerPoolManager(QObject):
                         "[WARN] Previous single-frame preview worker did not exit within 2.0s before sync frame."
                     )
             self.current_single_frame_worker = None
+            finish_restorer_update(self.main_window)
 
             worker = FrameWorker(
                 frame=frame,
