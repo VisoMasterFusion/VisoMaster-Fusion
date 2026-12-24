@@ -55,6 +55,14 @@ def _run_app() -> int:
 
     import qdarktheme
     from app.ui.core.proxy_style import ProxyStyle
+    from app.helpers.power_throttling import disable_power_throttling
+
+    # Same processing speed whether the window is in front, behind or minimized.
+    applied, reason = disable_power_throttling()
+    if applied:
+        print("[INFO] Windows power throttling disabled for VisoMaster.")
+    elif reason != "not Windows":
+        print(f"[INFO] Windows power throttling unchanged: {reason}")
 
     parser = argparse.ArgumentParser(description="VisoMaster")
     parser.add_argument(
