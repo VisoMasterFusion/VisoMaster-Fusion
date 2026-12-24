@@ -1130,3 +1130,71 @@ def test_vr180_yolo_detectors_honor_multi_angle_rotations_with_box_nms():
         assert det.shape == (1, 4)
         assert kps5.shape == (1, 5, 2)
         assert float(scores[0]) == pytest.approx(0.90, abs=1e-4)
+
+
+def test_vr_coresident_detector_unloads_both_and_box_only_prefers_angle0():
+    """M1 & M2: Co-resident YoloFace*VR180 + RetinaFace both unload on normal switch or
+    unload_models(), and box-only multi-angle suppresses rotated duplicates overlapping angle 0."""
+    unloaded: list[str] = []
+    mp = SimpleNamespace(
+        device="cpu",
+        device_type="cpu",
+        binding_device_id=0,
+        models={
+            "RetinaFace": object(),
+            "YoloFace11nVR180": object(),
+            "SCRFD2.5g": object(),
+        },
+        load_model=lambda name: mp.models.get(name),
+        unload_model=lambda name: unloaded.append(name),
+        model_lock=threading.RLock(),
+        main_window=SimpleNamespace(control={}),
+    )
+    fd = FaceDetectors(cast(Any, mp), MagicMock())
+    box = np.array([[10.0, 10.0, 60.0, 60.0]], dtype=np.float32)
+    k5 = np.array(
+        [[[20, 20], [50, 20], [35, 35], [25, 48], [45, 48]]], dtype=np.float32
+    )
+    sc = np.array([0.9], dtype=np.float32)
+    for mode in ("RetinaFace", "Yolov11 VR180", "SCRFD"):
+        fd.detector_map[mode]["function"] = lambda **_kw: (
+            box.copy(),
+            k5.copy(),
+            k5.copy(),
+            sc.copy(),
+        )
+    img = torch.zeros((3, 128, 128), dtype=torch.uint8)
+
+    # Load YoloFace11nVR180 then co-resident RetinaFace
+    fd.run_detect(img, "Yolov11 VR180", control_override={})
+    fd.run_detect(img, "RetinaFace", bypass_bytetrack=True, control_override={})
+    assert {"YoloFace11nVR180", "RetinaFace"}.issubset(fd._loaded_detector_models)
+
+    # Normal switch to SCRFD must unload BOTH co-resident models (no RetinaFace VRAM leak)
+    unloaded.clear()
+    fd.run_detect(img, "SCRFD", control_override={})
+    assert "YoloFace11nVR180" in unloaded
+    assert "RetinaFace" in unloaded
+
+    # Re-establish co-resident pair then call unload_models() -> unloads both
+    fd.run_detect(img, "Yolov11 VR180", control_override={})
+    fd.run_detect(img, "RetinaFace", bypass_bytetrack=True, control_override={})
+    unloaded.clear()
+    fd.unload_models()
+    assert "YoloFace11nVR180" in unloaded
+    assert "RetinaFace" in unloaded
+
+    # M2: Higher-scoring 90-deg box overlapping angle-0 box is suppressed; non-overlapping kept
+    b0 = np.array([[100.0, 100.0, 200.0, 200.0]], dtype=np.float32)
+    b90_overlap = np.array([[102.0, 98.0, 198.0, 202.0]], dtype=np.float32)
+    b90_distinct = np.array([[350.0, 100.0, 450.0, 200.0]], dtype=np.float32)
+    s_out, b_out, _k_out = FaceDetectors._filter_box_only_rotated_duplicates(
+        [0, 90],
+        [np.array([[0.85]], dtype=np.float32), np.array([[0.87], [0.82]], dtype=np.float32)],
+        [b0, np.vstack([b90_overlap, b90_distinct])],
+        [k5, np.vstack([k5, k5])],
+    )
+    stacked_b = np.vstack(b_out)
+    assert stacked_b.shape == (2, 4)
+    np.testing.assert_allclose(stacked_b[0], b0[0])
+    np.testing.assert_allclose(stacked_b[1], b90_distinct[0])

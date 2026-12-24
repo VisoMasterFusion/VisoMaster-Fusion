@@ -28,8 +28,8 @@ import cv2
 import numpy as np
 import torch
 
-# MediaPipe 478-point face mesh indices, ordered around the visible opening of each eye.
-# Left iris: center 468, rim 469..472; Right iris: center 473, rim 474..477.
+# MediaPipe face mesh indices, ordered around the visible opening of each eye.
+# https://github.com/google-ai-edge/mediapipe/blob/master/mediapipe/python/solutions/face_mesh_connections.py
 EYES = (
     (
         468,
@@ -924,8 +924,16 @@ def _analyze_single_eye(
     )
 
     # 3. White-sclera vs. colored/dark-iris lateral-arc circle search (coarse -> fine)
-    # anchored tightly to FaceLandmark478's neural iris prior.
-    contrast_raw = (L_map - 0.95 * C_map).astype(np.float32)
+    # anchored tightly to FaceLandmark478's neural iris prior. Clamp sclera chroma
+    # overflow so pale/gray irises against warm/bloodshot sclera keep full L step.
+    c_iris_init = (
+        float(np.median(C_map[init_iris_mask]))
+        if int(np.count_nonzero(init_iris_mask)) >= 8
+        else 0.0
+    )
+    contrast_raw = (
+        L_map + 0.95 * np.maximum(0.0, c_iris_init - C_map)
+    ).astype(np.float32)
     contrast_field = cv2.GaussianBlur(contrast_raw, (3, 3), 0.7)
     lid_valid_flat = np.ascontiguousarray(lid_cov > 0.52).ravel()
 
@@ -982,7 +990,7 @@ def _analyze_single_eye(
     can_mutate_temporal = bool(update_temporal)
 
     # Smooth relative iris radius ratio over time in video playback to avoid breathing.
-    if use_ema and temporal_state is not None and width > 12.0:
+    if use_ema and temporal_state is not None and width >= 12.0:
         cur_ratio = rx / width
         smooth_ratio: float | None = None
         with temporal_state.lock:
@@ -1114,7 +1122,7 @@ def _analyze_single_eye(
                 temporal_state.pupil_ratio[eye_slot] = smooth_pupil
             elif reuse_temporal or (update_temporal and not can_mutate_temporal):
                 prev_p = temporal_state.pupil_ratio.get(eye_slot)
-                if prev_p is not None:
+                if prev_p is not None and abs(pupil_r_ratio - prev_p) <= 0.12:
                     smooth_pupil = prev_p
         if smooth_pupil is not None:
             pupil_r_ratio = float(np.clip(smooth_pupil, 0.22, 0.54))
@@ -1330,7 +1338,7 @@ def _get_main_window(worker_or_mw: Any) -> Any:
 
 
 def _is_valid_478_points(points: Any) -> np.ndarray | None:
-    """Validate a (478, 2) 512x512 landmark array with plausible inter-ocular span."""
+    """Validate a (478, 2) 512x512 landmark array with plausible bounds and inter-ocular span."""
     if points is None:
         return None
     try:
@@ -1342,6 +1350,17 @@ def _is_valid_478_points(points: Any) -> np.ndarray | None:
     pts = arr[:478, :2]
     if not np.isfinite(pts).all() or np.all(pts == 0):
         return None
+    # Both iris centers and eye contours must lie within the 512x512 crop bounds.
+    for ix, ids in EYES:
+        iris_pts = pts[ix : ix + 5]
+        lid_pts = pts[list(ids)]
+        if (
+            float(iris_pts.min()) < 0.0
+            or float(iris_pts.max()) > 512.0
+            or float(lid_pts.min()) < 0.0
+            or float(lid_pts.max()) > 512.0
+        ):
+            return None
     span = float(np.linalg.norm(pts[468] - pts[473]))
     if not 50.0 <= span <= 300.0:
         return None
@@ -2879,11 +2898,7 @@ def apply(
         if not strength or color is None:
             return rgb
 
-        # Reuse precomputed 478-pt crop landmarks when available (zero extra model
-        # inference); otherwise downsample 512x512 -> 256x256 directly on the swap's
-        # device for GPU FaceLandmark478 aligned inference.
-        points = _is_valid_478_points(kps_478_crop)
-        if points is None:
+        def _detect_crop_points() -> np.ndarray | None:
             small_256 = (
                 torch.nn.functional.avg_pool2d(rgb.float(), 2, 2)
                 .clamp_(0.0, 255.0)
@@ -2891,7 +2906,15 @@ def apply(
                 .unsqueeze(0)
                 .contiguous()
             )
-            points = _detect_from_worker(worker, small_256)
+            return _detect_from_worker(worker, small_256)
+
+        # Reuse validated 478-pt crop landmarks when explicitly provided by a caller;
+        # otherwise downsample 512x512 -> 256x256 on the swap's device for GPU
+        # FaceLandmark478 aligned inference.
+        points = _is_valid_478_points(kps_478_crop)
+        used_precomputed_478 = points is not None
+        if points is None:
+            points = _detect_crop_points()
         if points is None:
             return rgb
 
@@ -2924,6 +2947,7 @@ def apply(
         )
 
         pre_fetched_roi: tuple[int, int, np.ndarray] | None = None
+        eye_regions: list[EyeRegion] = []
         if auto_fit:
             bounds: list[tuple[int, int, int, int]] = []
             for ix, ids in EYES:
@@ -2933,6 +2957,18 @@ def apply(
                     bx0, by0, bx1, by1 = _eye_roi_bounds(lid, center, rx_0, ry_0)
                     if bx1 - bx0 >= 8 and by1 - by0 >= 8:
                         bounds.append((bx0, by0, bx1, by1))
+            if not bounds and used_precomputed_478:
+                points = _detect_crop_points()
+                used_precomputed_478 = False
+                if points is None:
+                    return rgb
+                for ix, ids in EYES:
+                    geom = _validate_eye_geometry(points, ix, ids)
+                    if geom is not None:
+                        lid, center, _axis, rx_0, ry_0, _w, _ap, _vis = geom
+                        bx0, by0, bx1, by1 = _eye_roi_bounds(lid, center, rx_0, ry_0)
+                        if bx1 - bx0 >= 8 and by1 - by0 >= 8:
+                            bounds.append((bx0, by0, bx1, by1))
             if not bounds:
                 return rgb
 
@@ -2961,6 +2997,45 @@ def apply(
                 roi_offset=(ux0, uy0),
                 compute_quality=False,
             )
+            if not eye_regions and used_precomputed_478:
+                points = _detect_crop_points()
+                used_precomputed_478 = False
+                if points is not None:
+                    fb_bounds: list[tuple[int, int, int, int]] = []
+                    for ix, ids in EYES:
+                        geom = _validate_eye_geometry(points, ix, ids)
+                        if geom is not None:
+                            lid, center, _axis, rx_0, ry_0, _w, _ap, _vis = geom
+                            bx0, by0, bx1, by1 = _eye_roi_bounds(lid, center, rx_0, ry_0)
+                            if bx1 - bx0 >= 8 and by1 - by0 >= 8:
+                                fb_bounds.append((bx0, by0, bx1, by1))
+                    if fb_bounds:
+                        ux0 = min(b[0] for b in fb_bounds)
+                        uy0 = min(b[1] for b in fb_bounds)
+                        ux1 = max(b[2] for b in fb_bounds)
+                        uy1 = max(b[3] for b in fb_bounds)
+                        fb_roi_t = rgb[:, uy0:uy1, ux0:ux1]
+                        if rgb.dtype == torch.uint8:
+                            fb_roi_hwc = fb_roi_t.detach().permute(1, 2, 0).cpu().numpy()
+                            fb_roi_u8 = fb_roi_hwc
+                        else:
+                            fb_roi_hwc = (
+                                fb_roi_t.detach().float().permute(1, 2, 0).cpu().numpy()
+                            )
+                            fb_roi_u8 = np.clip(fb_roi_hwc, 0.0, 255.0).astype(np.uint8)
+                        pre_fetched_roi = (ux0, uy0, fb_roi_hwc)
+                        eye_regions = analyze_eyes(
+                            fb_roi_u8,
+                            points,
+                            scale=scale,
+                            auto_fit=True,
+                            temporal_state=None if is_single_frame else temporal_state,
+                            update_temporal=not is_single_frame and not reuse_vr_ema,
+                            reuse_temporal=not is_single_frame and reuse_vr_ema,
+                            frame_number=frame_num,
+                            roi_offset=(ux0, uy0),
+                            compute_quality=False,
+                        )
         else:
             eye_regions = analyze_eyes(
                 None,
@@ -2969,6 +3044,17 @@ def apply(
                 auto_fit=False,
                 compute_quality=False,
             )
+            if not eye_regions and used_precomputed_478:
+                points = _detect_crop_points()
+                used_precomputed_478 = False
+                if points is not None:
+                    eye_regions = analyze_eyes(
+                        None,
+                        points,
+                        scale=scale,
+                        auto_fit=False,
+                        compute_quality=False,
+                    )
 
         if not eye_regions:
             return rgb

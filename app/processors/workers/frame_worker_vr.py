@@ -28,6 +28,14 @@ from app.helpers.vr_geometry import (
 from app.helpers.vr_utils import EquirectangularConverter, PerspectiveConverter
 from app.processors.utils import faceutil, platform_support
 from app.processors.video_utils.vr_detection import (
+    _is_duplicate_of_target_crop_bbox as _vr_is_duplicate_of_target_crop_bbox,
+    _is_plausible_target_crop_bbox as _vr_is_plausible_target_crop_bbox,
+    _is_valid_phase1_kps5 as _vr_is_valid_phase1_kps5,
+    _pairwise_area_ratio as _vr_pairwise_area_ratio,
+    _pairwise_containment as _vr_pairwise_containment,
+    _tile_border_centrality_weight as _vr_tile_border_centrality_weight,
+    _unpack_detect_bboxes_with_scores as _vr_unpack_detect_bboxes_with_scores,
+    _vstack_bboxes as _vr_vstack_bboxes,
     project_frame_bbox_to_perspective_crop,
 )
 from .frame_worker_pipeline import ensure_target_face_kv_map
@@ -221,124 +229,17 @@ class VRProcessor:
             return None
         return np.array([x1_eq, y1_eq, x2_eq, y2_eq], dtype=np.float32)
 
-    @staticmethod
-    def _unpack_detect_bboxes_with_scores(result: Any) -> np.ndarray:
-        """Normalize run_detect tuple (3- or 4-tuple) into (N, 4|5) float32 array with scores."""
-        if not result:
-            return np.empty((0, 4), dtype=np.float32)
-        arr = result[0]
-        if arr is None:
-            return np.empty((0, 4), dtype=np.float32)
-        if not isinstance(arr, np.ndarray):
-            arr = np.asarray(arr, dtype=np.float32)
-        else:
-            arr = arr.astype(np.float32, copy=False)
-        if arr.size == 0:
-            return np.empty((0, 4), dtype=np.float32)
-        if arr.ndim == 1 and arr.shape[0] in (4, 5):
-            arr = arr.reshape(1, -1)
-        if arr.ndim != 2 or arr.shape[1] < 4:
-            return np.empty((0, 4), dtype=np.float32)
-        if arr.shape[1] == 4 and len(result) >= 4 and result[3] is not None:
-            scores = np.asarray(result[3], dtype=np.float32).reshape(-1)
-            if scores.shape[0] == arr.shape[0] and np.all(np.isfinite(scores)):
-                arr = np.hstack([arr, scores[:, np.newaxis]])
-        return arr
-
-    @staticmethod
-    def _tile_border_centrality_weight(bbox_tile: np.ndarray, crop_size: int) -> float:
-        """Return [0.60, 1.0] weight favoring centered unclipped tile detections over border-clipped ones."""
-        margin = max(0.04 * float(crop_size), 1.0)
-        x1, y1, x2, y2 = (float(v) for v in bbox_tile[:4])
-        min_clearance = min(x1, y1, float(crop_size) - x2, float(crop_size) - y2)
-        if min_clearance >= margin:
-            return 1.0
-        t = float(np.clip(min_clearance / margin, 0.0, 1.0))
-        return 0.60 + 0.40 * t
-
-    @staticmethod
-    def _pairwise_containment(
-        boxes_a: torch.Tensor, boxes_b: torch.Tensor
-    ) -> torch.Tensor:
-        """Compute inter_area / min(area_a, area_b) matrix of shape (Na, Nb)."""
-        lt = torch.maximum(boxes_a[:, None, :2], boxes_b[None, :, :2])
-        rb = torch.minimum(boxes_a[:, None, 2:], boxes_b[None, :, 2:])
-        wh = (rb - lt).clamp(min=0.0)
-        inter = wh[:, :, 0] * wh[:, :, 1]
-        area_a = ((boxes_a[:, 2] - boxes_a[:, 0]) * (boxes_a[:, 3] - boxes_a[:, 1])).clamp(
-            min=1e-6
-        )
-        area_b = ((boxes_b[:, 2] - boxes_b[:, 0]) * (boxes_b[:, 3] - boxes_b[:, 1])).clamp(
-            min=1e-6
-        )
-        min_area = torch.minimum(area_a[:, None], area_b[None, :]).clamp(min=1e-6)
-        return inter / min_area
-
-    @staticmethod
-    def _is_plausible_target_crop_bbox(
-        bbox: np.ndarray | None, crop_size: int
-    ) -> bool:
-        """Verify projected target crop bbox is centered and non-degenerate."""
-        if bbox is None or len(bbox) < 4 or not np.all(np.isfinite(bbox[:4])):
-            return False
-        bw = float(bbox[2] - bbox[0])
-        bh = float(bbox[3] - bbox[1])
-        cs = float(crop_size)
-        if bw < 0.15 * cs or bh < 0.15 * cs or bw > 0.98 * cs or bh > 0.98 * cs:
-            return False
-        cx = 0.5 * float(bbox[0] + bbox[2])
-        cy = 0.5 * float(bbox[1] + bbox[3])
-        half = 0.5 * cs
-        return abs(cx - half) <= 0.30 * cs and abs(cy - half) <= 0.30 * cs
-
-    @staticmethod
-    def _is_duplicate_of_target_crop_bbox(
-        nb_box: np.ndarray, target_box: np.ndarray
-    ) -> bool:
-        """Return True if a candidate neighbor bbox heavily overlaps the target face itself."""
-        tx1, ty1, tx2, ty2 = (float(v) for v in target_box[:4])
-        nx1, ny1, nx2, ny2 = (float(v) for v in nb_box[:4])
-        tw, th = max(tx2 - tx1, 1.0), max(ty2 - ty1, 1.0)
-        nw, nh = max(nx2 - nx1, 1.0), max(ny2 - ny1, 1.0)
-        inter = max(0.0, min(tx2, nx2) - max(tx1, nx1)) * max(
-            0.0, min(ty2, ny2) - max(ty1, ny1)
-        )
-        union = tw * th + nw * nh - inter
-        if inter / max(union, 1e-6) >= 0.50:
-            return True
-        dist = math.hypot(
-            0.5 * (tx1 + tx2) - 0.5 * (nx1 + nx2),
-            0.5 * (ty1 + ty2) - 0.5 * (ny1 + ny2),
-        )
-        return dist < 0.25 * max(tw, th)
-
-    @staticmethod
-    def _is_valid_phase1_kps5(
-        kps5: Any,
-        crop_size: int,
-        target_bbox: np.ndarray,
-        neighbor_bboxes: list[np.ndarray],
-    ) -> bool:
-        """Check Phase 1 5-point landmarks are finite, in-bounds, and not hijacked by a neighbor."""
-        arr = np.asarray(kps5, dtype=np.float32)
-        if arr.ndim == 3 and arr.shape[0] > 0:
-            arr = arr[0]
-        if arr.shape != (5, 2) or not np.all(np.isfinite(arr)):
-            return False
-        cs = float(crop_size)
-        lo, hi = -0.10 * cs, 1.10 * cs
-        if float(arr.min()) < lo or float(arr.max()) > hi:
-            return False
-        if neighbor_bboxes:
-            cx = float(arr[:, 0].mean())
-            cy = float(arr[:, 1].mean())
-            tx1, ty1, tx2, ty2 = (float(v) for v in target_bbox[:4])
-            if not ((tx1 <= cx <= tx2) and (ty1 <= cy <= ty2)):
-                for nb in neighbor_bboxes:
-                    nx1, ny1, nx2, ny2 = (float(v) for v in nb[:4])
-                    if (nx1 <= cx <= nx2) and (ny1 <= cy <= ny2):
-                        return False
-        return True
+    _unpack_detect_bboxes_with_scores = staticmethod(
+        _vr_unpack_detect_bboxes_with_scores
+    )
+    _tile_border_centrality_weight = staticmethod(_vr_tile_border_centrality_weight)
+    _pairwise_containment = staticmethod(_vr_pairwise_containment)
+    _pairwise_area_ratio = staticmethod(_vr_pairwise_area_ratio)
+    _is_plausible_target_crop_bbox = staticmethod(_vr_is_plausible_target_crop_bbox)
+    _is_duplicate_of_target_crop_bbox = staticmethod(
+        _vr_is_duplicate_of_target_crop_bbox
+    )
+    _is_valid_phase1_kps5 = staticmethod(_vr_is_valid_phase1_kps5)
 
     def _detect_faces_vr_tiled(
         self,
@@ -347,7 +248,9 @@ class VRProcessor:
         geometry: VRGeometry,
         crop_size: int,
         stop_event: threading.Event | None = None,
-    ) -> list:
+        *,
+        return_clipped: bool = False,
+    ) -> Any:
         """Detect faces in a grid of undistorted perspective crops.
 
         Catches faces that are invisible to the frame-domain detector because of
@@ -363,6 +266,7 @@ class VRProcessor:
         tile_grid = geometry.tile_grid(tile_fov_deg=tile_fov)
         det_score = control["DetectorScoreSlider"] / 100.0
         found: list = []
+        found_clipped: list[bool] = []
 
         for theta, phi in tile_grid:
             if stop_event is not None and stop_event.is_set():
@@ -433,7 +337,10 @@ class VRProcessor:
                 found.append(
                     np.append(eq_bbox, base_score * centrality).astype(np.float32)
                 )
+                found_clipped.append(centrality < 1.0)
 
+        if return_clipped:
+            return found, found_clipped
         return found
 
     @staticmethod
@@ -1027,11 +934,22 @@ class VRProcessor:
                             "LipsMakeupEnableToggle",
                         )
                     )
-                    if _needs_editor_fallback or _needs_makeup:
+                    if _needs_editor_fallback:
+                        processed_crop_torch_rgb_uint8 = (
+                            self.worker.function_worker.swap_edit_face_core(
+                                processed_crop_torch_rgb_uint8,
+                                processed_crop_torch_rgb_uint8,
+                                cast(dict, parameters_for_face),
+                                control_global,
+                                target_kps=raw_kps_5_on_crop,
+                            )
+                        )
+                        stitch_alpha_mask = None
+                    if _needs_makeup:
                         # Reuse already-extracted kps_203_on_crop instead of re-running full
                         # face detection on the perspective crop; fall back to FaceLandmark203
-                        # directly if missing/invalid.
-                        kps_all_for_editor_on_crop = (
+                        # (from_points=True, then from_points=False), and finally raw_kps_5_on_crop.
+                        kps_for_makeup_on_crop = (
                             kps_203_on_crop
                             if (
                                 kps_203_on_crop is not None
@@ -1042,11 +960,14 @@ class VRProcessor:
                             )
                             else None
                         )
-                        if kps_all_for_editor_on_crop is None:
+                        if kps_for_makeup_on_crop is None:
                             _pad_mk = int(crop_w * 0.025)
                             _bbox_mk = np.array(
                                 [_pad_mk, _pad_mk, crop_w - _pad_mk, crop_h - _pad_mk],
                                 dtype=np.float32,
+                            )
+                            _use_mean_mk = control_global.get(
+                                "LandmarkMeanEyesToggle", False
                             )
                             _, _lm_mk_203, _ = (
                                 self.worker.function_worker.run_detect_landmark(
@@ -1056,42 +977,50 @@ class VRProcessor:
                                     detect_mode="203",
                                     score=0.5,
                                     from_points=True,
-                                    use_mean_eyes=control_global.get(
-                                        "LandmarkMeanEyesToggle", False
-                                    ),
+                                    use_mean_eyes=_use_mean_mk,
                                 )
                             )
+                            if (
+                                _lm_mk_203 is None
+                                or not hasattr(_lm_mk_203, "__len__")
+                                or len(_lm_mk_203) != 203
+                            ):
+                                _, _lm_mk_203, _ = (
+                                    self.worker.function_worker.run_detect_landmark(
+                                        img=processed_crop_torch_rgb_uint8,
+                                        bbox=_bbox_mk,
+                                        det_kpss=[],
+                                        detect_mode="203",
+                                        score=0.5,
+                                        from_points=False,
+                                        use_mean_eyes=_use_mean_mk,
+                                    )
+                                )
                             if (
                                 _lm_mk_203 is not None
                                 and hasattr(_lm_mk_203, "__len__")
                                 and len(_lm_mk_203) == 203
                             ):
-                                kps_all_for_editor_on_crop = np.asarray(
+                                kps_for_makeup_on_crop = np.asarray(
                                     _lm_mk_203, dtype=np.float32
                                 )
+                            elif (
+                                raw_kps_5_on_crop is not None
+                                and isinstance(raw_kps_5_on_crop, np.ndarray)
+                                and raw_kps_5_on_crop.size > 0
+                            ):
+                                kps_for_makeup_on_crop = raw_kps_5_on_crop
                         if (
-                            kps_all_for_editor_on_crop is not None
-                            and kps_all_for_editor_on_crop.size > 0
+                            kps_for_makeup_on_crop is not None
+                            and kps_for_makeup_on_crop.size > 0
                         ):
-                            if _needs_editor_fallback:
-                                processed_crop_torch_rgb_uint8 = (
-                                    self.worker.function_worker.swap_edit_face_core(
-                                        processed_crop_torch_rgb_uint8,
-                                        processed_crop_torch_rgb_uint8,
-                                        cast(dict, parameters_for_face),
-                                        control_global,
-                                        target_kps=raw_kps_5_on_crop,
-                                    )
-                                )
-                                stitch_alpha_mask = None
-                            if _needs_makeup:
-                                processed_crop_torch_rgb_uint8 = self.worker.function_worker.swap_edit_face_core_makeup(
-                                    processed_crop_torch_rgb_uint8,
-                                    kps_all_for_editor_on_crop,
-                                    cast(dict, parameters_for_face),
-                                    control_global,
-                                )
-                                stitch_alpha_mask = None
+                            processed_crop_torch_rgb_uint8 = self.worker.function_worker.swap_edit_face_core_makeup(
+                                processed_crop_torch_rgb_uint8,
+                                kps_for_makeup_on_crop,
+                                cast(dict, parameters_for_face),
+                                control_global,
+                            )
+                            stitch_alpha_mask = None
             except Exception as e_post:
                 _err_msg_p = str(e_post).lower()
                 _oom_tokens_p = (
@@ -1383,7 +1312,9 @@ class VRProcessor:
                     _pieces.append(_bboxes_top)
                 if _bboxes_bottom.ndim == 2 and _bboxes_bottom.shape[0] > 0:
                     _pieces.append(_bboxes_bottom)
-                bboxes_eq_np = np.vstack(_pieces) if _pieces else np.array([])
+                bboxes_eq_np = (
+                    _vr_vstack_bboxes(_pieces) if _pieces else np.array([])
+                )
             elif _do_per_eye_detect_sbs:
                 _half_w = original_equirect_tensor_for_vr.shape[2] // 2
                 _left_tensor = original_equirect_tensor_for_vr[:, :, :_half_w]
@@ -1409,7 +1340,9 @@ class VRProcessor:
                     _pieces.append(_bboxes_left)
                 if _bboxes_right.ndim == 2 and _bboxes_right.shape[0] > 0:
                     _pieces.append(_bboxes_right)
-                bboxes_eq_np = np.vstack(_pieces) if _pieces else np.array([])
+                bboxes_eq_np = (
+                    _vr_vstack_bboxes(_pieces) if _pieces else np.array([])
+                )
             else:
                 # Single Eye or non-2:1 equirect — detect on the full frame as before.
                 # VR-C6: pass bypass_bytetrack=True so concurrent VR pool workers never
@@ -1428,6 +1361,15 @@ class VRProcessor:
             # Improvement A: tiled perspective detection — catch faces missed by equirect
             if control.get("VR180TileDetectionToggle", False):
                 try:
+                    _tile_bboxes, _tile_clipped = self._detect_faces_vr_tiled(
+                        equirect_converter,
+                        control,
+                        geometry,
+                        min(512, self.VR_PERSPECTIVE_RENDER_SIZE),
+                        stop_event=stop_event,
+                        return_clipped=True,
+                    )
+                except TypeError:
                     _tile_bboxes = self._detect_faces_vr_tiled(
                         equirect_converter,
                         control,
@@ -1435,6 +1377,7 @@ class VRProcessor:
                         min(512, self.VR_PERSPECTIVE_RENDER_SIZE),
                         stop_event=stop_event,
                     )
+                    _tile_clipped = [False] * len(_tile_bboxes)
                 except Exception:
                     if (
                         hasattr(equirect_converter, "e2p_instance")
@@ -1444,8 +1387,11 @@ class VRProcessor:
                     raise
                 if _tile_bboxes:
                     _tile_arr = np.array(_tile_bboxes, dtype=np.float32)
+                    _clipped_arr = np.asarray(_tile_clipped, dtype=bool)
                     if _tile_arr.ndim == 1 and _tile_arr.shape[0] in (4, 5):
                         _tile_arr = _tile_arr.reshape(1, -1)
+                    if _clipped_arr.shape[0] != _tile_arr.shape[0]:
+                        _clipped_arr = np.zeros(_tile_arr.shape[0], dtype=bool)
                     if _tile_arr.ndim == 2 and _tile_arr.shape[0] > 0:
                         _tile_boxes_t = torch.from_numpy(
                             _tile_arr[:, :4].astype(np.float32, copy=False)
@@ -1467,29 +1413,42 @@ class VRProcessor:
                             )
                             _t_keep = torchvision.ops.nms(
                                 _tile_boxes_t, _t_scores, iou_threshold=0.35
-                            )
-                            _tile_arr = _tile_arr[_t_keep.numpy()]
+                            ).numpy()
+                            _tile_arr = _tile_arr[_t_keep]
+                            _clipped_arr = _clipped_arr[_t_keep]
                             _tile_boxes_t = torch.from_numpy(
                                 _tile_arr[:, :4].astype(np.float32, copy=False)
                             )
-                            # Suppress nested clipped edge fragments (inter / min_area >= 0.65)
+                            # Suppress border-clipped edge fragments (cont >= 0.65) or
+                            # comparable-scale nested duplicates (area_ratio >= 0.25, cont >= 0.80)
                             if _tile_arr.shape[0] > 1:
                                 _cont = self._pairwise_containment(
                                     _tile_boxes_t, _tile_boxes_t
                                 ).numpy()
+                                _scale_ratio = self._pairwise_area_ratio(
+                                    _tile_boxes_t, _tile_boxes_t
+                                ).numpy()
                                 _kept_idx: list[int] = []
                                 for _ci in range(_tile_arr.shape[0]):
-                                    if any(_cont[_ci, _ki] >= 0.65 for _ki in _kept_idx):
+                                    if any(
+                                        (_clipped_arr[_ci] and _cont[_ci, _ki] >= 0.65)
+                                        or (
+                                            _scale_ratio[_ci, _ki] >= 0.25
+                                            and _cont[_ci, _ki] >= 0.80
+                                        )
+                                        for _ki in _kept_idx
+                                    ):
                                         continue
                                     _kept_idx.append(_ci)
                                 _tile_arr = _tile_arr[_kept_idx]
+                                _clipped_arr = _clipped_arr[_kept_idx]
                                 _tile_boxes_t = torch.from_numpy(
                                     _tile_arr[:, :4].astype(np.float32, copy=False)
                                 )
 
                         # Step 2 — suppress tile detections that already have a
-                        # corresponding equirect detection (IoU >= 0.35 or nested
-                        # containment >= 0.65). Only genuinely NEW detections are merged.
+                        # corresponding equirect detection (IoU >= 0.35, border-clipped
+                        # containment >= 0.65, or comparable-scale containment >= 0.80).
                         if bboxes_eq_np.ndim == 2 and bboxes_eq_np.shape[0] > 0:
                             _eq_boxes_t = torch.from_numpy(
                                 bboxes_eq_np[:, :4].astype(np.float32, copy=False)
@@ -1500,9 +1459,19 @@ class VRProcessor:
                             _cont_tile_vs_eq = self._pairwise_containment(
                                 _tile_boxes_t, _eq_boxes_t
                             )
+                            _scale_tile_vs_eq = self._pairwise_area_ratio(
+                                _tile_boxes_t, _eq_boxes_t
+                            )
+                            _clipped_t = torch.from_numpy(_clipped_arr)[:, None]
+                            _nested_dup = (
+                                _clipped_t & (_cont_tile_vs_eq >= 0.65)
+                            ) | (
+                                (_scale_tile_vs_eq >= 0.25)
+                                & (_cont_tile_vs_eq >= 0.80)
+                            )
                             _novel_mask = (
                                 (_iou_tile_vs_eq.max(dim=1).values < 0.35)
-                                & (_cont_tile_vs_eq.max(dim=1).values < 0.65)
+                                & (~_nested_dup.any(dim=1))
                             ).numpy()
                             _novel_tile = _tile_arr[_novel_mask]
                             if _novel_tile.shape[0] > 0:
@@ -1752,11 +1721,12 @@ class VRProcessor:
                     geometry,
                     _is_left_eye,
                 )
+                used_projected_bbox = self._is_plausible_target_crop_bbox(
+                    projected_crop_bbox, crop_size
+                )
                 target_bbox_on_crop = (
                     projected_crop_bbox
-                    if self._is_plausible_target_crop_bbox(
-                        projected_crop_bbox, crop_size
-                    )
+                    if used_projected_bbox
                     else fallback_bbox_on_crop
                 )
 
@@ -1779,8 +1749,11 @@ class VRProcessor:
                         geometry,
                         _is_left_eye,
                     )
-                    if nb_proj is not None and not self._is_duplicate_of_target_crop_bbox(
-                        nb_proj, target_bbox_on_crop
+                    if nb_proj is not None and (
+                        not used_projected_bbox
+                        or not self._is_duplicate_of_target_crop_bbox(
+                            nb_proj, target_bbox_on_crop
+                        )
                     ):
                         neighbor_crop_bboxes.append(nb_proj)
 
@@ -1829,6 +1802,7 @@ class VRProcessor:
                         "face_crop_tensor": face_crop_tensor,
                         "fov_used_for_crop": dynamic_fov_for_crop,
                         "crop_size": crop_size,
+                        "target_bbox_on_crop": target_bbox_on_crop,
                         "kps_on_crop": kpss_5_crop[0] if landmark_ok else None,
                         "kps_all_on_crop": (
                             kpss_crop[0] if (landmark_ok and kpss_crop) else None
@@ -1869,7 +1843,12 @@ class VRProcessor:
                 from_points=False,
                 use_mean_eyes=_lm_use_mean,
             )
-            if len(_r5) > 0:
+            if len(_r5) > 0 and self._is_valid_phase1_kps5(
+                _r5,
+                _cs,
+                _fd.get("target_bbox_on_crop", _dummy_bb),
+                _fd.get("neighbor_crop_bboxes", []),
+            ):
                 _fd["kps_on_crop"] = _r5
                 _fd["kps_all_on_crop"] = _rall if len(_rall) > 0 else None
 
@@ -2495,8 +2474,13 @@ class VRProcessor:
                 # VR-F3e: draw landmarks on perspective crop when ShowLandmarksEnableToggle is on
                 _drew_crop_overlay = False
                 if control.get("ShowLandmarksEnableToggle", False):
-                    _use_adj = item_data["params"].get(
-                        "LandmarksPositionAdjEnableToggle", False
+                    _use_adj = any(
+                        item_data["params"].get(k, False)
+                        for k in (
+                            "LandmarksPositionAdjEnableToggle",
+                            "FaceAdjEnableToggle",
+                            "FaceKeypointsReplaceEnableToggle",
+                        )
                     )
                     _k_all = item_data.get("kps_all_on_crop")
                     _k_5 = item_data.get("kps_on_crop")

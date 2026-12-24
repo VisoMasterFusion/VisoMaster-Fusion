@@ -280,6 +280,7 @@ def warp_affine_fast(
         and src_h > 1
         and dst_w > 1
         and dst_h > 1
+        and np.all(np.isfinite(M_64))
         and abs(det) > 1e-12
         and np.isfinite(det)
     ):

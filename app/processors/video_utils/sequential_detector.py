@@ -61,6 +61,7 @@ class SequentialDetector:
     """
 
     _KPS_TRACK_TTL: int = 5
+    _MAX_203_MISS_FRAMES: int = 3
     _VR_HISTORY_MAX: int = 8
     # LivePortrait 203 non-rigid expression landmark mask (eyes 0..47, 197, 198; lips 48..107)
     _EXPR_203_INDICES: Tuple[int, ...] = tuple(range(0, 108)) + (197, 198)
@@ -73,12 +74,10 @@ class SequentialDetector:
 
         Includes Expression Restorer, AutoMouth (when not Face Parser Only),
         and Makeup (when master edit is active).
-        Excludes FaceEditorEnableToggle-only and IrisColorEnableToggle-only
-        because both run 203 landmark detection directly on the post-swap GPU
-        512x512 crop in parallel FrameWorker threads (avoiding serial Feeder
-        stalls and redundant detection when geometry edits invalidate pre-swap
-        203 points); IrisColor still reuses pre-swap 203 when already computed
-        and geometry was not modified.
+        Excludes FaceEditorEnableToggle-only (runs 203 landmark detection on the
+        post-swap GPU 512x512 crop in parallel FrameWorker threads) and
+        IrisColorEnableToggle-only (runs FaceLandmark478 on the finalized
+        post-swap 256x256 crop).
         """
         is_expression_active = bool(
             face_params.get("FaceExpressionEnableBothToggle", False)
@@ -113,6 +112,7 @@ class SequentialDetector:
         self._smoothed_kps: Dict[Any, numpy.ndarray] = {}
         self._smoothed_dense_kps: Dict[Any, numpy.ndarray] = {}
         self._smoothed_dense_kps_203: Dict[Any, numpy.ndarray] = {}
+        self._dense_kps_203_misses: Dict[Any, int] = {}
         self._smoothed_track_missed: Dict[Any, int] = {}
         self._last_rotation_key: Optional[Tuple[bool, int]] = None
         self._last_smoothing_config: Optional[Tuple[Any, ...]] = None
@@ -147,6 +147,7 @@ class SequentialDetector:
         self._smoothed_kps.clear()
         self._smoothed_dense_kps.clear()
         self._smoothed_dense_kps_203.clear()
+        self._dense_kps_203_misses.clear()
         self._smoothed_track_missed.clear()
         self._last_rotation_key = None
         self._last_smoothing_config = None
@@ -538,6 +539,16 @@ class SequentialDetector:
                         updated = updated[-self._VR_HISTORY_MAX :]
                     return updated
 
+                if kps_f.shape == (203, 2):
+                    alpha_blend: Any = numpy.full(
+                        (203, 1), alpha_f, dtype=numpy.float32
+                    )
+                    alpha_blend[list(self._EXPR_203_INDICES)] = min(
+                        1.0, max(alpha_f * 1.8, 0.65)
+                    )
+                else:
+                    alpha_blend = alpha_f
+
                 if frame_number is not None and prev_frame is not None:
                     if frame_number <= prev_frame:
                         # Out-of-order late worker frame: look up its true chronological
@@ -549,6 +560,14 @@ class SequentialDetector:
                                 pred_data = hd
                                 break
                         if pred_data is None:
+                            seed_data = (
+                                cur_rays
+                                if (use_spherical and cur_rays is not None)
+                                else kps_f
+                            )
+                            best_entry["history"] = _record_history(
+                                history, frame_number, seed_data
+                            )
                             return kps_f.copy()
                         if (
                             use_spherical
@@ -556,7 +575,9 @@ class SequentialDetector:
                             and fov is not None
                             and crop_size is not None
                         ):
-                            blended = alpha_f * cur_rays + (1.0 - alpha_f) * pred_data
+                            blended = (
+                                alpha_blend * cur_rays + (1.0 - alpha_blend) * pred_data
+                            )
                             b_norms = numpy.linalg.norm(
                                 blended, axis=-1, keepdims=True
                             )
@@ -578,7 +599,7 @@ class SequentialDetector:
                             )
                             return projected
                         smoothed_late = (
-                            alpha_f * kps_f + (1.0 - alpha_f) * pred_data
+                            alpha_blend * kps_f + (1.0 - alpha_blend) * pred_data
                         ).astype(kps_f.dtype, copy=False)
                         best_entry["history"] = _record_history(
                             history, frame_number, smoothed_late
@@ -614,7 +635,7 @@ class SequentialDetector:
                     and crop_size is not None
                 ):
                     prev_rays = best_entry["rays"]
-                    blended = alpha_f * cur_rays + (1.0 - alpha_f) * prev_rays
+                    blended = alpha_blend * cur_rays + (1.0 - alpha_blend) * prev_rays
                     b_norms = numpy.linalg.norm(blended, axis=-1, keepdims=True)
                     smoothed_rays = (blended / numpy.maximum(b_norms, 1e-8)).astype(
                         numpy.float32
@@ -652,9 +673,9 @@ class SequentialDetector:
                     return projected
 
                 best_prev_kps = best_entry["kps"]
-                smoothed = (alpha_f * kps_f + (1.0 - alpha_f) * best_prev_kps).astype(
-                    kps_f.dtype, copy=False
-                )
+                smoothed = (
+                    alpha_blend * kps_f + (1.0 - alpha_blend) * best_prev_kps
+                ).astype(kps_f.dtype, copy=False)
                 self._vr_kps_ema[best_key] = {
                     "theta": theta_f,
                     "phi": phi_f,
@@ -695,37 +716,6 @@ class SequentialDetector:
             self._vr_kps_ema[(eye_key, track_id)] = init_entry
             return kps_f.copy()
 
-    def tag_vr_track_identity(
-        self,
-        eye_key: str,
-        theta: float,
-        phi: float,
-        frame_number: Optional[int],
-        identity_key: str,
-        max_ang_dist: float = 6.0,
-    ) -> None:
-        """Attach a recognized target ``identity_key`` to the single nearest VR EMA track."""
-        if not identity_key:
-            return
-        theta_f = float(theta)
-        phi_f = float(phi)
-        max_dist_f = float(max_ang_dist)
-        with self._vr_kps_ema_lock:
-            best_entry: Optional[Dict[str, Any]] = None
-            best_dist = float("inf")
-            for key, entry in self._vr_kps_ema.items():
-                if key[0] != eye_key:
-                    continue
-                if frame_number is not None and entry.get("frame") != frame_number:
-                    continue
-                d_theta = ((theta_f - float(entry["theta"]) + 180.0) % 360.0) - 180.0
-                dist = math.hypot(d_theta, phi_f - float(entry["phi"]))
-                if dist <= max_dist_f and dist < best_dist:
-                    best_dist = dist
-                    best_entry = entry
-            if best_entry is not None:
-                best_entry["identity_key"] = identity_key
-
     @staticmethod
     def _rotate_frame_manual(
         frame_rgb: Optional[numpy.ndarray],
@@ -748,7 +738,7 @@ class SequentialDetector:
                     interpolation=v2.InterpolationMode.BILINEAR,
                     expand=True,
                 )
-            return frame_rgb, rot_tensor
+            return None, rot_tensor
         if frame_rgb is not None:
             cv_codes = {
                 90: cv2.ROTATE_90_COUNTERCLOCKWISE,
@@ -852,27 +842,39 @@ class SequentialDetector:
                 stateless=True,
                 skip_manual_rotation=skip_manual_rotation,
             )
-        with self._run_lock:
-            if self._pending_reset.is_set():
-                self._pending_reset.clear()
-                self._apply_reset_locked()
-            try:
-                return self._run_bundle_impl(
-                    frame_rgb=frame_rgb,
-                    local_control_for_worker=local_control_for_worker,
-                    local_params_for_worker=local_params_for_worker,
-                    is_master_edit_active=is_master_edit_active,
-                    frame_tensor=frame_tensor,
-                    detector_control_override=detector_control_override,
-                    frame_number=frame_number,
-                    target_faces_override=target_faces_override,
-                    stateless=False,
-                    skip_manual_rotation=skip_manual_rotation,
-                )
-            finally:
+        try:
+            with self._run_lock:
                 if self._pending_reset.is_set():
                     self._pending_reset.clear()
                     self._apply_reset_locked()
+                try:
+                    return self._run_bundle_impl(
+                        frame_rgb=frame_rgb,
+                        local_control_for_worker=local_control_for_worker,
+                        local_params_for_worker=local_params_for_worker,
+                        is_master_edit_active=is_master_edit_active,
+                        frame_tensor=frame_tensor,
+                        detector_control_override=detector_control_override,
+                        frame_number=frame_number,
+                        target_faces_override=target_faces_override,
+                        stateless=False,
+                        skip_manual_rotation=skip_manual_rotation,
+                    )
+                finally:
+                    if self._pending_reset.is_set():
+                        self._pending_reset.clear()
+                        self._apply_reset_locked()
+        finally:
+            # Close lock-handoff window: if reset_state() set _pending_reset after
+            # the inner finally check and failed non-blocking acquire before we
+            # released _run_lock, apply it immediately now that _run_lock is free.
+            if self._pending_reset.is_set() and self._run_lock.acquire(blocking=False):
+                try:
+                    if self._pending_reset.is_set():
+                        self._pending_reset.clear()
+                        self._apply_reset_locked()
+                finally:
+                    self._run_lock.release()
 
     def _run_bundle_impl(
         self,
@@ -1335,6 +1337,8 @@ class SequentialDetector:
                     lm_heads = extra_heads.copy()
                     lm_heads[:, [0, 2]] -= lm_x1
                     lm_heads[:, [1, 3]] -= lm_y1
+                elif landmark_mode == "hrffa" and head_bboxes is not None:
+                    lm_heads = numpy.empty((0, 5), dtype=numpy.float32)
                 lm_neighbors = []
                 for nb in neighbor_boxes_full:
                     shifted_nb = nb.astype(numpy.float32, copy=True)
@@ -1369,6 +1373,8 @@ class SequentialDetector:
                     lm_heads = extra_heads.copy()
                     lm_heads[:, [0, 2]] -= lm_x1
                     lm_heads[:, [1, 3]] -= lm_y1
+                elif landmark_mode == "hrffa" and head_bboxes is not None:
+                    lm_heads = numpy.empty((0, 5), dtype=numpy.float32)
                 lm_neighbors = []
                 for nb in neighbor_boxes_full:
                     shifted_nb = nb.astype(numpy.float32, copy=True)
@@ -1825,8 +1831,11 @@ class SequentialDetector:
                         )
                         if sim > 0.72:
                             tid = face_track_ids[curr_idx]
-                            prev_mem_track = self._track_identity_memory.get(
-                                prev_entry.get("track_id", -1)
+                            prev_tid = prev_entry.get("track_id")
+                            prev_mem_track = (
+                                self._track_identity_memory.get(prev_tid)
+                                if prev_tid is not None
+                                else None
                             )
                             prev_rescued_count = (
                                 int(prev_mem_track.get("consecutive_rescued", 0))
@@ -2056,6 +2065,7 @@ class SequentialDetector:
             det_tensor = None
 
         any_face_extracted_203 = False
+        filtered_face_requested_203: List[bool] = []
 
         for i in range(num_targets):
             orig_face_idx = valid_indices[i]
@@ -2072,6 +2082,7 @@ class SequentialDetector:
             # solely for ShowAllDetectedFacesBBoxToggle overlay when targets exist.
             if len(target_faces) > 0 and meta_i.get("match_status") == "unmatched":
                 filtered_kpss_203.append(kps_203_local)
+                filtered_face_requested_203.append(False)
                 filtered_kpss.append(kps_standard)
                 continue
 
@@ -2082,22 +2093,36 @@ class SequentialDetector:
             ]
 
             locked_tid_i = meta_i.get("locked_target_id")
-            if locked_tid_i is not None and isinstance(
-                local_params_for_worker, Mapping
-            ):
-                fp_i = local_params_for_worker.get(locked_tid_i)
-                if fp_i is None:
-                    fp_i = local_params_for_worker.get(str(locked_tid_i))
+            if locked_tid_i is not None:
+                fp_i = None
+                if isinstance(local_params_for_worker, Mapping):
+                    fp_i = local_params_for_worker.get(locked_tid_i)
+                    if fp_i is None:
+                        fp_i = local_params_for_worker.get(str(locked_tid_i))
+                    if fp_i is None and isinstance(locked_tid_i, str):
+                        try:
+                            fp_i = local_params_for_worker.get(int(locked_tid_i))
+                        except ValueError:
+                            pass
                 if isinstance(fp_i, Mapping):
+                    effective_fp_i = (
+                        {**default_params, **fp_i}
+                        if isinstance(default_params, Mapping)
+                        else fp_i
+                    )
                     face_requires_203 = self._face_params_require_203(
-                        fp_i, is_master_edit_active
+                        effective_fp_i, is_master_edit_active
                     )
                 else:
-                    face_requires_203 = self._face_params_require_203(
-                        default_params, is_master_edit_active
+                    face_requires_203 = (
+                        self._face_params_require_203(
+                            default_params, is_master_edit_active
+                        )
+                        if isinstance(default_params, Mapping) and default_params
+                        else bool(requires_203)
                     )
             else:
-                face_requires_203 = bool(requires_203 and locked_tid_i is None)
+                face_requires_203 = bool(requires_203)
 
             # Share a single CPU->GPU ROI upload across Step 3a + Step 3b when both run.
             shared_roi_bounds: Optional[Tuple[int, int, int, int]] = None
@@ -2287,6 +2312,7 @@ class SequentialDetector:
                     del shared_roi_gpu
 
             filtered_kpss_203.append(kps_203_local)
+            filtered_face_requested_203.append(bool(face_requires_203))
 
             # Refresh cached embedding if refined kps_5 moved meaningfully (>3px)
             # so StandardProcessor's identity match aligns with the refined face.
@@ -2361,6 +2387,11 @@ class SequentialDetector:
                     valid_mask
                 ):
                     kpss_203 = kpss_203[valid_mask]
+                filtered_face_requested_203 = [
+                    req
+                    for req, keep in zip(filtered_face_requested_203, valid_mask)
+                    if bool(keep)
+                ]
                 valid_face_meta = [
                     m for m, keep in zip(valid_face_meta, valid_mask) if bool(keep)
                 ]
@@ -2413,15 +2444,15 @@ class SequentialDetector:
         # Keyed strictly by stable track_id (never loop index) so swapped detection
         # order or single-frame flicker can NEVER blend two people into a midpoint.
         if is_smoothing_enabled:
-            if frame_rgb is not None:
-                img_h_for_kps, img_w_for_kps = (
-                    int(frame_rgb.shape[0]),
-                    int(frame_rgb.shape[1]),
-                )
-            elif frame_tensor is not None:
+            if frame_tensor is not None:
                 img_h_for_kps, img_w_for_kps = (
                     int(frame_tensor.shape[1]),
                     int(frame_tensor.shape[2]),
+                )
+            elif frame_rgb is not None:
+                img_h_for_kps, img_w_for_kps = (
+                    int(frame_rgb.shape[0]),
+                    int(frame_rgb.shape[1]),
                 )
             else:
                 img_h_for_kps, img_w_for_kps = 0, 0
@@ -2433,6 +2464,7 @@ class SequentialDetector:
                 new_smoothed_kps: Dict[Any, numpy.ndarray] = {}
                 new_smoothed_dense_kps: Dict[Any, numpy.ndarray] = {}
                 new_smoothed_dense_kps_203: Dict[Any, numpy.ndarray] = {}
+                new_dense_kps_203_misses: Dict[Any, int] = {}
                 seen_track_keys: set[Any] = set()
 
                 valid_kpss = cast(numpy.ndarray, kpss)
@@ -2502,6 +2534,12 @@ class SequentialDetector:
                         if _jump_dist <= _max_jump:
                             _matched_prev = True
 
+                    face_req_203 = (
+                        filtered_face_requested_203[_i]
+                        if _i < len(filtered_face_requested_203)
+                        else False
+                    )
+
                     # N-H35: If any 5-pt keypoint touches out-of-frame bounds, skip EMA
                     # update for this frame while preserving the existing track state.
                     if (
@@ -2515,14 +2553,22 @@ class SequentialDetector:
                         )
                     ):
                         if _matched_prev and _prev_kps is not None:
+                            seen_track_keys.add(track_key)
+                            self._smoothed_track_missed[track_key] = 0
                             new_smoothed_kps[track_key] = _prev_kps
                             if track_key in self._smoothed_dense_kps:
                                 new_smoothed_dense_kps[track_key] = (
                                     self._smoothed_dense_kps[track_key]
                                 )
-                            if track_key in self._smoothed_dense_kps_203:
+                            if (
+                                face_req_203
+                                and track_key in self._smoothed_dense_kps_203
+                            ):
                                 new_smoothed_dense_kps_203[track_key] = (
                                     self._smoothed_dense_kps_203[track_key]
+                                )
+                                new_dense_kps_203_misses[track_key] = (
+                                    self._dense_kps_203_misses.get(track_key, 0)
                                 )
                         continue
 
@@ -2568,54 +2614,78 @@ class SequentialDetector:
                                     new_smoothed_dense_kps[track_key] = prev_dense
 
                         if has_dense_kps_203 and dense_kps_203_available:
-                            is_valid_203 = (
-                                isinstance(valid_kpss_203[_i], numpy.ndarray)
-                                and valid_kpss_203[_i].size > 0
-                                and numpy.isfinite(valid_kpss_203[_i]).all()
-                                and not numpy.all(valid_kpss_203[_i] == 0)
-                            )
-                            prev_203 = self._smoothed_dense_kps_203.get(track_key)
-                            if is_valid_203:
-                                if (
-                                    prev_203 is not None
-                                    and prev_203.shape == valid_kpss_203[_i].shape
-                                ):
-                                    if valid_kpss_203[_i].shape == (203, 2):
-                                        # Keep eye/lip expression landmarks responsive so blinks
-                                        # and speech stay snappy while rigid head contour stays smooth.
-                                        alpha_vec = numpy.full(
-                                            (203, 1), dynamic_alpha, dtype=numpy.float32
-                                        )
-                                        alpha_expr = min(
-                                            1.0, max(dynamic_alpha * 1.8, 0.65)
-                                        )
-                                        alpha_vec[list(self._EXPR_203_INDICES)] = (
-                                            alpha_expr
-                                        )
-                                        new_smoothed_dense_kps_203[track_key] = (
-                                            alpha_vec * valid_kpss_203[_i]
-                                            + (1.0 - alpha_vec) * prev_203
-                                        )
+                            if not face_req_203:
+                                # Face did not request 203 landmarks: drop any stale 203
+                                # history and keep zeros rather than fabricating a mesh.
+                                valid_kpss_203[_i] = numpy.zeros(
+                                    (203, 2), dtype=numpy.float32
+                                )
+                            else:
+                                is_valid_203 = (
+                                    isinstance(valid_kpss_203[_i], numpy.ndarray)
+                                    and valid_kpss_203[_i].size > 0
+                                    and numpy.isfinite(valid_kpss_203[_i]).all()
+                                    and not numpy.all(valid_kpss_203[_i] == 0)
+                                )
+                                prev_203 = self._smoothed_dense_kps_203.get(track_key)
+                                if is_valid_203:
+                                    new_dense_kps_203_misses[track_key] = 0
+                                    if (
+                                        prev_203 is not None
+                                        and prev_203.shape == valid_kpss_203[_i].shape
+                                    ):
+                                        if valid_kpss_203[_i].shape == (203, 2):
+                                            # Keep eye/lip expression landmarks responsive so blinks
+                                            # and speech stay snappy while rigid head contour stays smooth.
+                                            alpha_vec = numpy.full(
+                                                (203, 1),
+                                                dynamic_alpha,
+                                                dtype=numpy.float32,
+                                            )
+                                            alpha_expr = min(
+                                                1.0, max(dynamic_alpha * 1.8, 0.65)
+                                            )
+                                            alpha_vec[list(self._EXPR_203_INDICES)] = (
+                                                alpha_expr
+                                            )
+                                            new_smoothed_dense_kps_203[track_key] = (
+                                                alpha_vec * valid_kpss_203[_i]
+                                                + (1.0 - alpha_vec) * prev_203
+                                            )
+                                        else:
+                                            new_smoothed_dense_kps_203[track_key] = (
+                                                dynamic_alpha * valid_kpss_203[_i]
+                                                + (1.0 - dynamic_alpha) * prev_203
+                                            )
                                     else:
                                         new_smoothed_dense_kps_203[track_key] = (
-                                            dynamic_alpha * valid_kpss_203[_i]
-                                            + (1.0 - dynamic_alpha) * prev_203
+                                            valid_kpss_203[_i].copy()
                                         )
-                                else:
-                                    new_smoothed_dense_kps_203[track_key] = (
-                                        valid_kpss_203[_i].copy()
+                                elif prev_203 is not None:
+                                    misses_203 = (
+                                        self._dense_kps_203_misses.get(track_key, 0) + 1
                                     )
-                            elif prev_203 is not None:
-                                # Translate previous 203 landmarks by kps_5 rigid delta instead of
-                                # leaving stale stationary coordinates when 203 misses a frame.
-                                delta_kps5 = numpy.mean(
-                                    new_smoothed_kps[track_key] - _prev_kps, axis=0
-                                )
-                                translated_203 = (prev_203 + delta_kps5).astype(
-                                    numpy.float32, copy=False
-                                )
-                                new_smoothed_dense_kps_203[track_key] = translated_203
-                                valid_kpss_203[_i] = translated_203.copy()
+                                    if misses_203 <= self._MAX_203_MISS_FRAMES:
+                                        # Translate previous 203 landmarks by kps_5 rigid delta
+                                        # for brief misses instead of leaving stationary coordinates.
+                                        delta_kps5 = numpy.mean(
+                                            new_smoothed_kps[track_key] - _prev_kps,
+                                            axis=0,
+                                        )
+                                        translated_203 = (
+                                            prev_203 + delta_kps5
+                                        ).astype(numpy.float32, copy=False)
+                                        new_smoothed_dense_kps_203[track_key] = (
+                                            translated_203
+                                        )
+                                        new_dense_kps_203_misses[track_key] = misses_203
+                                        valid_kpss_203[_i] = translated_203.copy()
+                                    else:
+                                        # Exceeded miss cap -> emit zeros so frame_edits falls
+                                        # back cleanly to in-crop 203 detection without drift.
+                                        valid_kpss_203[_i] = numpy.zeros(
+                                            (203, 2), dtype=numpy.float32
+                                        )
                     else:
                         # New track or large jump -> snap cleanly without midpoint blend
                         new_smoothed_kps[track_key] = _raw.copy()
@@ -2626,17 +2696,21 @@ class SequentialDetector:
                             and numpy.isfinite(valid_kpss[_i]).all()
                         ):
                             new_smoothed_dense_kps[track_key] = valid_kpss[_i].copy()
-                        if (
-                            has_dense_kps_203
-                            and dense_kps_203_available
-                            and isinstance(valid_kpss_203[_i], numpy.ndarray)
-                            and valid_kpss_203[_i].size > 0
-                            and numpy.isfinite(valid_kpss_203[_i]).all()
-                            and not numpy.all(valid_kpss_203[_i] == 0)
-                        ):
-                            new_smoothed_dense_kps_203[track_key] = valid_kpss_203[
-                                _i
-                            ].copy()
+                        if has_dense_kps_203 and dense_kps_203_available:
+                            if not face_req_203:
+                                valid_kpss_203[_i] = numpy.zeros(
+                                    (203, 2), dtype=numpy.float32
+                                )
+                            elif (
+                                isinstance(valid_kpss_203[_i], numpy.ndarray)
+                                and valid_kpss_203[_i].size > 0
+                                and numpy.isfinite(valid_kpss_203[_i]).all()
+                                and not numpy.all(valid_kpss_203[_i] == 0)
+                            ):
+                                new_smoothed_dense_kps_203[track_key] = valid_kpss_203[
+                                    _i
+                                ].copy()
+                                new_dense_kps_203_misses[track_key] = 0
 
                     # Write back deep-copied smoothed coordinates to the result arrays
                     seen_track_keys.add(track_key)
@@ -2670,6 +2744,9 @@ class SequentialDetector:
                             new_smoothed_dense_kps_203[prev_tk] = (
                                 self._smoothed_dense_kps_203[prev_tk]
                             )
+                            new_dense_kps_203_misses[prev_tk] = (
+                                self._dense_kps_203_misses.get(prev_tk, 0)
+                            )
                     else:
                         self._smoothed_track_missed.pop(prev_tk, None)
 
@@ -2677,12 +2754,14 @@ class SequentialDetector:
                 self._smoothed_kps = new_smoothed_kps
                 self._smoothed_dense_kps = new_smoothed_dense_kps
                 self._smoothed_dense_kps_203 = new_smoothed_dense_kps_203
+                self._dense_kps_203_misses = new_dense_kps_203_misses
 
         # Clear state if smoothing is disabled to prevent stale data buildup
         elif not stateless:
             self._smoothed_kps.clear()
             self._smoothed_dense_kps.clear()
             self._smoothed_dense_kps_203.clear()
+            self._dense_kps_203_misses.clear()
             self._smoothed_track_missed.clear()
 
         return FrameDetections(

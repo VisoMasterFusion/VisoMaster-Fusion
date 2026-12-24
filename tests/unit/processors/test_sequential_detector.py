@@ -1164,6 +1164,10 @@ def test_show_bboxes_in_playback_and_all_detected_neighbor_preservation():
     assert b2 is not None
     assert b2.bboxes is not None and b2.bboxes.shape == (2, 4)
     assert [m["match_status"] for m in b2.face_metadata] == ["matched", "unmatched"]
+    # Face A (10.0) ran Step 3 dense landmarks; unmatched Face B (100.0) only ran Step 2 retry
+    # and was skipped in Step 3 (its dense kpss stays 5-pt fallback, while Face A got 68-pt).
+    assert lm_boxes_seen.count(10.0) == 1
+    assert b2.kpss is not None and b2.kpss[0].shape == (68, 2) and b2.kpss[1].shape == (5, 2)
     assert len(det._temporal_memory) == 1
     assert set(det._track_identity_memory.keys()) == {11}
 
@@ -1175,11 +1179,15 @@ def test_rotate_frame_manual_rot90_matches_cv2_rotate_and_vr_helpers():
     img_t = torch.from_numpy(img_np).permute(2, 0, 1).contiguous()
     for ang in (90, 180, 270):
         rot_np, _ = SequentialDetector._rotate_frame_manual(img_np, None, ang)
-        _, rot_t = SequentialDetector._rotate_frame_manual(None, img_t, ang)
+        rot_np_dropped, rot_t = SequentialDetector._rotate_frame_manual(
+            img_np, img_t, ang
+        )
         assert rot_np is not None and rot_t is not None
+        # M9b: when frame_tensor is supplied, unrotated frame_rgb is dropped (None)
+        assert rot_np_dropped is None
         assert np.array_equal(rot_np, rot_t.permute(1, 2, 0).numpy())
 
-    # Out-of-order two-face VR EMA isolation + nearest-only tag_vr_track_identity
+    # Out-of-order two-face VR EMA isolation + late-frame history seed + M5 203 expr boost
     det = SequentialDetector(SimpleNamespace(control={}))
     k1 = np.full((5, 2), 100.0, dtype=np.float32)
     k2 = np.full((5, 2), 150.0, dtype=np.float32)
@@ -1191,11 +1199,183 @@ def test_rotate_frame_manual_rot90_matches_cv2_rotate_and_vr_helpers():
     det.smooth_vr_crop_landmarks("L", 1.0, 0.0, k2, alpha=0.5, frame_number=11)
     assert len([k for k in det._vr_kps_ema if k[0] == "L"]) == 2
 
-    # tag_vr_track_identity tags ONLY the single nearest track within max_ang_dist
-    det2 = SequentialDetector(SimpleNamespace(control={}))
-    det2.smooth_vr_crop_landmarks("L", 0.0, 0.0, k1, alpha=0.5, frame_number=5)
-    det2.smooth_vr_crop_landmarks("L", 2.0, 0.0, k2, alpha=0.5, frame_number=5)
-    det2.tag_vr_track_identity("L", 0.2, 0.0, 5, "person_A", max_ang_dist=6.0)
-    tagged = [e.get("identity_key") for e in det2._vr_kps_ema.values()]
-    assert tagged.count("person_A") == 1
-    assert tagged.count(None) == 1
+    # Late frame older than all history seeds history for subsequent late frames
+    det_late = SequentialDetector(SimpleNamespace(control={}))
+    det_late.smooth_vr_crop_landmarks("L", 0.0, 0.0, k1, alpha=0.5, frame_number=20)
+    det_late.smooth_vr_crop_landmarks(
+        "L", 0.0, 0.0, k1 + 4.0, alpha=0.5, frame_number=18
+    )
+    out_19 = det_late.smooth_vr_crop_landmarks(
+        "L", 0.0, 0.0, k1 + 8.0, alpha=0.5, frame_number=19
+    )
+    assert abs(float(out_19[0, 0]) - 106.0) < 1e-3
+
+    # M5: VR 203-pt EMA boosts expression indices faster than rigid contour indices
+    det_203 = SequentialDetector(SimpleNamespace(control={}))
+    k203_0 = np.full((203, 2), 100.0, dtype=np.float32)
+    k203_1 = np.full((203, 2), 110.0, dtype=np.float32)
+    det_203.smooth_vr_crop_landmarks(
+        "L", 0.0, 0.0, k203_0, alpha=0.35, frame_number=1, identity_key="face_1"
+    )
+    out_203 = det_203.smooth_vr_crop_landmarks(
+        "L", 0.0, 0.0, k203_1, alpha=0.35, frame_number=2, identity_key="face_1"
+    )
+    assert float(out_203[10, 0]) > float(out_203[150, 0]) + 2.0
+
+
+def test_step4_ema_drops_unrequested_203_and_caps_consecutive_203_misses():
+    """HIGH-3: Disabling 203 on Face A while Face B keeps 203 must emit zeros for Face A
+    (never fabricating/translating a stale mesh), and consecutive 203 misses on a face that
+    requests 203 must cap rigid translation at _MAX_203_MISS_FRAMES before resetting to zeros."""
+    box_a = np.array([10.0, 10.0, 90.0, 90.0], dtype=np.float32)
+    box_b = np.array([130.0, 10.0, 210.0, 90.0], dtype=np.float32)
+    k5_a = np.array(
+        [[30, 35], [70, 35], [50, 52], [35, 72], [65, 72]], dtype=np.float32
+    )
+    k5_b = k5_a + np.array([120.0, 0.0], dtype=np.float32)
+    lmk_203_a = np.full((203, 2), 45.0, dtype=np.float32)
+    lmk_203_b = np.full((203, 2), 165.0, dtype=np.float32)
+    emb_a = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    emb_b = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+    t1 = SimpleNamespace(face_id="1", get_embedding=lambda _m: emb_a)
+    t2 = SimpleNamespace(face_id="2", get_embedding=lambda _m: emb_b)
+
+    state = {"shift": 0.0, "miss_b": False}
+
+    def _run_lm(_img, bbox, _kps, detect_mode="203", **_k):
+        if detect_mode == "203":
+            if float(bbox[0]) < 100.0:
+                return k5_a + state["shift"], lmk_203_a + state["shift"], []
+            if state["miss_b"]:
+                return [], [], []
+            return k5_b + state["shift"], lmk_203_b + state["shift"], []
+        return [], [], []
+
+    fw = SimpleNamespace(
+        run_detect=lambda *_a, **_k: (
+            np.stack([box_a + state["shift"], box_b + state["shift"]]),
+            np.stack([k5_a + state["shift"], k5_b + state["shift"]]),
+            None,
+            np.array([0.95, 0.95], dtype=np.float32),
+            [11, 12],
+        ),
+        run_recognize_direct=lambda _img, kps, *_a, **_k: (
+            (emb_a.copy() if float(kps[0, 0]) < 100.0 else emb_b.copy()),
+            None,
+        ),
+        run_detect_landmark=_run_lm,
+        findCosineDistance=lambda a, b: float(np.dot(a, b) * 100.0),
+    )
+    det = _make_detector(fw, {"1": t1, "2": t2})
+    frame = np.zeros((256, 256, 3), dtype=np.uint8)
+    ctrl = _base_control(
+        LandmarkDetectToggle=False,
+        KPSSmoothingEnableToggle=True,
+        KPSEmaAlphaSlider=50,
+    )
+
+    # Frame 0: Both A and B have 203 enabled
+    params_both = {
+        "1": {"FaceExpressionEnableBothToggle": True},
+        "2": {"FaceExpressionEnableBothToggle": True},
+    }
+    b0 = det.run_bundle(frame, ctrl, params_both, frame_number=0)
+    assert b0 is not None and not np.all(b0.kpss_203[0] == 0) and not np.all(b0.kpss_203[1] == 0)
+
+    # Frame 1: Face A disables 203 while Face B keeps it -> Face A must be ALL ZEROS
+    state["shift"] = 2.0
+    params_b_only = {
+        "1": {"FaceExpressionEnableBothToggle": False},
+        "2": {"FaceExpressionEnableBothToggle": True},
+    }
+    b1 = det.run_bundle(frame, ctrl, params_b_only, frame_number=1)
+    assert b1 is not None
+    assert np.all(b1.kpss_203[0] == 0)
+    assert "tid_11" not in det._smoothed_dense_kps_203
+    assert not np.all(b1.kpss_203[1] == 0)
+
+    # Frames 2..5: Face B misses 203 consecutively -> translates up to _MAX_203_MISS_FRAMES (3),
+    # then resets to zeros on miss #4 so downstream falls back cleanly instead of drifting.
+    state["miss_b"] = True
+    for miss_idx in range(1, SequentialDetector._MAX_203_MISS_FRAMES + 1):
+        state["shift"] += 1.0
+        bm = det.run_bundle(frame, ctrl, params_b_only, frame_number=1 + miss_idx)
+        assert bm is not None and not np.all(bm.kpss_203[1] == 0)
+
+    state["shift"] += 1.0
+    b_over = det.run_bundle(
+        frame, ctrl, params_b_only, frame_number=2 + SequentialDetector._MAX_203_MISS_FRAMES
+    )
+    assert b_over is not None
+    assert np.all(b_over.kpss_203[1] == 0)
+    assert "tid_12" not in det._smoothed_dense_kps_203
+
+
+def test_cpu_roi_hrffa_passes_empty_heads_when_head_unassigned_and_m9a_params():
+    """HIGH-4 & M9a: CPU-ROI / preuploaded_roi hrffa passes empty (0,5) head_bboxes
+    (never None) when DEIMv2 already ran with no head assigned; and face_requires_203
+    respects default_params when local_params_for_worker is None or int-keyed."""
+    box = np.array([20.0, 20.0, 100.0, 100.0], dtype=np.float32)
+    k5 = np.array(
+        [[40, 45], [80, 45], [60, 62], [45, 82], [75, 82]], dtype=np.float32
+    )
+    emb = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    t1 = SimpleNamespace(face_id="1", get_embedding=lambda _m: emb)
+
+    seen_heads: list = []
+    seen_203_calls = {"n": 0}
+
+    def _run_lm(_img, _bbox, _kps, detect_mode="hrffa", head_bboxes=None, **_k):
+        if detect_mode == "hrffa":
+            seen_heads.append(head_bboxes)
+            return k5.copy(), np.full((68, 2), 50.0, dtype=np.float32), []
+        if detect_mode == "203":
+            seen_203_calls["n"] += 1
+            return k5.copy(), np.full((203, 2), 50.0, dtype=np.float32), []
+        return [], [], []
+
+    # Distant head box so assign_head_bboxes_to_faces assigns None to our face
+    distant_head = np.array([[200.0, 200.0, 250.0, 250.0, 0.9]], dtype=np.float32)
+    fw = SimpleNamespace(
+        run_detect=lambda *_a, **_k: (
+            np.stack([box]),
+            np.stack([k5]),
+            None,
+            np.array([0.95], dtype=np.float32),
+            [11],
+        ),
+        run_detect_head_bboxes=lambda *_a, **_k: distant_head.copy(),
+        run_recognize_direct=lambda *_a, **_k: (emb.copy(), None),
+        run_detect_landmark=_run_lm,
+        findCosineDistance=lambda a, b: float(np.dot(a, b) * 100.0),
+    )
+    det = _make_detector(fw, {"1": t1})
+    det.main_window.default_parameters = SimpleNamespace(
+        data={"FaceExpressionEnableBothToggle": True, "SimilarityThresholdSlider": 50}
+    )
+    frame = np.zeros((256, 256, 3), dtype=np.uint8)
+    ctrl = _base_control(
+        LandmarkDetectToggle=True,
+        LandmarkDetectModelSelection="hrffa",
+    )
+
+    # M9a: local_params_for_worker=None with default_params requiring 203 triggers BOTH
+    # preuploaded_roi hrffa AND 203 extraction.
+    bundle = det.run_bundle(frame, ctrl, None, frame_number=0)
+    assert bundle is not None
+    assert len(seen_heads) >= 1
+    assert all(
+        isinstance(h, np.ndarray) and h.shape == (0, 5) for h in seen_heads
+    )
+    assert seen_203_calls["n"] == 1
+
+    # Also test int-keyed local_params_for_worker with string face_id="1"
+    seen_203_calls["n"] = 0
+    det.main_window.default_parameters = SimpleNamespace(
+        data={"SimilarityThresholdSlider": 50}
+    )
+    bundle2 = det.run_bundle(
+        frame, ctrl, {1: {"FaceExpressionEnableBothToggle": True}}, frame_number=1
+    )
+    assert bundle2 is not None
+    assert seen_203_calls["n"] == 1

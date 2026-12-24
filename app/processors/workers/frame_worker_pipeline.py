@@ -3393,8 +3393,8 @@ class PipelineProcessor:
                     driving_kps=kps_all_crop,
                     target_kps=_expr_target_kps,
                 )
-                geometry_modified = True
-                geometry_version += 1
+            geometry_modified = True
+            geometry_version += 1
 
         # Face editor beginning
         if (
@@ -3842,8 +3842,8 @@ class PipelineProcessor:
                     driving_kps=kps_all_crop,
                     target_kps=_expr_target_kps,
                 )
-                geometry_modified = True
-                geometry_version += 1
+            geometry_modified = True
+            geometry_version += 1
 
         # Face Editor (After First)
         if (
@@ -3984,8 +3984,8 @@ class PipelineProcessor:
                     driving_kps=kps_all_crop,
                     target_kps=_expr_target_kps,
                 )
-                geometry_modified = True
-                geometry_version += 1
+            geometry_modified = True
+            geometry_version += 1
 
         # Editor (After Second)
         if (
@@ -4770,27 +4770,18 @@ class PipelineProcessor:
         # Iris Color: runs after EndingColorTransfer / DenoiserAfterRestorers (so sclera
         # reflects final scene lighting and auto-color cannot undo iris tinting) and before
         # JPEG / BlockShift / ColorNoise so the iris inherits matching artefacts & grain.
+        # Always run FaceLandmark478 on the finalized post-swap crop so eyelids/irises
+        # match the swapped pixels exactly (no EMA blink lag or target-vs-swap mismatch).
         if parameters.get("IrisColorEnableToggle", False) and (
             valid_s_e is not None
             or (swapper_model == "DeepFaceLive (DFM)" and dfm_model_name)
         ):
             from app.processors import iris_color
 
-            _iris_kps_478 = (
-                np.array(tform(kps), dtype=np.float32)
-                if (
-                    not geometry_modified
-                    and kps is not None
-                    and len(kps) == 478
-                    and not np.all(kps == 0)
-                )
-                else None
-            )
             swap = iris_color.apply(
                 swap,
                 parameters,
                 self.worker,
-                kps_478_crop=_iris_kps_478,
             )
 
         # Artefacts: Jpeg

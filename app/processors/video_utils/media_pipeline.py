@@ -23,12 +23,12 @@ from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 
 from app.helpers.typing_helper import ControlTypes, FacesParametersTypes
 import app.helpers.miscellaneous as misc_helpers
-from app.processors.video_utils.sequential_detector import FrameDetections
 from app.ui.widgets.actions import (
     graphics_view_actions,
     video_control_actions,
     common_actions as common_widget_actions,
 )
+from app.processors.video_utils.sequential_detector import FrameDetections
 
 if TYPE_CHECKING:
     from app.ui.main_ui import MainWindow

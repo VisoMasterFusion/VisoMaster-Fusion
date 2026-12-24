@@ -245,6 +245,16 @@ class FrameEdits:
             )
 
             # --- DRIVING FACE PROCESSING ---
+            valid_target_kps5 = (
+                target_kps
+                if (
+                    target_kps is not None
+                    and isinstance(target_kps, np.ndarray)
+                    and target_kps.shape == (5, 2)
+                    and bool(np.isfinite(target_kps).all())
+                )
+                else None
+            )
             if (
                 driving_kps is not None
                 and hasattr(driving_kps, "__len__")
@@ -253,17 +263,37 @@ class FrameEdits:
             ):
                 driving_lmk_crop = driving_kps
             else:
-                _, driving_lmk_crop, _ = self.function_worker.run_detect_landmark(
-                    driving,
-                    bbox=np.array(
-                        [0, 0, driving.shape[-1], driving.shape[-2]], dtype=np.float32
-                    ),
-                    det_kpss=[],
-                    detect_mode="203",
-                    score=0.5,
-                    from_points=False,
-                    use_mean_eyes=use_mean_eyes,
+                _drv_bbox = np.array(
+                    [0, 0, driving.shape[-1], driving.shape[-2]], dtype=np.float32
                 )
+                driving_lmk_crop = None
+                if (
+                    valid_target_kps5 is not None
+                    and driving.shape[-2:] == target.shape[-2:]
+                ):
+                    _, driving_lmk_crop, _ = self.function_worker.run_detect_landmark(
+                        driving,
+                        bbox=_drv_bbox,
+                        det_kpss=valid_target_kps5,
+                        detect_mode="203",
+                        score=0.5,
+                        from_points=True,
+                        use_mean_eyes=use_mean_eyes,
+                    )
+                if (
+                    driving_lmk_crop is None
+                    or not hasattr(driving_lmk_crop, "__len__")
+                    or len(driving_lmk_crop) != 203
+                ):
+                    _, driving_lmk_crop, _ = self.function_worker.run_detect_landmark(
+                        driving,
+                        bbox=_drv_bbox,
+                        det_kpss=[],
+                        detect_mode="203",
+                        score=0.5,
+                        from_points=False,
+                        use_mean_eyes=use_mean_eyes,
+                    )
                 if not control.get("VR180ModeEnableToggle", False):
                     print(
                         "[WARN] Could not get kps_203, running separate detection on driving face."
@@ -341,8 +371,10 @@ class FrameEdits:
                     use_mean_eyes=use_mean_eyes,
                 )
 
-            if source_lmk is None or (
-                hasattr(source_lmk, "__len__") and len(source_lmk) == 0
+            if (
+                source_lmk is None
+                or not hasattr(source_lmk, "__len__")
+                or len(source_lmk) != 203
             ):
                 return target.type(torch.float32)
 
@@ -1340,8 +1372,10 @@ class FrameEdits:
                     from_points=False,
                     use_mean_eyes=use_mean_eyes,
                 )
-            if source_lmk is None or (
-                hasattr(source_lmk, "__len__") and len(source_lmk) == 0
+            if (
+                source_lmk is None
+                or not hasattr(source_lmk, "__len__")
+                or len(source_lmk) != 203
             ):
                 return target.type(torch.float32)
 

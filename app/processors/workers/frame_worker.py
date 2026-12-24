@@ -506,6 +506,8 @@ class FrameWorker(threading.Thread):
                     self.precomputed_embeddings = None
                     self.precomputed_face_metadata = None
                     self.precomputed_head_bboxes = None
+                    self.precomputed_all_bboxes = None
+                    self.precomputed_all_kpss_5 = None
                     self.parameters = {}
                     self.local_control_state_from_feeder = {}
                     task = None
@@ -575,6 +577,8 @@ class FrameWorker(threading.Thread):
         self.precomputed_embeddings = None
         self.precomputed_face_metadata = None
         self.precomputed_head_bboxes = None
+        self.precomputed_all_bboxes = None
+        self.precomputed_all_kpss_5 = None
         self.parameters = {}
         self.local_control_state_from_feeder = {}
 

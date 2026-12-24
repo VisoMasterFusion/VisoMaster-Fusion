@@ -55,13 +55,18 @@ class FaceDetectors:
 
     def unload_models(self):
         """
-        Unloads the currently active face detector model from memory.
+        Unloads all currently loaded face detector models from memory.
         """
         with self._ort_model_lock:
-            prev_model = self.current_detector_model
+            loaded_models = getattr(self, "_loaded_detector_models", None)
+            models_to_unload = set(loaded_models) if loaded_models is not None else set()
+            if self.current_detector_model:
+                models_to_unload.add(self.current_detector_model)
+            if loaded_models is not None:
+                loaded_models.clear()
             self.current_detector_model = None
-        if prev_model:
-            self.models_processor.unload_model(prev_model)
+        for model_name in models_to_unload:
+            self.models_processor.unload_model(model_name)
 
     LARGE_FACE_PAD_FRAC: float = 0.25
 
@@ -204,6 +209,7 @@ class FaceDetectors:
         self.center_cache: Dict[tuple, np.ndarray] = {}
         self._center_cache_lock = threading.Lock()
         self.current_detector_model = None
+        self._loaded_detector_models: set[str] = set()
         self._ort_model_lock = (
             threading.Lock()
         )  # serialises ONNX model switch (unload→load)
@@ -840,6 +846,10 @@ class FaceDetectors:
         # VR180ModeEnableToggle is active (since VR perspective crops need RetinaFace).
         _vr_bbox_only_models = ("YoloFace11nVR180", "YoloFace12nVR180")
         with self._ort_model_lock:
+            loaded_models = getattr(self, "_loaded_detector_models", None)
+            if loaded_models is None:
+                loaded_models = set()
+                self._loaded_detector_models = loaded_models
             prev_detector_model = self.current_detector_model
             keep_resident_vr = (
                 bypass_bytetrack
@@ -852,17 +862,22 @@ class FaceDetectors:
                 and prev_detector_model == "RetinaFace"
                 and model_name in _vr_bbox_only_models
             )
+            models_to_keep = {model_name}
+            if (keep_resident_vr or keep_retinaface_for_vr) and prev_detector_model:
+                models_to_keep.add(prev_detector_model)
+            stale_models = set(loaded_models) - models_to_keep
+            if prev_detector_model and prev_detector_model not in models_to_keep:
+                stale_models.add(prev_detector_model)
+            loaded_models.difference_update(stale_models)
+            loaded_models.add(model_name)
             if not keep_resident_vr:
                 self.current_detector_model = model_name
-        if (
-            prev_detector_model
-            and prev_detector_model != model_name
-            and not keep_resident_vr
-            and not keep_retinaface_for_vr
-        ):
-            self.models_processor.unload_model(prev_detector_model)
+        for stale_model in stale_models:
+            self.models_processor.unload_model(stale_model)
         ort_session = self.models_processor.load_model(model_name)
         if not ort_session:
+            with self._ort_model_lock:
+                self._loaded_detector_models.discard(model_name)
             print(
                 f"[ERROR] {model_name} model failed to load or is not available. Skipping detection."
             )
@@ -1802,7 +1817,7 @@ class FaceDetectors:
             img, input_size, "yolo"
         )
 
-        scores_list, bboxes_list, kpss_list = [], [], []
+        scores_list, bboxes_list, kpss_list, angles_list = [], [], [], []
         cx, cy = final_input_size[0] / 2, final_input_size[1] / 2
 
         for angle in rotation_angles:
@@ -1871,10 +1886,14 @@ class FaceDetectors:
                     score_raw = score_raw[:, np.newaxis]
 
                 if score_raw.size > 0:
+                    angles_list.append(int(angle))
                     kpss_list.append(kpss_raw)
                     bboxes_list.append(bboxes_raw)
                     scores_list.append(score_raw)
 
+        scores_list, bboxes_list, kpss_list = self._filter_box_only_rotated_duplicates(
+            angles_list, scores_list, bboxes_list, kpss_list
+        )
         det, kpss, score_values = self._filter_detections_gpu(
             scores_list,
             bboxes_list,
@@ -1895,6 +1914,65 @@ class FaceDetectors:
             )
 
         return self._refine_landmarks(img_landmark, det, kpss, score_values, **kwargs)
+
+    @staticmethod
+    def _filter_box_only_rotated_duplicates(
+        angles_list: list[int],
+        scores_list: list[np.ndarray],
+        bboxes_list: list[np.ndarray],
+        kpss_list: list[np.ndarray],
+        iou_threshold: float = 0.40,
+    ) -> tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray]]:
+        """Prefer upright angle-0 hits over overlapping non-zero-angle box-only hits.
+
+        Box-only VR180 YOLO detectors emit no orientation signal and synthesize 5-pt
+        landmarks from the rotated box orientation. Dropping non-zero-angle boxes
+        that overlap an angle-0 hit (IoU >= iou_threshold) prevents a marginally
+        higher-scoring 90/180/270-deg box from flipping synthetic kpss_5 in 2D mode.
+        """
+        angle0_chunks = [
+            b for ang, b in zip(angles_list, bboxes_list) if ang == 0 and len(b) > 0
+        ]
+        if not angle0_chunks:
+            return scores_list, bboxes_list, kpss_list
+        angle0_boxes = np.vstack(angle0_chunks)
+        a0_x1 = angle0_boxes[:, 0]
+        a0_y1 = angle0_boxes[:, 1]
+        a0_x2 = angle0_boxes[:, 2]
+        a0_y2 = angle0_boxes[:, 3]
+        a0_area = np.maximum(0.0, a0_x2 - a0_x1) * np.maximum(0.0, a0_y2 - a0_y1)
+
+        out_scores: list[np.ndarray] = []
+        out_bboxes: list[np.ndarray] = []
+        out_kpss: list[np.ndarray] = []
+        for ang, sc, bb, kp in zip(angles_list, scores_list, bboxes_list, kpss_list):
+            if ang == 0 or len(bb) == 0:
+                out_scores.append(sc)
+                out_bboxes.append(bb)
+                out_kpss.append(kp)
+                continue
+            bx1 = bb[:, 0:1]
+            by1 = bb[:, 1:2]
+            bx2 = bb[:, 2:3]
+            by2 = bb[:, 3:4]
+            b_area = np.maximum(0.0, bx2 - bx1) * np.maximum(0.0, by2 - by1)
+            inter_w = np.maximum(
+                0.0,
+                np.minimum(bx2, a0_x2[None, :]) - np.maximum(bx1, a0_x1[None, :]),
+            )
+            inter_h = np.maximum(
+                0.0,
+                np.minimum(by2, a0_y2[None, :]) - np.maximum(by1, a0_y1[None, :]),
+            )
+            inter = inter_w * inter_h
+            union = np.maximum(b_area + a0_area[None, :] - inter, 1e-6)
+            max_iou = (inter / union).max(axis=1)
+            keep = max_iou < iou_threshold
+            if np.any(keep):
+                out_scores.append(sc[keep])
+                out_bboxes.append(bb[keep])
+                out_kpss.append(kp[keep])
+        return out_scores, out_bboxes, out_kpss
 
     def detect_yoloface12_vr180(self, **kwargs):
         """
@@ -1921,7 +1999,7 @@ class FaceDetectors:
             img, input_size, "yolo"
         )
 
-        scores_list, bboxes_list, kpss_list = [], [], []
+        scores_list, bboxes_list, kpss_list, angles_list = [], [], [], []
         cx, cy = final_input_size[0] / 2, final_input_size[1] / 2
 
         for angle in rotation_angles:
@@ -1990,10 +2068,14 @@ class FaceDetectors:
                     score_raw = score_raw[:, np.newaxis]
 
                 if score_raw.size > 0:
+                    angles_list.append(int(angle))
                     kpss_list.append(kpss_raw)
                     bboxes_list.append(bboxes_raw)
                     scores_list.append(score_raw)
 
+        scores_list, bboxes_list, kpss_list = self._filter_box_only_rotated_duplicates(
+            angles_list, scores_list, bboxes_list, kpss_list
+        )
         det, kpss, score_values = self._filter_detections_gpu(
             scores_list,
             bboxes_list,

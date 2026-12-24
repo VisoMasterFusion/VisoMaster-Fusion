@@ -469,7 +469,10 @@ def test_force_swap_does_not_swap_unmatched_bystander():
         None,
     )
     worker.function_worker.run_detect_landmark.return_value = (
-        np.ones((5, 2), dtype=np.float32) * 256.0,
+        np.array(
+            [[200, 210], [312, 210], [256, 256], [215, 310], [297, 310]],
+            dtype=np.float32,
+        ),
         np.ones((68, 2), dtype=np.float32) * 256.0,
         None,
     )
@@ -574,7 +577,10 @@ def test_single_eye_bypass_bytetrack_min_face_gate_and_no_dead_state():
         None,
     )
     worker.function_worker.run_detect_landmark.return_value = (
-        np.ones((5, 2), dtype=np.float32) * 256.0,
+        np.array(
+            [[200, 210], [312, 210], [256, 256], [215, 310], [297, 310]],
+            dtype=np.float32,
+        ),
         np.ones((68, 2), dtype=np.float32) * 256.0,
         None,
     )
@@ -662,7 +668,10 @@ def test_persp_alpha_mask_round_and_img_float_clear():
         None,
     )
     worker.function_worker.run_detect_landmark.return_value = (
-        np.ones((5, 2), dtype=np.float32) * 256.0,
+        np.array(
+            [[200, 210], [312, 210], [256, 256], [215, 310], [297, 310]],
+            dtype=np.float32,
+        ),
         np.ones((68, 2), dtype=np.float32) * 256.0,
         None,
     )
@@ -701,7 +710,10 @@ def test_auto_crop_resolution_computes_per_face_size():
         None,
     )
     worker.function_worker.run_detect_landmark.return_value = (
-        np.ones((5, 2), dtype=np.float32) * 256.0,
+        np.array(
+            [[200, 210], [312, 210], [256, 256], [215, 310], [297, 310]],
+            dtype=np.float32,
+        ),
         [],
         None,
     )
@@ -765,7 +777,10 @@ def test_stereo_pairing_shares_target_and_ticks_auto_mouth_once():
         (right_bbox, None, None),
     ]
 
-    kps5_left = np.ones((5, 2), dtype=np.float32) * 256.0
+    kps5_left = np.array(
+        [[200, 210], [312, 210], [256, 256], [215, 310], [297, 310]],
+        dtype=np.float32,
+    )
     worker.function_worker.run_detect_landmark.side_effect = [
         (kps5_left, np.ones((68, 2), dtype=np.float32) * 256.0, None),
         ([], [], None),
@@ -897,7 +912,10 @@ def test_swap_only_best_match_keeps_single_best_pair():
         None,
     )
     worker.function_worker.run_detect_landmark.return_value = (
-        np.ones((5, 2), dtype=np.float32) * 256.0,
+        np.array(
+            [[200, 210], [312, 210], [256, 256], [215, 310], [297, 310]],
+            dtype=np.float32,
+        ),
         [],
         None,
     )
@@ -943,7 +961,10 @@ def test_compare_view_renders_unmatched_crops_when_zero_matched():
         None,
     )
     worker.function_worker.run_detect_landmark.return_value = (
-        np.ones((5, 2), dtype=np.float32) * 256.0,
+        np.array(
+            [[200, 210], [312, 210], [256, 256], [215, 310], [297, 310]],
+            dtype=np.float32,
+        ),
         [],
         None,
     )
@@ -970,8 +991,11 @@ def test_compare_view_renders_unmatched_crops_when_zero_matched():
 def test_optional_kps_ema_smoothing_called_when_available():
     worker = _make_vr_worker()
     vr = VRProcessor(worker)
-    raw_kps = np.ones((5, 2), dtype=np.float32) * 256.0
-    smoothed_kps = np.ones((5, 2), dtype=np.float32) * 200.0
+    raw_kps = np.array(
+        [[200, 210], [312, 210], [256, 256], [215, 310], [297, 310]],
+        dtype=np.float32,
+    )
+    smoothed_kps = raw_kps - 20.0
     seq_det = MagicMock()
     seq_det.smooth_vr_crop_landmarks.return_value = smoothed_kps
     worker.video_processor.sequential_detector = seq_det
@@ -1922,3 +1946,96 @@ def test_vr_phase1_excludes_self_duplicate_neighbors_and_retries_corrupt_landmar
     assert worker.function_worker.run_detect_landmark.call_count == 2
     assert "neighbor_bboxes" not in worker.function_worker.run_detect_landmark.call_args_list[1].kwargs
     assert worker.swap_core.call_count == 1
+
+
+def test_vr_phase1_retry_validation_collapsed_kps_distant_bbox_and_vstack():
+    """HIGH-5, M6, M7, M8: Collapsed landmarks rejected, neighbor-hijacked retry rejected,
+    distant 8K crop bbox accepted, and mixed (N,4)/(N,5) per-eye boxes vstack safely."""
+    from app.processors.video_utils.vr_detection import (
+        _is_plausible_target_crop_bbox,
+        _is_valid_phase1_kps5,
+        _unpack_detect_bboxes_with_scores,
+        _vstack_bboxes,
+    )
+
+    target = np.array([150.0, 150.0, 360.0, 360.0], dtype=np.float32)
+    neighbor = np.array([390.0, 150.0, 500.0, 360.0], dtype=np.float32)
+
+    # HIGH-5: all-zero and collapsed landmarks rejected
+    assert _is_valid_phase1_kps5(np.zeros((5, 2), dtype=np.float32), 512, target, []) is False
+    assert _is_valid_phase1_kps5(np.full((5, 2), 250.0, dtype=np.float32), 512, target, []) is False
+
+    # M6: distant 8K face (~0.10 * cs) is plausible; tiny degenerate (<0.05 * cs) rejected
+    distant_box = np.array([230.0, 230.0, 282.0, 282.0], dtype=np.float32)
+    assert _is_plausible_target_crop_bbox(distant_box, 512) is True
+    tiny_box = np.array([250.0, 250.0, 260.0, 260.0], dtype=np.float32)
+    assert _is_plausible_target_crop_bbox(tiny_box, 512) is False
+
+    # M8: non-finite scores sanitized to 0.9 and mixed 4/5-col arrays vstack cleanly
+    unpacked_nan = _unpack_detect_bboxes_with_scores(
+        (np.array([[10.0, 10.0, 50.0, 50.0]], dtype=np.float32), None, None, np.array([np.nan]))
+    )
+    assert unpacked_nan.shape == (1, 5)
+    assert float(unpacked_nan[0, 4]) == pytest.approx(0.9, abs=1e-5)
+    stacked = _vstack_bboxes(
+        [
+            np.array([[10.0, 10.0, 50.0, 50.0]], dtype=np.float32),
+            np.array([[100.0, 10.0, 140.0, 50.0, 0.85]], dtype=np.float32),
+        ]
+    )
+    assert stacked.shape == (2, 5)
+
+    # HIGH-5 end-to-end: retry locking onto neighbor must be rejected (no swap of neighbor!)
+    worker = _make_vr_worker()
+    vr = VRProcessor(worker)
+    hijacked_kps = np.array(
+        [[410, 210], [480, 210], [445, 255], [420, 310], [470, 310]], dtype=np.float32
+    )
+    worker.function_worker.run_detect.return_value = (
+        np.array(
+            [
+                [100.0, 100.0, 200.0, 200.0],
+                [215.0, 100.0, 315.0, 200.0],
+            ],
+            dtype=np.float32,
+        ),
+        None,
+        None,
+        np.array([0.95, 0.94], dtype=np.float32),
+    )
+    # Force face 0 Pass 1 + retry both to hijack onto neighbor; face 1 returns empty -> 0 swaps
+    worker.function_worker.run_detect_landmark.side_effect = [
+        (hijacked_kps, [], None),
+        ([], [], None),
+        (hijacked_kps, [], None),
+        ([], [], None),
+    ]
+    worker._find_best_target_match.return_value = (
+        _make_target_button(1),
+        _base_params(),
+        0.9,
+    )
+    mock_ec = MagicMock()
+    mock_ec.calculate_theta_phi_from_bbox.return_value = (0.0, 0.0)
+    mock_ec.get_perspective_crop.return_value = torch.zeros(
+        (3, 512, 512), dtype=torch.uint8
+    )
+    mock_ec.e2p_instance = MagicMock(_img_float=None)
+    mock_pc = MagicMock()
+    equirect = torch.zeros((3, 360, 720), dtype=torch.uint8)
+    with (
+        patch.object(vr_module, "EquirectangularConverter", return_value=mock_ec),
+        patch.object(vr_module, "PerspectiveConverter", return_value=mock_pc),
+        patch.object(
+            vr_module,
+            "project_frame_bbox_to_perspective_crop",
+            side_effect=[target, neighbor, target, neighbor],
+        ),
+    ):
+        vr.process_frame_vr180(
+            equirect,
+            None,
+            _base_control(VR180EyeModeSelection="Single Eye"),
+            threading.Event(),
+        )
+    assert worker.swap_core.call_count == 0

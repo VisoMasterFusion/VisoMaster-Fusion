@@ -2484,9 +2484,9 @@ def test_detect_face_landmark_203_from_points_uses_inswapper128():
     assert seen_modes == ["inswapper128"]
 
 
-def test_recast_does_not_trigger_restorer_redetect_reference():
-    """PerformRecast preserves head geometry, so swap_core must NOT set
-    redetect_reference=True on Restorer 1 (keeping smoothed kps_ref intact)."""
+def test_recast_triggers_restorer_redetect_reference():
+    """HIGH-2: PerformRecast warps eyes/eyelids/brows/lips/jaw, so swap_core MUST set
+    geometry_modified=True / geometry_version+=1 and trigger redetect_reference=True."""
     img = torch.full((3, 512, 512), 120, dtype=torch.uint8)
     pipeline, worker = _make_pipeline_and_worker(img)
     cast(Any, pipeline).get_affined_face_dim_and_swapping_latents = MagicMock(
@@ -2542,7 +2542,7 @@ def test_recast_does_not_trigger_restorer_redetect_reference():
         worker.function_worker.apply_facerestorer.call_args.kwargs.get(
             "redetect_reference"
         )
-        is False
+        is True
     )
 
 
@@ -3012,8 +3012,6 @@ def test_frame_edits_uses_target_kps_from_points_first_with_bbox_fallback():
 def test_shared_geometry_version_redetect_cache_across_denoiser_and_restorers():
     """After a geometry edit, Denoiser + Restorer 1 (2 passes) + Restorer 2 (2 passes)
     share ONE geometry_version-keyed 5-pt run_detect call."""
-    from app.processors.face_restorers import FaceRestorers
-
     from app.processors.models_data import FFHQ_KPS
 
     orig_512 = torch.full((3, 512, 512), 128, dtype=torch.uint8)
@@ -3039,23 +3037,6 @@ def test_shared_geometry_version_redetect_cache_across_denoiser_and_restorers():
         None,
     )
 
-    # Wire real FaceRestorers.apply_facerestorer with stubbed backend inference so
-    # cached_redetected_kps skips internal run_detect while redetect_reference stays True.
-    fr = FaceRestorers.__new__(FaceRestorers)
-    fr.models_processor = SimpleNamespace(
-        device=torch.device("cpu"),
-        arcface_dst=np.zeros((5, 2), dtype=np.float32),
-        FFHQ_kps=faceutil.get_arcface_template(512, mode="arcface128")[0]
-        if False
-        else _sample_kps_5(),
-        main_window=SimpleNamespace(control={"DetectorModelSelection": "RetinaFace"}),
-    )
-    fr.function_worker = worker.function_worker
-    fr.model_map = {"GFPGAN-v1.4": "GFPGANv14"}
-    fr._set_active_model = lambda *_a, **_kw: None
-    fr._apply_restorer_backend = lambda *_a, **_kw: torch.full(
-        (3, 512, 512), 128.0, dtype=torch.float32
-    )
     restorer_calls: list[dict] = []
 
     def _spy_restorer(sw, *args, **kwargs):
@@ -3317,3 +3298,119 @@ def test_collect_nearby_neighbor_kps5_includes_unmatched_partner_without_duplica
     )
     assert len(neighbors) == 1
     assert np.allclose(neighbors[0], k5_b + np.array([[-10.0, -5.0]], dtype=np.float32))
+
+
+def test_perform_recast_increments_geometry_version_and_iris_runs_post_swap():
+    """HIGH-1 & HIGH-2: PerformRecast marks geometry_modified/geometry_version so
+    downstream Reference restorer re-detects, and IrisColor never passes stale pre-swap
+    target 478 landmarks into iris_color.apply()."""
+    from unittest.mock import patch
+
+    img = torch.full((3, 512, 512), 128, dtype=torch.uint8)
+    pipeline, worker = _make_pipeline_and_worker(img)
+    cast(Any, pipeline).get_affined_face_dim_and_swapping_latents = MagicMock(
+        side_effect=lambda original_faces, *_a, **_kw: (
+            original_faces[0],
+            None,
+            4,
+            torch.zeros((1, 512)),
+        )
+    )
+    worker.function_worker.apply_perform_recast = MagicMock(
+        side_effect=lambda _drv, sw, *_a, **_kw: sw.clone()
+    )
+    shifted_kps = _sample_kps_5() + np.array([[5.0, -3.0]], dtype=np.float32)
+    worker.function_worker.run_detect.return_value = (
+        np.array([[100.0, 100.0, 412.0, 412.0]], dtype=np.float32),
+        np.array([shifted_kps], dtype=np.float32),
+        None,
+    )
+    restorer_calls: list[dict] = []
+    worker.function_worker.apply_facerestorer.side_effect = (
+        lambda sw, *a, **kw: (restorer_calls.append(dict(kw)), sw.clone())[1]
+    )
+
+    iris_calls: list[dict] = []
+
+    def _fake_iris_apply(rgb, params, w, **kw):
+        iris_calls.append(dict(kw))
+        return rgb
+
+    params = _default_swapper_params(
+        FaceExpressionEnableBothToggle=True,
+        FaceExpressionModeSelection="Recast",
+        FaceExpressionBeforeTypeSelection="Beginning",
+        FaceExpressionLipsToggle=False,
+        FaceExpressionEyesToggle=False,
+        FaceExpressionBrowsToggle=False,
+        FaceExpressionGeneralToggle=False,
+        FaceRestorerEnableToggle=True,
+        FaceRestorerDetTypeSelection="Reference",
+        FaceRestorerTypeSelection="GFPGAN-v1.4",
+        FaceRestorerPassSlider=1,
+        FaceRestorerAutoEnableToggle=False,
+        FaceRestorerBlendSlider=100,
+        FaceFidelityWeightDecimalSlider=0.5,
+        IrisColorEnableToggle=True,
+    )
+    ctrl = {
+        "DetectorModelSelection": "RetinaFace",
+        "DetectorScoreSlider": 50,
+    }
+    pre_swap_478 = np.full((478, 2), 200.0, dtype=np.float32)
+    with patch("app.processors.iris_color.apply", side_effect=_fake_iris_apply):
+        pipeline.swap_core(
+            img,
+            _sample_kps_5(),
+            kps=pre_swap_478,
+            s_e=np.ones(512, dtype=np.float32),
+            t_e=np.ones(512, dtype=np.float32),
+            parameters=params,
+            control=ctrl,
+            is_perspective_crop=True,
+        )
+
+    assert worker.function_worker.apply_perform_recast.call_count == 1
+    assert len(restorer_calls) == 1
+    assert restorer_calls[0].get("redetect_reference") is True
+    assert np.allclose(restorer_calls[0].get("cached_redetected_kps"), shifted_kps)
+    # HIGH-1: IrisColor must run post-swap without pre-swap kps_478_crop shortcut
+    assert len(iris_calls) == 1
+    assert iris_calls[0].get("kps_478_crop") is None
+
+
+def test_collect_nearby_neighbor_kps5_deduplicates_shifted_4k_neighbor_by_bbox_iou():
+    """M10a: extra_all_bboxes matching an already-collected neighbor by bbox IoU >= 0.70
+    must be deduplicated even when refined/smoothed centroid shifted by >5 px."""
+    from app.processors.workers.frame_worker_standard import StandardProcessor
+
+    k5_a = _sample_kps_5()
+    k5_b_refined = k5_a + np.array([[220.0, 0.0]], dtype=np.float32)
+    # Coarse Step 1 centroid shifted by 12 px on a large 300px 4K face
+    k5_b_coarse = k5_b_refined + np.array([[12.0, -8.0]], dtype=np.float32)
+    fface_a = {
+        "bbox": np.array([50.0, 50.0, 350.0, 350.0], dtype=np.float32),
+        "kps_5": k5_a,
+        "raw_kps_5_for_neighbors": k5_a.copy(),
+    }
+    fface_b = {
+        "bbox": np.array([270.0, 50.0, 570.0, 350.0], dtype=np.float32),
+        "kps_5": k5_b_refined,
+        "raw_kps_5_for_neighbors": k5_b_refined.copy(),
+    }
+    extra_bboxes = np.array(
+        [
+            [50.0, 50.0, 350.0, 350.0],
+            [274.0, 52.0, 572.0, 352.0],  # same face B (IoU > 0.95), shifted >5px centroid
+        ],
+        dtype=np.float32,
+    )
+    extra_kpss = np.stack([k5_a, k5_b_coarse], axis=0)
+    neighbors = StandardProcessor._collect_nearby_neighbor_kps5(
+        fface_a,
+        [fface_a, fface_b],
+        extra_all_bboxes=extra_bboxes,
+        extra_all_kpss_5=extra_kpss,
+    )
+    assert len(neighbors) == 1
+    assert np.allclose(neighbors[0], k5_b_refined)

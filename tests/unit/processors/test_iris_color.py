@@ -1543,3 +1543,53 @@ def test_detect_478_aligned_device_normalization_and_temporal_pupil_ema():
     assert 0 in state.pupil_ratio and 1 in state.pupil_ratio
     assert e1[0].pupil_r_ratio < e2_ema[0].pupil_r_ratio < e2_raw[0].pupil_r_ratio
     assert e1[1].pupil_r_ratio < e2_ema[1].pupil_r_ratio < e2_raw[1].pupil_r_ratio
+
+
+def test_478_bounds_validation_fallback_and_pale_iris_warm_sclera_contrast():
+    """HIGH-1 & M4: _is_valid_478_points rejects out-of-[0,512] points, apply() falls
+    back to _detect_from_worker when passed 478 yields empty eyes, and pale/gray iris
+    against warm sclera preserves positive luminance contrast step."""
+    good_pts = _make_synthetic_478_points(open_eye=True)
+    assert iris_color._is_valid_478_points(good_pts) is not None
+
+    oob_pts = good_pts.copy()
+    oob_pts[468] = [-10.0, 210.0]
+    assert iris_color._is_valid_478_points(oob_pts) is None
+
+    # Closed-eye precomputed 478 passes bounds check, yields empty analyze_eyes,
+    # and apply() must fall back to _detect_from_worker returning open-eye points.
+    closed_pts = _make_synthetic_478_points(open_eye=False)
+    detect_calls = []
+
+    def _on_detect(_tensor_256):
+        detect_calls.append(1)
+        return good_pts
+
+    worker = SimpleNamespace(
+        is_single_frame=False,
+        video_processor=SimpleNamespace(recording=False),
+        function_worker=SimpleNamespace(
+            face_landmark_detectors=_fake_478_fld(_on_detect)
+        ),
+        main_window=SimpleNamespace(input_faces={}),
+    )
+    rgb = torch.full((3, 512, 512), 110, dtype=torch.uint8)
+    params = dict(iris_color.DEFAULTS)
+    params["IrisColorEnableToggle"] = True
+    params["IrisColorSelection"] = "Green"
+    out = iris_color.apply(rgb, params, worker, kps_478_crop=closed_pts)
+    assert len(detect_calls) == 1
+    px = out[:, 210, 172].tolist()
+    assert px[1] > px[0] and px[1] > px[2]
+
+    # M4: Pale/gray iris (low chroma, darker) shifted by +4px vs warm/bloodshot sclera
+    # (higher chroma, brighter) must still snap toward the true shifted iris center.
+    img = np.full((512, 512, 3), (235, 175, 155), dtype=np.uint8)  # warm pinkish sclera
+    yy, xx = np.ogrid[:512, :512]
+    for cx, cy in ((184.0, 210.0), (336.0, 210.0)):
+        dist = np.hypot(xx - cx, yy - cy)
+        img[dist <= 14.0] = (115, 115, 118)  # pale gray iris (C ~ 0.005)
+        img[dist <= 4.5] = (20, 20, 22)
+    regs = iris_color.analyze_eyes(img, good_pts, scale=1.0, auto_fit=True)
+    assert len(regs) == 2
+    assert regs[0].cx > 181.5 and regs[1].cx > 333.5

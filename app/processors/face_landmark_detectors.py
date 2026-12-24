@@ -705,6 +705,9 @@ class FaceLandmarkDetectors:
         dev = torch.device(device)
         if dev.type == "mps" and dev.index is None:
             return torch.device("mps", 0)
+        if dev.type == "cuda" and dev.index is None:
+            idx = torch.cuda.current_device() if torch.cuda.is_available() else 0
+            return torch.device("cuda", idx)
         return dev
 
     def _ensure_landmark_5_anchors(

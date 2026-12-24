@@ -8,7 +8,6 @@ import cv2
 import numpy as np
 import torch
 from torchvision.transforms import v2
-import kornia.geometry.transform as kgm
 
 from app.processors.models_data import landmark_point_counts
 from app.processors.utils import faceutil
@@ -1716,6 +1715,7 @@ class StandardProcessor:
                         if use_landmark:
                             if (
                                 landmark_mode == "203"
+                                and from_points
                                 and kps_203_local is not None
                                 and isinstance(kps_203_local, np.ndarray)
                                 and kps_203_local.shape == (203, 2)
@@ -2334,6 +2334,7 @@ class StandardProcessor:
 
         neighbors: list[np.ndarray] = []
         collected_centroids_raw: list[np.ndarray] = []
+        collected_bboxes_raw: list[tuple[float, float, float, float]] = []
 
         for other in all_ffaces:
             if other is current_fface:
@@ -2354,6 +2355,9 @@ class StandardProcessor:
                     arr = np.asarray(nb_kps, dtype=np.float32).copy()
                     if arr.shape == (5, 2) and np.all(np.isfinite(arr)):
                         collected_centroids_raw.append(arr.mean(axis=0))
+                        collected_bboxes_raw.append(
+                            (float(ob[0]), float(ob[1]), float(ob[2]), float(ob[3]))
+                        )
                         if sx != 0.0 or sy != 0.0:
                             arr[:, 0] += sx
                             arr[:, 1] += sy
@@ -2366,6 +2370,7 @@ class StandardProcessor:
             and len(extra_all_kpss_5) == len(extra_all_bboxes)
         ):
             cur_area = max(0.0, cx2 - cx1) * max(0.0, cy2 - cy1)
+            self_centroid_tol = max(5.0, 0.12 * max(cx2 - cx1, cy2 - cy1))
             for ob, ek in zip(extra_all_bboxes, extra_all_kpss_5):
                 if ob is None or len(ob) < 4 or ek is None:
                     continue
@@ -2385,21 +2390,38 @@ class StandardProcessor:
                 denom = cur_area + o_area - inter
                 if denom > 0.0 and (inter / denom) >= 0.70:
                     continue
+                # Skip already-collected matched/extra neighbor by bbox IoU >= 0.70
+                dup_by_bbox = False
+                for px1, py1, px2, py2 in collected_bboxes_raw:
+                    pix1, piy1 = max(px1, ox1), max(py1, oy1)
+                    pix2, piy2 = min(px2, ox2), min(py2, oy2)
+                    p_inter = max(0.0, pix2 - pix1) * max(0.0, piy2 - piy1)
+                    p_area = max(0.0, px2 - px1) * max(0.0, py2 - py1)
+                    p_denom = p_area + o_area - p_inter
+                    if p_denom > 0.0 and (p_inter / p_denom) >= 0.70:
+                        dup_by_bbox = True
+                        break
+                if dup_by_bbox:
+                    continue
                 arr = np.asarray(ek, dtype=np.float32).copy()
                 if arr.shape != (5, 2) or not np.all(np.isfinite(arr)):
                     continue
                 cand_c = arr.mean(axis=0)
-                # Skip self or already-collected matched neighbor by centroid proximity
-                if cur_centroid is not None and float(
-                    np.linalg.norm(cand_c - cur_centroid)
-                ) <= 5.0:
+                cand_tol = max(5.0, 0.12 * max(ox2 - ox1, oy2 - oy1))
+                # Skip self or already-collected matched neighbor by scale-aware centroid proximity
+                if (
+                    cur_centroid is not None
+                    and float(np.linalg.norm(cand_c - cur_centroid))
+                    <= self_centroid_tol
+                ):
                     continue
                 if any(
-                    float(np.linalg.norm(cand_c - prev_c)) <= 5.0
+                    float(np.linalg.norm(cand_c - prev_c)) <= cand_tol
                     for prev_c in collected_centroids_raw
                 ):
                     continue
                 collected_centroids_raw.append(cand_c)
+                collected_bboxes_raw.append((ox1, oy1, ox2, oy2))
                 if sx != 0.0 or sy != 0.0:
                     arr[:, 0] += sx
                     arr[:, 1] += sy
