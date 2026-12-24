@@ -13,6 +13,7 @@ from shiboken6 import delete as shiboken_delete
 from shiboken6 import isValid
 
 import app.ui.widgets.actions.common_actions as common_widget_actions
+from app.helpers import face_sets
 from app.helpers.app_metadata import get_app_display_metadata
 from app.helpers.miscellaneous import DFMModelManager, ParametersDict, ThumbnailManager
 from app.helpers.typing_helper import (
@@ -35,6 +36,7 @@ from app.ui.widgets import sortable_widgets, ui_workers, widget_components
 from app.ui.widgets.actions import (
     card_actions,
     control_actions,
+    face_set_actions,
     filter_actions,
     graphics_view_actions,
     input_faces_list_actions,
@@ -365,6 +367,9 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         # This flag is used to make sure new loaded media is properly fit into the graphics frame on the first load
         self.project_root_path = Path(__file__).resolve().parent.parent.parent
         self.last_workspace_path = self.project_root_path / "last_workspace.json"
+        # Face Sets: store folder ("" = default) and sets whose photos are loaded
+        self.face_sets_folder: str = ""
+        self.loaded_face_sets: dict[str, face_sets.FaceSet] = {}
         self.actual_models_dir_path = self.project_root_path / global_models_dir
         self.loading_new_media = False
 
@@ -424,6 +429,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         list_view_actions.initialize_media_list_widgets(self)
         list_view_actions.initialize_embeddings_list_widget(self)
         list_view_actions.setup_embedding_tabs(self)
+        face_set_actions.setup_face_set_tab(self)
         self._configure_output_folder_controls()
         self._configure_file_menu_actions()
 
@@ -2458,6 +2464,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         list_view_actions.clear_stop_loading_input_media(self, clear_list=False)
         list_view_actions.clear_stop_loading_target_media(self, clear_list=False)
         list_view_actions.wait_for_retiring_loader_workers(self)
+        face_set_actions.finish_writes(self)
 
         if self.quit_without_saving:
             print("[INFO] MainWindow: quitting without saving the workspace.")

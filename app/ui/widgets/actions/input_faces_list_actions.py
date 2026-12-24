@@ -205,7 +205,11 @@ def _remove_input_face_buttons(
     *,
     to_trash: bool = False,
 ) -> None:
-    from app.ui.widgets.actions import list_view_actions, video_control_actions
+    from app.ui.widgets.actions import (
+        face_set_actions,
+        list_view_actions,
+        video_control_actions,
+    )
 
     if video_control_actions.block_if_issue_scan_active(
         main_window, "delete input faces" if to_trash else "remove input faces"
@@ -214,16 +218,26 @@ def _remove_input_face_buttons(
     if not buttons:
         return
 
+    # The photos of the Face Sets stay on the disk; only their cards are removed.
+    stored = face_set_actions.stored_photos(main_window, buttons) if to_trash else {}
     if to_trash and not main_window.control.get("SkipClearConfirmationToggle", False):
-        file_count = sum(1 for b in buttons if _btn_has_file(b))
-        if file_count > 0:
+        file_count = sum(
+            1
+            for b in buttons
+            if getattr(b, "media_path", None) not in stored and _btn_has_file(b)
+        )
+        if file_count > 0 or stored:
+            note = face_set_actions.stored_photos_note(stored)
             if not list_view_actions._confirm_panel_clear(
                 main_window,
                 "Delete Face Files to Recycle Bin",
                 f"Send {file_count} face image file(s) to the recycle bin?\n\n"
-                "Files will be moved to the system trash.",
+                "Files will be moved to the system trash."
+                + (f"\n\n{note}" if note else ""),
             ):
                 return
+    else:
+        face_set_actions.tell_photos_kept(main_window, stored)
 
     faces_list = getattr(main_window, "inputFacesList", None)
     was_removed = False
@@ -235,7 +249,12 @@ def _remove_input_face_buttons(
         touched_folder_keys: set[str] = set()
         for btn in list(buttons):
             media_path = getattr(btn, "media_path", None)
-            if to_trash and media_path and os.path.exists(media_path):
+            if (
+                to_trash
+                and media_path
+                and media_path not in stored
+                and os.path.exists(media_path)
+            ):
                 try:
                     send2trash(media_path)
                     print(f"[INFO] {media_path} has been sent to the trash.")
@@ -311,7 +330,12 @@ def _remove_input_face_buttons(
     else:
         for btn in list(buttons):
             media_path = getattr(btn, "media_path", None)
-            if to_trash and media_path and os.path.exists(media_path):
+            if (
+                to_trash
+                and media_path
+                and media_path not in stored
+                and os.path.exists(media_path)
+            ):
                 try:
                     send2trash(media_path)
                     print(f"[INFO] {media_path} has been sent to the trash.")
@@ -389,7 +413,11 @@ def _remove_input_face_folder_group(
 def show_input_faces_context_menu(
     main_window: "MainWindow", position: QtCore.QPoint
 ) -> None:
-    from app.ui.widgets.actions import list_view_actions, video_control_actions
+    from app.ui.widgets.actions import (
+        face_set_actions,
+        list_view_actions,
+        video_control_actions,
+    )
 
     list_widget = main_window.inputFacesList
     scan_active = video_control_actions.is_issue_scan_active(main_window)
@@ -478,6 +506,15 @@ def show_input_faces_context_menu(
                 clicked_btn.create_embedding_from_selected_faces
             )
             menu.addAction(embed_action)
+
+            face_set_action = QtGui.QAction("Save selected faces as a Face Set", menu)
+            face_set_action.setEnabled(not scan_active)
+            face_set_action.triggered.connect(
+                lambda: face_set_actions.save_selected_faces(
+                    main_window, None if clicked_btn.isChecked() else [clicked_btn]
+                )
+            )
+            menu.addAction(face_set_action)
 
             count = len(target_buttons)
             remove_label = (

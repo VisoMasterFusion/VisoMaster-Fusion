@@ -1043,6 +1043,9 @@ def set_all_parameters_and_control_widgets_enabled(
                 if id(embed_button) not in seen_embed_ids:
                     seen_embed_ids.add(id(embed_button))
                     embed_button.setDisabled(disabled)
+    face_set_panel = getattr(main_window, "faceSetPanel", None)
+    if face_set_panel is not None:
+        face_set_panel.setDisabled(disabled)
     for _, target_media_button in main_window.target_videos.items():
         target_media_button.setDisabled(disabled)
     for _, input_face_button in main_window.input_faces.items():

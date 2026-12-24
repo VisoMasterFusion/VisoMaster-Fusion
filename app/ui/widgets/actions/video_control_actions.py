@@ -28,7 +28,7 @@ import app.helpers.miscellaneous as misc_helpers
 from app.ui.widgets.actions import common_actions as common_widget_actions
 from app.ui.widgets.actions import graphics_view_actions
 import app.ui.widgets.actions.layout_actions as layout_actions
-from app.ui.widgets.actions import card_actions
+from app.ui.widgets.actions import card_actions, face_set_actions
 from app.ui.widgets import widget_components
 from app.ui.widgets import ui_workers
 
@@ -3553,6 +3553,7 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
                     original_selected_target_face_id
                 ]
                 main_window.cur_selected_target_face_button = restored_btn
+                face_set_actions.sync_active_face_set(main_window)
                 if hasattr(restored_btn, "setChecked"):
                     prev_blk = restored_btn.blockSignals(True)
                     try:

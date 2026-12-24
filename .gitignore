@@ -27,6 +27,7 @@ dependencies/Python/
 dependencies/TensorRT/
 install.dat
 jobs/
+face_sets/
 merged_embeddings*.txt
 model_assets/liveportrait_onnx/*.onnx
 model_assets/liveportrait_onnx/*.trt

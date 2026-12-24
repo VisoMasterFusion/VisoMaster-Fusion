@@ -209,6 +209,10 @@ def ensure_embedding_filter_worker(main_window):
 
 
 def filter_merged_embeddings(main_window: "MainWindow", *args):
+    from app.ui.widgets.actions import face_set_actions
+
+    if face_set_actions.filter_if_active(main_window):
+        return
     if getattr(main_window, "_closing", False) or getattr(
         main_window, "_embedding_tabs_rebuilding", False
     ):

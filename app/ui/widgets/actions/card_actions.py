@@ -9,7 +9,7 @@ import gc
 from PySide6 import QtGui
 
 import app.ui.widgets.actions.common_actions as common_widget_actions
-from app.ui.widgets.actions import list_view_actions
+from app.ui.widgets.actions import face_set_actions, list_view_actions
 import app.helpers.miscellaneous as misc_helpers
 from app.processors.utils.faceutil import FaceAlignmentError
 
@@ -68,6 +68,7 @@ def clear_target_faces(main_window: "MainWindow", refresh_frame=True):
     main_window.selected_target_face_id = None
     main_window.cur_selected_target_face_button = None
     main_window.current_kv_tensors_map = None
+    face_set_actions.sync_active_face_set(main_window)
     # Set Parameter widget values to default
     common_widget_actions.set_widgets_values_using_face_id_parameters(
         main_window=main_window, face_id=None
@@ -109,6 +110,7 @@ def clear_input_faces(main_window: "MainWindow"):
         input_face.deleteLater()
 
     main_window.input_faces.clear()
+    face_set_actions.forget_loaded(main_window)
     from app.processors import iris_color
 
     iris_color.clear_sample_cache()
@@ -163,7 +165,7 @@ def clear_merged_embeddings(main_window: "MainWindow"):
     states = getattr(main_window, "embedding_tab_states", None)
     tabs = getattr(main_window, "embeddingTabs", None)
     if states and tabs is not None:
-        idx = tabs.currentIndex()
+        idx = list_view_actions.active_embedding_state_index(main_window)
         if 0 <= idx < len(states):
             states[idx]["embeddings"] = main_window.merged_embeddings
             states[idx]["filename"] = ""
