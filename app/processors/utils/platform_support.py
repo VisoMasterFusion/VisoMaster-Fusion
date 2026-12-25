@@ -18,6 +18,7 @@ import os
 import platform
 import sys
 import threading
+import weakref
 
 import torch
 
@@ -271,20 +272,75 @@ def blocking_stream_sync(
 
 
 _PINNED_STAGING_MIN_BYTES: int = 64 * 1024
-_PINNED_STAGING_MAX_BYTES: int = 8 * 1024 * 1024
+_PINNED_STAGING_MAX_BYTES: int = 512 * 1024
 
 
-def _get_tls_pinned_staging(nbytes: int) -> torch.Tensor:
+class _StagingSlot:
+    __slots__ = ("buf", "__weakref__")
+
+    def __init__(self) -> None:
+        self.buf: torch.Tensor | None = None
+
+
+_STAGING_SLOTS_LOCK = threading.Lock()
+_STAGING_SLOTS: "weakref.WeakSet[_StagingSlot]" = weakref.WeakSet()
+_PINNED_STAGING_GENERATION: int = 0
+
+
+def _get_thread_staging_slot() -> _StagingSlot:
+    slot = getattr(_TLS, "staging_slot", None)
+    if slot is None:
+        slot = _StagingSlot()
+        _TLS.staging_slot = slot
+        with _STAGING_SLOTS_LOCK:
+            _STAGING_SLOTS.add(slot)
+    return slot
+
+
+def clear_pinned_staging_buffers() -> None:
+    """Release per-thread pinned staging buffers across all live threads."""
+    global _PINNED_STAGING_GENERATION
+    with _STAGING_SLOTS_LOCK:
+        _PINNED_STAGING_GENERATION += 1
+        for slot in list(_STAGING_SLOTS):
+            slot.buf = None
+
+
+def _get_tls_pinned_staging(nbytes: int) -> tuple[torch.Tensor, _StagingSlot]:
     """Return a per-thread reusable pinned uint8 staging buffer of at least ``nbytes``."""
-    buf = getattr(_TLS, "pinned_staging", None)
-    if buf is None or buf.numel() < nbytes:
-        cap = _PINNED_STAGING_MIN_BYTES
-        while cap < nbytes and cap < _PINNED_STAGING_MAX_BYTES:
-            cap *= 2
-        cap = min(max(cap, nbytes), _PINNED_STAGING_MAX_BYTES)
-        buf = torch.empty(cap, dtype=torch.uint8, pin_memory=True)
-        _TLS.pinned_staging = buf
-    return buf
+    slot = _get_thread_staging_slot()
+    buf = slot.buf
+    if buf is not None and buf.numel() >= nbytes:
+        return buf, slot
+    gen = _PINNED_STAGING_GENERATION
+    cap = _PINNED_STAGING_MIN_BYTES
+    while cap < nbytes and cap < _PINNED_STAGING_MAX_BYTES:
+        cap *= 2
+    cap = min(max(cap, nbytes), _PINNED_STAGING_MAX_BYTES)
+    buf = torch.empty(cap, dtype=torch.uint8, pin_memory=True)
+    with _STAGING_SLOTS_LOCK:
+        if _PINNED_STAGING_GENERATION == gen:
+            slot.buf = buf
+    return buf, slot
+
+
+def _sync_cuda_devices(
+    dev_indices: set[int | None],
+    *,
+    on_error_slot: _StagingSlot | None = None,
+) -> None:
+    """Synchronize every CUDA device with in-flight DMA, even if one sync raises."""
+    first_err: BaseException | None = None
+    for dev_idx in dev_indices:
+        try:
+            blocking_stream_sync(device=dev_idx)
+        except BaseException as exc:
+            if on_error_slot is not None:
+                on_error_slot.buf = None
+            if first_err is None:
+                first_err = exc
+    if first_err is not None:
+        raise first_err
 
 
 def copy_to_cpu(tensor: torch.Tensor) -> torch.Tensor:
@@ -304,15 +360,26 @@ def copy_to_cpu(tensor: torch.Tensor) -> torch.Tensor:
     if not tensor.is_contiguous():
         tensor = tensor.contiguous()
     nbytes = tensor.numel() * tensor.element_size()
+    dev_idx = tensor.device.index
     if nbytes <= _PINNED_STAGING_MAX_BYTES:
-        staging = _get_tls_pinned_staging(nbytes)
+        staging, slot = _get_tls_pinned_staging(nbytes)
         view = staging[:nbytes].view(tensor.dtype).view(tensor.shape)
-        view.copy_(tensor, non_blocking=True)
-        blocking_stream_sync(device=tensor.device.index)
+        copy_started = False
+        try:
+            copy_started = True
+            view.copy_(tensor, non_blocking=True)
+        finally:
+            if copy_started:
+                _sync_cuda_devices({dev_idx}, on_error_slot=slot)
         return view.clone()
     host = torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=True)
-    host.copy_(tensor, non_blocking=True)
-    blocking_stream_sync(device=tensor.device.index)
+    copy_started = False
+    try:
+        copy_started = True
+        host.copy_(tensor, non_blocking=True)
+    finally:
+        if copy_started:
+            _sync_cuda_devices({dev_idx})
     return host
 
 
@@ -336,29 +403,42 @@ def copy_many_to_cpu(*tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
     if not cuda_items:
         return tuple(results)  # type: ignore[arg-type]
 
-    dev_indices: set[int | None] = set()
     if offset <= _PINNED_STAGING_MAX_BYTES:
-        staging = _get_tls_pinned_staging(offset)
-        staged_views: list[tuple[int, torch.Tensor]] = []
-        for idx, t, item_offset, nbytes in cuda_items:
-            view = staging[item_offset : item_offset + nbytes].view(t.dtype).view(t.shape)
-            view.copy_(t, non_blocking=True)
-            staged_views.append((idx, view))
-            dev_indices.add(t.device.index)
-        for dev_idx in dev_indices:
-            blocking_stream_sync(device=dev_idx)
-        for idx, view in staged_views:
+        staging, slot = _get_tls_pinned_staging(offset)
+        staged_views: list[tuple[int, torch.Tensor, torch.Tensor]] = [
+            (
+                idx,
+                t,
+                staging[item_offset : item_offset + nbytes]
+                .view(t.dtype)
+                .view(t.shape),
+            )
+            for idx, t, item_offset, nbytes in cuda_items
+        ]
+        pending_devices: set[int | None] = set()
+        try:
+            for _idx, t, view in staged_views:
+                pending_devices.add(t.device.index)
+                view.copy_(t, non_blocking=True)
+        finally:
+            if pending_devices:
+                _sync_cuda_devices(pending_devices, on_error_slot=slot)
+        for idx, _t, view in staged_views:
             results[idx] = view.clone()
     else:
-        hosts: list[tuple[int, torch.Tensor]] = []
-        for idx, t, _item_offset, _nbytes in cuda_items:
-            host = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
-            host.copy_(t, non_blocking=True)
-            hosts.append((idx, host))
-            dev_indices.add(t.device.index)
-        for dev_idx in dev_indices:
-            blocking_stream_sync(device=dev_idx)
-        for idx, host in hosts:
+        hosts: list[tuple[int, torch.Tensor, torch.Tensor]] = [
+            (idx, t, torch.empty(t.shape, dtype=t.dtype, pin_memory=True))
+            for idx, t, _item_offset, _nbytes in cuda_items
+        ]
+        pending_devices = set()
+        try:
+            for _idx, t, host in hosts:
+                pending_devices.add(t.device.index)
+                host.copy_(t, non_blocking=True)
+        finally:
+            if pending_devices:
+                _sync_cuda_devices(pending_devices)
+        for idx, _t, host in hosts:
             results[idx] = host
 
     return tuple(results)  # type: ignore[arg-type]
@@ -428,6 +508,5 @@ def clear_all_vram_caches(device_type: str = "") -> None:
         PerformRecast.clear_caches()
     except Exception:
         pass
-    if hasattr(_TLS, "pinned_staging"):
-        delattr(_TLS, "pinned_staging")
+    clear_pinned_staging_buffers()
     empty_cache(device_type)

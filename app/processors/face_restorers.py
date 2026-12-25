@@ -320,7 +320,7 @@ class FaceRestorers:
             except Exception:
                 return swapped_face_upscaled
 
-            # Skip redundant forward/inverse Kornia bilinear warps when the crop
+            # Skip redundant forward/inverse bilinear warps when the crop
             # is already in 512x512 FFHQ alignment (e.g. CSCS + Blend mode).
             _is_identity_512 = (
                 swapped_face_upscaled.shape[-2],

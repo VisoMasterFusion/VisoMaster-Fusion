@@ -219,9 +219,12 @@ def list_face_sets(store: Path | str) -> list[FaceSet | BrokenFaceSet]:
 # ---------------------------------------------------------------------------
 # Writing
 # ---------------------------------------------------------------------------
-def _sha256(path: Path | str) -> str:
+def file_sha256(path: Path | str) -> str:
     with open(path, "rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+_sha256 = file_sha256
 
 
 def _manifest(face_set: FaceSet) -> dict[str, Any]:
@@ -266,7 +269,7 @@ def _copy_photos(
     count twice in the merge.
     """
     by_digest = {
-        _sha256(folder / file): file for file in known if (folder / file).is_file()
+        file_sha256(folder / file): file for file in known if (folder / file).is_file()
     }
     result: list[str] = []
     duplicates = 0
@@ -277,7 +280,7 @@ def _copy_photos(
             raise FaceSetError(f"Photo not found: {path}")
         if not is_image_file(path.name):
             raise FaceSetError(f"Not a supported image: {path}")
-        digest = _sha256(path)
+        digest = file_sha256(path)
         if digest in by_digest:
             duplicates += 1
         else:

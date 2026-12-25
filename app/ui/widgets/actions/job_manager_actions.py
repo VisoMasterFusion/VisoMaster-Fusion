@@ -1574,6 +1574,7 @@ def _serialize_job_data(
     )
 
     # Serialize Merged Embeddings (across all embedding tabs)
+    saved_kv_cache: dict[tuple[str, int, str | None], str] = {}
     for embedding_id, embed_button in list_view_actions.get_all_merged_embeddings(
         main_window
     ).items():
@@ -1583,30 +1584,43 @@ def _serialize_job_data(
         kv_payload_to_save = kv_map_list or kv_map
         if (
             save_kv_maps
-            and kv_payload_to_save is not None
+            and bool(kv_payload_to_save)
             and (assigned_embeddings is None or embedding_id in assigned_embeddings)
         ):
             from app.processors.face_denoiser import KV_ALIGNMENT_KEY
 
-            payload: dict[str, Any] = (
-                {"kv_map_list": kv_payload_to_save}
-                if kv_map_list
-                else {"kv_map": kv_payload_to_save}
-            )
             kv_align = getattr(embed_button, "kv_alignment", None)
-            if kv_align:
-                payload[KV_ALIGNMENT_KEY] = kv_align
+            kind = "embed_list" if kv_map_list else "embed_map"
+            cache_key = (kind, id(kv_payload_to_save), kv_align)
             if recovery_kv_dir is None:
-                kv_map_path = save_load_actions._save_hashed_kv_payload(
-                    main_window, payload
-                )
-                if kv_map_path is None:
-                    raise RuntimeError(
-                        f"Could not save K/V map for Job embedding {embedding_id}"
+                if cache_key in saved_kv_cache:
+                    kv_map_path = saved_kv_cache[cache_key]
+                else:
+                    payload: dict[str, Any] = (
+                        {"kv_map_list": kv_payload_to_save}
+                        if kv_map_list
+                        else {"kv_map": kv_payload_to_save}
                     )
+                    if kv_align:
+                        payload[KV_ALIGNMENT_KEY] = kv_align
+                    kv_map_path = save_load_actions._save_hashed_kv_payload(
+                        main_window, payload
+                    )
+                    if kv_map_path is None:
+                        raise RuntimeError(
+                            f"Could not save K/V map for Job embedding {embedding_id}"
+                        )
+                    saved_kv_cache[cache_key] = kv_map_path
             else:
                 import torch
 
+                payload = (
+                    {"kv_map_list": kv_payload_to_save}
+                    if kv_map_list
+                    else {"kv_map": kv_payload_to_save}
+                )
+                if kv_align:
+                    payload[KV_ALIGNMENT_KEY] = kv_align
                 recovery_kv_dir.mkdir(parents=True, exist_ok=True)
                 kv_map_file = recovery_kv_dir / f"embedding_{uuid.uuid4().hex}.pt"
                 torch.save(payload, str(kv_map_file))

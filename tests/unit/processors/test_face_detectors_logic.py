@@ -1269,7 +1269,9 @@ def test_prepare_detection_image_and_filter_use_cpu_scale_functional_resize_and_
     from app.processors.utils import platform_support
 
     fd = FaceDetectors.__new__(FaceDetectors)
-    fd.models_processor = SimpleNamespace(device="cpu")
+    # Use a non-CPU sentinel device so det_scale.device.type == "cpu" genuinely
+    # fails if _prepare_detection_image ever passes device=self.models_processor.device.
+    fd.models_processor = SimpleNamespace(device="meta")
 
     img = torch.zeros((3, 480, 640), dtype=torch.uint8)
     with patch.object(v2, "Resize", side_effect=AssertionError("should not instantiate v2.Resize")):
@@ -1280,6 +1282,8 @@ def test_prepare_detection_image_and_filter_use_cpu_scale_functional_resize_and_
     assert det_img.shape == (3, 320, 320)
     assert det_scale.device.type == "cpu"
     assert det_scale.numel() == 2
+
+    fd.models_processor.device = "cpu"
 
     scores = [np.array([[0.95]], dtype=np.float32)]
     bboxes = [np.array([[10.0, 20.0, 110.0, 120.0]], dtype=np.float32)]

@@ -1282,7 +1282,7 @@ class FrameWorker(threading.Thread):
     ):
         """
         Applies the similarity transform to extract aligned face crops at four resolutions.
-        OPTIMIZED: GPU warping directly from transformation matrix using Kornia.
+        OPTIMIZED: GPU warping directly from transformation matrix using warp_affine_fast.
 
         Args:
             tform:       Fitted ``SimilarityTransform`` from ``get_face_similarity_tform``.

@@ -3308,10 +3308,15 @@ class PipelineProcessor:
 
         def _effective_crop_kps_5() -> np.ndarray:
             """Return post-edit re-detected 5-pt crop landmarks if already cached for this version."""
-            if (
-                (geometry_modified or recast_applied)
-                and post_edit_redetected_version == ref_geometry_version
-                and post_edit_redetected_kps is not None
+            if post_edit_redetected_kps is not None and (
+                (
+                    (geometry_modified or recast_applied)
+                    and post_edit_redetected_version == ref_geometry_version
+                )
+                or (
+                    geometry_modified
+                    and post_edit_redetected_version >= geometry_version
+                )
             ):
                 return post_edit_redetected_kps
             return kps_ref

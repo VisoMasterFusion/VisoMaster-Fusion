@@ -510,11 +510,6 @@ def _finish_loading(main_window, request, face_set, before) -> None:
             f'No face was found in the photos of "{face_set.name}".',
         )
         return
-    from app.ui.widgets import widget_components
-
-    widget_components.reuse_cached_kv_for_input_faces(
-        main_window, list(photos.values())
-    )
     main_window.loaded_face_sets = {
         **(getattr(main_window, "loaded_face_sets", None) or {}),
         face_sets.path_key(face_set.path): face_set,

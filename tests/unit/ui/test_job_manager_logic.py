@@ -1450,3 +1450,99 @@ def test_job_processor_combines_analysis_and_workspace_snapshot(tmp_path, monkey
     assert not list(tmp_path.rglob("jobs.json"))
     assert not list(tmp_path.rglob("analysis.json"))
     assert processor.pending_recovery_snapshot is None
+
+
+def test_serialize_job_data_dedups_shared_kv_and_skips_empty_sentinels(
+    tmp_path, monkeypatch
+):
+    """_serialize_job_data deduplicates shared embedding KV payloads and skips {} / []."""
+    from types import SimpleNamespace
+    import numpy as np
+    import torch
+    from app.processors.face_denoiser import KV_ALIGNMENT_VERSION
+    from app.ui.widgets.actions import job_manager_actions, save_load_actions
+
+    shared_kv_list = [{"l0": {"k": torch.full((1, 2), 2.0)}}]
+    emb_a = SimpleNamespace(
+        embedding_name="EmbA",
+        embedding_store={"Inswapper128ArcFace": np.array([1.0, 0.0], dtype=np.float32)},
+        kv_map_list=shared_kv_list,
+        kv_map=None,
+        kv_alignment=KV_ALIGNMENT_VERSION,
+    )
+    emb_b = SimpleNamespace(
+        embedding_name="EmbB",
+        embedding_store={"Inswapper128ArcFace": np.array([0.0, 1.0], dtype=np.float32)},
+        kv_map_list=shared_kv_list,
+        kv_map=None,
+        kv_alignment=KV_ALIGNMENT_VERSION,
+    )
+    emb_empty_dict = SimpleNamespace(
+        embedding_name="EmbEmptyDict",
+        embedding_store={"Inswapper128ArcFace": np.array([0.5, 0.5], dtype=np.float32)},
+        kv_map_list=None,
+        kv_map={},
+        kv_alignment=KV_ALIGNMENT_VERSION,
+    )
+    emb_empty_list = SimpleNamespace(
+        embedding_name="EmbEmptyList",
+        embedding_store={"Inswapper128ArcFace": np.array([0.2, 0.8], dtype=np.float32)},
+        kv_map_list=[],
+        kv_map=None,
+        kv_alignment=KV_ALIGNMENT_VERSION,
+    )
+
+    monkeypatch.setattr(
+        save_load_actions, "sanitize_markers_dictionary", lambda _mw, m: m
+    )
+    monkeypatch.setattr(save_load_actions, "sanitize_state_dictionary", lambda d, _s: d)
+
+    mw = SimpleNamespace(
+        project_root_path=tmp_path,
+        control={},
+        parameters={},
+        target_faces={},
+        input_faces={},
+        target_videos={},
+        selected_video_button=None,
+        selected_target_face_id=None,
+        merged_embeddings={
+            "ea": emb_a,
+            "eb": emb_b,
+            "ed": emb_empty_dict,
+            "el": emb_empty_list,
+        },
+        embedding_tab_states=[],
+        embeddingTabs=None,
+        markers={},
+        issue_frames_by_face={},
+        dropped_frames=set(),
+        parameter_section_states={},
+        job_marker_pairs=[],
+        loaded_face_sets={},
+        swapfacesButton=MagicMock(isChecked=MagicMock(return_value=False)),
+        editFacesButton=MagicMock(isChecked=MagicMock(return_value=False)),
+        last_target_media_folder_path="",
+        last_input_media_folder_path="",
+        loaded_embedding_filename="",
+        video_processor=SimpleNamespace(media_path=""),
+    )
+
+    orig_save = save_load_actions._save_hashed_kv_payload
+    save_calls: list[dict] = []
+
+    def _spy_save(*a, **kw):
+        save_calls.append(a[1])
+        return orig_save(*a, **kw)
+
+    monkeypatch.setattr(save_load_actions, "_save_hashed_kv_payload", _spy_save)
+
+    data = job_manager_actions._serialize_job_data(mw)
+    assert len(save_calls) == 1
+    assert data["embeddings_data"]["ea"]["kv_map"] is not None
+    assert (
+        data["embeddings_data"]["ea"]["kv_map"]
+        == data["embeddings_data"]["eb"]["kv_map"]
+    )
+    assert data["embeddings_data"]["ed"]["kv_map"] is None
+    assert data["embeddings_data"]["el"]["kv_map"] is None

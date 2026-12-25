@@ -247,6 +247,17 @@ def warp_affine_fast(
     B, C, src_h, src_w = src.shape
 
     if isinstance(M, torch.Tensor):
+        if M.ndim == 3 and M.shape[0] > 1:
+            # Distinct per-batch transforms: delegate to Kornia's batched warp_affine
+            out = kgm.warp_affine(
+                src,
+                M.to(device=src.device, dtype=src.dtype),
+                dsize=(dst_h, dst_w),
+                mode=mode,
+                padding_mode=padding_mode,
+                align_corners=align_corners,
+            )
+            return out.squeeze(0) if squeezed else out
         if M.device.type == "cuda":
             from app.processors.utils import platform_support
 
@@ -255,23 +266,18 @@ def warp_affine_fast(
             M_np = M.detach().cpu().numpy()
     else:
         M_np = np.asarray(M)
-    if M_np.ndim == 3:
-        if M_np.shape[0] > 1:
+        if M_np.ndim == 3 and M_np.shape[0] > 1:
             # Distinct per-batch transforms: delegate to Kornia's batched warp_affine
-            M_t = (
-                M.to(device=src.device, dtype=src.dtype)
-                if isinstance(M, torch.Tensor)
-                else torch.from_numpy(M_np).to(device=src.device, dtype=src.dtype)
-            )
             out = kgm.warp_affine(
                 src,
-                M_t,
+                torch.from_numpy(M_np).to(device=src.device, dtype=src.dtype),
                 dsize=(dst_h, dst_w),
                 mode=mode,
                 padding_mode=padding_mode,
                 align_corners=align_corners,
             )
             return out.squeeze(0) if squeezed else out
+    if M_np.ndim == 3:
         M_np = M_np[0]
 
     M_64 = np.asarray(M_np[:2, :3], dtype=np.float64)
