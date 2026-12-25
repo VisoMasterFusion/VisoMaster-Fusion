@@ -351,12 +351,112 @@ def test_denoiser_maps_are_extracted_as_for_the_same_photos(
     click_set(window, face_set)
     wait_until(lambda: by_set.assigned_kv_map)
 
-    assert sorted(extracted) == sorted(face_set.photo_paths)
+    # Identical photos already cached in window.input_faces are reused without re-running KVExtractor
+    assert extracted == []
     names = {path.name for path in face_set.path.iterdir()}
     assert names == {"faceset.json", *face_set.files}  # K/V maps are never stored
     for name in ("k", "v"):
         assert torch.equal(
             by_set.assigned_kv_map["layer"][name],
+            by_hand.assigned_kv_map["layer"][name],
+        )
+
+    # A Face Set with brand-new photos (no matching cached donor card) still extracts normally
+    fresh_photos = make_photos(tmp_path / "fresh_photos", 2, first_seed=50)
+    fresh_set = save_set(window, "FreshSet", fresh_photos)
+    by_fresh = add_target(window, "c")
+    by_fresh.click()
+    click_set(window, fresh_set)
+    wait_until(lambda: by_fresh.assigned_kv_map)
+    assert sorted(extracted) == sorted(fresh_set.photo_paths)
+
+
+def test_clicking_face_set_with_cached_donors_does_zero_gui_thread_disk_io(
+    window, monkeypatch, tmp_path
+):
+    """Clicking a Face Set with cached donors must never run SHA-256 or KV reuse on the
+    Qt GUI thread — neither when Denoiser is OFF nor when Denoiser is ON."""
+    photos = make_photos(tmp_path / "photos", 2)
+
+    def kv_map(path):
+        seed = int(cv2.imread(path).astype(np.int64).sum())
+        generator = torch.Generator().manual_seed(seed)
+        return {
+            "layer": {
+                "k": torch.rand(1, 1024, 8, generator=generator),
+                "v": torch.rand(1, 1024, 8, generator=generator),
+            }
+        }
+
+    extracted = []
+
+    def extract(path, unload_after=True):
+        extracted.append(path)
+        return kv_map(path)
+
+    window.function_worker = SimpleNamespace(
+        denoiser_kv_extraction_lock=torch.multiprocessing.Lock(),
+        get_kv_map_for_face=extract,
+        unload_denoiser_kv_extractor=lambda: None,
+    )
+    monkeypatch.setattr(
+        widget_components,
+        "prepare_input_face_pil_512_ffhq",
+        lambda card, _mw=None: card.media_path,
+    )
+    window.control["DenoiserUNetEnableBeforeRestorersToggle"] = True
+
+    load_photos(window, photos)
+    by_hand = add_target(window, "a")
+    by_hand.click()
+    click_photos(window, monkeypatch, photos)
+    wait_until(lambda: by_hand.assigned_kv_map)
+    extracted.clear()
+
+    face_set_off = save_set(window, "SetOff", photos)
+    face_set_on = save_set(window, "SetOn", photos)
+
+    reuse_threads: list[int] = []
+    sha_threads: list[int] = []
+    main_tid = threading.main_thread().ident
+    orig_reuse = widget_components.reuse_cached_kv_for_input_faces
+    orig_sha = face_sets.file_sha256
+
+    def spy_reuse(*args, **kwargs):
+        tid = threading.get_ident()
+        reuse_threads.append(tid)
+        assert tid != main_tid, "reuse_cached_kv_for_input_faces ran on GUI thread"
+        return orig_reuse(*args, **kwargs)
+
+    def spy_sha(*args, **kwargs):
+        tid = threading.get_ident()
+        sha_threads.append(tid)
+        assert tid != main_tid, "file_sha256 ran on GUI thread"
+        return orig_sha(*args, **kwargs)
+
+    monkeypatch.setattr(widget_components, "reuse_cached_kv_for_input_faces", spy_reuse)
+    monkeypatch.setattr(face_sets, "file_sha256", spy_sha)
+
+    # 1. Denoiser OFF: clicking a Face Set must do ZERO reuse/SHA-256 work anywhere
+    window.control["DenoiserUNetEnableBeforeRestorersToggle"] = False
+    target_off = add_target(window, "off")
+    target_off.click()
+    click_set(window, face_set_off)
+    assert reuse_threads == []
+    assert sha_threads == []
+
+    # 2. Denoiser ON: reuse runs strictly off the GUI thread and avoids KVExtractor
+    window.control["DenoiserUNetEnableBeforeRestorersToggle"] = True
+    target_on = add_target(window, "on")
+    target_on.click()
+    click_set(window, face_set_on)
+    wait_until(lambda: target_on.assigned_kv_map)
+    assert extracted == []
+    assert len(reuse_threads) >= 1 and all(tid != main_tid for tid in reuse_threads)
+    assert len(sha_threads) >= 1 and all(tid != main_tid for tid in sha_threads)
+    for name in ("k", "v"):
+        assert torch.equal(
+            target_on.assigned_kv_map["layer"][name],
             by_hand.assigned_kv_map["layer"][name],
         )
 
@@ -829,7 +929,13 @@ def gui_reads_nothing(monkeypatch):
         monkeypatch.setattr(owner, name, checked)
 
     def install():
-        for name in ("read_face_set", "list_face_sets", "create_face_set"):
+        for name in (
+            "read_face_set",
+            "list_face_sets",
+            "create_face_set",
+            "file_sha256",
+            "_sha256",
+        ):
             forbid(face_sets, name)
         forbid(Path, "is_file")
         forbid(face_set_actions.os.path, "isfile")

@@ -8,7 +8,6 @@ from collections import OrderedDict
 
 import torch
 import numpy as np
-import kornia.geometry.transform as kgm
 from torchvision.transforms import v2
 
 if TYPE_CHECKING:
@@ -570,49 +569,19 @@ class FaceDenoiser:
                     atol=1e-4,
                 )
                 if not is_identity_512:
-                    m_fwd = (
-                        torch.from_numpy(ffhq_tform.params[0:2])
-                        .to(
-                            device=orig_512_u8.device,
-                            dtype=torch.float32,
-                            non_blocking=True,
-                        )
-                        .unsqueeze(0)
-                    )
-                    warped_in = kgm.warp_affine(
-                        orig_512_u8.unsqueeze(0).to(
-                            dtype=torch.float32, non_blocking=True
-                        ),
-                        m_fwd,
+                    m_fwd_np = np.asarray(ffhq_tform.params[0:2], dtype=np.float64)
+                    warped_in = faceutil.warp_affine_fast(
+                        orig_512_u8.to(dtype=torch.float32, non_blocking=True),
+                        m_fwd_np,
                         dsize=(target_proc_dim, target_proc_dim),
                         mode="bilinear",
                         padding_mode="border",
                         align_corners=True,
-                    ).squeeze(0)
+                    )
                     image_to_process_cxhxw_uint8 = (
                         warped_in.round_().clamp_(0.0, 255.0).to(orig_512_u8.dtype)
                     )
-                    if ENABLE_COLOR_MATCH:
-                        ones_fwd = torch.zeros(
-                            (1, 1, target_proc_dim, target_proc_dim),
-                            dtype=torch.float32,
-                            device=m_fwd.device,
-                        )
-                        ones_fwd[:, :, 1:-1, 1:-1] = 1.0
-                        fwd_valid_mask = (
-                            kgm.warp_affine(
-                                ones_fwd,
-                                m_fwd,
-                                dsize=(target_proc_dim, target_proc_dim),
-                                mode="bilinear",
-                                padding_mode="zeros",
-                                align_corners=True,
-                            )
-                            .squeeze(0)
-                            .clamp_(0.0, 1.0)
-                        )
-                        del ones_fwd
-                    del warped_in, m_fwd
+                    del warped_in
                     did_ffhq_warp = True
 
         h_proc: int = image_to_process_cxhxw_uint8.shape[1]
@@ -1423,6 +1392,22 @@ class FaceDenoiser:
                 non_blocking=True,
             )
             res_tensor: torch.Tensor = image_after_postproc_float_0_1 * 255.0
+            if did_ffhq_warp and ffhq_tform is not None:
+                ones_fwd = torch.zeros(
+                    (1, target_proc_dim, target_proc_dim),
+                    dtype=torch.float32,
+                    device=image_after_postproc_float_0_1.device,
+                )
+                ones_fwd[:, 1:-1, 1:-1] = 1.0
+                fwd_valid_mask = faceutil.warp_affine_fast(
+                    ones_fwd,
+                    np.asarray(ffhq_tform.params[0:2], dtype=np.float64),
+                    dsize=(target_proc_dim, target_proc_dim),
+                    mode="bilinear",
+                    padding_mode="zeros",
+                    align_corners=True,
+                ).clamp_(0.0, 1.0)
+                del ones_fwd
 
             try:
                 matched_result: torch.Tensor = (
@@ -1445,30 +1430,23 @@ class FaceDenoiser:
 
         # --- INVERSE FFHQ UNWARP IN FLOAT32 [0, 1] (BEFORE SHARPENING & MICRO-GRAIN) ---
         if did_ffhq_warp and ffhq_tform is not None:
-            m_inv = (
-                torch.from_numpy(ffhq_tform.inverse.params[0:2])
-                .to(
-                    device=image_after_postproc_float_0_1.device,
-                    dtype=torch.float32,
-                    non_blocking=True,
-                )
-                .unsqueeze(0)
-            )
-            unwarped_f = kgm.warp_affine(
-                image_after_postproc_float_0_1.unsqueeze(0),
-                m_inv,
+            m_inv_np = np.asarray(ffhq_tform.inverse.params[0:2], dtype=np.float64)
+            unwarped_f = faceutil.warp_affine_fast(
+                image_after_postproc_float_0_1,
+                m_inv_np,
                 dsize=(target_proc_dim, target_proc_dim),
                 mode="bilinear",
                 padding_mode="border",
                 align_corners=True,
-            ).squeeze(0)
+            )
             valid_mask = faceutil.build_feathered_warp_valid_mask(
                 target_proc_dim,
                 target_proc_dim,
-                m_inv,
+                m_inv_np,
                 (target_proc_dim, target_proc_dim),
                 inset=2,
                 feather=8,
+                device=unwarped_f.device,
             )
             orig_512_f01 = orig_512_u8.to(
                 device=unwarped_f.device,
@@ -1478,7 +1456,7 @@ class FaceDenoiser:
             image_after_postproc_float_0_1 = torch.lerp(
                 orig_512_f01, unwarped_f, valid_mask
             ).clamp_(0.0, 1.0)
-            del unwarped_f, valid_mask, orig_512_f01, m_inv
+            del unwarped_f, valid_mask, orig_512_f01
 
         # --- PIXEL SHARPENING (Crop Space, With Controllable Amplitude Coring) ---
         if ENABLE_PIXEL_SHARPENING:

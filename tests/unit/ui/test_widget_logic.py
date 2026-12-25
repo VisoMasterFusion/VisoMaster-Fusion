@@ -1770,3 +1770,345 @@ def test_calculate_assigned_input_embedding_gui_thread_offloads_kv_extraction(
     assert tf.assigned_kv_map is None
     assert mw.current_kv_tensors_map is None
     assert not publish_done.is_set()
+
+
+def test_reuse_cached_kv_skips_unmatched_sizes_and_stats_once(tmp_path, monkeypatch):
+    """Unmatched size buckets are never SHA-256 hashed and matched files are stat'd once."""
+    import os
+    from types import SimpleNamespace
+    import torch
+    from app.helpers import face_sets
+    from app.processors.face_denoiser import KV_ALIGNMENT_VERSION
+    from app.ui.widgets import widget_components as wc
+
+    donor_path = tmp_path / "donor.png"
+    match_path = tmp_path / "match.png"
+    other_b = tmp_path / "other_b.png"
+    other_c = tmp_path / "other_c.png"
+    payload_100 = b"X" * 100
+    donor_path.write_bytes(payload_100)
+    match_path.write_bytes(payload_100)
+    other_b.write_bytes(b"B" * 200)
+    other_c.write_bytes(b"C" * 300)
+
+    kv_donor = {"l0": {"k": torch.ones((1, 2)), "v": torch.ones((1, 2))}}
+    donor = SimpleNamespace(
+        face_id="d1",
+        media_path=str(donor_path),
+        kv_map=kv_donor,
+        kv_alignment=KV_ALIGNMENT_VERSION,
+        embedding_store={},
+    )
+    btn_match = SimpleNamespace(
+        face_id="m1",
+        media_path=str(match_path),
+        kv_map=None,
+        kv_alignment=None,
+        embedding_store={},
+    )
+    btn_b = SimpleNamespace(
+        face_id="m2",
+        media_path=str(other_b),
+        kv_map=None,
+        kv_alignment=None,
+        embedding_store={},
+    )
+    btn_c = SimpleNamespace(
+        face_id="m3",
+        media_path=str(other_c),
+        kv_map=None,
+        kv_alignment=None,
+        embedding_store={},
+    )
+    mw = SimpleNamespace(
+        input_faces={"d1": donor, "m1": btn_match, "m2": btn_b, "m3": btn_c}
+    )
+
+    hashed_paths: list[str] = []
+    stat_counts: dict[str, int] = {}
+    orig_sha = face_sets.file_sha256
+    orig_stat = os.stat
+
+    def _spy_sha(p):
+        hashed_paths.append(str(p))
+        return orig_sha(p)
+
+    def _spy_stat(p, *a, **kw):
+        key = str(p)
+        stat_counts[key] = stat_counts.get(key, 0) + 1
+        return orig_stat(p, *a, **kw)
+
+    monkeypatch.setattr(face_sets, "file_sha256", _spy_sha)
+    monkeypatch.setattr(wc.os, "stat", _spy_stat)
+
+    reused = wc.reuse_cached_kv_for_input_faces(mw, [btn_match, btn_b, btn_c])
+    assert reused == 1
+    assert btn_match.kv_map is kv_donor
+    assert btn_match.kv_alignment == KV_ALIGNMENT_VERSION
+    assert btn_b.kv_map is None and btn_c.kv_map is None
+    assert set(hashed_paths) == {str(donor_path), str(match_path)}
+    assert stat_counts[str(donor_path)] == 1
+    assert stat_counts[str(match_path)] == 1
+    assert stat_counts[str(other_b)] == 1
+    assert stat_counts[str(other_c)] == 1
+
+
+def test_reuse_cached_kv_thread_safety_dict_mutation_and_donor_toctou(
+    tmp_path, monkeypatch
+):
+    """reuse_cached_kv_for_input_faces retries concurrent dict mutation and snapshots
+    donor state before I/O so clearing the donor mid-I/O never copies None or torn data."""
+    from types import SimpleNamespace
+    import torch
+    from app.helpers import face_sets
+    from app.processors.face_denoiser import KV_ALIGNMENT_VERSION
+    from app.ui.widgets import widget_components as wc
+
+    donor_path = tmp_path / "donor.png"
+    target_path = tmp_path / "target.png"
+    data = b"IDENTICAL-BYTES-FOR-TOCTOU"
+    donor_path.write_bytes(data)
+    target_path.write_bytes(data)
+
+    kv_donor = {"l0": {"k": torch.full((1, 2), 3.0), "v": torch.full((1, 2), 4.0)}}
+    donor = SimpleNamespace(
+        face_id="d1",
+        media_path=str(donor_path),
+        kv_map=kv_donor,
+        kv_alignment=KV_ALIGNMENT_VERSION,
+        embedding_store={},
+    )
+    target = SimpleNamespace(
+        face_id="t1",
+        media_path=str(target_path),
+        kv_map=None,
+        kv_alignment=None,
+        embedding_store={},
+    )
+
+    class _FlakyDict(dict):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self.calls = 0
+
+        def values(self):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("dictionary changed size during iteration")
+            return super().values()
+
+    flaky_faces = _FlakyDict(d1=donor, t1=target)
+    mw = SimpleNamespace(input_faces=flaky_faces)
+
+    orig_sha = face_sets.file_sha256
+
+    def _toctou_sha(p):
+        digest = orig_sha(p)
+        # Simulate GUI thread removing/clearing the donor card mid-I/O
+        donor.kv_map = None
+        donor.kv_alignment = None
+        return digest
+
+    monkeypatch.setattr(face_sets, "file_sha256", _toctou_sha)
+
+    reused = wc.reuse_cached_kv_for_input_faces(mw, [target])
+    assert flaky_faces.calls == 2
+    assert reused == 1
+    assert target.kv_map is kv_donor
+    assert target.kv_alignment == KV_ALIGNMENT_VERSION
+
+
+def test_reuse_cached_kv_guards_overwritten_donor_and_mismatched_kps5(tmp_path):
+    """Overwritten donor files (even same byte length) and mismatched kps_5 must not
+    cause stale or misaligned K/V maps to be reused."""
+    from types import SimpleNamespace
+    import numpy as np
+    import torch
+    from app.helpers import face_sets
+    from app.processors.face_denoiser import KV_ALIGNMENT_VERSION
+    from app.ui.widgets import widget_components as wc
+
+    donor_path = tmp_path / "donor.png"
+    old_copy_path = tmp_path / "old_copy.png"
+    new_copy_path = tmp_path / "new_copy.png"
+    bytes_old = b"A" * 64
+    bytes_new = b"B" * 64
+    donor_path.write_bytes(bytes_old)
+    old_copy_path.write_bytes(bytes_old)
+    new_copy_path.write_bytes(bytes_new)
+
+    base_kps = np.array(
+        [[100.0, 100.0], [200.0, 100.0], [150.0, 150.0], [115.0, 200.0], [185.0, 200.0]],
+        dtype=np.float32,
+    )
+    shifted_kps = base_kps + np.array([[25.0, -15.0]], dtype=np.float32)
+    close_kps = base_kps + np.array([[0.5, -0.5]], dtype=np.float32)
+
+    kv_donor = {"l0": {"k": torch.ones((1, 2)), "v": torch.ones((1, 2))}}
+    donor = SimpleNamespace(
+        face_id="d1",
+        media_path=str(donor_path),
+        kv_map=None,
+        kv_alignment=None,
+        embedding_store={"kps_5": base_kps.copy()},
+    )
+    # Record extraction-time digest before overwriting donor_path on disk
+    wc._publish_input_face_kv(
+        donor,
+        kv_donor,
+        extracted_size=len(bytes_old),
+        extracted_sha256=face_sets.file_sha256(donor_path),
+    )
+    # Overwrite donor file in place with DIFFERENT bytes of the EXACT SAME size
+    donor_path.write_bytes(bytes_new)
+
+    card_new_bytes = SimpleNamespace(
+        face_id="c_new",
+        media_path=str(new_copy_path),
+        kv_map=None,
+        kv_alignment=None,
+        embedding_store={"kps_5": base_kps.copy()},
+    )
+    card_old_shifted = SimpleNamespace(
+        face_id="c_shift",
+        media_path=str(old_copy_path),
+        kv_map=None,
+        kv_alignment=None,
+        embedding_store={"kps_5": shifted_kps},
+    )
+    card_old_close = SimpleNamespace(
+        face_id="c_close",
+        media_path=str(old_copy_path),
+        kv_map=None,
+        kv_alignment=None,
+        embedding_store={"kps_5": close_kps},
+    )
+    mw = SimpleNamespace(
+        input_faces={
+            "d1": donor,
+            "c_new": card_new_bytes,
+            "c_shift": card_old_shifted,
+            "c_close": card_old_close,
+        }
+    )
+
+    reused = wc.reuse_cached_kv_for_input_faces(
+        mw, [card_new_bytes, card_old_shifted, card_old_close]
+    )
+    assert reused == 1
+    assert card_new_bytes.kv_map is None
+    assert card_old_shifted.kv_map is None
+    assert card_old_close.kv_map is kv_donor
+    assert card_old_close.kv_alignment == KV_ALIGNMENT_VERSION
+
+
+def test_calculate_assigned_input_embedding_gui_reuses_donor_off_thread(
+    tmp_path, monkeypatch
+):
+    """On the Qt GUI thread, calculate_assigned_input_embedding with cached donors must
+    run KV reuse off-thread and never invoke file_sha256 or reuse on the GUI thread."""
+    import threading
+    from types import SimpleNamespace
+    from typing import Any, cast
+    import numpy as np
+    import torch
+    from PySide6 import QtCore, QtWidgets
+    from app.helpers import face_sets
+    from app.processors.face_denoiser import KV_ALIGNMENT_VERSION
+    from app.ui.widgets import widget_components as wc
+
+    _app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    gui_tid = threading.get_ident()
+
+    donor_path = tmp_path / "donor.png"
+    target_path = tmp_path / "copy.png"
+    donor_path.write_bytes(b"same-image-bytes-1234")
+    target_path.write_bytes(b"same-image-bytes-1234")
+
+    donor_kv = {"l0": {"k": torch.full((1, 2), 6.0), "v": torch.full((1, 2), 8.0)}}
+    donor_btn = SimpleNamespace(
+        face_id="donor",
+        media_path=str(donor_path),
+        kv_map=donor_kv,
+        kv_alignment=KV_ALIGNMENT_VERSION,
+        embedding_store={"Inswapper128ArcFace": np.ones(4, dtype=np.float32)},
+    )
+    target_btn = SimpleNamespace(
+        face_id="copy",
+        media_path=str(target_path),
+        kv_map=None,
+        kv_alignment=None,
+        embedding_store={"Inswapper128ArcFace": np.ones(4, dtype=np.float32)},
+    )
+
+    reuse_tids: list[int] = []
+    sha_tids: list[int] = []
+    extract_calls = 0
+    publish_done = threading.Event()
+    orig_reuse = wc.reuse_cached_kv_for_input_faces
+    orig_sha = face_sets.file_sha256
+
+    def _spy_reuse(*a, **kw):
+        reuse_tids.append(threading.get_ident())
+        return orig_reuse(*a, **kw)
+
+    def _spy_sha(*a, **kw):
+        sha_tids.append(threading.get_ident())
+        return orig_sha(*a, **kw)
+
+    def _fail_extract(*_a, **_kw):
+        nonlocal extract_calls
+        extract_calls += 1
+        raise AssertionError("get_kv_map_for_face should not run when donor matches")
+
+    monkeypatch.setattr(wc, "reuse_cached_kv_for_input_faces", _spy_reuse)
+    monkeypatch.setattr(face_sets, "file_sha256", _spy_sha)
+    monkeypatch.setattr(
+        wc.common_widget_actions,
+        "refresh_frame",
+        lambda _mw: publish_done.set(),
+    )
+
+    mw = SimpleNamespace(
+        control={
+            "EmbMergeMethodSelection": "Mean",
+            "DenoiserUNetEnableBeforeRestorersToggle": True,
+            "AverageKVToggle": False,
+        },
+        input_faces={"donor": donor_btn, "copy": target_btn},
+        merged_embeddings={},
+        embedding_tab_states=[],
+        selected_target_face_id="tf1",
+        current_kv_tensors_map=None,
+        models_processor=SimpleNamespace(device="cpu"),
+        function_worker=SimpleNamespace(
+            denoiser_kv_extraction_lock=threading.Lock(),
+            get_kv_map_for_face=_fail_extract,
+            unload_denoiser_kv_extractor=lambda: None,
+        ),
+        video_processor=SimpleNamespace(ui_state_is_dirty=False),
+    )
+
+    tf = wc.TargetFaceCardButton.__new__(wc.TargetFaceCardButton)
+    tf.face_id = "tf1"
+    tf.main_window = cast(Any, mw)
+    tf.assigned_input_faces = {"copy": target_btn.embedding_store}
+    tf.assigned_merged_embeddings = {}
+    tf.assigned_input_embedding = {}
+    tf.assigned_kv_map = None
+    tf._assigned_kv_average_mode = None
+    tf.kv_data_color_transferred = False
+
+    tf.calculate_assigned_input_embedding()
+    deadline = QtCore.QElapsedTimer()
+    deadline.start()
+    while not publish_done.is_set() and deadline.elapsed() < 5000:
+        _app.processEvents()
+        threading.Event().wait(0.01)
+
+    assert publish_done.is_set()
+    assert extract_calls == 0
+    assert len(reuse_tids) == 1 and reuse_tids[0] != gui_tid
+    assert len(sha_tids) >= 1 and all(tid != gui_tid for tid in sha_tids)
+    assert target_btn.kv_map is donor_kv
+    assert tf.assigned_kv_map is not None

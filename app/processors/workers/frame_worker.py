@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from skimage import transform as trans
-import kornia.geometry.transform as kgm
 
 from torchvision.transforms import v2
 import torchvision
@@ -1283,7 +1282,7 @@ class FrameWorker(threading.Thread):
     ):
         """
         Applies the similarity transform to extract aligned face crops at four resolutions.
-        OPTIMIZED: GPU warping directly from transformation matrix using Kornia.
+        OPTIMIZED: GPU warping directly from transformation matrix using warp_affine_fast.
 
         Args:
             tform:       Fitted ``SimilarityTransform`` from ``get_face_similarity_tform``.
@@ -1309,19 +1308,20 @@ class FrameWorker(threading.Thread):
                 else img[:, :, ry1:ry2, rx1:rx2]
             )
             img_b = src_slice.unsqueeze(0) if src_slice.dim() == 3 else src_slice
-            M_tensor = torch.from_numpy(M_roi).float().unsqueeze(0).to(img.device)
+            M_warp = M_roi
         else:
             img_b = img.unsqueeze(0) if img.dim() == 3 else img
-            M_tensor = torch.from_numpy(M_np).float().unsqueeze(0).to(img.device)
+            M_warp = M_np
 
-        # Cast only the localized face ROI to float32 for Kornia's grid_sample
+        # Cast only the localized face ROI to float32 for grid_sample
         img_b_float = img_b.float()
 
-        original_face_512 = kgm.warp_affine(
+        original_face_512 = faceutil.warp_affine_fast(
             img_b_float,
-            M_tensor,
+            M_warp,
             dsize=(512, 512),
             mode=interp_mode,
+            padding_mode="zeros",
             align_corners=True,
         ).squeeze(0)
 

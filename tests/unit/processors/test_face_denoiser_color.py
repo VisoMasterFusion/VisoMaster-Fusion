@@ -393,8 +393,13 @@ def test_denoiser_ffhq_alignment_border_padding_and_skips_identity(monkeypatch):
     uniform_face = torch.full((3, 512, 512), 160, dtype=torch.uint8)
     inswapper_dst = faceutil.get_arcface_template(512, "inswapper128")[0]
 
-    # 1. Non-FFHQ inswapper128 blend_dst -> border-padded forward & inverse warps, zero black pixels
-    with patch.object(kgm, "warp_affine", wraps=kgm.warp_affine) as spy_warp_ins:
+    # 1. Non-FFHQ inswapper128 blend_dst -> border-padded forward & inverse warps via warp_affine_fast (never kgm)
+    with (
+        patch.object(
+            faceutil, "warp_affine_fast", wraps=faceutil.warp_affine_fast
+        ) as spy_warp_ins,
+        patch.object(kgm, "warp_affine", wraps=kgm.warp_affine) as spy_kgm_ins,
+    ):
         out = denoiser.apply_denoiser_unet(
             uniform_face,
             reference_kv_map=None,
@@ -405,14 +410,20 @@ def test_denoiser_ffhq_alignment_border_padding_and_skips_identity(monkeypatch):
             blend_dst=inswapper_dst,
         )
         assert spy_warp_ins.call_count >= 2
+        assert spy_kgm_ins.call_count == 0
     assert len(captured_vae_in) == 1
     # VAE input must contain no black (-1.0) zero-padded pixels
     assert float(captured_vae_in[0].min().item()) > 0.1
     # Output must have no black bottom/side edges
     assert int(out.min().item()) >= 150
 
-    # 2. FFHQ blend_dst at 512x512 -> skips warp_affine completely
-    with patch.object(kgm, "warp_affine", wraps=kgm.warp_affine) as spy_warp:
+    # 2. FFHQ blend_dst at 512x512 -> skips warp_affine_fast completely
+    with (
+        patch.object(
+            faceutil, "warp_affine_fast", wraps=faceutil.warp_affine_fast
+        ) as spy_warp,
+        patch.object(kgm, "warp_affine", wraps=kgm.warp_affine) as spy_kgm,
+    ):
         out_id = denoiser.apply_denoiser_unet(
             uniform_face,
             reference_kv_map=None,
@@ -423,6 +434,7 @@ def test_denoiser_ffhq_alignment_border_padding_and_skips_identity(monkeypatch):
             blend_dst=FFHQ_KPS,
         )
         assert spy_warp.call_count == 0
+        assert spy_kgm.call_count == 0
         assert int(out_id.min().item()) >= 155
 
 
@@ -470,7 +482,12 @@ def test_denoiser_post_unwarp_sharpening_grain_profile_guard_and_feathered_mask(
     # 1. Profile template src1 has high residual error -> skips FFHQ warp entirely
     gh_src1 = faceutil.src1.copy() * (512.0 / 112.0)
     face = torch.full((3, 512, 512), 150, dtype=torch.uint8)
-    with patch.object(kgm, "warp_affine", wraps=kgm.warp_affine) as spy_warp:
+    with (
+        patch.object(
+            faceutil, "warp_affine_fast", wraps=faceutil.warp_affine_fast
+        ) as spy_warp,
+        patch.object(kgm, "warp_affine", wraps=kgm.warp_affine) as spy_kgm,
+    ):
         out_prof = denoiser.apply_denoiser_unet(
             face,
             reference_kv_map=None,
@@ -481,6 +498,7 @@ def test_denoiser_post_unwarp_sharpening_grain_profile_guard_and_feathered_mask(
             blend_dst=gh_src1,
         )
         assert spy_warp.call_count == 0
+        assert spy_kgm.call_count == 0
         assert int(out_prof.min().item()) >= 148
 
     # 2. Non-FFHQ inswapper128 + color_mask + micro_grain: color_mask is NOT warped,
@@ -490,7 +508,12 @@ def test_denoiser_post_unwarp_sharpening_grain_profile_guard_and_feathered_mask(
     crop_mask[:, 150:360, 150:360] = 1.0
     crop_mask_ref = crop_mask.clone()
 
-    with patch.object(kgm, "warp_affine", wraps=kgm.warp_affine) as spy_warp_grain:
+    with (
+        patch.object(
+            faceutil, "warp_affine_fast", wraps=faceutil.warp_affine_fast
+        ) as spy_warp_grain,
+        patch.object(kgm, "warp_affine", wraps=kgm.warp_affine) as spy_kgm_grain,
+    ):
         out_grain = denoiser.apply_denoiser_unet(
             face,
             reference_kv_map=None,
@@ -504,6 +527,26 @@ def test_denoiser_post_unwarp_sharpening_grain_profile_guard_and_feathered_mask(
         )
         # 3 warps total: forward image, inverse image, inverse valid_mask (no color_mask warp)
         assert spy_warp_grain.call_count == 3
+        assert spy_kgm_grain.call_count == 0
+
+    # 2b. With enable_color_correction=True: lazy fwd_valid_mask adds the 4th warp_affine_fast
+    with (
+        patch.object(
+            faceutil, "warp_affine_fast", wraps=faceutil.warp_affine_fast
+        ) as spy_warp_cc,
+        patch.object(kgm, "warp_affine", wraps=kgm.warp_affine) as spy_kgm_cc,
+    ):
+        denoiser.apply_denoiser_unet(
+            face,
+            reference_kv_map=None,
+            use_reference_exclusive_path=False,
+            denoiser_mode="Single Step (Fast)",
+            denoiser_single_step_t=1,
+            enable_color_correction=True,
+            blend_dst=inswapper_dst,
+        )
+        assert spy_warp_cc.call_count == 4
+        assert spy_kgm_cc.call_count == 0
 
     assert torch.equal(crop_mask, crop_mask_ref)
     # Grain inside crop_mask has noticeable variance; outside mask stays uniform 150

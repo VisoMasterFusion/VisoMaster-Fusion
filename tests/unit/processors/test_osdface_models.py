@@ -975,10 +975,15 @@ def test_swapper_template_selection_and_restorer_blend_dst_sync():
     assert np.allclose(tf_gh_prof._swapper_template_dst, expected_gh_src1, atol=1e-3)
 
     # Identity Blend alignment (CSCS: blend_dst == FFHQ_KPS on 512x512 crop) must skip
-    # both forward and inverse Kornia warp_affine calls completely
+    # both forward and inverse affine warps completely
     import kornia.geometry.transform as kgm
 
-    with patch.object(kgm, "warp_affine", wraps=kgm.warp_affine) as spy_warp:
+    with (
+        patch.object(
+            faceutil, "warp_affine_fast", wraps=faceutil.warp_affine_fast
+        ) as spy_fast,
+        patch.object(kgm, "warp_affine", wraps=kgm.warp_affine) as spy_warp,
+    ):
         fr.apply_facerestorer(
             face,
             "Blend",
@@ -988,6 +993,7 @@ def test_swapper_template_selection_and_restorer_blend_dst_sync():
             50.0,
             blend_dst=FFHQ_KPS.copy(),
         )
+        assert spy_fast.call_count == 0
         assert spy_warp.call_count == 0
 
 

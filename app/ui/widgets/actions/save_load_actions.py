@@ -646,33 +646,41 @@ def save_embeddings_to_file(main_window: "MainWindow", save_as=False):
 
     # Build a list of dicts, each containing the embedding name, embedding_store, and kv_map path
     embeddings_list = []
+    saved_kv_cache: dict[tuple[str, int, str | None], str] = {}
     for embedding_id, embed_button in main_window.merged_embeddings.items():
         kv_map_path = None
         # Check for either the new list format or the legacy map format
-        kv_payload_to_save = getattr(embed_button, "kv_map_list", None) or getattr(
-            embed_button, "kv_map", None
-        )
+        kv_list = getattr(embed_button, "kv_map_list", None)
+        kv_single = getattr(embed_button, "kv_map", None)
+        kv_payload_to_save = kv_list or kv_single
 
-        if kv_payload_to_save is not None:
+        if kv_payload_to_save:
             try:
                 from app.processors.face_denoiser import KV_ALIGNMENT_KEY
 
-                # Save whatever payload we found (either a List[Dict] or a Dict)
-                payload: dict[str, Any] = (
-                    {"kv_map_list": kv_payload_to_save}
-                    if getattr(embed_button, "kv_map_list", None)
-                    else {"kv_map": kv_payload_to_save}
-                )
                 kv_align = getattr(embed_button, "kv_alignment", None)
-                if kv_align:
-                    payload[KV_ALIGNMENT_KEY] = kv_align
-                # Optimize: Route through hashing helper to deduplicate and register
-                kv_map_path = _save_hashed_kv_payload(
-                    main_window,
-                    payload,
-                    "reference_kv_data",
-                    parent_file_paths=str(embedding_filename),
-                )
+                kind = "embed_list" if kv_list else "embed_map"
+                cache_key = (kind, id(kv_payload_to_save), kv_align)
+                if cache_key in saved_kv_cache:
+                    kv_map_path = saved_kv_cache[cache_key]
+                else:
+                    # Save whatever payload we found (either a List[Dict] or a Dict)
+                    payload: dict[str, Any] = (
+                        {"kv_map_list": kv_payload_to_save}
+                        if kv_list
+                        else {"kv_map": kv_payload_to_save}
+                    )
+                    if kv_align:
+                        payload[KV_ALIGNMENT_KEY] = kv_align
+                    # Optimize: Route through hashing helper to deduplicate and register
+                    kv_map_path = _save_hashed_kv_payload(
+                        main_window,
+                        payload,
+                        "reference_kv_data",
+                        parent_file_paths=str(embedding_filename),
+                    )
+                    if kv_map_path:
+                        saved_kv_cache[cache_key] = kv_map_path
             except Exception as e:
                 print(
                     f"[ERROR] Error saving hashed K/V map for embedding {embedding_id}: {e}"
@@ -1118,6 +1126,7 @@ def load_saved_workspace(
             QtWidgets.QApplication.processEvents()
             list_view_actions._finalize_input_faces_loading(main_window)
 
+            loaded_kv_payload_cache: dict[str, Any] = {}
             for face_id, input_face_data in data.get("input_faces_data", {}).items():
                 if face_id in main_window.input_faces:
                     input_face_button = main_window.input_faces[face_id]
@@ -1133,9 +1142,16 @@ def load_saved_workspace(
                                 KV_ALIGNMENT_VERSION,
                             )
 
-                            payload = torch.load(
-                                kv_map_path, map_location="cpu", weights_only=True
+                            norm_kv_path = os.path.normcase(
+                                os.path.abspath(kv_map_path)
                             )
+                            if norm_kv_path in loaded_kv_payload_cache:
+                                payload = loaded_kv_payload_cache[norm_kv_path]
+                            else:
+                                payload = torch.load(
+                                    kv_map_path, map_location="cpu", weights_only=True
+                                )
+                                loaded_kv_payload_cache[norm_kv_path] = payload
                             kv_align = (
                                 payload.get(KV_ALIGNMENT_KEY)
                                 if isinstance(payload, dict)
@@ -1158,16 +1174,20 @@ def load_saved_workspace(
                             if kv_align != KV_ALIGNMENT_VERSION and can_reextract:
                                 input_face_button.kv_map = None
                                 input_face_button.kv_alignment = None
+                                input_face_button._kv_extracted_sha256 = None
+                                input_face_button._kv_extracted_size = None
                                 print(
                                     f"[INFO] Ignoring legacy K/V map (alignment={kv_align!r}) for "
                                     f"'{source_path}'; will auto-re-extract in FFHQ 512x512 space."
                                 )
                             else:
+                                input_face_button._kv_extracted_sha256 = None
+                                input_face_button._kv_extracted_size = None
+                                input_face_button.kv_alignment = kv_align
                                 if isinstance(payload, dict):
                                     input_face_button.kv_map = payload.get("kv_map")
                                 else:  # Backwards compatibility
                                     input_face_button.kv_map = payload
-                                input_face_button.kv_alignment = kv_align
                                 if kv_align != KV_ALIGNMENT_VERSION:
                                     print(
                                         f"[WARN] Loaded legacy K/V map (alignment={kv_align!r}) for "
@@ -1229,9 +1249,16 @@ def load_saved_workspace(
                             )
 
                             # R-03: Safe standard weight loading, mapped to CPU initially to prevent VRAM fragmentation
-                            payload = torch.load(
-                                kv_map_path, map_location="cpu", weights_only=True
+                            norm_kv_path = os.path.normcase(
+                                os.path.abspath(kv_map_path)
                             )
+                            if norm_kv_path in loaded_kv_payload_cache:
+                                payload = loaded_kv_payload_cache[norm_kv_path]
+                            else:
+                                payload = torch.load(
+                                    kv_map_path, map_location="cpu", weights_only=True
+                                )
+                                loaded_kv_payload_cache[norm_kv_path] = payload
                             kv_align = (
                                 payload.get(KV_ALIGNMENT_KEY)
                                 if isinstance(payload, dict)
@@ -1270,6 +1297,8 @@ def load_saved_workspace(
                             print(
                                 f"[ERROR] Error loading K/V map for embedding from {kv_map_path}: {e}"
                             )
+
+            loaded_kv_payload_cache.clear()
 
             list_view_actions.restore_embedding_tabs_state(
                 main_window, data.get("embedding_tabs_state", {})
@@ -2092,26 +2121,40 @@ def save_current_workspace(
         target_medias_data.append(tm_entry)
 
     # --- Serialize Input Faces ---
+    saved_kv_cache: dict[tuple[str, int, str | None], str] = {}
     for face_id, input_face in main_window.input_faces.items():
         kv_map_path = None
-        if is_denoiser_enabled and getattr(input_face, "kv_map", None) is not None:
+        kv_obj = getattr(input_face, "kv_map", None)
+        if is_denoiser_enabled and bool(kv_obj):
             try:
                 from app.processors.face_denoiser import KV_ALIGNMENT_KEY
 
-                payload: dict[str, Any] = {"kv_map": input_face.kv_map}
                 kv_align = getattr(input_face, "kv_alignment", None)
-                if kv_align:
-                    payload[KV_ALIGNMENT_KEY] = kv_align
-                # Optimize: Route through hashing helper to deduplicate and register BOTH paths
-                kv_map_path = _save_hashed_kv_payload(
-                    main_window,
-                    payload,
-                    "reference_kv_data",
-                    parent_file_paths=[
-                        resolved_parent_path,
-                        str(input_face.media_path),
-                    ],
-                )
+                cache_key = ("input", id(kv_obj), kv_align)
+                if cache_key in saved_kv_cache:
+                    kv_map_path = saved_kv_cache[cache_key]
+                    _update_registry(
+                        main_window,
+                        Path(kv_map_path).name,
+                        [resolved_parent_path, str(input_face.media_path)],
+                        "reference_kv_data",
+                    )
+                else:
+                    payload: dict[str, Any] = {"kv_map": kv_obj}
+                    if kv_align:
+                        payload[KV_ALIGNMENT_KEY] = kv_align
+                    # Optimize: Route through hashing helper to deduplicate and register BOTH paths
+                    kv_map_path = _save_hashed_kv_payload(
+                        main_window,
+                        payload,
+                        "reference_kv_data",
+                        parent_file_paths=[
+                            resolved_parent_path,
+                            str(input_face.media_path),
+                        ],
+                    )
+                    if kv_map_path:
+                        saved_kv_cache[cache_key] = kv_map_path
             except Exception as e:
                 print(
                     f"[ERROR] Error saving hashed K/V map for input face {input_face.face_id}: {e}"
@@ -2155,30 +2198,37 @@ def save_current_workspace(
     ).items():
         kv_map_path = None
         # Check for either the new list format or the legacy map format
-        kv_payload_to_save = getattr(embedding_button, "kv_map_list", None) or getattr(
-            embedding_button, "kv_map", None
-        )
+        kv_list = getattr(embedding_button, "kv_map_list", None)
+        kv_single = getattr(embedding_button, "kv_map", None)
+        kv_payload_to_save = kv_list or kv_single
 
-        if kv_payload_to_save is not None:
+        if kv_payload_to_save:
             try:
                 from app.processors.face_denoiser import KV_ALIGNMENT_KEY
 
-                # Save whatever payload we found
-                payload = (
-                    {"kv_map_list": kv_payload_to_save}
-                    if getattr(embedding_button, "kv_map_list", None)
-                    else {"kv_map": kv_payload_to_save}
-                )
                 kv_align = getattr(embedding_button, "kv_alignment", None)
-                if kv_align:
-                    payload[KV_ALIGNMENT_KEY] = kv_align
-                # Optimize: Route through hashing helper to deduplicate and register
-                kv_map_path = _save_hashed_kv_payload(
-                    main_window,
-                    payload,
-                    "reference_kv_data",
-                    parent_file_paths=resolved_parent_path,
-                )
+                kind = "embed_list" if kv_list else "embed_map"
+                cache_key = (kind, id(kv_payload_to_save), kv_align)
+                if cache_key in saved_kv_cache:
+                    kv_map_path = saved_kv_cache[cache_key]
+                else:
+                    # Save whatever payload we found
+                    payload = (
+                        {"kv_map_list": kv_payload_to_save}
+                        if kv_list
+                        else {"kv_map": kv_payload_to_save}
+                    )
+                    if kv_align:
+                        payload[KV_ALIGNMENT_KEY] = kv_align
+                    # Optimize: Route through hashing helper to deduplicate and register
+                    kv_map_path = _save_hashed_kv_payload(
+                        main_window,
+                        payload,
+                        "reference_kv_data",
+                        parent_file_paths=resolved_parent_path,
+                    )
+                    if kv_map_path:
+                        saved_kv_cache[cache_key] = kv_map_path
             except Exception as e:
                 print(
                     f"[ERROR] Error saving hashed K/V map for embedding {embedding_id}: {e}"
