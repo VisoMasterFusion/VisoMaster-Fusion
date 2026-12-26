@@ -3,13 +3,13 @@
 Compares each swapped target face against its assigned source face photos (or
 merged embedding) and against the original unswapped target face using either:
 
-- **Fast (Inswapper ArcFace)** — reuses the already-shipped ``Inswapper128ArcFace``
-  (``w600k_r50.onnx``) with zero extra download.
-- **AdaFace ViT-Base (WebFace12M)** — optional Fizgig-style independent evaluator
+- **AdaFace ViT-Base (WebFace12M)** (default) — Fizgig-style independent evaluator
   (CVLface KP-RPE ViT-Base, 2-input image + normalized 5-pt landmarks), downloaded
   on demand from ``Glat0s/CVLface-onnx``.
-- **AdaFace ViT-Base (WebFace4M)** — optional Fizgig-style independent evaluator
+- **AdaFace ViT-Base (WebFace4M)** — Fizgig-style independent evaluator
   (CVLface ViT-Base, single-input RGB 112x112), downloaded on demand.
+- **Fast (Inswapper ArcFace)** — reuses the already-shipped ``Inswapper128ArcFace``
+  (``w600k_r50.onnx``) with zero extra download.
 
 VRAM policy:
     Evaluator models are strictly unloaded in a ``finally:`` block immediately
@@ -44,20 +44,22 @@ if TYPE_CHECKING:
 # Public option constants & model lookup
 # ---------------------------------------------------------------------------
 
-LIKENESS_OPTION_FAST_ARCFACE = "Fast (Inswapper ArcFace)"
 LIKENESS_OPTION_ADAFACE_WF12M = "AdaFace ViT-Base (WebFace12M)"
 LIKENESS_OPTION_ADAFACE_WF4M = "AdaFace ViT-Base (WebFace4M)"
+LIKENESS_OPTION_FAST_ARCFACE = "Fast (Inswapper ArcFace)"
+
+DEFAULT_LIKENESS_OPTION = LIKENESS_OPTION_ADAFACE_WF12M
 
 LIKENESS_MODEL_OPTIONS: tuple[str, ...] = (
-    LIKENESS_OPTION_FAST_ARCFACE,
     LIKENESS_OPTION_ADAFACE_WF12M,
     LIKENESS_OPTION_ADAFACE_WF4M,
+    LIKENESS_OPTION_FAST_ARCFACE,
 )
 
 LIKENESS_OPTION_TO_MODEL_NAME: dict[str, str] = {
-    LIKENESS_OPTION_FAST_ARCFACE: "Inswapper128ArcFace",
     LIKENESS_OPTION_ADAFACE_WF12M: "AdaFaceViTBaseWebFace12M",
     LIKENESS_OPTION_ADAFACE_WF4M: "AdaFaceViTBaseWebFace4M",
+    LIKENESS_OPTION_FAST_ARCFACE: "Inswapper128ArcFace",
 }
 
 MODEL_NAME_TO_LIKENESS_OPTION: dict[str, str] = {
@@ -89,8 +91,8 @@ def resolve_likeness_model(selection: str | None) -> tuple[str, str]:
         assert selection is not None
         return MODEL_NAME_TO_LIKENESS_OPTION[selection], selection
     return (
-        LIKENESS_OPTION_FAST_ARCFACE,
-        LIKENESS_OPTION_TO_MODEL_NAME[LIKENESS_OPTION_FAST_ARCFACE],
+        DEFAULT_LIKENESS_OPTION,
+        LIKENESS_OPTION_TO_MODEL_NAME[DEFAULT_LIKENESS_OPTION],
     )
 
 

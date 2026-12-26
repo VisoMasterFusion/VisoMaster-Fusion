@@ -3090,7 +3090,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         enabled = bool(getattr(self, "view_face_likeness_enabled", False))
         if not enabled:
             model_sel = self.control.get(
-                "FaceLikenessModelSelection", "Fast (Inswapper ArcFace)"
+                "FaceLikenessModelSelection", "AdaFace ViT-Base (WebFace12M)"
             )
             btn.setText("Likeness")
             btn.setToolTip(
@@ -3116,7 +3116,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         result = getattr(self, "_last_face_likeness_result", None)
         if result is None:
             model_sel = self.control.get(
-                "FaceLikenessModelSelection", "Fast (Inswapper ArcFace)"
+                "FaceLikenessModelSelection", "AdaFace ViT-Base (WebFace12M)"
             )
             btn.setText("Likeness: —")
             btn.setToolTip(

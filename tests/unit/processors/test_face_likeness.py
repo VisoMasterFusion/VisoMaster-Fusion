@@ -172,6 +172,17 @@ def _make_basis_emb_fn():
 
 
 def test_adaface_models_registered_as_optional_fp32_and_in_catalog():
+    from app.ui.widgets.settings_layout_data import SETTINGS_LAYOUT_DATA
+
+    # AdaFace ViT-Base (WebFace12M) is the default independent likeness evaluator
+    assert fl.resolve_likeness_model(None) == (
+        fl.LIKENESS_OPTION_ADAFACE_WF12M,
+        "AdaFaceViTBaseWebFace12M",
+    )
+    settings_spec = SETTINGS_LAYOUT_DATA["Detectors"]["FaceLikenessModelSelection"]
+    assert settings_spec["default"] == fl.LIKENESS_OPTION_ADAFACE_WF12M
+    assert settings_spec["options"][0] == fl.LIKENESS_OPTION_ADAFACE_WF12M
+
     by_name = {m["model_name"]: m for m in models_list}
     for name in ("AdaFaceViTBaseWebFace12M", "AdaFaceViTBaseWebFace4M"):
         assert name in by_name
