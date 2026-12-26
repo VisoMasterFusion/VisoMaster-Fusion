@@ -974,10 +974,9 @@ class VideoProcessor(QObject):
             video_control_actions.update_parameters_and_control_from_marker(
                 self.main_window, actual_start_frame
             )
-            if not self.recording:
-                video_control_actions.update_widget_values_from_markers(
-                    self.main_window, actual_start_frame
-                )
+            video_control_actions.update_widget_values_from_markers(
+                self.main_window, actual_start_frame
+            )
 
         # Snapshot feeder state AFTER marker resolution, including GUI-thread toggle bools (M-03)
         with self.state_lock:

@@ -2172,6 +2172,71 @@ def test_recovery_marker_uses_original_range_and_capped_grid():
     assert mp._resolve_marker_frame(4) == 5
 
 
+@pytest.mark.parametrize(
+    ("recording", "segments"), [(False, False), (True, False), (False, True)]
+)
+def test_marker_refreshes_the_widgets_while_recording(monkeypatch, recording, segments):
+    """The switches must follow a marker during a recording as in playback."""
+    from app.processors.video_utils import media_pipeline
+
+    pipe = _make_store_frame_pipeline(next_frame=50)
+    pipe.main_window = SimpleNamespace(
+        control={},
+        markers={50: {"parameters": {}}},
+        models_processor=MagicMock(),
+        videoSeekSlider=MagicMock(),
+        videoSeekLineEdit=MagicMock(),
+    )
+    pipe._wrap_frame_target = -1
+    pipe._last_gpu_preview_update_sec = 0.0
+    pipe.last_display_schedule_time_sec = 0.0
+    pipe.target_delay_sec = 0.005
+    pipe.precise_metronome = MagicMock()
+    pipe.skipped_frames = set()
+    pipe.heartbeat_frame_counter = 0
+    pipe._update_playback_fps_display = MagicMock()
+    vp = pipe.vp
+    vp.recording = recording
+    vp.is_processing_segments = segments
+    vp.current_segment_index = 0
+    vp.current_segment_end_frame = 100
+    vp.max_frame_number = 100
+    vp._used_ffmpeg_cap = False
+    vp.send_frame_to_virtualcam = MagicMock()
+    vp.rolling_recording = MagicMock()
+    vp.rolling_recording.checkpoint.data = {"segments": [(0, 100)]}
+    vp.recording_sp = MagicMock()
+    vp.frames_written = 0
+    monkeypatch.setattr(
+        media_pipeline.common_widget_actions, "get_pixmap_from_frame", MagicMock()
+    )
+    monkeypatch.setattr(
+        media_pipeline.graphics_view_actions, "update_graphics_view", MagicMock()
+    )
+    calls = MagicMock()
+    for name in (
+        "update_video_time_line_edit",
+        "update_parameters_and_control_from_marker",
+        "update_widget_values_from_markers",
+    ):
+        monkeypatch.setattr(
+            media_pipeline.video_control_actions, name, getattr(calls, name)
+        )
+
+    frame = np.zeros((2, 2, 3), dtype=np.uint8)
+    for number in (50, 51):
+        pipe.store_frame_to_display(number, frame, from_signal=False)
+        pipe.display_next_frame()
+
+    assert vp.next_frame_to_display == 52
+    calls.update_parameters_and_control_from_marker.assert_called_once_with(
+        pipe.main_window, 50
+    )
+    calls.update_widget_values_from_markers.assert_called_once_with(
+        pipe.main_window, 50
+    )
+
+
 def test_display_next_frame_aborts_on_dead_encoder():
     fatal_emitted: list[str] = []
     fatal_sig = SimpleNamespace(emit=lambda msg: fatal_emitted.append(msg))
