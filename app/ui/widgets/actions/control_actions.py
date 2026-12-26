@@ -51,6 +51,42 @@ def handle_detector_setting_change(
     _reset_sequential_detector(main_window)
 
 
+def handle_face_likeness_model_change(
+    main_window: "MainWindow",
+    new_value: str,
+    control_name: str = "FaceLikenessModelSelection",
+) -> None:
+    """Apply Face Likeness evaluator model changes and refresh the paused preview if active."""
+    ctrl = getattr(main_window, "control", None)
+    if isinstance(ctrl, dict):
+        ctrl[control_name] = new_value
+
+    mp = getattr(main_window, "models_processor", None)
+    if mp is not None:
+        from app.processors.face_likeness import unload_all_adaface_models
+
+        unload_all_adaface_models(mp)
+
+    if getattr(main_window, "_batch_update_in_progress", False):
+        return
+
+    if hasattr(main_window, "refresh_face_likeness_display"):
+        main_window.refresh_face_likeness_display()
+
+    if not bool(getattr(main_window, "view_face_likeness_enabled", False)):
+        return
+
+    vp = getattr(main_window, "video_processor", None)
+    if vp is not None and (
+        getattr(vp, "processing", False)
+        or getattr(vp, "recording", False)
+        or getattr(vp, "is_processing_segments", False)
+    ):
+        return
+
+    common_widget_actions.refresh_frame(main_window)
+
+
 def handle_face_detector_tracking_reset(main_window: "MainWindow", value: bool) -> None:
     """Resets the tracker instance when tracking is toggled or media changes."""
     if not _reset_sequential_detector(main_window):
@@ -130,6 +166,14 @@ def clear_gpu_memory(main_window: "MainWindow"):
     from app.processors.mouth_action_detector import MouthActionDetector
 
     MouthActionDetector.unload()
+
+    from app.processors.face_likeness import unload_all_adaface_models
+
+    unload_all_adaface_models(getattr(main_window, "models_processor", None))
+    if hasattr(main_window, "_last_face_likeness_result"):
+        main_window._last_face_likeness_result = None
+    if hasattr(main_window, "refresh_face_likeness_display"):
+        main_window.refresh_face_likeness_display()
 
     common_widget_actions.update_gpu_memory_progressbar(main_window)
 

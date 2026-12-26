@@ -162,6 +162,8 @@ class FrameWorker(threading.Thread):
         )
         self.is_single_frame = is_single_frame
         self.preview_generation = 0
+        self._likeness_samples: list[Any] = []
+        self._likeness_seen_face_ids: set[str] = set()
 
         # Determine mode & Thread Name
         self.is_pool_worker = (frame_queue is not None) and (worker_id != -1)
@@ -606,6 +608,90 @@ class FrameWorker(threading.Thread):
                 return np.ascontiguousarray(bgr_hwc.cpu().numpy())
         return bgr_hwc.numpy().copy()
 
+    def is_likeness_capture_active(self, control: dict[str, Any] | None = None) -> bool:
+        """True only on single-frame preview when the Face Likeness Meter is enabled."""
+        if not self.is_single_frame:
+            return False
+        ctrl = (
+            control
+            if isinstance(control, dict)
+            else getattr(self, "local_control_state_from_feeder", None)
+        )
+        if isinstance(ctrl, dict) and "is_face_likeness_enabled" in ctrl:
+            return bool(ctrl["is_face_likeness_enabled"])
+        return bool(getattr(self.main_window, "view_face_likeness_enabled", False))
+
+    def capture_likeness_crop(
+        self, img_chw: torch.Tensor, kps_5: np.ndarray | None
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """Capture a tiny 112x112 RGB uint8 face crop + normalized kps for likeness scoring."""
+        if not self.is_single_frame or kps_5 is None:
+            return None
+        try:
+            from app.processors.face_likeness import align_tensor_to_112_rgb
+
+            return align_tensor_to_112_rgb(img_chw, kps_5)
+        except Exception:
+            return None
+
+    def record_likeness_sample(
+        self,
+        target_face_id: str,
+        swapped_img_chw: torch.Tensor,
+        swapped_kps_5: np.ndarray | None,
+        *,
+        orig_aligned: tuple[np.ndarray, np.ndarray] | None = None,
+        orig_img_chw: torch.Tensor | None = None,
+        orig_kps_5: np.ndarray | None = None,
+        swap_model_name: str = "",
+    ) -> None:
+        """Record one swapped face sample (deduplicated per target_face_id) for likeness scoring."""
+        if not self.is_single_frame or swapped_kps_5 is None:
+            return
+        fid = str(target_face_id)
+        seen = getattr(self, "_likeness_seen_face_ids", None)
+        if seen is None:
+            seen = set()
+            self._likeness_seen_face_ids = seen
+        samples = getattr(self, "_likeness_samples", None)
+        if samples is None:
+            samples = []
+            self._likeness_samples = samples
+        if fid in seen:
+            return
+        try:
+            from app.processors.face_likeness import (
+                FaceLikenessSample,
+                align_tensor_to_112_rgb,
+            )
+
+            swapped_aligned = align_tensor_to_112_rgb(swapped_img_chw, swapped_kps_5)
+            if swapped_aligned is None:
+                return
+            if (
+                orig_aligned is None
+                and orig_img_chw is not None
+                and orig_kps_5 is not None
+            ):
+                orig_aligned = align_tensor_to_112_rgb(orig_img_chw, orig_kps_5)
+            seen.add(fid)
+            samples.append(
+                FaceLikenessSample(
+                    target_face_id=fid,
+                    swapped_crop_rgb_112=swapped_aligned[0],
+                    swapped_kps_norm=swapped_aligned[1],
+                    orig_crop_rgb_112=(
+                        orig_aligned[0] if orig_aligned is not None else None
+                    ),
+                    orig_kps_norm=(
+                        orig_aligned[1] if orig_aligned is not None else None
+                    ),
+                    swap_model_name=str(swap_model_name or ""),
+                )
+            )
+        except Exception as exc:
+            print(f"[WARN] Failed to capture Face Likeness sample: {exc}")
+
     def process_and_emit_task(self) -> None:
         """
         Processes self.frame using the configured parameters and emits the result signal.
@@ -614,6 +700,9 @@ class FrameWorker(threading.Thread):
         if self.frame is None:
             print(f"[WARN] {self.name} received an empty frame. Skipping.")
             return
+
+        self._likeness_samples = []
+        self._likeness_seen_face_ids = set()
 
         # Snapshot original RGB frame BEFORE the try block so the except handler
         # always has a valid fallback regardless of where the exception is thrown.
@@ -659,6 +748,10 @@ class FrameWorker(threading.Thread):
                 if "edit_enabled" not in local_control_state:
                     local_control_state["edit_enabled"] = (
                         self.main_window.editFacesButton.isChecked()
+                    )
+                if "is_face_likeness_enabled" not in local_control_state:
+                    local_control_state["is_face_likeness_enabled"] = bool(
+                        getattr(self.main_window, "view_face_likeness_enabled", False)
                     )
 
                 # Keep the processed output tensor directly in VRAM when NVENC GPU
@@ -768,12 +861,42 @@ class FrameWorker(threading.Thread):
                             media_pipeline.unmark_frame_signal_queued()
                         raise
             else:  # Single frame processing (image or paused video)
+                preview_gen = getattr(self, "preview_generation", 0)
                 self.video_processor.single_frame_processed_signal.emit(
-                    getattr(self, "preview_generation", 0),
+                    preview_gen,
                     self.frame_number,
                     self.frame,
                     None,
                 )
+                if (
+                    local_control_state.get("is_face_likeness_enabled", False)
+                    and not self.stop_event.is_set()
+                ):
+                    try:
+                        from app.processors.face_likeness import evaluate_frame_likeness
+
+                        likeness_result = evaluate_frame_likeness(
+                            self._likeness_samples,
+                            frame_number=self.frame_number,
+                            main_window=self.main_window,
+                            control=local_control_state,
+                            stop_event=self.stop_event,
+                        )
+                        if not self.stop_event.is_set() and hasattr(
+                            self.video_processor, "face_likeness_updated_signal"
+                        ):
+                            self.video_processor.face_likeness_updated_signal.emit(
+                                preview_gen,
+                                likeness_result,
+                            )
+                    except Exception as likeness_err:
+                        print(f"[WARN] Face Likeness evaluation failed: {likeness_err}")
+                    finally:
+                        self._likeness_samples = []
+                        self._likeness_seen_face_ids = set()
+                else:
+                    self._likeness_samples = []
+                    self._likeness_seen_face_ids = set()
 
         except Exception as e:
             # N-H34: Distinguish recoverable OOM errors from fatal CUDA context corruption,

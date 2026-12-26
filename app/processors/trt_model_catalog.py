@@ -113,7 +113,7 @@ class TrtModelEntry:
     audit: ModelAuditMetrics
 
 
-# Complete catalog of all 80 TensorRT-buildable ONNX models.
+# Complete catalog of all 82 TensorRT-buildable ONNX models.
 _TRT_MODEL_CATALOG: Final[tuple[TrtModelEntry, ...]] = (
     TrtModelEntry(
         model_name="RetinaFace",
@@ -498,6 +498,56 @@ _TRT_MODEL_CATALOG: Final[tuple[TrtModelEntry, ...]] = (
             bf16_nan_count=0,
             bf16_safety_tier=SAFETY_SAFE_FASTER,
             verified_opt_levels="FP32:5 / BF16:5 / FP16:5",
+        ),
+    ),
+    TrtModelEntry(
+        model_name="AdaFaceViTBaseWebFace12M",
+        display_name="AdaFace ViT-Base KP-RPE (WebFace12M)",
+        category=CATEGORY_FACE_RECOGNITION,
+        is_default_selected=False,
+        dependencies=(),
+        companion_asset_names=(),
+        audit=ModelAuditMetrics(
+            weights_precision="FP32",
+            cuda_fp32_ms=None,
+            trt_fp32_ms=None,
+            trt_fp16_ms=None,
+            speedup_fp16_vs_fp32=None,
+            psnr_db=None,
+            cosine_similarity=None,
+            relative_l2_error=None,
+            nan_count=0,
+            has_nan_scores=False,
+            safety_tier=SAFETY_UNAUDITED,
+            recommendation="FP32 default (Face Likeness evaluator · TensorRT-RTX FP32 supported)",
+            detailed_notes="CVLface AdaFace ViT-Base KP-RPE (WebFace12M) model for independent single-frame Face Likeness scoring. Unloaded immediately after each preview check. Runs FP32 on TensorRT, TensorRT-RTX, CUDA, and CPU.",
+            bf16_safety_tier=SAFETY_UNAUDITED,
+            verified_opt_levels="FP32:5 (FP16/BF16 unaudited)",
+        ),
+    ),
+    TrtModelEntry(
+        model_name="AdaFaceViTBaseWebFace4M",
+        display_name="AdaFace ViT-Base (WebFace4M)",
+        category=CATEGORY_FACE_RECOGNITION,
+        is_default_selected=False,
+        dependencies=(),
+        companion_asset_names=(),
+        audit=ModelAuditMetrics(
+            weights_precision="FP32",
+            cuda_fp32_ms=None,
+            trt_fp32_ms=None,
+            trt_fp16_ms=None,
+            speedup_fp16_vs_fp32=None,
+            psnr_db=None,
+            cosine_similarity=None,
+            relative_l2_error=None,
+            nan_count=0,
+            has_nan_scores=False,
+            safety_tier=SAFETY_UNAUDITED,
+            recommendation="FP32 default (Face Likeness evaluator · TensorRT-RTX FP32 supported)",
+            detailed_notes="CVLface AdaFace ViT-Base (WebFace4M) model for independent single-frame Face Likeness scoring. Unloaded immediately after each preview check. Runs FP32 on TensorRT, TensorRT-RTX, CUDA, and CPU.",
+            bf16_safety_tier=SAFETY_UNAUDITED,
+            verified_opt_levels="FP32:5 (FP16/BF16 unaudited)",
         ),
     ),
     TrtModelEntry(

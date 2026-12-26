@@ -47,6 +47,8 @@ FIXED_SIZES: dict[str, dict[str, int]] = {
     "FaceLandmark478": {"N": 1},
     "FaceLandmark106": {"None": 1},
     "Inswapper128ArcFace": {"None": 1},
+    "AdaFaceViTBaseWebFace12M": {"batch": 1},
+    "AdaFaceViTBaseWebFace4M": {"batch": 1},
     "OSDFaceVAEEncoder": {"batch": 1},
     "OSDFaceVAEDecoder": {"batch": 1},
     "MODNet": {"batch_size": 1, "height": 512, "width": 512},

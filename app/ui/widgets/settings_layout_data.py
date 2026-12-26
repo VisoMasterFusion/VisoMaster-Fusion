@@ -678,6 +678,26 @@ SETTINGS_LAYOUT_DATA: Any = {
             "default": "Inswapper128ArcFace",
             "help": "Choose the ArcFace model to be used for comparing the similarity of faces.",
         },
+        "FaceLikenessModelSelection": {
+            "level": 1,
+            "label": "Face Likeness Model",
+            "options": [
+                "AdaFace ViT-Base (WebFace12M)",
+                "AdaFace ViT-Base (WebFace4M)",
+                "Fast (Inswapper ArcFace)",
+            ],
+            "default": "AdaFace ViT-Base (WebFace12M)",
+            "exec_function": control_actions.handle_face_likeness_model_change,
+            "exec_function_args": ["FaceLikenessModelSelection"],
+            "help": (
+                "Model used by the single-frame Face Likeness Meter (preview toolbar "
+                "'Likeness' button or View menu). 'AdaFace ViT-Base (WebFace12M)' "
+                "(default, recommended independent Fizgig-style evaluator with KP-RPE) and "
+                "'AdaFace ViT-Base (WebFace4M)' run in FP32 across TensorRT-RTX, TensorRT, "
+                "CUDA, and CPU and automatically unload from VRAM immediately after each "
+                "check. 'Fast (Inswapper ArcFace)' reuses w600k_r50.onnx."
+            ),
+        },
         "DetectorModelSelection": {
             "level": 1,
             "label": "Face Detect Model",

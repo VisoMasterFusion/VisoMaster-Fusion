@@ -857,6 +857,28 @@ class StandardProcessor:
                     if raw_kps_5_before_adj is not None:
                         swap_extra_kwargs["raw_kps_5"] = raw_kps_5_before_adj
 
+                    _likeness_check = getattr(
+                        self.worker, "is_likeness_capture_active", None
+                    )
+                    _capture_likeness = (
+                        swap_button_is_checked_global
+                        and _has_input
+                        and callable(_likeness_check)
+                        and _likeness_check(control)
+                    )
+                    _orig_likeness_crop = (
+                        self.worker.capture_likeness_crop(
+                            immutable_source_frame
+                            if immutable_source_frame is not None
+                            else img,
+                            raw_kps_5_before_adj
+                            if raw_kps_5_before_adj is not None
+                            else fface["kps_5"],
+                        )
+                        if _capture_likeness
+                        else None
+                    )
+
                     try:
                         img, fface["original_face"], fface["swap_mask"] = (
                             self.worker.swap_core(
@@ -892,6 +914,16 @@ class StandardProcessor:
                                 self.worker.function_worker.swap_edit_face_core_makeup(
                                     img, kps_for_makeup, params, control
                                 )
+                            )
+                        if _capture_likeness:
+                            self.worker.record_likeness_sample(
+                                str(target_face.face_id),
+                                img,
+                                fface["kps_5"],
+                                orig_aligned=_orig_likeness_crop,
+                                swap_model_name=str(
+                                    params.get("SwapModelSelection", "")
+                                ),
                             )
                     except Exception as e:
                         self._handle_swap_core_exception(e, "a face")
@@ -2029,6 +2061,24 @@ class StandardProcessor:
             if raw_kps_5_local is not None:
                 roi_swap_extra["raw_kps_5"] = raw_kps_5_local
 
+            _likeness_check_roi = getattr(
+                self.worker, "is_likeness_capture_active", None
+            )
+            _capture_likeness_roi = (
+                swap_button_is_checked_global
+                and _has_input
+                and callable(_likeness_check_roi)
+                and _likeness_check_roi(control)
+            )
+            _orig_likeness_crop_roi = (
+                self.worker.capture_likeness_crop(
+                    clean_src_roi_gpu if clean_src_roi_gpu is not None else roi_gpu,
+                    raw_kps_5_local if raw_kps_5_local is not None else kps_5_local,
+                )
+                if _capture_likeness_roi
+                else None
+            )
+
             try:
                 roi_gpu, fface["original_face"], fface["swap_mask"] = (
                     self.worker.swap_core(
@@ -2066,6 +2116,14 @@ class StandardProcessor:
                         print(
                             f"[WARN] Makeup pass failed in ROI mode (preserving swapped face): {mk_err}"
                         )
+                if _capture_likeness_roi:
+                    self.worker.record_likeness_sample(
+                        str(target_face.face_id),
+                        roi_gpu,
+                        kps_5_local,
+                        orig_aligned=_orig_likeness_crop_roi,
+                        swap_model_name=str(params.get("SwapModelSelection", "")),
+                    )
 
                 if out_bgr is None:
                     out_bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)

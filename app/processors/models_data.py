@@ -39,6 +39,7 @@ hrffa_repo = (
 # MIT, and trained purely on a synthetic 42k-image set (CC BY 4.0), so unlike the
 # HRFFA students there is no teacher-licence question to inherit. See docs/yawnet.md.
 yawnet_repo = "https://github.com/PINTO0309/YawNet/releases/download/resources"
+cvlface_repo = "https://github.com/Glat0s/CVLface-onnx/releases/download/v1.0.0"
 
 ARCFACE_DST = np.array(
     [
@@ -542,6 +543,8 @@ trt_rtx_models: dict[str, str] = {
     "RefLDMVAEDecoder": "fp16",
     "Occluder": "fp16",
     "YoloFace8n": "fp32",
+    "AdaFaceViTBaseWebFace12M": "fp32",
+    "AdaFaceViTBaseWebFace4M": "fp32",
 }
 
 # Heavy activation models that share a single TensorRT execution context buffer
@@ -952,6 +955,25 @@ models_list: list[dict[str, Any]] = [
         "local_path": f"{models_dir}/cscs_id_adapter.onnx",
         "hash": "288ee88fa208e64846261f9c16f19362db000074b2f4c9000ea49b2311a6d55b",
         "url": f"{assets_repo}/v0.1.0/cscs_id_adapter.onnx",
+    },
+    {
+        # Fizgig-style face likeness evaluator (CVLface AdaFace ViT-Base KP-RPE,
+        # WebFace12M). Used by the single-frame Face Likeness Meter and unloaded
+        # immediately after each preview evaluation. Kept FP32 (excluded from
+        # fp16/bf16 whitelists) for exact cosine likeness scores across providers.
+        "model_name": "AdaFaceViTBaseWebFace12M",
+        "local_path": f"{models_dir}/adaface_vit_base_kprpe_webface12m.onnx",
+        "hash": "d81d08707316266d0c14e7d56fe83319599a9cb00004158f909fdd27d344e348",
+        "url": f"{cvlface_repo}/adaface_vit_base_kprpe_webface12m.onnx",
+    },
+    {
+        # Fizgig-style face likeness evaluator (CVLface AdaFace ViT-Base,
+        # WebFace4M, single-input RGB 112x112). Unloaded immediately after each
+        # preview evaluation. Kept FP32 for exact cosine likeness scores.
+        "model_name": "AdaFaceViTBaseWebFace4M",
+        "local_path": f"{models_dir}/adaface_vit_base_webface4m.onnx",
+        "hash": "15af4802f84647f48938d55b2e3f2892cfd13c7b1f9b8ba47f48f1bc3d28a7dc",
+        "url": f"{cvlface_repo}/adaface_vit_base_webface4m.onnx",
     },
     {
         "model_name": "GFPGANv1.4",
