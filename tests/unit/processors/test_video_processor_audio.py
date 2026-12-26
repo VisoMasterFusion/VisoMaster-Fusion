@@ -2237,6 +2237,48 @@ def test_marker_refreshes_the_widgets_while_recording(monkeypatch, recording, se
     )
 
 
+def test_process_next_segment_refreshes_widgets_for_preceding_marker(monkeypatch):
+    """Starting a recorded segment after a marker must refresh widgets too."""
+    from unittest.mock import call
+    from app.processors import video_processor as vp_mod
+
+    vp = vp_mod.VideoProcessor.__new__(vp_mod.VideoProcessor)
+    vp.current_segment_index = -1
+    vp.segments_to_process = [(50, 100)]
+    vp.current_segment_end_frame = None
+    vp.media_capture = MagicMock(isOpened=MagicMock(return_value=True))
+    vp.media_rotation = 0
+    vp.segment_checkpoint = None
+    vp.last_processing_error = None
+    vp.main_window = SimpleNamespace(markers={10: {"parameters": {}}})
+    vp._get_target_input_height = MagicMock(return_value=None)
+    vp._skip_batch_input_failure = MagicMock()
+    vp.stop_processing = MagicMock()
+
+    calls = MagicMock()
+    monkeypatch.setattr(
+        vp_mod.video_control_actions,
+        "update_parameters_and_control_from_marker",
+        calls.update_parameters_and_control_from_marker,
+    )
+    monkeypatch.setattr(
+        vp_mod.video_control_actions,
+        "update_widget_values_from_markers",
+        calls.update_widget_values_from_markers,
+    )
+    monkeypatch.setattr(vp_mod.misc_helpers, "seek_frame", MagicMock())
+    monkeypatch.setattr(
+        vp_mod.misc_helpers, "read_frame", MagicMock(return_value=(False, None))
+    )
+
+    vp.process_next_segment(first_in_run=True)
+
+    assert calls.mock_calls == [
+        call.update_parameters_and_control_from_marker(vp.main_window, 50),
+        call.update_widget_values_from_markers(vp.main_window, 50),
+    ]
+
+
 def test_display_next_frame_aborts_on_dead_encoder():
     fatal_emitted: list[str] = []
     fatal_sig = SimpleNamespace(emit=lambda msg: fatal_emitted.append(msg))

@@ -4400,6 +4400,9 @@ class VideoProcessor(QObject):
             video_control_actions.update_parameters_and_control_from_marker(
                 self.main_window, start_frame
             )
+            video_control_actions.update_widget_values_from_markers(
+                self.main_window, start_frame
+            )
 
         # Seek to the start frame of the segment
         print(f"[INFO] Seeking to start frame {start_frame}...")
