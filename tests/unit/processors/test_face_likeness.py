@@ -273,6 +273,28 @@ def test_preprocessing_and_alignment_contracts():
     assert np.allclose(kps_norm_t, fl.CANONICAL_KPS_NORM_112, atol=1e-3)
 
 
+def test_flip_112_crop_and_kps_mirrors_pixels_and_swaps_lr_landmarks():
+    crop = np.arange(112 * 112 * 3, dtype=np.uint8).reshape(112, 112, 3)
+    kps = np.array(
+        [
+            [0.30, 0.45],  # LE
+            [0.72, 0.46],  # RE
+            [0.52, 0.64],  # Nose
+            [0.36, 0.82],  # LM
+            [0.66, 0.81],  # RM
+        ],
+        dtype=np.float32,
+    )
+    fcrop, fkps = fl.flip_112_crop_and_kps(crop, kps)
+    assert np.array_equal(fcrop[:, 0, :], crop[:, -1, :])
+    # LE gets mirrored RE (1 - 0.72 = 0.28, 0.46), RE gets mirrored LE (0.70, 0.45)
+    assert np.allclose(fkps[0], [0.28, 0.46], atol=1e-6)
+    assert np.allclose(fkps[1], [0.70, 0.45], atol=1e-6)
+    assert np.allclose(fkps[2], [0.48, 0.64], atol=1e-6)
+    assert np.allclose(fkps[3], [0.34, 0.81], atol=1e-6)
+    assert np.allclose(fkps[4], [0.64, 0.82], atol=1e-6)
+
+
 def test_cosine_tiers_and_frame_result_formatting():
     assert fl.cosine_to_percent(-0.4) == 0.0
     assert fl.cosine_to_percent(0.0) == 0.0
@@ -282,8 +304,14 @@ def test_cosine_tiers_and_frame_result_formatting():
     assert fl.classify_likeness_tier(None) == "neutral"
     assert fl.classify_likeness_tier(20.0) == "low"
     assert fl.classify_likeness_tier(35.0) == "medium"
-    assert fl.classify_likeness_tier(50.0) == "good"
-    assert fl.classify_likeness_tier(65.0) == "high"
+    assert fl.classify_likeness_tier(46.0) == "good"
+    assert fl.classify_likeness_tier(60.0) == "high"
+
+    assert "Low" in fl.describe_likeness_band(25.0)
+    assert "Fair" in fl.describe_likeness_band(40.0)
+    assert "Moderate" in fl.describe_likeness_band(50.0)
+    assert "Good" in fl.describe_likeness_band(58.0)
+    assert "Strong" in fl.describe_likeness_band(68.0)
 
     r1 = fl.FaceLikenessFaceResult(
         target_face_id="face-a",
@@ -291,9 +319,10 @@ def test_cosine_tiers_and_frame_result_formatting():
         evaluator_model_name="AdaFaceViTBaseWebFace12M",
         source_likeness_pct=68.4,
         source_count=3,
+        source_mean_pct=62.1,
         best_source_pct=74.2,
         best_source_label="front.jpg",
-        worst_source_pct=61.0,
+        worst_source_pct=51.0,
         worst_source_label="profile.jpg",
         original_retention_pct=19.5,
         swap_model_name="Inswapper128",
@@ -322,11 +351,14 @@ def test_cosine_tiers_and_frame_result_formatting():
 
     tip = frame_res.format_tooltip_text("face-a")
     assert "AdaFace ViT-Base (WebFace12M)" in tip
-    assert "avg of 3 source photos" in tip
+    assert "Strong (above real-photo median)" in tip
+    assert "centroid of 3 source photos" in tip
+    assert "Photo avg:   62.1%" in tip
     assert "front.jpg" in tip
     assert "profile.jpg" in tip
     assert "Original Target Retention: 19.5%" in tip
     assert "All swapped faces (2):" in tip
+    assert "flip-TTA" in tip
 
 
 # ---------------------------------------------------------------------------
@@ -388,15 +420,18 @@ def test_adaface_kprpe_scores_multi_photo_and_strictly_unloads_even_with_keep_al
     assert len(res.faces) == 1
     face = res.faces[0]
     assert face.evaluator_model_name == "AdaFaceViTBaseWebFace12M"
-    # dot(0.8*e0 + 0.6*e1, e0) = 0.8 (80%), dot(..., e1) = 0.6 (60%) -> mean = 70%
-    assert face.source_likeness_pct == pytest.approx(70.0, abs=1e-3)
+    # Pairwise dots: dot(0.8*e0 + 0.6*e1, e0) = 80%, dot(..., e1) = 60% -> photo avg = 70%.
+    # Normalized source centroid = (e0 + e1) / sqrt(2) -> dot = (0.8 + 0.6) / sqrt(2) = 98.9949%.
+    expected_centroid_pct = (0.8 + 0.6) / np.sqrt(2.0) * 100.0
+    assert face.source_likeness_pct == pytest.approx(expected_centroid_pct, abs=1e-3)
+    assert face.source_mean_pct == pytest.approx(70.0, abs=1e-3)
     assert face.best_source_pct == pytest.approx(80.0, abs=1e-3)
     assert face.best_source_label == "alice_front.png"
     assert face.worst_source_pct == pytest.approx(60.0, abs=1e-3)
     assert face.worst_source_label == "alice_side.png"
     assert face.original_retention_pct == pytest.approx(0.0, abs=1e-3)
 
-    # Verify keypoints input was supplied to KP-RPE model in [0, 1]
+    # Verify keypoints input was supplied to KP-RPE model in [0, 1] for both orig & flipped TTA calls
     assert all("keypoints" in call for call in sess.calls)
     for call in sess.calls:
         kps_in = call["keypoints"]
@@ -407,7 +442,8 @@ def test_adaface_kprpe_scores_multi_photo_and_strictly_unloads_even_with_keep_al
     assert mp.models["AdaFaceViTBaseWebFace12M"] is None
     assert ("AdaFaceViTBaseWebFace12M", True, True) in mp.unload_calls
 
-    # Second call should reuse cached source embeddings on card1 & card2 (only 2 inference calls: swapped + orig)
+    # Second call should reuse cached TTA source embeddings on card1 & card2
+    # (only 4 inference calls: swapped + flipped swapped + orig + flipped orig)
     calls_before = len(sess.calls)
     res2 = fl.evaluate_frame_likeness(
         [sample],
@@ -415,8 +451,10 @@ def test_adaface_kprpe_scores_multi_photo_and_strictly_unloads_even_with_keep_al
         main_window=mw,
         control={"FaceLikenessModelSelection": fl.LIKENESS_OPTION_ADAFACE_WF12M},
     )
-    assert res2.faces[0].source_likeness_pct == pytest.approx(70.0, abs=1e-3)
-    assert len(sess.calls) - calls_before == 2
+    assert res2.faces[0].source_likeness_pct == pytest.approx(
+        expected_centroid_pct, abs=1e-3
+    )
+    assert len(sess.calls) - calls_before == 4
     assert mp.models["AdaFaceViTBaseWebFace12M"] is None
 
 

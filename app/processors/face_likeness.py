@@ -107,16 +107,31 @@ def cosine_to_percent(cosine_sim: float) -> float:
 
 
 def classify_likeness_tier(percent: float | None) -> str:
-    """Map a likeness percentage to a color tier: ``neutral|low|medium|good|high``."""
+    """Map a likeness percentage to a color tier calibrated to real-photo AdaFace ranges."""
     if percent is None or not np.isfinite(percent):
         return "neutral"
     if percent < 35.0:
         return "low"
-    if percent < 50.0:
+    if percent < 46.0:
         return "medium"
-    if percent < 65.0:
+    if percent < 60.0:
         return "good"
     return "high"
+
+
+def describe_likeness_band(percent: float | None) -> str:
+    """Human-readable band cue calibrated to real same-person AdaFace distribution (p10 ~46%, median ~63%)."""
+    if percent is None or not np.isfinite(percent):
+        return ""
+    if percent < 35.0:
+        return "Low (weak match)"
+    if percent < 46.0:
+        return "Fair (below typical real-photo range)"
+    if percent < 56.0:
+        return "Moderate (lower real-photo band)"
+    if percent < 65.0:
+        return "Good (within real-photo band)"
+    return "Strong (above real-photo median)"
 
 
 # ---------------------------------------------------------------------------
@@ -145,6 +160,7 @@ class FaceLikenessFaceResult:
     evaluator_model_name: str
     source_likeness_pct: float | None
     source_count: int = 0
+    source_mean_pct: float | None = None
     best_source_pct: float | None = None
     best_source_label: str = ""
     worst_source_pct: float | None = None
@@ -212,11 +228,15 @@ class FaceLikenessFrameResult:
             if primary.swap_model_name:
                 lines.append(f"Swapper: {primary.swap_model_name}")
             if primary.source_likeness_pct is not None:
+                band = describe_likeness_band(primary.source_likeness_pct)
+                band_suffix = f" · {band}" if band else ""
                 if primary.source_count > 1:
                     lines.append(
-                        f"Source Likeness: {primary.source_likeness_pct:.1f}% "
-                        f"(avg of {primary.source_count} source photos)"
+                        f"Source Likeness: {primary.source_likeness_pct:.1f}%{band_suffix} "
+                        f"(centroid of {primary.source_count} source photos)"
                     )
+                    if primary.source_mean_pct is not None:
+                        lines.append(f"  Photo avg:   {primary.source_mean_pct:.1f}%")
                     if primary.best_source_pct is not None:
                         best_name = (
                             f" ({primary.best_source_label})"
@@ -242,7 +262,7 @@ class FaceLikenessFrameResult:
                         else ""
                     )
                     lines.append(
-                        f"Source Likeness: {primary.source_likeness_pct:.1f}%{src_label}"
+                        f"Source Likeness: {primary.source_likeness_pct:.1f}%{band_suffix}{src_label}"
                     )
             elif primary.error_message:
                 lines.append(f"Status: {primary.error_message}")
@@ -281,6 +301,9 @@ class FaceLikenessFrameResult:
                 lines.append(f"  Face {idx}{marker}: Source {src_str}{orig_str}")
 
         lines.append("")
+        lines.append(
+            "Scale: raw cosine × 100 (real same-person photos typically 46–70%, median ~63%; flip-TTA enabled)."
+        )
         lines.append("Paused during playback & recording. Click to toggle off.")
         return "\n".join(lines)
 
@@ -677,6 +700,62 @@ def run_likeness_embedding(
     return _l2_normalize(raw_emb)
 
 
+def flip_112_crop_and_kps(
+    crop_rgb_112: np.ndarray, kps_norm: np.ndarray | None
+) -> tuple[np.ndarray, np.ndarray]:
+    """Horizontally mirror a 112x112 RGB crop and mirror + L/R-swap its normalized 5-pt landmarks."""
+    flipped_crop = np.ascontiguousarray(crop_rgb_112[:, ::-1, :])
+    base = (
+        CANONICAL_KPS_NORM_112
+        if kps_norm is None
+        else np.clip(np.asarray(kps_norm, dtype=np.float32), 0.0, 1.0)
+    )
+    if base.shape != (5, 2) or not np.isfinite(base).all():
+        base = CANONICAL_KPS_NORM_112
+    flipped_kps = base.copy()
+    flipped_kps[:, 0] = 1.0 - flipped_kps[:, 0]
+    # Swap left/right landmark pairs: LE(0)<->RE(1), Nose(2), LM(3)<->RM(4)
+    flipped_kps = np.ascontiguousarray(
+        flipped_kps[[1, 0, 2, 4, 3], :], dtype=np.float32
+    )
+    return flipped_crop, flipped_kps
+
+
+@torch.no_grad()
+def run_likeness_embedding_tta(
+    model_name: str,
+    ort_session: Any,
+    crop_rgb_112: np.ndarray,
+    kps_norm: np.ndarray | None,
+    models_processor: Any,
+    function_worker: Any | None = None,
+) -> np.ndarray | None:
+    """Compute horizontal flip-TTA (mirror-averaged) L2-normalized face embedding."""
+    emb_orig = run_likeness_embedding(
+        model_name,
+        ort_session,
+        crop_rgb_112,
+        kps_norm,
+        models_processor,
+        function_worker=function_worker,
+    )
+    if emb_orig is None:
+        return None
+    flipped_crop, flipped_kps = flip_112_crop_and_kps(crop_rgb_112, kps_norm)
+    emb_flip = run_likeness_embedding(
+        model_name,
+        ort_session,
+        flipped_crop,
+        flipped_kps,
+        models_processor,
+        function_worker=function_worker,
+    )
+    if emb_flip is None:
+        return emb_orig
+    merged = _l2_normalize(emb_orig + emb_flip)
+    return merged if merged is not None else emb_orig
+
+
 # ---------------------------------------------------------------------------
 # Main frame evaluation entry point
 # ---------------------------------------------------------------------------
@@ -754,7 +833,7 @@ def _resolve_card_likeness_embedding(
         if existing is not None:
             return existing
 
-    sig = _file_cache_signature(card)
+    sig = ("tta_v1", _file_cache_signature(card))
     cache = getattr(card, "_likeness_emb_cache", None)
     if not isinstance(cache, dict):
         cache = {}
@@ -770,7 +849,7 @@ def _resolve_card_likeness_embedding(
     if aligned is None:
         return None
     crop_rgb, kps_norm = aligned
-    emb = run_likeness_embedding(
+    emb = run_likeness_embedding_tta(
         model_name,
         ort_session,
         crop_rgb,
@@ -915,7 +994,7 @@ def evaluate_frame_likeness(
             if stop_event is not None and stop_event.is_set():
                 break
 
-            swapped_emb = run_likeness_embedding(
+            swapped_emb = run_likeness_embedding_tta(
                 active_model,
                 session,
                 sample.swapped_crop_rgb_112,
@@ -926,7 +1005,7 @@ def evaluate_frame_likeness(
 
             orig_retention_pct: float | None = None
             if swapped_emb is not None and sample.orig_crop_rgb_112 is not None:
-                orig_emb = run_likeness_embedding(
+                orig_emb = run_likeness_embedding_tta(
                     active_model,
                     session,
                     sample.orig_crop_rgb_112,
@@ -940,6 +1019,7 @@ def evaluate_frame_likeness(
                     )
 
             source_scores: list[tuple[str, float]] = []
+            source_embs: list[np.ndarray] = []
             if swapped_emb is not None:
                 for label, card in input_cards:
                     if stop_event is not None and stop_event.is_set():
@@ -955,14 +1035,25 @@ def evaluate_frame_likeness(
                     if src_emb is not None:
                         pct = cosine_to_percent(float(np.dot(swapped_emb, src_emb)))
                         source_scores.append((label, pct))
+                        source_embs.append(src_emb)
 
                 if active_model == "Inswapper128ArcFace":
                     for label, emb_vec in merged_arcface_embs:
                         pct = cosine_to_percent(float(np.dot(swapped_emb, emb_vec)))
                         source_scores.append((label, pct))
+                        source_embs.append(emb_vec)
 
-            if source_scores:
+            if source_scores and swapped_emb is not None:
                 mean_pct = float(np.mean([p for _, p in source_scores]))
+                if len(source_embs) > 1:
+                    centroid = _l2_normalize(np.sum(source_embs, axis=0))
+                    primary_pct = (
+                        cosine_to_percent(float(np.dot(swapped_emb, centroid)))
+                        if centroid is not None
+                        else mean_pct
+                    )
+                else:
+                    primary_pct = source_scores[0][1]
                 best_label, best_pct = max(source_scores, key=lambda x: x[1])
                 worst_label, worst_pct = min(source_scores, key=lambda x: x[1])
                 result.faces.append(
@@ -970,8 +1061,9 @@ def evaluate_frame_likeness(
                         target_face_id=sample.target_face_id,
                         evaluator_label=active_label,
                         evaluator_model_name=active_model,
-                        source_likeness_pct=mean_pct,
+                        source_likeness_pct=primary_pct,
                         source_count=len(source_scores),
+                        source_mean_pct=mean_pct,
                         best_source_pct=best_pct,
                         best_source_label=best_label,
                         worst_source_pct=worst_pct,
