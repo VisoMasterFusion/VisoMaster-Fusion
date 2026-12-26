@@ -1031,6 +1031,27 @@ class VRProcessor:
                                 )
                             )
                             stitch_alpha_mask = None
+                _likeness_check_vr = getattr(
+                    self.worker, "is_likeness_capture_active", None
+                )
+                if (
+                    swap_button_is_checked_global
+                    and _swap_core_succeeded
+                    and _has_input
+                    and target_face_button is not None
+                    and callable(_likeness_check_vr)
+                    and _likeness_check_vr(control_global)
+                ):
+                    self.worker.record_likeness_sample(
+                        str(target_face_button.face_id),
+                        processed_crop_torch_rgb_uint8,
+                        kps_5_on_crop_param,
+                        orig_img_chw=perspective_crop_torch_rgb_uint8,
+                        orig_kps_5=raw_kps_5_on_crop,
+                        swap_model_name=str(
+                            parameters_for_face.get("SwapModelSelection", "")
+                        ),
+                    )
             except Exception as e_post:
                 _err_msg_p = str(e_post).lower()
                 _oom_tokens_p = (

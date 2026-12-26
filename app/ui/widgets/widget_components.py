@@ -2101,6 +2101,8 @@ class TargetFaceCardButton(CardButton):
 
         if hasattr(main_window, "refresh_iris_source_preview"):
             main_window.refresh_iris_source_preview()
+        if hasattr(main_window, "refresh_face_likeness_display"):
+            main_window.refresh_face_likeness_display()
         face_set_actions.sync_active_face_set(main_window)
 
     def calculate_assigned_input_embedding(

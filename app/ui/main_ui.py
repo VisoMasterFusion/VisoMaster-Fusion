@@ -271,6 +271,12 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         # Connect the signals from the worker thread to our new slots
         self.models_processor.show_build_dialog.connect(self.show_build_dialog)
         self.models_processor.hide_build_dialog.connect(self.hide_build_dialog)
+        self.video_processor.face_likeness_updated_signal.connect(
+            self._on_face_likeness_updated
+        )
+        self.video_processor.processing_stopped_signal.connect(
+            self._on_face_likeness_processing_stopped
+        )
 
         self.target_videos: dict[
             str, widget_components.TargetMediaCardButton
@@ -309,6 +315,9 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.edit_faces_enabled = False
         self.view_face_compare_enabled = False
         self.view_face_mask_enabled = False
+        self.view_face_likeness_enabled = False
+        self._last_face_likeness_result = None
+        self._face_likeness_playback_paused = False
         self.viewer_mode_actions_enabled = True
 
         # --- Initialize Managers ---
@@ -906,6 +915,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
 
         frame_step_actions.add_frame_step_controls(self)
         screenshot_actions.add_screenshot_controls(self)
+        self._install_face_likeness_controls()
 
     def _configure_output_folder_controls(self):
         style = self.style()
@@ -2680,6 +2690,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         text_utility_buttons = [
             getattr(self, "scanToolsToggleButton", None),
             getattr(self, "screenshotMenuButton", None),
+            getattr(self, "faceLikenessButton", None),
         ]
 
         def style(buttons, min_width, icon_size=None):
@@ -2861,6 +2872,10 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             )
         )
 
+        face_likeness_action = QtGui.QAction("Face Likeness Meter", self.menuView)
+        face_likeness_action.setCheckable(True)
+        face_likeness_action.triggered.connect(self._set_face_likeness_enabled)
+
         mask_actions = {}
         for option in self._get_mask_show_options():
             action = QtGui.QAction(
@@ -2878,6 +2893,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.actionView_100Zoom = zoom_100_action
         self.actionView_TheatreMode = theatre_action
         self.actionView_FaceCompare = face_compare_action
+        self.actionView_FaceLikeness = face_likeness_action
         self._view_mask_actions = mask_actions
 
         self.menuView.removeAction(self.actionView_Fullscreen_F11)
@@ -2888,6 +2904,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.menuView.addAction(self.actionView_TheatreMode)
         self.menuView.addSeparator()
         self.menuView.addAction(self.actionView_FaceCompare)
+        self.menuView.addAction(self.actionView_FaceLikeness)
         self.menuView.addSeparator()
         for option in self._get_mask_show_options():
             self.menuView.addAction(self._view_mask_actions[option])
@@ -2914,6 +2931,210 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             mask_checkbox.hide()
 
         self._compare_mask_toggle_buttons_installed = True
+
+    def _install_face_likeness_controls(self) -> None:
+        """Install the opt-in Face Likeness Meter toggle/badge in the preview toolbar."""
+        if hasattr(self, "faceLikenessButton"):
+            return
+
+        layout = getattr(self, "mediaControlsMainLayout", None)
+        parent = getattr(self, "mediaControlsCenterWidget", None)
+        if layout is None or parent is None:
+            return
+
+        scan_button = getattr(self, "scanToolsToggleButton", None)
+        insertion_index = layout.indexOf(scan_button) if scan_button is not None else -1
+        if insertion_index < 0:
+            insertion_index = layout.count()
+
+        sep_container = QtWidgets.QWidget(parent)
+        sep_layout = QtWidgets.QHBoxLayout(sep_container)
+        sep_layout.setContentsMargins(6, 0, 6, 0)
+        sep_layout.setSpacing(0)
+        sep_line = QtWidgets.QFrame(sep_container)
+        sep_line.setFrameShape(QtWidgets.QFrame.Shape.VLine)
+        sep_line.setFrameShadow(QtWidgets.QFrame.Shadow.Plain)
+        sep_line.setFixedHeight(18)
+        sep_line.setStyleSheet("color: rgba(180, 180, 180, 110);")
+        sep_layout.addWidget(sep_line)
+        self.faceLikenessControlsSeparator = sep_container
+        layout.insertWidget(insertion_index, sep_container)
+        insertion_index += 1
+
+        btn = QtWidgets.QToolButton(parent)
+        btn.setObjectName("faceLikenessButton")
+        btn.setCheckable(True)
+        btn.setChecked(bool(getattr(self, "view_face_likeness_enabled", False)))
+        btn.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextOnly)
+        btn.setAutoRaise(True)
+        btn.setMinimumWidth(104)
+        btn.toggled.connect(self._set_face_likeness_enabled)
+        self.faceLikenessButton = btn
+        layout.insertWidget(insertion_index, btn)
+
+        self.refresh_face_likeness_display()
+        self._sync_media_controls_balance()
+
+    def _apply_face_likeness_button_style(self, active: bool, tier: str) -> None:
+        btn = getattr(self, "faceLikenessButton", None)
+        if btn is None:
+            return
+        if not active:
+            btn.setStyleSheet("")
+            return
+
+        tier_colors = {
+            "low": ("#e05252", "rgba(224, 82, 82, 0.22)"),
+            "medium": ("#e0a23b", "rgba(224, 162, 59, 0.22)"),
+            "good": ("#4caf7a", "rgba(76, 175, 122, 0.22)"),
+            "high": ("#2ecc71", "rgba(46, 204, 113, 0.26)"),
+            "neutral": ("rgba(140, 150, 165, 0.65)", "rgba(140, 150, 165, 0.16)"),
+        }
+        border_color, bg_color = tier_colors.get(tier, tier_colors["neutral"])
+        btn.setStyleSheet(
+            "QToolButton#faceLikenessButton {"
+            f" border: 1px solid {border_color};"
+            f" background-color: {bg_color};"
+            " border-radius: 5px;"
+            " padding: 2px 8px;"
+            " font-weight: 600;"
+            "}"
+        )
+
+    def _set_face_likeness_enabled(self, checked: bool) -> None:
+        """Toggle single-frame Face Likeness evaluation on or off."""
+        enabled = bool(checked)
+        self.view_face_likeness_enabled = enabled
+
+        btn = getattr(self, "faceLikenessButton", None)
+        if btn is not None and btn.isChecked() != enabled:
+            btn.blockSignals(True)
+            btn.setChecked(enabled)
+            btn.blockSignals(False)
+
+        self._sync_runtime_toggle_mirrors()
+        self._sync_viewer_menu_actions()
+
+        if not enabled:
+            self._last_face_likeness_result = None
+            self._face_likeness_playback_paused = False
+            from app.processors.face_likeness import unload_all_adaface_models
+
+            unload_all_adaface_models(getattr(self, "models_processor", None))
+            self.refresh_face_likeness_display()
+            return
+
+        vp = getattr(self, "video_processor", None)
+        is_playing = bool(
+            vp is not None
+            and (
+                getattr(vp, "processing", False)
+                or getattr(vp, "recording", False)
+                or getattr(vp, "is_processing_segments", False)
+            )
+        )
+        self._face_likeness_playback_paused = is_playing
+        self._last_face_likeness_result = None
+        if is_playing:
+            self.refresh_face_likeness_display()
+            return
+
+        has_loaded_media = bool(
+            vp is not None
+            and getattr(vp, "file_type", None) in ("image", "video")
+            and getattr(vp, "media_path", None)
+        )
+        if not has_loaded_media:
+            self.refresh_face_likeness_display()
+            return
+
+        if btn is not None:
+            btn.setText("Likeness: …")
+            btn.setToolTip("Evaluating Face Likeness on the current preview frame...")
+            self._apply_face_likeness_button_style(True, "neutral")
+        common_widget_actions.refresh_frame(self)
+
+    @QtCore.Slot(int, object)
+    def _on_face_likeness_updated(self, generation: int, result: object) -> None:
+        """Receive single-frame Face Likeness evaluation results on the GUI thread."""
+        if not bool(getattr(self, "view_face_likeness_enabled", False)):
+            return
+        vp = getattr(self, "video_processor", None)
+        wpm = getattr(vp, "worker_pool_manager", None) if vp is not None else None
+        active_gen = (
+            getattr(wpm, "active_single_frame_request_generation", 0)
+            if wpm is not None
+            else 0
+        )
+        if generation != 0 and active_gen != 0 and generation != active_gen:
+            return
+        self._face_likeness_playback_paused = False
+        self._last_face_likeness_result = result
+        self.refresh_face_likeness_display()
+        common_widget_actions.update_gpu_memory_progressbar(self)
+
+    def set_face_likeness_playback_paused(self, paused: bool) -> None:
+        """Reflect whether Face Likeness evaluation is paused during playback/recording."""
+        self._face_likeness_playback_paused = bool(paused)
+        self.refresh_face_likeness_display()
+
+    def _on_face_likeness_processing_stopped(self) -> None:
+        self.set_face_likeness_playback_paused(False)
+
+    def refresh_face_likeness_display(self) -> None:
+        """Render the Face Likeness pill text, color tier, and hover tooltip from cached state."""
+        btn = getattr(self, "faceLikenessButton", None)
+        if btn is None:
+            return
+
+        enabled = bool(getattr(self, "view_face_likeness_enabled", False))
+        if not enabled:
+            model_sel = self.control.get(
+                "FaceLikenessModelSelection", "Fast (Inswapper ArcFace)"
+            )
+            btn.setText("Likeness")
+            btn.setToolTip(
+                "Face Likeness Meter (OFF)\n"
+                "Click to measure swapped-face similarity against your assigned source "
+                "photos on paused preview frames.\n"
+                f"Selected model: {model_sel}\n"
+                "Runs only on single-frame preview (paused during playback/recording) "
+                "and automatically unloads the evaluator model after each check."
+            )
+            self._apply_face_likeness_button_style(False, "neutral")
+            return
+
+        if getattr(self, "_face_likeness_playback_paused", False):
+            btn.setText("Likeness: ⏸")
+            btn.setToolTip(
+                "Face Likeness Meter paused during playback/recording.\n"
+                "Pause playback or scrub to a frame to evaluate likeness."
+            )
+            self._apply_face_likeness_button_style(True, "neutral")
+            return
+
+        result = getattr(self, "_last_face_likeness_result", None)
+        if result is None:
+            model_sel = self.control.get(
+                "FaceLikenessModelSelection", "Fast (Inswapper ArcFace)"
+            )
+            btn.setText("Likeness: —")
+            btn.setToolTip(
+                "Face Likeness Meter (ON)\n"
+                f"Evaluator: {model_sel}\n"
+                "Enable Swap Faces with an assigned source face on a paused preview "
+                "frame to compute likeness."
+            )
+            self._apply_face_likeness_button_style(True, "neutral")
+            return
+
+        selected_fid = getattr(self, "selected_target_face_id", None)
+        selected_fid_str = str(selected_fid) if selected_fid is not None else None
+        btn.setText(result.format_badge_text(selected_fid_str))
+        btn.setToolTip(result.format_tooltip_text(selected_fid_str))
+        self._apply_face_likeness_button_style(
+            True, result.format_badge_tier(selected_fid_str)
+        )
 
     def _set_panel_visibility(self, panel_key: str, checked: bool):
         """Apply panel visibility from the visible View menu actions."""
@@ -3030,6 +3251,9 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                 getattr(self, "view_face_compare_enabled", False)
             ),
             "is_view_face_mask": bool(getattr(self, "view_face_mask_enabled", False)),
+            "is_face_likeness_enabled": bool(
+                getattr(self, "view_face_likeness_enabled", False)
+            ),
         }
         if lock is not None:
             with lock:
@@ -3469,6 +3693,14 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             )
             compare_action.blockSignals(False)
 
+        likeness_action = getattr(self, "actionView_FaceLikeness", None)
+        if likeness_action is not None:
+            likeness_action.blockSignals(True)
+            likeness_action.setChecked(
+                bool(getattr(self, "view_face_likeness_enabled", False))
+            )
+            likeness_action.blockSignals(False)
+
         current_mask_value = self._get_current_mask_show_value()
         viewer_mode_actions_enabled = bool(
             getattr(self, "viewer_mode_actions_enabled", True)
@@ -3536,6 +3768,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             "_media_controls_separator",
             "_media_controls_view_separator",
             "screenshotControlsSeparator",
+            "faceLikenessControlsSeparator",
         ):
             separator_container = getattr(self, separator_name, None)
             if separator_container is None or separator_container.layout() is None:

@@ -129,6 +129,16 @@ class WorkerPoolManager(QObject):
 
         # --- Stream Pool Initialization (Reuse persistent streams to avoid allocator fragmentation) ---
         mp = getattr(self.main_window, "models_processor", None)
+        # Ensure optional AdaFace likeness models never remain resident during playback/recording.
+        if mp is not None:
+            from app.processors.face_likeness import unload_all_adaface_models
+
+            unload_all_adaface_models(mp)
+        pause_likeness = getattr(
+            self.main_window, "set_face_likeness_playback_paused", None
+        )
+        if callable(pause_likeness):
+            pause_likeness(True)
         device_type = getattr(mp, "device_type", "cuda")
         gpu_id = getattr(mp, "gpu_id", 0)
         if device_type == "cuda" and torch.cuda.is_available():

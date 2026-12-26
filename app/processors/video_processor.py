@@ -89,6 +89,7 @@ class VideoProcessor(QObject):
     frame_processed_signal = Signal(int, object)
     webcam_frame_processed_signal = Signal(numpy.ndarray)
     single_frame_processed_signal = Signal(int, int, numpy.ndarray, object)
+    face_likeness_updated_signal = Signal(int, object)
     processing_started_signal = Signal()  # Unified signal for any processing start
     processing_stopped_signal = Signal()  # Unified signal for any processing stop
     processing_heartbeat_signal = Signal()  # Emits periodically to show liveness
