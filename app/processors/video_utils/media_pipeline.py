@@ -3169,10 +3169,9 @@ class MediaPipeline(QObject):
                     video_control_actions.update_parameters_and_control_from_marker(
                         self.main_window, marker_key
                     )
-                if not self.vp.recording and not self.vp.is_processing_segments:
-                    video_control_actions.update_widget_values_from_markers(
-                        self.main_window, marker_key
-                    )
+                video_control_actions.update_widget_values_from_markers(
+                    self.main_window, marker_key
+                )
 
         slider_display_frame = frame_number_to_display
         if (
