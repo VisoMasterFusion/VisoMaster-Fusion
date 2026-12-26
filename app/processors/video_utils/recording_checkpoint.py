@@ -1062,7 +1062,7 @@ class RecordingCheckpoint:
                     if source_has_audio
                     else []
                 ),
-                *(["-filter_complex_script", str(audio_graph)] if filter_audio else []),
+                *(["-/filter_complex", str(audio_graph)] if filter_audio else []),
                 "-map",
                 "0:v:0",
                 *(
@@ -1079,6 +1079,15 @@ class RecordingCheckpoint:
             ]
             mux_started = perf_counter()
             result = _run_mux(args, progress)
+            if (
+                result.returncode
+                and filter_audio
+                and "unrecognized option" in result.stderr.lower()
+            ):
+                # "-/filter_complex" needs FFmpeg 7.0; its predecessor is gone
+                # from recent versions.
+                args[args.index("-/filter_complex")] = "-filter_complex_script"
+                result = _run_mux(args, progress)
             mux_error = result.stderr.lower()
             if (
                 result.returncode
