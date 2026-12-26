@@ -1622,6 +1622,9 @@ class MediaPipeline(QObject):
                         self.vp.sequential_detector, "run_bundle", None
                     )
                     if callable(run_bundle_fn):
+                        self.vp.sequential_detector.remember_frame(
+                            self.vp.media_path, frame_num_to_process
+                        )
                         detections_bundle = run_bundle_fn(
                             frame_rgb=frame_rgb_cpu,
                             local_control_for_worker=local_control_for_worker,
