@@ -1,15 +1,13 @@
-"""On-demand single-frame Face Similarity / Likeness evaluator.
+"""Single-frame Face Similarity / Likeness evaluator.
 
 Compares each swapped target face against its assigned source face photos (or
-merged embedding) and against the original unswapped target face using either:
+merged embedding) and against the original unswapped target face using:
 
 - **AdaFace ViT-Base (WebFace12M)** (default) — Fizgig-style independent evaluator
-  (CVLface KP-RPE ViT-Base, 2-input image + normalized 5-pt landmarks), downloaded
-  on demand from ``Glat0s/CVLface-onnx``.
+  (CVLface KP-RPE ViT-Base, 2-input image + normalized 5-pt landmarks).
 - **AdaFace ViT-Base (WebFace4M)** — Fizgig-style independent evaluator
-  (CVLface ViT-Base, single-input RGB 112x112), downloaded on demand.
-- **Fast (Inswapper ArcFace)** — reuses the already-shipped ``Inswapper128ArcFace``
-  (``w600k_r50.onnx``) with zero extra download.
+  (CVLface ViT-Base, single-input RGB 112x112).
+- **Fast (Inswapper ArcFace)** — reuses ``Inswapper128ArcFace`` (``w600k_r50.onnx``).
 
 VRAM policy:
     Evaluator models are strictly unloaded in a ``finally:`` block immediately
@@ -32,7 +30,6 @@ import numpy as np
 import torch
 
 from app.helpers import miscellaneous as misc_helpers
-from app.helpers.downloader import download_file
 from app.processors.models_data import FFHQ_KPS, models_list
 from app.processors.utils import faceutil, platform_support
 
@@ -78,8 +75,6 @@ ARCFACE_REF_KPS_112: np.ndarray = np.asarray(
 CANONICAL_KPS_NORM_112: np.ndarray = np.clip(
     ARCFACE_REF_KPS_112 / 112.0, 0.0, 1.0
 ).astype(np.float32)
-
-_DOWNLOAD_LOCK = threading.Lock()
 
 
 def resolve_likeness_model(selection: str | None) -> tuple[str, str]:
@@ -518,76 +513,8 @@ def _extract_source_card_112_crop(
 
 
 # ---------------------------------------------------------------------------
-# On-demand download, session inference & strict VRAM unloading
+# Session inference & strict VRAM unloading
 # ---------------------------------------------------------------------------
-
-
-def ensure_model_downloaded(
-    model_name: str, models_processor: Any | None = None
-) -> tuple[bool, str]:
-    """Ensure the ONNX file for ``model_name`` exists on disk, downloading if optional/missing."""
-    descriptor = get_model_descriptor(model_name)
-    if descriptor is None:
-        # Allow unit tests with synthetic models registered directly in models_processor
-        if models_processor is not None and model_name in getattr(
-            models_processor, "models_path", {}
-        ):
-            return True, ""
-        return False, f"Unknown likeness model '{model_name}'"
-
-    local_path = str(descriptor["local_path"])
-    if os.path.isfile(local_path):
-        return True, ""
-
-    with _DOWNLOAD_LOCK:
-        if os.path.isfile(local_path):
-            return True, ""
-
-        show_sig = (
-            getattr(models_processor, "show_build_dialog", None)
-            if models_processor is not None
-            else None
-        )
-        hide_sig = (
-            getattr(models_processor, "hide_build_dialog", None)
-            if models_processor is not None
-            else None
-        )
-        dialog_shown = False
-        if show_sig is not None and hasattr(show_sig, "emit"):
-            try:
-                show_sig.emit(
-                    "Downloading Face Likeness Model",
-                    f"Downloading optional evaluator model:\n{model_name}\n\n"
-                    "This is a one-time download (~440 MB).",
-                )
-                dialog_shown = True
-            except Exception:
-                dialog_shown = False
-
-        print(
-            f"[INFO] Downloading optional Face Likeness model '{model_name}' "
-            f"to '{local_path}'..."
-        )
-        try:
-            ok = download_file(
-                descriptor["model_name"],
-                local_path,
-                descriptor["hash"],
-                descriptor["url"],
-            )
-        except Exception as exc:
-            return False, f"Download failed for {model_name}: {exc}"
-        finally:
-            if dialog_shown and hide_sig is not None and hasattr(hide_sig, "emit"):
-                try:
-                    hide_sig.emit()
-                except Exception:
-                    pass
-
-        if not ok or not os.path.isfile(local_path):
-            return False, f"Failed to download {model_name}"
-        return True, ""
 
 
 def force_unload_likeness_model(models_processor: Any, model_name: str) -> None:
@@ -782,13 +709,9 @@ def _get_or_load_session(
     session_cache: dict[str, Any],
     unload_after: dict[str, bool],
 ) -> tuple[Any | None, str]:
-    """Ensure ``model_name`` is downloaded and loaded, tracking strict unload policy."""
+    """Load ``model_name`` via ``models_processor`` and track strict VRAM unload policy."""
     if model_name in session_cache:
         return session_cache[model_name], ""
-
-    ok, err = ensure_model_downloaded(model_name, models_processor)
-    if not ok:
-        return None, err
 
     was_loaded = _is_model_loaded(models_processor, model_name)
     # AdaFace models are ALWAYS unloaded after every check to never waste VRAM.
@@ -802,6 +725,13 @@ def _get_or_load_session(
     if session is None:
         session = models_processor.load_model(model_name)
     if session is None:
+        descriptor = get_model_descriptor(model_name)
+        if descriptor is not None and not os.path.isfile(str(descriptor["local_path"])):
+            return (
+                None,
+                f"Model file missing for '{model_name}'. Run download_models.py "
+                "(or Launcher -> Update Models) to download it.",
+            )
         return None, f"Failed to load model '{model_name}'"
 
     session_cache[model_name] = session

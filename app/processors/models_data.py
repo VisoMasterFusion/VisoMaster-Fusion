@@ -543,6 +543,8 @@ trt_rtx_models: dict[str, str] = {
     "RefLDMVAEDecoder": "fp16",
     "Occluder": "fp16",
     "YoloFace8n": "fp32",
+    "AdaFaceViTBaseWebFace12M": "fp32",
+    "AdaFaceViTBaseWebFace4M": "fp32",
 }
 
 # Heavy activation models that share a single TensorRT execution context buffer
@@ -955,25 +957,23 @@ models_list: list[dict[str, Any]] = [
         "url": f"{assets_repo}/v0.1.0/cscs_id_adapter.onnx",
     },
     {
-        # Optional Fizgig-style face likeness evaluator (CVLface AdaFace ViT-Base KP-RPE,
-        # WebFace12M). Downloaded on demand when selected in Settings -> Detectors ->
-        # Face Likeness Model and unloaded immediately after each preview evaluation.
-        # Kept FP32 (excluded from fp16/bf16 whitelists) for exact cosine likeness scores.
+        # Fizgig-style face likeness evaluator (CVLface AdaFace ViT-Base KP-RPE,
+        # WebFace12M). Used by the single-frame Face Likeness Meter and unloaded
+        # immediately after each preview evaluation. Kept FP32 (excluded from
+        # fp16/bf16 whitelists) for exact cosine likeness scores across providers.
         "model_name": "AdaFaceViTBaseWebFace12M",
         "local_path": f"{models_dir}/adaface_vit_base_kprpe_webface12m.onnx",
         "hash": "d81d08707316266d0c14e7d56fe83319599a9cb00004158f909fdd27d344e348",
         "url": f"{cvlface_repo}/adaface_vit_base_kprpe_webface12m.onnx",
-        "optional": True,
     },
     {
-        # Optional Fizgig-style face likeness evaluator (CVLface AdaFace ViT-Base,
-        # WebFace4M, single-input RGB 112x112). Downloaded on demand and unloaded
-        # immediately after each preview evaluation. Kept FP32 for exact cosine scores.
+        # Fizgig-style face likeness evaluator (CVLface AdaFace ViT-Base,
+        # WebFace4M, single-input RGB 112x112). Unloaded immediately after each
+        # preview evaluation. Kept FP32 for exact cosine likeness scores.
         "model_name": "AdaFaceViTBaseWebFace4M",
         "local_path": f"{models_dir}/adaface_vit_base_webface4m.onnx",
         "hash": "15af4802f84647f48938d55b2e3f2892cfd13c7b1f9b8ba47f48f1bc3d28a7dc",
         "url": f"{cvlface_repo}/adaface_vit_base_webface4m.onnx",
-        "optional": True,
     },
     {
         "model_name": "GFPGANv1.4",

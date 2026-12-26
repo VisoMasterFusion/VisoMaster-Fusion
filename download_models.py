@@ -19,8 +19,6 @@ if _cfg_path.is_file():
 def main() -> int:
     failed_models: list[str] = []
     for model_data in models_list:
-        if model_data.get("optional"):
-            continue
         if model_data.get("multipart_zip"):
             ok = download_multipart_zip_model(model_data, skip_hash_check=_skip_hash)
         else:

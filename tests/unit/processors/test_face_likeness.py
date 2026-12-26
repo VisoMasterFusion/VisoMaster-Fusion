@@ -17,6 +17,7 @@ from app.processors.models_data import (
     bf16_safe_models_list,
     fp16_safe_models_list,
     models_list,
+    trt_rtx_models,
 )
 from app.processors.trt_model_catalog import (
     CATEGORY_FACE_RECOGNITION,
@@ -167,11 +168,11 @@ def _make_basis_emb_fn():
 
 
 # ---------------------------------------------------------------------------
-# 1. Registration, catalog, TRT-RTX & optional download tests
+# 1. Registration, catalog, TRT-RTX & download_models.py tests
 # ---------------------------------------------------------------------------
 
 
-def test_adaface_models_registered_as_optional_fp32_and_in_catalog():
+def test_adaface_models_registered_as_standard_fp32_rtx_and_in_catalog():
     from app.ui.widgets.settings_layout_data import SETTINGS_LAYOUT_DATA
 
     # AdaFace ViT-Base (WebFace12M) is the default independent likeness evaluator
@@ -187,7 +188,7 @@ def test_adaface_models_registered_as_optional_fp32_and_in_catalog():
     for name in ("AdaFaceViTBaseWebFace12M", "AdaFaceViTBaseWebFace4M"):
         assert name in by_name
         entry = by_name[name]
-        assert entry.get("optional") is True
+        assert not entry.get("optional")
         assert "Glat0s/CVLface-onnx/releases/download/v1.0.0/" in entry["url"]
         assert len(entry["hash"]) == 64
 
@@ -195,16 +196,18 @@ def test_adaface_models_registered_as_optional_fp32_and_in_catalog():
         assert name not in fp16_safe_models_list
         assert name not in bf16_safe_models_list
 
-        # Must exist in TRT model catalog & TRT-RTX fixed sizes
+        # Must be registered for TensorRT-RTX (FP32) + fixed batch=1 + TRT catalog
+        assert trt_rtx_models.get(name) == "fp32"
+        assert trt_rtx.FIXED_SIZES.get(name) == {"batch": 1}
+
         cat = get_trt_model_entry(name)
         assert cat is not None
         assert cat.category == CATEGORY_FACE_RECOGNITION
         assert cat.is_default_selected is False
         assert cat.audit.safety_tier == SAFETY_UNAUDITED
-        assert trt_rtx.FIXED_SIZES.get(name) == {"batch": 1}
 
 
-def test_download_models_skips_optional_entries(monkeypatch):
+def test_download_models_includes_adaface_entries(monkeypatch):
     import download_models
 
     downloaded: list[str] = []
@@ -221,38 +224,18 @@ def test_download_models_skips_optional_entries(monkeypatch):
 
     rc = download_models.main()
     assert rc == 0
-    assert "AdaFaceViTBaseWebFace12M" not in downloaded
-    assert "AdaFaceViTBaseWebFace4M" not in downloaded
+    assert "AdaFaceViTBaseWebFace12M" in downloaded
+    assert "AdaFaceViTBaseWebFace4M" in downloaded
     assert "Inswapper128ArcFace" in downloaded
 
 
-def test_launcher_cfgtools_ignores_optional_models():
-    from app.ui.launcher import cfgtools
+def test_missing_model_file_returns_clear_error_without_downloading(monkeypatch):
+    mp = _FakeModelsProcessor({"AdaFaceViTBaseWebFace12M": None}, preloaded=set())
+    monkeypatch.setattr(fl.os.path, "isfile", lambda _p: False)
 
-    base = [
-        {
-            "model_name": "ReqModel",
-            "local_path": "model_assets/req.onnx",
-            "hash": "abc",
-            "url": "https://example.com/req.onnx",
-        }
-    ]
-    with_opt = base + [
-        {
-            "model_name": "OptModel",
-            "local_path": "model_assets/opt.onnx",
-            "hash": "def",
-            "url": "https://example.com/opt.onnx",
-            "optional": True,
-        }
-    ]
-    assert cfgtools.compute_models_sha256(base) == cfgtools.compute_models_sha256(
-        with_opt
-    )
-
-    # Presence check must never report missing optional AdaFace files
-    _, missing = cfgtools.check_models_presence()
-    assert not any("adaface_vit_base" in p for p in missing)
+    session, err = fl._get_or_load_session("AdaFaceViTBaseWebFace12M", mp, {}, {})
+    assert session is None
+    assert "download_models.py" in err
 
 
 # ---------------------------------------------------------------------------
@@ -351,19 +334,13 @@ def test_cosine_tiers_and_frame_result_formatting():
 # ---------------------------------------------------------------------------
 
 
-def test_adaface_kprpe_scores_multi_photo_and_strictly_unloads_even_with_keep_alive(
-    monkeypatch,
-):
+def test_adaface_kprpe_scores_multi_photo_and_strictly_unloads_even_with_keep_alive():
     sess = _FakeOrtSession(dual_input=True, emb_fn=_make_basis_emb_fn())
     mp = _FakeModelsProcessor(
         {"AdaFaceViTBaseWebFace12M": sess},
         preloaded=set(),
         keep_models_alive=True,  # CRITICAL: must STILL unload!
     )
-    monkeypatch.setattr(
-        fl, "ensure_model_downloaded", lambda name, _mp=None: (True, "")
-    )
-
     # Two source photos (red -> e0, green -> e1); swapped is blended (0.8*e0 + 0.6*e1); orig is blue (e2)
     # Note: InputFaceCardButton.cropped_face is BGR uint8!
     card1 = SimpleNamespace(
@@ -443,13 +420,10 @@ def test_adaface_kprpe_scores_multi_photo_and_strictly_unloads_even_with_keep_al
     assert mp.models["AdaFaceViTBaseWebFace12M"] is None
 
 
-def test_adaface_unloads_in_finally_even_when_inference_raises(monkeypatch):
+def test_adaface_unloads_in_finally_even_when_inference_raises():
     sess = _FakeOrtSession(dual_input=True, raise_on_run=RuntimeError("boom"))
     mp = _FakeModelsProcessor(
         {"AdaFaceViTBaseWebFace12M": sess}, keep_models_alive=True
-    )
-    monkeypatch.setattr(
-        fl, "ensure_model_downloaded", lambda name, _mp=None: (True, "")
     )
 
     card = SimpleNamespace(
@@ -490,11 +464,8 @@ def test_adaface_unloads_in_finally_even_when_inference_raises(monkeypatch):
     assert ("AdaFaceViTBaseWebFace12M", True, True) in mp.unload_calls
 
 
-def test_option_a_unloads_when_newly_loaded_and_keeps_when_preloaded(monkeypatch):
+def test_option_a_unloads_when_newly_loaded_and_keeps_when_preloaded():
     sess = _FakeOrtSession(dual_input=False, emb_fn=_make_basis_emb_fn())
-    monkeypatch.setattr(
-        fl, "ensure_model_downloaded", lambda name, _mp=None: (True, "")
-    )
 
     e0 = np.zeros(512, dtype=np.float32)
     e0[0] = 1.0
@@ -561,7 +532,7 @@ def test_option_a_unloads_when_newly_loaded_and_keeps_when_preloaded(monkeypatch
     assert mp_warm.unload_calls == []
 
 
-def test_embedding_only_card_falls_back_from_adaface_to_arcface(monkeypatch):
+def test_embedding_only_card_falls_back_from_adaface_to_arcface():
     arc_sess = _FakeOrtSession(dual_input=False, emb_fn=_make_basis_emb_fn())
     ada_sess = _FakeOrtSession(dual_input=True, emb_fn=_make_basis_emb_fn())
     mp = _FakeModelsProcessor(
@@ -570,9 +541,6 @@ def test_embedding_only_card_falls_back_from_adaface_to_arcface(monkeypatch):
             "AdaFaceViTBaseWebFace12M": ada_sess,
         },
         preloaded=set(),
-    )
-    monkeypatch.setattr(
-        fl, "ensure_model_downloaded", lambda name, _mp=None: (True, "")
     )
 
     e0 = np.zeros(512, dtype=np.float32)
