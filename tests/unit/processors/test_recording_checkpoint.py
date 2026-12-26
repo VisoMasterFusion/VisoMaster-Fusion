@@ -727,6 +727,38 @@ def test_full_audio_export_retries_only_incompatible_audio(
     assert mux_calls == codecs
 
 
+@pytest.mark.parametrize(
+    ("error", "options"),
+    [
+        (
+            "Unrecognized option '/filter_complex'.",
+            ["-/filter_complex", "-filter_complex_script"],
+        ),
+        ("No space left on device", ["-/filter_complex"]),
+    ],
+)
+def test_audio_cuts_support_ffmpeg_versions_before_7(
+    checkpoint, tmp_path, monkeypatch, error, options
+):
+    from app.processors.video_utils import recording_checkpoint as module
+
+    for index in range(2):
+        part = _part(checkpoint, index)
+        _make_segment(part, 3)
+        checkpoint.commit_segment(part, [index * 4 + 1])
+    monkeypatch.setattr(module, "_source_audio_timing", lambda _path: (True, 0.0))
+    used = []
+
+    def mux_failure(args, _progress):
+        used.extend(arg for arg in args if "filter_complex" in arg)
+        return subprocess.CompletedProcess(args, 1, stderr=error)
+
+    monkeypatch.setattr(module, "_run_mux", mux_failure)
+    with pytest.raises(CheckpointError, match=re.escape(error)):
+        checkpoint.finalize(tmp_path / "output.mp4", 5)
+    assert used == options
+
+
 def test_skipped_frame_preserves_delayed_source_audio(tmp_path):
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         pytest.skip("ffmpeg and ffprobe are required")
