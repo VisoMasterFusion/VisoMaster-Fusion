@@ -318,7 +318,7 @@ SETTINGS_LAYOUT_DATA: Any = {
             "level": 1,
             "label": "Hardware GPU Video Decoding",
             "default": False,
-            "help": "Decode video frames directly into GPU VRAM using optional NVIDIA PyNvVideoCodec (NVDEC), bypassing CPU decoding and PCIe upload. Best for 4K videos and above, or with a slow CPU. Off is usually faster in 1080p, because the faces of the next frames can then be searched in advance. Automatically falls back to OpenCV if PyNvVideoCodec is not installed or on unsupported GPUs, systems, or formats.",
+            "help": "Decode video frames directly into GPU VRAM using optional NVIDIA PyNvVideoCodec (NVDEC), bypassing CPU decoding and PCIe upload. Usually best left off: the faces of the next frames can then be searched in advance. On can be faster with 4K videos and few options on, or with a slow CPU. Automatically falls back to OpenCV if PyNvVideoCodec is not installed or on unsupported GPUs, systems, or formats.",
             "exec_function": control_actions.handle_pynv_decode_toggle,
             "exec_function_args": [],
         },
