@@ -31,7 +31,7 @@ def calls(monkeypatch):
             pass
 
         def recall_frame(self, *args):
-            self.recalled = args
+            calls_and_class.recalled = args[1:]
 
         def run_bundle(self, **kwargs):
             calls.append(kwargs)
@@ -50,6 +50,8 @@ def make_worker(file_type="video", targets=("face",), gpu_decode=False):
         media_capture=SimpleNamespace(is_gpu_backed=gpu_decode),
         media_path="clip.mp4",
         sequential_detector=None,
+        recording=False,
+        is_processing_segments=False,
     )
     worker.models_processor = MagicMock(device="cpu")
     worker.frame = np.zeros((8, 12, 3), np.uint8)
@@ -152,6 +154,7 @@ def test_gpu_decoding_searches_in_vram_like_playback(calls):
         ({"file_type": "webcam"}, CONTROL),
         ({"targets": ()}, CONTROL),
         ({}, {"swap_enabled": False, "edit_enabled": False}),
+        ({}, CONTROL | {"VR180ModeEnableToggle": True}),
     ],
 )
 def test_other_pictures_keep_their_search(calls, options, control):
@@ -160,48 +163,99 @@ def test_other_pictures_keep_their_search(calls, options, control):
     assert not calls.calls and worker.precomputed_bboxes is None
 
 
-def test_vr_keeps_its_search(calls):
-    calls.detector.result = None
+def test_the_boxes_alone_are_searched_like_playback(calls):
+    worker = make_worker(targets=())
+    worker._detect_like_playback({"ShowByteTrackBBoxToggle": True})
+    assert calls.calls and worker.precomputed_bboxes is FOUND.bboxes
+
+
+@pytest.mark.parametrize("state", ["recording", "is_processing_segments"])
+def test_the_first_frame_of_a_recording_forgets_the_preview(calls, state):
     worker = make_worker()
     worker._detect_like_playback(CONTROL)
-    assert calls.calls and worker.precomputed_bboxes is None
+    assert calls.recalled == ("clip.mp4", 7, CONTROL)
+    setattr(worker.video_processor, state, True)
+    worker._detect_like_playback(CONTROL)
+    assert calls.recalled == (None, 7, CONTROL)
+
+
+def make_detector(targets=("face",)):
+    return sequential_detector.SequentialDetector(
+        MagicMock(target_faces=dict.fromkeys(targets))
+    )
+
+
+@pytest.mark.parametrize(
+    "targets, change",
+    [
+        (("face",), {"ByteTrackTrackThreshSlider": 70}),
+        (("face",), {"RecognitionModelSelection": "GhostArcFace"}),
+        (("face",), {"GlobalInputResizeToggle": True}),
+        (("another",), {}),
+    ],
+)
+def test_what_was_known_is_forgotten_when_it_no_longer_fits(targets, change):
+    playback = make_detector()
+    playback._temporal_memory = [{"face_id": "face"}]
+    playback.remember_frame("clip.mp4", 7, CONTROL)
+    paused = make_detector(targets)
+    paused.recall_frame(playback, "clip.mp4", 7, CONTROL | change)
+    assert paused._temporal_memory == [] and paused._own_tracking == {}
+    paused = make_detector()  # other settings can be tried on the same swap
+    paused.recall_frame(playback, "clip.mp4", 7, CONTROL | {"DetectorScoreSlider": 9})
+    assert paused._temporal_memory == [{"face_id": "face"}]
+
+
+def test_turning_the_picture_on_pause_leaves_the_tracker_of_playback_alone():
+    playback = make_detector(targets=())
+    playback._last_rotation_key = (False, 0)
+    playback._temporal_memory = [{"face_id": "face"}]
+    playback.main_window.function_worker.copy_face_tracking.return_value = {"a": 1}
+    playback.remember_frame("clip.mp4", 7, CONTROL)
+    paused = make_detector(targets=())
+    paused.recall_frame(playback, "clip.mp4", 7, CONTROL)
+    assert paused._own_tracking == {"a": 1}
+    turned = {"ManualRotationEnableToggle": True, "ManualRotationAngleSlider": 90}
+    paused.run_bundle(np.zeros((8, 8, 3), np.uint8), CONTROL | turned)
+    assert paused._own_tracking == {} and paused._temporal_memory == []
+    paused.main_window.function_worker.reset_face_tracker.assert_not_called()
 
 
 def test_pause_starts_from_what_playback_knew_before_the_frame():
-    playback = sequential_detector.SequentialDetector(MagicMock())
+    playback = make_detector()
     playback._temporal_memory = [{"face_id": "a", "embedding": np.ones(3)}]
     playback._next_local_track_id = 4
     playback.main_window.function_worker.copy_face_tracking.return_value = {"a": 1}
-    playback.remember_frame("clip.mp4", 7)
+    playback.remember_frame("clip.mp4", 7, CONTROL)
     playback._temporal_memory[0]["embedding"][:] = 9
     playback.reset_state()  # stopping playback clears its state
 
-    paused = sequential_detector.SequentialDetector(MagicMock())
-    paused.recall_frame(playback, "clip.mp4", 7)
+    paused = make_detector()
+    paused.recall_frame(playback, "clip.mp4", 7, CONTROL)
     assert paused._temporal_memory[0]["embedding"].tolist() == [1, 1, 1]
     assert paused._next_local_track_id == 4
     assert paused._own_tracking == {"a": 1} and playback._own_tracking is None
     # A refresh must not change what the next one starts from.
     paused._temporal_memory[0]["embedding"][:] = 5
-    again = sequential_detector.SequentialDetector(MagicMock())
-    again.recall_frame(playback, "clip.mp4", 7)
+    again = make_detector()
+    again.recall_frame(playback, "clip.mp4", 7, CONTROL)
     assert again._temporal_memory[0]["embedding"].tolist() == [1, 1, 1]
 
 
 @pytest.mark.parametrize("media, frame", [("other.mp4", 7), ("clip.mp4", 8)])
 def test_a_frame_playback_did_not_reach_starts_from_nothing(media, frame):
-    playback = sequential_detector.SequentialDetector(MagicMock())
+    playback = make_detector()
     playback._temporal_memory = [{"face_id": "a"}]
-    playback.remember_frame("clip.mp4", 7)
-    paused = sequential_detector.SequentialDetector(MagicMock())
-    paused.recall_frame(playback, media, frame)
+    playback.remember_frame("clip.mp4", 7, CONTROL)
+    paused = make_detector()
+    paused.recall_frame(playback, media, frame, CONTROL)
     assert paused._temporal_memory == []
     assert paused._own_tracking == {}  # a tracker of its own, that has seen nothing
 
 
 def test_only_the_last_frames_are_kept():
-    playback = sequential_detector.SequentialDetector(MagicMock())
+    playback = make_detector()
     for number in range(200):
-        playback.remember_frame("clip.mp4", number)
+        playback.remember_frame("clip.mp4", number, CONTROL)
     assert len(playback._frame_memory) == playback._FRAME_MEMORY_SIZE
     assert ("clip.mp4", 199) in playback._frame_memory

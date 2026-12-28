@@ -1254,11 +1254,13 @@ class FaceDetectors:
         state = {n: tracking.get(n, start) for n, start in self._TRACKING_STATE.items()}
         vars(separate).update(copy.deepcopy(state), last_track_ids=[])
         # A new face must not take the number of a face that is already tracked.
-        BaseTrack._count = max(BaseTrack._count, tracking.get("last_id", 0))
+        with self._tracker_lock:
+            BaseTrack._count = max(BaseTrack._count, tracking.get("last_id", 0))
         try:
             return separate.run_detect(*args, **kwargs)
         finally:
-            self.current_detector_model = separate.current_detector_model
+            with self._ort_model_lock:
+                self.current_detector_model = separate.current_detector_model
 
     def reset_tracker(self):
         """Reset the ByteTracker and its history (call on video seek or toggle to discard stale state)."""

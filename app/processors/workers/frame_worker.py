@@ -613,15 +613,21 @@ class FrameWorker(threading.Thread):
         frames. The landmarks land elsewhere and a hidden face is lost, so the swap
         changed on pause and no longer showed what a recording contains.
 
-        VR180 has its own search: the detector returns None for it, which leaves the
-        single-frame search in charge.
+        VR180 has its own search.
         """
         vp = self.video_processor
+        searched = (
+            self.main_window.target_faces
+            and (control.get("swap_enabled") or control.get("edit_enabled"))
+        ) or (
+            control.get("ShowAllDetectedFacesBBoxToggle")
+            or control.get("ShowByteTrackBBoxToggle")
+        )
         if (
             vp.file_type != "video"
             or not isinstance(self.frame, np.ndarray)
-            or not self.main_window.target_faces
-            or not (control.get("swap_enabled") or control.get("edit_enabled"))
+            or control.get("VR180ModeEnableToggle")
+            or not searched
         ):
             return
         from app.processors.video_utils.sequential_detector import SequentialDetector
@@ -633,11 +639,20 @@ class FrameWorker(threading.Thread):
                 torch.from_numpy(self.frame)
                 .to(self.models_processor.device)
                 .permute(2, 0, 1)
+                .contiguous()
             )
         # A detector of its own: refreshing the same frame must not change the state of
         # playback.
         detector = SequentialDetector(self.main_window)
-        detector.recall_frame(vp.sequential_detector, vp.media_path, self.frame_number)
+        # The first frame of a recording comes here too: like the next ones, it knows
+        # nothing of what was played before.
+        recording = vp.recording or vp.is_processing_segments
+        detector.recall_frame(
+            vp.sequential_detector,
+            None if recording else vp.media_path,
+            self.frame_number,
+            control,
+        )
         found = detector.run_bundle(
             frame_rgb=self.frame if frame_tensor is None else None,
             local_control_for_worker=control,
