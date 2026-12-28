@@ -819,6 +819,7 @@ def load_parameters_and_settings(
                 main_window,
             )
             return
+        common_widget_actions.forget_cancelled_builds(main_window)
 
         # --- Sanitize Parameters ---
         default_params = cast(
@@ -920,6 +921,7 @@ def load_saved_workspace(
                 f"[ERROR] Invalid workspace file '{data_filename}': 'control' must be an object."
             )
             return
+        common_widget_actions.forget_cancelled_builds(main_window)
         _workspace_batch_started = False
         _workspace_load_succeeded = False
         _previous_batch_flag = getattr(main_window, "_batch_update_in_progress", False)

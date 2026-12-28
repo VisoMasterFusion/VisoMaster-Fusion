@@ -1,4 +1,5 @@
 import os
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional, cast
 
@@ -15,6 +16,7 @@ from app.helpers.typing_helper import (
     FacesParametersTypes,
     ParametersTypes,
 )
+from app.ui.widgets.models_toggle_data import MODELS_TOGGLE_MAP
 
 if TYPE_CHECKING:
     from app.ui.main_ui import MainWindow
@@ -108,6 +110,33 @@ def recording_parameters_locked(main_window: "MainWindow") -> bool:
     )
 
 
+# Options that choose a model or turn one on, unlike a folder, a theme or a color mode.
+_MODEL_OPTION = re.compile(
+    r"^(?!.*(Color|FFPresets|NvEnc|VirtCam|Theme)).*"
+    r"((Model|Type2?|Mode|Res|Priority)Selection|Enable(Both|2)?Toggle)$"
+)
+_OTHER_MODEL_OPTIONS = {"LandmarkDetectToggle"} | {
+    toggle.key for toggles in MODELS_TOGGLE_MAP.values() for toggle in toggles
+}
+
+
+def forget_cancelled_builds(main_window: "MainWindow") -> None:
+    """For a new action: a model whose build was cancelled can be asked for again."""
+    processor = getattr(main_window, "models_processor", None)
+    if hasattr(processor, "forget_cancelled_builds"):
+        processor.forget_cancelled_builds()
+
+
+def _allow_cancelled_builds(
+    main_window: "MainWindow", name: str, old_value, value
+) -> None:
+    """A new choice or option can need a model whose build was cancelled before."""
+    if not (_MODEL_OPTION.match(name) or name in _OTHER_MODEL_OPTIONS):
+        return
+    if value != old_value and (value is True or isinstance(value, str)):
+        forget_cancelled_builds(main_window)
+
+
 def update_control(
     main_window: "MainWindow",
     control_name,
@@ -130,6 +159,13 @@ def update_control(
         main_window.markers[current_position].setdefault(
             "control", cast(ControlTypes, {})
         )[control_name] = control_value
+
+    _allow_cancelled_builds(
+        main_window,
+        control_name,
+        main_window.control.get(control_name),
+        control_value,
+    )
 
     if exec_function:
         # Only execute the function if the value is different from current
@@ -208,6 +244,10 @@ def update_parameter(
         and parameter_name in main_window.current_widget_parameters
     ):
         old_parameter_value = main_window.current_widget_parameters[parameter_name]
+
+    _allow_cancelled_builds(
+        main_window, parameter_name, old_parameter_value, parameter_value
+    )
 
     # --- Update the data dictionaries ---
 
