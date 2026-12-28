@@ -1,3 +1,4 @@
+import copy
 import threading
 from typing import TYPE_CHECKING, Dict, Any
 
@@ -11,6 +12,7 @@ if TYPE_CHECKING:
     from app.processors.models_processor import ModelsProcessor
     from app.processors.workers.function_worker import FunctionWorker
 
+from app.processors.external.yolox.tracker.basetrack import BaseTrack
 from app.processors.utils import faceutil, platform_support
 
 try:
@@ -1224,6 +1226,41 @@ class FaceDetectors:
             with _tid_lock:
                 return list(getattr(self, "last_track_ids", []) or [])
         return list(getattr(self, "last_track_ids", []) or [])
+
+    # What tracking carries over from one frame to the next, with its starting value
+    _TRACKING_STATE = {
+        "tracker": None,
+        "track_history": {},
+        "_tracker_frame_seq": 0,
+        "_low_match_streak": 0,
+        "_scene_cut_baseline_ids": set(),
+    }
+
+    def copy_tracking(self) -> dict[str, Any]:
+        """A copy of the tracking state, for ``run_detect_from``."""
+        with self._tracker_lock, self._track_history_lock:
+            state = {name: getattr(self, name) for name in self._TRACKING_STATE}
+            return copy.deepcopy(state) | {"last_id": BaseTrack._count}
+
+    def run_detect_from(
+        self, tracking: dict[str, Any], *args: Any, **kwargs: Any
+    ) -> tuple:
+        """``run_detect`` with a tracker that starts from ``tracking``.
+
+        The tracker of playback is not touched. An empty ``tracking`` is a tracker
+        that has seen nothing yet.
+        """
+        separate = copy.copy(self)
+        state = {n: tracking.get(n, start) for n, start in self._TRACKING_STATE.items()}
+        vars(separate).update(copy.deepcopy(state), last_track_ids=[])
+        # A new face must not take the number of a face that is already tracked.
+        with self._tracker_lock:
+            BaseTrack._count = max(BaseTrack._count, tracking.get("last_id", 0))
+        try:
+            return separate.run_detect(*args, **kwargs)
+        finally:
+            with self._ort_model_lock:
+                self.current_detector_model = separate.current_detector_model
 
     def reset_tracker(self):
         """Reset the ByteTracker and its history (call on video seek or toggle to discard stale state)."""

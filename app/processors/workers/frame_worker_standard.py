@@ -263,10 +263,7 @@ class StandardProcessor:
         # They consume perfectly sequenced and EMA-smoothed detections from the Feeder thread.
 
         # FW-ARCH-FIX / C-03: Flag to know if faces were vetted by the Sequential Detector.
-        is_sequentially_tracked = (
-            not self.worker.is_single_frame
-            and self.worker.precomputed_bboxes is not None
-        )
+        is_sequentially_tracked = self.worker.precomputed_bboxes is not None
 
         # Whole-head boxes for this frame, shared by the 'hrffa' landmark pass and
         # YawNet. Bound here rather than inside the branch that fills it because only
@@ -1461,10 +1458,7 @@ class StandardProcessor:
 
         img_h, img_w = int(frame_rgb.shape[0]), int(frame_rgb.shape[1])
         device = self.worker.models_processor.device
-        is_sequentially_tracked = (
-            not self.worker.is_single_frame
-            and self.worker.precomputed_bboxes is not None
-        )
+        is_sequentially_tracked = self.worker.precomputed_bboxes is not None
 
         det_faces_data_for_display: list[dict[str, Any]] = []
         stateless_embs_pkg_roi = None
