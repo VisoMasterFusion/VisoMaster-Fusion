@@ -1771,6 +1771,17 @@ def test_loop_keeps_the_first_frames_once_the_last_one_has_been_shown():
     assert sorted(pipe.frames_to_display) == list(range(10))
 
 
+def test_looped_segment_keeps_its_first_frames_once_the_last_one_has_been_shown():
+    pipe = _make_store_frame_pipeline(next_frame=601, max_size=4)
+    pipe._wrap_frame_target = 600
+    pipe.segment_jumps = {600: 500}
+
+    for fn in range(500, 510):
+        pipe.store_frame_to_display(fn, np.zeros((2, 2, 3), dtype=np.uint8))
+
+    assert sorted(pipe.frames_to_display) == list(range(500, 510))
+
+
 def test_store_frame_to_display_preserves_future_frames_across_loop_wrap():
     pipe = _make_store_frame_pipeline(next_frame=995, max_size=8)
     pipe._wrap_frame_target = 999

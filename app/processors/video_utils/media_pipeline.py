@@ -348,8 +348,9 @@ class MediaPipeline(QObject):
                     sim_curr: int = curr
                     if wrap_target != -1 and curr > wrap_target:
                         # The last frame has been shown, the next tick goes back
-                        # to the start: its frames are the ones to keep.
-                        sim_curr = 0
+                        # to the start of the video, or of the looped segment: its
+                        # frames are the ones to keep.
+                        sim_curr = jumps.get(wrap_target, 0)
                     for _ in range(lookahead):
                         new_path.add(sim_curr)
                         if sim_curr in jumps:
