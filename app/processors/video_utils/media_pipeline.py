@@ -827,12 +827,15 @@ class MediaPipeline(QObject):
                         self.vp.media_rotation,
                         preview_target_height=target_height,
                     )
-                    if ret and self.live_sound.playing:
+                    if ret and not (
+                        self.vp.recording or self.vp.is_processing_segments
+                    ):
                         shown_at = capture.get(cv2.CAP_PROP_POS_MSEC)
                         if shown_at > 0:
-                            self._frame_times[self.vp.current_frame_number] = (
-                                shown_at / 1000
-                            )
+                            with self.state_lock:
+                                self._frame_times[self.vp.current_frame_number] = (
+                                    shown_at / 1000
+                                )
                 else:
                     ret, frame_raw = False, None
 
@@ -2100,6 +2103,10 @@ class MediaPipeline(QObject):
             return source_fps
         return float(getattr(self.vp, "fps", 0.0) or 0.0)
 
+    def _time_in_video(self, frame_number: int) -> float:
+        """Seconds, for a constant frame rate."""
+        return frame_number / (self._source_video_fps() or 30.0)
+
     def _set_playback_fps_text(self, playback_fps: float) -> None:
         fps_widget = getattr(self.main_window, "videoFpsLineEdit", None)
         if fps_widget is None:
@@ -3309,7 +3316,7 @@ class MediaPipeline(QObject):
         self._set_live_sound_volume()
         self.live_sound.start(
             str(self.vp.media_path),
-            self.vp.next_frame_to_display / self._source_video_fps(),
+            self._time_in_video(self.vp.next_frame_to_display),
         )
 
     def _set_live_sound_volume(self) -> None:
@@ -3319,10 +3326,13 @@ class MediaPipeline(QObject):
 
     def _tell_live_sound(self, frame_number: int) -> None:
         """The sound follows the picture: tells it where the frame just shown is."""
-        position = self._frame_times.pop(frame_number, None)
+        with self.state_lock:
+            position = self._frame_times.pop(frame_number, None)
+            if len(self._frame_times) > 1000:  # frames that were never shown
+                self._frame_times.clear()
         if self.live_sound.playing:
             if position is None:
-                position = frame_number / self._source_video_fps()
+                position = self._time_in_video(frame_number)
             self._set_live_sound_volume()
             self.live_sound.frame_shown(position)
 

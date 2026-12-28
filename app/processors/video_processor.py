@@ -1841,6 +1841,7 @@ class VideoProcessor(QObject):
 
         # VP-34: Check if capture is missing/broken while idle. If so, fix it.
         if not was_active:
+            self.stop_live_sound()
             self._cancel_single_frame_preview_state()
             self._clear_single_frame_preview_caches()
             self._stop_recording_ffmpeg_input_stream()

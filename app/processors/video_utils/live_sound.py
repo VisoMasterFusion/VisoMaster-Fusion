@@ -14,6 +14,7 @@ from collections import deque
 from collections.abc import Callable
 
 import numpy as np
+from PySide6.QtCore import QEventLoop
 from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QMediaDevices, QtAudio
 
 RATE = 48000
@@ -38,6 +39,8 @@ class PictureClock:
     """Where the picture is in the video, in seconds, now or in a moment."""
 
     WINDOW_SEC = 1.0
+    FEWEST = 5  # frames needed to know the speed...
+    LONGEST_SEC = 5.0  # ...even when it takes longer than the window to show them
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -59,8 +62,13 @@ class PictureClock:
     def at(self, when: float, now: float) -> tuple[float, float] | None:
         """(position, speed) at that time, None if the picture is not moving."""
         with self._lock:
-            shown = [p for p in self._shown if now - p[0] <= self.WINDOW_SEC]
-            last = self._shown[-1] if self._shown else None
+            every = list(self._shown)
+            shown = [p for p in every if now - p[0] <= self.WINDOW_SEC]
+            if len(shown) < self.FEWEST:
+                shown = [
+                    p for p in every[-self.FEWEST :] if now - p[0] <= self.LONGEST_SEC
+                ]
+            last = every[-1] if every else None
             speed = self._speed
         if last is None:
             return None
@@ -69,9 +77,9 @@ class PictureClock:
             gap = (shown[-1][0] - shown[0][0]) / (len(shown) - 1)
         if now - last[0] > max(0.25, 3 * gap):
             return None
-        if len(shown) >= 5 and shown[-1][0] - shown[0][0] > 0.12:
+        if len(shown) >= self.FEWEST and shown[-1][0] - shown[0][0] > 0.12:
             t, p = np.array(shown).T
-            weight = np.exp((t - t[-1]) / 0.35)
+            weight = np.exp((t - t[-1]) / max(0.35, 2 * gap))
             weight /= weight.sum()
             mean_t, mean_p = float(weight @ t), float(weight @ p)
             spread = float(weight @ (t - mean_t) ** 2)
@@ -158,10 +166,11 @@ class SoundReader:
         self.first = max(0, round(start_sec * RATE))
         self._lock = threading.Condition()
         self._blocks: deque[tuple[int, np.ndarray]] = deque()
-        self._end = self.first
+        self._start = self._end = self.first
         self._wanted = self.first
         self._closed = False
         self.finished = False
+        self.silent = False  # the file has no sound, or it cannot be read
         args = ["ffmpeg", "-v", "error", "-nostdin", "-vn", "-sn", "-dn"]
         args += ["-ss", f"{self.first / RATE:.6f}", "-i", path, "-map", "0:a:0"]
         args += ["-af", "aresample=async=1:first_pts=0", "-ac", str(CHANNELS)]
@@ -185,6 +194,8 @@ class SoundReader:
         assert pipe is not None
         try:
             while data := pipe.read(size):
+                if len(data) < 4 * CHANNELS:
+                    break
                 samples = np.frombuffer(data[: len(data) // 8 * 8], np.float32)
                 with self._lock:
                     self._blocks.append((self._end, samples.reshape(-1, CHANNELS)))
@@ -199,9 +210,15 @@ class SoundReader:
                         return
         except (OSError, ValueError):
             pass  # closed while reading
-        finally:
-            with self._lock:
-                self.finished = True
+        failed = False
+        if not self._closed:  # the end of the pipe: FFmpeg is leaving
+            try:
+                failed = self._process.wait(timeout=2) != 0
+            except subprocess.TimeoutExpired:
+                pass
+        with self._lock:
+            self.silent = failed and self._end == self._start
+            self.finished = True
 
     def fetch(self, start: int, count: int) -> np.ndarray:
         """The samples from `start`, zeros where there is nothing (yet)."""
@@ -224,22 +241,29 @@ class SoundReader:
         return sound
 
     def covers(self, position_sec: float) -> bool:
-        """Whether the sound of that moment is here, or about to be."""
+        """Whether the sound of that moment is here, or about to be.
+
+        FFmpeg decodes far faster than the sound is played: when it was slow to open
+        the file it is a little behind, and a new one would be just as slow.
+        """
         sample = position_sec * RATE
         with self._lock:
             if sample < self.first:
                 return False
-            return self.finished or sample <= self._end + RATE
+            return self.finished or sample <= self._end + _READ_AHEAD_SEC * RATE
 
     def close(self) -> None:
         with self._lock:
             self._closed = True
             self._lock.notify_all()
-        self._process.kill()
-        self._thread.join(timeout=2)
-        if self._process.stdout is not None:
-            self._process.stdout.close()
-        self._process.wait(timeout=2)
+        try:
+            self._process.kill()
+            self._thread.join(timeout=2)
+            if self._process.stdout is not None:
+                self._process.stdout.close()
+            self._process.wait(timeout=2)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+            print(f"[WARN] Live sound: FFmpeg did not close properly: {e}")
 
 
 class LiveSound:
@@ -278,13 +302,24 @@ class LiveSound:
         self._clock.shown(position_sec, time.perf_counter())
 
     def _play(self, path: str, position_sec: float, stop: threading.Event) -> None:
-        reader = None
+        reader = sink = None
+        # What Qt needs to deliver the timers and the state of the output here
+        events = QEventLoop()
         try:
-            reader = _open(path, position_sec)
-            sink, frame_bytes = _open_output()
+            sink, sample_type = _open_output()
             output = sink.start()
+            if output is None:
+                raise RuntimeError(f"audio output: {sink.error()}")
+            frame_bytes = sink.format().bytesPerFrame()
+            if sink.bufferSize() < HOP * frame_bytes:
+                raise RuntimeError("audio output: its buffer is too small")
+            reader = _open(path, position_sec)
             stretcher = SoundStretcher(lambda start, count: reader.fetch(start, count))
             while not stop.is_set():
+                events.processEvents()
+                if reader.silent:
+                    print("[INFO] Live sound: no sound to play in this file.")
+                    return
                 if sink.error() not in (
                     QtAudio.Error.NoError,
                     QtAudio.Error.UnderrunError,
@@ -295,26 +330,36 @@ class LiveSound:
                     stop.wait(0.004)
                     continue
                 now = time.perf_counter()
-                waiting = (sink.bufferSize() - free) / frame_bytes / RATE
+                waiting = max(0, sink.bufferSize() - free) / frame_bytes / RATE
                 target = self._clock.at(now + waiting + _DEVICE_SEC, now)
-                if target is not None and not reader.covers(target[0]):
-                    reader.close()
-                    reader = _open(path, target[0])
+                if target is not None:
+                    target = (max(0.0, target[0]), target[1])
+                    if not reader.covers(target[0]):
+                        reader.close()
+                        reader = _open(path, target[0])
                 block = stretcher.next_block(target) * self.volume
-                output.write(block.astype(np.float32).tobytes())
-            sink.stop()
+                output.write(_to_bytes(block, sample_type))
         except Exception as e:  # never let the sound break the preview
             print(f"[WARN] Live sound stopped: {e}")
         finally:
+            if sink is not None:
+                sink.stop()
             if reader is not None:
                 reader.close()
+
+
+def _to_bytes(block: np.ndarray, sample_type: type) -> bytes:
+    if sample_type is np.int16:
+        block = np.clip(block, -1, 1) * 32767
+    return block.astype(sample_type).tobytes()
 
 
 def _open(path: str, position_sec: float) -> SoundReader:
     return SoundReader(path, position_sec - _OPEN_BEFORE_SEC)
 
 
-def _open_output() -> tuple[QAudioSink, int]:
+def _open_output() -> tuple[QAudioSink, type]:
+    """The output of the system, and the type of the samples it takes."""
     device = QMediaDevices.defaultAudioOutput()
     if device.isNull():
         raise RuntimeError("no audio output")
@@ -322,7 +367,12 @@ def _open_output() -> tuple[QAudioSink, int]:
     sound_format.setSampleRate(RATE)
     sound_format.setChannelCount(CHANNELS)
     sound_format.setSampleFormat(QAudioFormat.SampleFormat.Float)
+    sample_type: type = np.float32
+    if not device.isFormatSupported(sound_format):
+        sound_format.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+        sample_type = np.int16
+        if not device.isFormatSupported(sound_format):
+            raise RuntimeError("the audio output does not take 48 kHz stereo sound")
     sink = QAudioSink(device, sound_format)
-    frame_bytes = sound_format.bytesPerFrame()
-    sink.setBufferSize(int(_SINK_SEC * RATE) * frame_bytes)
-    return sink, frame_bytes
+    sink.setBufferSize(int(_SINK_SEC * RATE) * sound_format.bytesPerFrame())
+    return sink, sample_type
