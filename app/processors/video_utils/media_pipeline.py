@@ -1,5 +1,6 @@
 import os
 from bisect import bisect_right
+from collections import deque
 import time
 import math
 import threading
@@ -23,11 +24,18 @@ from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 
 from app.helpers.typing_helper import ControlTypes, FacesParametersTypes
 import app.helpers.miscellaneous as misc_helpers
+from app.processors.utils import grouped_launch
 from app.processors.utils import platform_support
 from app.ui.widgets.actions import (
     graphics_view_actions,
     video_control_actions,
     common_actions as common_widget_actions,
+)
+from app.processors.video_utils.detection_prefetch import (
+    LANDMARK_FRAMES,
+    LOOKAHEAD,
+    DetectionPrefetcher,
+    settings_key,
 )
 from app.processors.video_utils.sequential_detector import FrameDetections
 
@@ -80,6 +88,14 @@ def fast_state_copy(obj: Any) -> Any:
         return copy.copy(obj)
 
 
+# Steady display when the workers are slower than the video.
+_READY_TIMES = 24  # frames over which the pace of the workers is measured
+_STEADY_FRAMES = 6  # frames ready in advance above which the display goes faster
+_LATE_FRAME_MS = 4  # wait before looking again for a frame that is not ready
+_FIRST_FRAMES = 2  # frames given to the workers before one is ready
+_START_LIMIT_SEC = 1.5  # after that they get all they can take, whatever happens
+
+
 class MediaPipeline(QObject):
     """
     Manages the Producer/Consumer flow of the Video Processing Engine.
@@ -92,6 +108,11 @@ class MediaPipeline(QObject):
 
     recording_preview_signal = Signal(int, int, int, object)
     recording_drain_complete_signal = Signal(int, bool)
+
+    # Replaced for each pipeline in __init__.
+    _ready_times: deque[float] = deque(maxlen=_READY_TIMES)
+    _frame_was_late: bool = False
+    _frames_ready: int = 0
 
     def __init__(self, vp: "VideoProcessor", main_window: "MainWindow"):
         super().__init__()
@@ -157,6 +178,10 @@ class MediaPipeline(QObject):
         # --- Timing & Metrics ---
         self.last_display_schedule_time_sec: float = 0.0
         self.target_delay_sec: float = 1.0 / 30.0
+        # When each of the last frames was ready, for a steady display.
+        self._ready_times = deque(maxlen=_READY_TIMES)
+        self._frame_was_late = False
+        self._frames_ready = 0  # since the start of the producers
         self.playback_started: bool = False
         self.playback_display_start_time: float = 0.0
         self.heartbeat_frame_counter: int = 0
@@ -391,6 +416,8 @@ class MediaPipeline(QObject):
                     del frame
                     return
             self.frames_to_display[frame_number] = frame
+            self._ready_times.append(time.perf_counter())
+            self._frames_ready += 1
 
             # Evict only genuinely stale frames when the buffer exceeds the soft cap.
             if (
@@ -614,6 +641,7 @@ class MediaPipeline(QObject):
         Reads raw frames from disk/FFmpeg as fast as possible and pushes them to the raw_frame_queue.
         Completely decoupled from the heavy AI inference workers and slider thread limits.
         """
+        grouped_launch.ignore_recordings()
         is_segment_mode = self.vp.is_processing_segments
         checkpointed_segment = (
             is_segment_mode and getattr(self.vp, "segment_checkpoint", None) is not None
@@ -1286,6 +1314,42 @@ class MediaPipeline(QObject):
             buffers.append(numpy.empty(frame_shape, dtype=numpy.uint8))
         return buffers
 
+    def _pull_ahead(
+        self,
+        prefetcher: DetectionPrefetcher,
+        frames: "deque[tuple]",
+        limit: int = LOOKAHEAD,
+    ) -> None:
+        """Takes the next frames from the decoder, without waiting if one is there."""
+        while len(frames) < limit and (not frames or frames[-1][0] is not None):
+            try:
+                item = self.raw_frame_queue.get(
+                    block=not frames, timeout=None if frames else 0.2
+                )
+            except queue.Empty:
+                return
+            search = None
+            if item is not None:
+                control = self.feeder_control
+                swapping = control is not None and (
+                    control.get("swap_enabled", True)
+                    or control.get("edit_enabled", False)
+                )
+                if swapping and len(self.main_window.target_faces) > 0:
+                    search = prefetcher.submit(item[1], control)
+            frames.append((item, search))
+
+    @staticmethod
+    def _result_ahead(search: Any) -> Any:
+        """The faces found in advance, or None: the frame is then searched as usual."""
+        if search is None:
+            return None
+        try:
+            return search.result()
+        except Exception as error:
+            print(f"[WARN] Face search in advance failed: {error}")
+            return None
+
     def _detector_loop(self) -> None:
         """
         STAGE 2: Dedicated Detector Thread.
@@ -1293,6 +1357,7 @@ class MediaPipeline(QObject):
         isolates UI state, runs Sequential Detection, and feeds the WorkerPool.
         This isolates GPU-bound detection from I/O-bound decoding.
         """
+        grouped_launch.ignore_recordings()
         is_segment_mode = self.vp.is_processing_segments
 
         def stop_flag_check():
@@ -1346,6 +1411,57 @@ class MediaPipeline(QObject):
         cached_shape_for_limit: Optional[Tuple[Tuple[int, ...], bool]] = None
         dynamic_buffer_limit: int = self.vp.max_display_buffer_size
 
+        prefetcher = DetectionPrefetcher(
+            self.vp.sequential_detector, device_type, gpu_id
+        )
+        frames_ahead: deque[tuple[Any, Any]] = deque()
+        # Tracked frames that wait for their landmarks: (task, steps, future).
+        unfinished: deque[tuple[tuple, Any, Any]] = deque()
+        last_settings: Any = None
+        search_limit = 0
+
+        handed_over = 0
+        first_hand_over = 0.0
+        ready_before = self._frames_ready
+        starting = self.vp.file_type == "video" and not (
+            self.vp.recording or self.vp.is_processing_segments
+        )
+
+        def hand_over(task: tuple) -> None:
+            nonlocal handed_over, first_hand_over, starting
+            # Playback starts with a few frames, then more and more: given all at once,
+            # they share the card and the first one is ready as late as the last.
+            first_hand_over = first_hand_over or time.perf_counter()
+            while starting and stop_flag_check():
+                ready = self._frames_ready - ready_before
+                starting = (
+                    ready < self.vp.num_threads
+                    and time.perf_counter() - first_hand_over < _START_LIMIT_SEC
+                )
+                if handed_over < _FIRST_FRAMES + 2 * ready:
+                    break
+                time.sleep(0.002)
+            handed_over += 1
+            # Wrapped in a timeout loop to allow thread shutdown during queue backpressure
+            while stop_flag_check():
+                try:
+                    self.vp.frame_queue.put(task, timeout=0.5)
+                    return
+                except queue.Full:
+                    continue
+
+        def finish_frames(keep: int) -> None:
+            """Smooths and hands over the frames whose landmarks are there; waits for
+            them while more than ``keep`` frames are unfinished."""
+            while unfinished and stop_flag_check():
+                task, steps, landmarks = unfinished[0]
+                if len(unfinished) <= keep and not landmarks.done():
+                    return
+                landmarks.result()
+                unfinished.popleft()
+                bundle = self.vp.sequential_detector.smoothing_step(steps)
+                hand_over((*task, bundle))
+
         while stop_flag_check():
             try:
                 # 0. Guard: feeder_parameters must be initialised
@@ -1353,11 +1469,19 @@ class MediaPipeline(QObject):
                     time.sleep(0.005)
                     continue
 
-                # 1. Pull from Stage 1 (Decoder)
-                try:
-                    raw_item = self.raw_frame_queue.get(timeout=0.2)
-                except queue.Empty:
+                # 1. Pull from Stage 1 (Decoder), and look for the faces of the next
+                # frames meanwhile
+                finish_frames(LANDMARK_FRAMES - 1)
+                # One more at each frame: the first one gets the card for itself, so
+                # playback starts at once.
+                search_limit = min(LOOKAHEAD, search_limit + 1)
+                self._pull_ahead(prefetcher, frames_ahead, search_limit)
+                if not frames_ahead:
+                    finish_frames(0)
                     continue
+                raw_item, search = frames_ahead.popleft()
+                if raw_item is None:
+                    finish_frames(0)
 
                 # Poison Pill from Decoder indicates EOF or Stop
                 if raw_item is None:
@@ -1555,7 +1679,12 @@ class MediaPipeline(QObject):
                     frame_tensor_gpu: Optional[torch.Tensor] = frame_raw
                 else:
                     # CPU fallback path: Zero-copy pinned RGB ring buffer for fast CPU->GPU DMA transfers
-                    required_ring_len = dynamic_buffer_limit + self.vp.num_threads + 6
+                    required_ring_len = (
+                        dynamic_buffer_limit
+                        + self.vp.num_threads
+                        + 6
+                        + LANDMARK_FRAMES
+                    )
                     if (
                         not hasattr(self, "_video_pinned_ring_buffer")
                         or getattr(self, "_video_pinned_ring_shape", None)
@@ -1621,6 +1750,37 @@ class MediaPipeline(QObject):
                     run_bundle_fn = getattr(
                         self.vp.sequential_detector, "run_bundle", None
                     )
+                    ahead = self._result_ahead(search)
+                    settings = settings_key(local_control_for_worker)
+                    if (
+                        ahead is not None
+                        and frame_tensor_gpu is None
+                        and settings == ahead.settings == last_settings
+                    ):
+                        steps = self.vp.sequential_detector.track_step(
+                            frame_rgb=frame_rgb_cpu,
+                            local_control_for_worker=local_control_for_worker,
+                            local_params_for_worker=local_params_for_worker,
+                            is_master_edit_active=is_edit_active,
+                            frame_number=frame_num_to_process,
+                            ahead=ahead,
+                        )
+                        unfinished.append(
+                            (
+                                (
+                                    frame_num_to_process,
+                                    frame_for_worker,
+                                    local_params_for_worker,
+                                    local_control_for_worker,
+                                ),
+                                steps,
+                                prefetcher.submit_landmarks(steps),
+                            )
+                        )
+                        continue
+                    # New settings, or nothing found in advance: one frame at a time.
+                    finish_frames(0)
+                    last_settings = settings
                     if callable(run_bundle_fn):
                         detections_bundle = run_bundle_fn(
                             frame_rgb=frame_rgb_cpu,
@@ -1629,6 +1789,7 @@ class MediaPipeline(QObject):
                             is_master_edit_active=is_edit_active,
                             frame_tensor=frame_tensor_gpu,
                             frame_number=frame_num_to_process,
+                            ahead=ahead,
                         )
                     else:
                         bboxes, kpss_5, kpss, kpss_203 = (
@@ -1667,6 +1828,7 @@ class MediaPipeline(QObject):
                                 ),
                             )
                 else:
+                    finish_frames(0)
                     # N-H34: When SequentialDetector is skipped after an async cross-GPU
                     # copy on detector_stream, sync before handing frame_raw to FrameWorker.
                     if cross_gpu_copied and detector_stream is not None:
@@ -1697,13 +1859,7 @@ class MediaPipeline(QObject):
                 )
 
                 # 5. Feed WorkerPool
-                # Wrapped in a timeout loop to allow thread shutdown during queue backpressure
-                while stop_flag_check():
-                    try:
-                        self.vp.frame_queue.put(task, timeout=0.5)
-                        break
-                    except queue.Full:
-                        continue
+                hand_over(task)
 
             except Exception as e:
                 from app.processors.video_utils.recovery_session import (
@@ -1721,6 +1877,10 @@ class MediaPipeline(QObject):
                     except Exception:
                         pass
                 break
+
+        frames_ahead.clear()
+        prefetcher.close()
+        unfinished.clear()
 
         # --- Reliable End-of-Loop Cleanup (Unblock workers) ---
         # N-H32: On forced stop, clear the queue ONCE before inserting poison pills
@@ -1772,6 +1932,7 @@ class MediaPipeline(QObject):
 
     def _feed_webcam(self) -> None:
         """Continuous extraction loop for Live Webcam hardware."""
+        grouped_launch.ignore_recordings()
         mp = getattr(self.main_window, "models_processor", None)
         if getattr(mp, "device_type", "cuda") == "cuda" and torch.cuda.is_available():
             try:
@@ -2583,6 +2744,9 @@ class MediaPipeline(QObject):
             self.target_delay_sec = 1.0 / target_fps
 
         self._reset_playback_fps_display()
+        with self.state_lock:
+            self._ready_times.clear()
+        self._frame_was_late = False
 
         self.vp.gpu_memory_update_timer.start(5000)
 
@@ -2834,6 +2998,29 @@ class MediaPipeline(QObject):
         error = f"Video encoder failed to write frame {frame_number} during {mode}."
         return MediaPipeline._recording_write_failed(self, error, session_id)
 
+    def _display_delay_sec(self) -> float:
+        """Time between two frames on screen.
+
+        The workers finish several frames at almost the same time. When they are slower
+        than the video, showing each group at the speed of the video and then waiting
+        for the next one is jerky: the frames are shown at the pace of the workers.
+        """
+        if (
+            self.vp.file_type != "video"
+            or self.vp.recording
+            or self.vp.is_processing_segments
+        ):
+            return self.target_delay_sec
+        with self.state_lock:
+            times = tuple(self._ready_times)
+            waiting = len(self.frames_to_display)
+        if len(times) < _READY_TIMES // 2:
+            return self.target_delay_sec
+        pace = (times[-1] - times[0]) / (len(times) - 1)
+        if waiting > _STEADY_FRAMES:
+            pace *= _STEADY_FRAMES / waiting
+        return max(self.target_delay_sec, min(pace, 0.5))
+
     def display_next_frame(self) -> None:
         """
         The Core Consumer Loop.
@@ -2946,7 +3133,11 @@ class MediaPipeline(QObject):
 
         # 1. Metronome Timing Math
         now_sec = time.perf_counter()
-        self.last_display_schedule_time_sec += self.target_delay_sec
+        delay_sec = self._display_delay_sec()
+        if self._frame_was_late:
+            self._frame_was_late = False
+            self.last_display_schedule_time_sec = now_sec
+        self.last_display_schedule_time_sec += delay_sec
         if self.last_display_schedule_time_sec < now_sec:
             self.last_display_schedule_time_sec = now_sec + 0.001
 
@@ -3082,6 +3273,10 @@ class MediaPipeline(QObject):
                 ):
                     return
                 else:
+                    if not is_export:
+                        # Shown as soon as it is ready, not one full tick later.
+                        self._frame_was_late = True
+                        self.precise_metronome.start(_LATE_FRAME_MS)
                     return
 
             frame = self.frames_to_display.pop(frame_number_to_display)

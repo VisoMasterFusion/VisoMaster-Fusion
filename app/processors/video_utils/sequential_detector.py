@@ -1,7 +1,8 @@
+import contextlib
 import copy
 from dataclasses import dataclass, field
-from typing import Dict, List, Any, Optional, Tuple, cast
-from collections.abc import Mapping
+from typing import Dict, List, Any, Optional, Tuple, TypeAlias, cast
+from collections.abc import Generator, Iterator, Mapping
 import math
 import threading
 
@@ -12,6 +13,10 @@ import torch
 import torch.nn.functional as F
 from torchvision.transforms import v2
 
+from app.processors.video_utils.detection_prefetch import (
+    DetectionsAhead,
+    settings_key,
+)
 from app.helpers.miscellaneous import (
     ParametersDict,
     assign_faces_to_targets,
@@ -50,6 +55,10 @@ class FrameDetections:
         Optional[numpy.ndarray],
     ]:
         return (self.bboxes, self.kpss_5, self.kpss, self.kpss_203)
+
+
+# What ``_bundle_steps`` returns: a function that stops between its steps.
+BundleSteps: TypeAlias = Generator[None, None, "Optional[FrameDetections]"]
 
 
 class SequentialDetector:
@@ -808,6 +817,93 @@ class SequentialDetector:
             return None, None, None, None
         return bundle.as_legacy_tuple()
 
+    @staticmethod
+    def _detection_size(width: int, height: int, side: int) -> Tuple[int, int]:
+        scale = side / float(max(height, width))
+        return max(1, int(round(width * scale))), max(1, int(round(height * scale)))
+
+    def _upload_picture(self, picture_rgb: numpy.ndarray) -> torch.Tensor:
+        return (
+            torch.from_numpy(numpy.ascontiguousarray(picture_rgb))
+            .to(self.main_window.models_processor.device, non_blocking=True)
+            .permute(2, 0, 1)
+            .contiguous()
+        )
+
+    def search_ahead(
+        self, frame_bgr: numpy.ndarray, control: dict
+    ) -> Optional[DetectionsAhead]:
+        """The part of the detection that only depends on the picture: raw detections
+        and the embedding of each face. Reads and writes no tracking state, so several
+        threads can call it. None when ``run_bundle`` would not use the result."""
+        detect_mode = str(control.get("DetectorModelSelection", "RetinaFace"))
+        input_size = resolve_detector_input_size(control, detect_mode)
+        side = self._detection_side(control, detect_mode, input_size)
+        height, width = frame_bgr.shape[:2]
+        if frame_bgr.ndim != 3 or max(height, width) <= side:
+            return None
+        size = self._detection_size(width, height, side)
+        reduced = cv2.resize(frame_bgr, size, interpolation=cv2.INTER_AREA)
+        picture = self._upload_picture(cv2.cvtColor(reduced, cv2.COLOR_BGR2RGB))
+        worker = self.main_window.function_worker
+        raw = worker.run_detect(
+            picture,
+            detect_mode,
+            max_num=int(control.get("MaxFacesToDetectSlider", 20)),
+            score=control.get("DetectorScoreSlider", 50) / 100.0,
+            input_size=input_size,
+            use_landmark_detection=False,
+            from_points=control.get("DetectFromPointsToggle", False),
+            rotation_angles=[0, 90, 180, 270]
+            if control.get("AutoRotationToggle", False)
+            else [0],
+            use_mean_eyes=control.get("LandmarkMeanEyesToggle", False),
+            control_override=control,
+            raw_only=True,
+        )
+        found = DetectionsAhead(settings_key(control), picture, raw)
+        model = str(control.get("RecognitionModelSelection", "Inswapper128ArcFace"))
+        scale_x, scale_y = size[0] / float(width), size[1] / float(height)
+        for box, points in zip(raw[0], raw[1]):
+            # The same numbers as in _bundle_steps: they are the key of the result.
+            box = numpy.array(box, dtype=numpy.float32)
+            points = numpy.array(points, dtype=numpy.float32)
+            box[[0, 2]] /= scale_x
+            box[[1, 3]] /= scale_y
+            points[:, 0] /= scale_x
+            points[:, 1] /= scale_y
+            if not (numpy.isfinite(box).all() and numpy.isfinite(points).all()):
+                continue
+            x1, y1, x2, y2 = faceutil.compute_face_box_roi(
+                height, width, bbox=box, kps=points, scale=2.5, min_side=128
+            )
+            face = self._upload_picture(
+                cv2.cvtColor(frame_bgr[y1:y2, x1:x2], cv2.COLOR_BGR2RGB)
+            )
+            try:
+                embedding, _ = worker.run_recognize_direct(
+                    face, points - numpy.float32([x1, y1]), "Auto", model
+                )
+            except faceutil.FaceAlignmentError:
+                continue  # run_bundle meets the same error and reports it
+            if isinstance(embedding, numpy.ndarray) and embedding.size:
+                found.embeddings[points.tobytes()] = embedding
+        return found
+
+    @staticmethod
+    def _detection_side(control: dict, detect_mode: str, input_size: Any) -> int:
+        needs_640 = (
+            control.get("LandmarkDetectToggle", True)
+            and control.get("LandmarkDetectModelSelection", "203") == "hrffa"
+        )
+        if (
+            needs_640
+            or detect_mode not in ("RetinaFace", "SCRFD")
+            or input_size[0] >= 640
+        ):
+            return 640
+        return 512
+
     @torch.no_grad()
     def run_bundle(
         self,
@@ -822,6 +918,7 @@ class SequentialDetector:
         *,
         stateless: bool = False,
         skip_manual_rotation: bool = False,
+        ahead: Optional[DetectionsAhead] = None,
     ) -> Optional[FrameDetections]:
         """
         Executes face detection, target filtering, dense landmark extraction, and
@@ -832,36 +929,47 @@ class SequentialDetector:
         without reading or mutating any temporal tracker/EMA state on ``self``.
         """
         if stateless:
-            return self._run_bundle_impl(
-                frame_rgb=frame_rgb,
-                local_control_for_worker=local_control_for_worker,
-                local_params_for_worker=local_params_for_worker,
-                is_master_edit_active=is_master_edit_active,
-                frame_tensor=frame_tensor,
-                detector_control_override=detector_control_override,
-                frame_number=frame_number,
-                target_faces_override=target_faces_override,
-                stateless=True,
-                skip_manual_rotation=skip_manual_rotation,
+            return self._finish_steps(
+                self._bundle_steps(
+                    frame_rgb=frame_rgb,
+                    local_control_for_worker=local_control_for_worker,
+                    local_params_for_worker=local_params_for_worker,
+                    is_master_edit_active=is_master_edit_active,
+                    frame_tensor=frame_tensor,
+                    detector_control_override=detector_control_override,
+                    frame_number=frame_number,
+                    target_faces_override=target_faces_override,
+                    stateless=True,
+                    skip_manual_rotation=skip_manual_rotation,
+                )
             )
+        with self._tracking_turn():
+            return self._finish_steps(
+                self._bundle_steps(
+                    frame_rgb=frame_rgb,
+                    local_control_for_worker=local_control_for_worker,
+                    local_params_for_worker=local_params_for_worker,
+                    is_master_edit_active=is_master_edit_active,
+                    frame_tensor=frame_tensor,
+                    detector_control_override=detector_control_override,
+                    frame_number=frame_number,
+                    target_faces_override=target_faces_override,
+                    stateless=False,
+                    skip_manual_rotation=skip_manual_rotation,
+                    ahead=ahead,
+                )
+            )
+
+    @contextlib.contextmanager
+    def _tracking_turn(self) -> Iterator[None]:
+        """Holds the tracking state, and applies a reset asked for meanwhile."""
         try:
             with self._run_lock:
                 if self._pending_reset.is_set():
                     self._pending_reset.clear()
                     self._apply_reset_locked()
                 try:
-                    return self._run_bundle_impl(
-                        frame_rgb=frame_rgb,
-                        local_control_for_worker=local_control_for_worker,
-                        local_params_for_worker=local_params_for_worker,
-                        is_master_edit_active=is_master_edit_active,
-                        frame_tensor=frame_tensor,
-                        detector_control_override=detector_control_override,
-                        frame_number=frame_number,
-                        target_faces_override=target_faces_override,
-                        stateless=False,
-                        skip_manual_rotation=skip_manual_rotation,
-                    )
+                    yield
                 finally:
                     if self._pending_reset.is_set():
                         self._pending_reset.clear()
@@ -878,7 +986,35 @@ class SequentialDetector:
                 finally:
                     self._run_lock.release()
 
-    def _run_bundle_impl(
+    @staticmethod
+    def _finish_steps(steps: BundleSteps) -> Optional[FrameDetections]:
+        while True:
+            try:
+                next(steps)
+            except StopIteration as end:
+                return end.value
+
+    # The three steps of run_bundle, for several frames at the same time. The first and
+    # the last use the tracking state: call them frame after frame. The landmarks, in
+    # between, can be found on another thread.
+    @torch.no_grad()
+    def track_step(self, **arguments: Any) -> BundleSteps:
+        steps = self._bundle_steps(**arguments)
+        with self._tracking_turn():
+            next(steps)
+        return steps
+
+    @staticmethod
+    @torch.no_grad()
+    def landmark_step(steps: BundleSteps) -> None:
+        next(steps)
+
+    @torch.no_grad()
+    def smoothing_step(self, steps: BundleSteps) -> Optional[FrameDetections]:
+        with self._tracking_turn():
+            return self._finish_steps(steps)
+
+    def _bundle_steps(
         self,
         frame_rgb: Optional[numpy.ndarray],
         local_control_for_worker: dict,
@@ -891,7 +1027,9 @@ class SequentialDetector:
         *,
         stateless: bool = False,
         skip_manual_rotation: bool = False,
-    ) -> Optional[FrameDetections]:
+        ahead: Optional[DetectionsAhead] = None,
+    ) -> BundleSteps:
+        """``run_bundle``, stopping before the landmarks and before the smoothing."""
         control = detector_control_override or local_control_for_worker
         frame_face_embeddings: Optional[Tuple[str, List[Optional[numpy.ndarray]]]] = (
             None
@@ -998,6 +1136,8 @@ class SequentialDetector:
         ) or control.get("ShowByteTrackBBoxToggle", False)
 
         if len(target_faces) == 0 and not show_bboxes:
+            yield
+            yield
             if owns_frame_tensor and frame_tensor is not None:
                 del frame_tensor
 
@@ -1036,14 +1176,8 @@ class SequentialDetector:
                 self._smoothed_track_missed.clear()
             self._last_smoothing_config = smoothing_config
         detector_input_size = resolve_detector_input_size(control, str(detect_mode))
-        target_det_side = (
-            640
-            if (
-                (use_landmark and landmark_mode == "hrffa")
-                or detect_mode not in ("RetinaFace", "SCRFD")
-                or detector_input_size[0] >= 640
-            )
-            else 512
+        target_det_side = self._detection_side(
+            control, str(detect_mode), detector_input_size
         )
 
         # Avoid uploading full HD/4K frames to GPU just to downscale for detection.
@@ -1067,23 +1201,25 @@ class SequentialDetector:
         det_scale_x = 1.0
         det_scale_y = 1.0
         det_tensor: Optional[torch.Tensor] = None
+        if not use_cpu_roi_detection or (
+            ahead is not None and ahead.settings != settings_key(control)
+        ):
+            ahead = None  # the settings changed since: search again
 
         if use_cpu_roi_detection:
             assert frame_rgb is not None
             orig_h, orig_w = int(frame_rgb.shape[0]), int(frame_rgb.shape[1])
-            pre_scale = target_det_side / float(max(orig_h, orig_w))
-            det_w = max(1, int(round(orig_w * pre_scale)))
-            det_h = max(1, int(round(orig_h * pre_scale)))
+            det_w, det_h = self._detection_size(orig_w, orig_h, target_det_side)
             det_scale_x = det_w / float(orig_w)
             det_scale_y = det_h / float(orig_h)
-            det_rgb = cv2.resize(
-                frame_rgb, (det_w, det_h), interpolation=cv2.INTER_AREA
-            )
             det_tensor = (
-                torch.from_numpy(numpy.ascontiguousarray(det_rgb))
-                .to(device, non_blocking=True)
-                .permute(2, 0, 1)
-                .contiguous()
+                ahead.picture
+                if ahead is not None
+                else self._upload_picture(
+                    cv2.resize(
+                        frame_rgb, (det_w, det_h), interpolation=cv2.INTER_AREA
+                    )
+                )
             )
             detect_input_tensor = det_tensor
         elif use_gpu_downscale_detection:
@@ -1150,6 +1286,8 @@ class SequentialDetector:
             "return_scores": True,
             "return_track_ids": not stateless,
         }
+        if ahead is not None:
+            det_call_kwargs["raw_detections"] = ahead.raw_detections
         try:
             det_res = self.main_window.function_worker.run_detect(
                 detect_input_tensor, detect_mode, **det_call_kwargs
@@ -1258,6 +1396,10 @@ class SequentialDetector:
         def _extract_embedding_for_face(
             face_bbox: numpy.ndarray, face_kps5: numpy.ndarray
         ) -> Optional[numpy.ndarray]:
+            if ahead is not None:
+                key = numpy.asarray(face_kps5, dtype=numpy.float32).tobytes()
+                if key in ahead.embeddings:
+                    return ahead.embeddings[key]
             recognition_image, recognition_kps = frame_tensor, face_kps5
             if use_cpu_roi_detection and frame_rgb is not None:
                 rx1, ry1, rx2, ry2 = faceutil.compute_face_box_roi(
@@ -2025,6 +2167,8 @@ class SequentialDetector:
         # --- EARLY EXIT OPTIMIZATION ---
         # If the tracking/filtering rejected everyone, skip all heavy computations immediately.
         if len(filtered_bboxes) == 0:
+            yield
+            yield
             if owns_frame_tensor and frame_tensor is not None:
                 del frame_tensor
             if det_tensor is not None:
@@ -2054,6 +2198,7 @@ class SequentialDetector:
                 kpss_203=numpy.empty((0, 203, 2), dtype=numpy.float32),
             )
 
+        yield
         # --- STEP 3: HEAVY LANDMARK DETECTION (On target faces ONLY) ---
         num_targets = len(filtered_bboxes)
 
@@ -2371,6 +2516,7 @@ class SequentialDetector:
             if (head_bboxes is not None and len(head_bboxes) > 0)
             else None
         )
+        yield
         if not stateless:
             self._last_frame_head_bboxes = frame_head_bboxes
 

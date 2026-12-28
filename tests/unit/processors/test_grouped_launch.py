@@ -1,0 +1,196 @@
+"""Models sent to the card in one go: which ones, and what their bindings accept."""
+
+import re
+import threading
+from contextlib import nullcontext
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from app.processors.models_data import trt_rtx_models
+from app.processors.utils import grouped_launch, trt_rtx
+
+
+def _value(name, shape, kind="tensor(float)"):
+    return SimpleNamespace(name=name, shape=shape, type=kind)
+
+
+def _session(inputs, outputs):
+    return SimpleNamespace(get_inputs=lambda: inputs, get_outputs=lambda: outputs)
+
+
+def _binding(memory):
+    return grouped_launch._Binding(grouped_launch._Recorded(memory, lambda _: None))
+
+
+@pytest.mark.parametrize(
+    ("shape", "kind", "fixed"),
+    [
+        ([1, 3, 512, 512], "tensor(float)", True),
+        (["batch", 3, 512, 512], "tensor(float)", False),
+        ([1, 0], "tensor(float)", False),
+        ([1, 3], "tensor(string)", False),
+    ],
+)
+def test_only_fixed_sizes_can_be_grouped(shape, kind, fixed):
+    session = _session([_value("x", shape, kind)], [_value("y", [1])])
+    assert grouped_launch.has_fixed_sizes(session) is fixed
+
+
+def test_grouped_models_run_on_tensorrt_rtx():
+    assert trt_rtx.GROUPED_MODELS <= set(trt_rtx_models)
+
+
+def test_binding_refuses_another_size():
+    binding = _binding({"x": torch.zeros(1, 3)})
+    binding.bind_input("x", "cuda", 0, None, [1, 3], 1234)
+    assert binding.inputs == {"x": 1234}
+    with pytest.raises(ValueError):
+        binding.bind_input("x", "cuda", 0, None, [2, 3], 1234)
+    with pytest.raises(ValueError):
+        binding.bind_input("x", "cpu", 0, None, [1, 3], 1234)
+
+
+def test_binding_gives_its_own_memory_to_an_output_without_address():
+    binding = _binding({"y": torch.zeros(2, 2)})
+    binding.bind_output("y")
+    address, memory = binding.outputs["y"]
+    assert address == memory.data_ptr()
+    memory.fill_(3)
+    (result,) = binding.copy_outputs_to_cpu()
+    assert result.tolist() == [[3, 3], [3, 3]]
+
+    binding.bind_output("y", "cuda", 0, None, [2, 2], 5678)
+    with pytest.raises(RuntimeError):
+        binding.copy_outputs_to_cpu()
+    binding.clear_binding_outputs()
+    assert not binding.outputs
+
+
+def test_binding_takes_a_number_from_the_processor():
+    """CodeFormer: its fidelity weight is not on the card."""
+    binding = _binding({"w": torch.zeros(1, dtype=torch.float32)})
+    binding.bind_cpu_input("w", np.array([0.5], np.float64))
+    assert binding.cpu_inputs["w"].dtype == np.float32
+    assert binding.cpu_inputs["w"].tolist() == [0.5]
+    with pytest.raises(ValueError):
+        binding.bind_cpu_input("w", np.zeros(2))
+    binding.clear_binding_inputs()
+    assert not binding.cpu_inputs
+
+
+def test_binding_offers_all_that_the_program_calls():
+    """Every method of the bindings that app/ uses, or the face is not swapped."""
+    folder = Path(grouped_launch.__file__).parents[2]
+    used = set()
+    for path in folder.rglob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        used |= set(re.findall(r"\b\w*binding\.(\w+)\(", text))
+    used -= {"get", "values", "get_outputs"}  # dictionaries, and the DFM models
+    assert "bind_cpu_input" in used
+    missing = {name for name in used if not hasattr(grouped_launch._Binding, name)}
+    assert not missing
+
+
+def test_a_stream_is_used_by_one_model_at_a_time(monkeypatch):
+    created = []
+
+    class Driver:
+        @staticmethod
+        def cuStreamCreate(pointer, flags):
+            assert flags == 1  # never waits for the default stream
+            created.append(1000 + len(created))
+            pointer._obj.value = created[-1]
+            return 0
+
+    class Stream:
+        def __init__(self, handle, device):
+            self.cuda_stream = handle
+
+    monkeypatch.setattr(grouped_launch, "_driver", lambda: Driver)
+    monkeypatch.setattr(grouped_launch, "_free_streams", {})
+    monkeypatch.setattr(torch.cuda, "ExternalStream", Stream)
+    monkeypatch.setattr(torch.cuda, "device", lambda gpu_id: nullcontext())
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        lambda: SimpleNamespace(synchronize=lambda: None),
+    )
+
+    streams = [grouped_launch.own_stream(0) for _ in range(40)]
+    assert len({stream.cuda_stream for stream in streams}) == 40
+
+    freed = streams.pop().cuda_stream
+    assert grouped_launch.own_stream(0).cuda_stream == freed
+    assert len(created) == 40
+
+
+def test_sizes_known_at_the_call_choose_the_recording():
+    """The denoiser: they depend on the number of reference faces."""
+    asked = []
+
+    def choose(shapes):
+        asked.append(dict(shapes))
+        height = shapes["x"][2]
+        return grouped_launch._Recorded(
+            {"x": torch.zeros(shapes["x"]), "y": torch.zeros(1, height)}, None
+        )
+
+    binding = grouped_launch._Binding(None, choose)
+    for size in (512, 640):
+        binding.bind_input("x", "cuda", 0, None, [1, 3, size, size], 1234)
+        binding.bind_output("y", "cuda", 0)
+        assert binding.outputs["y"][1].shape == (1, size)
+        with pytest.raises(ValueError):
+            binding.bind_input("x", "cuda", 0, None, [1, 3, 8, 8], 1234)
+        binding.clear_binding_inputs()
+        binding.clear_binding_outputs()
+    assert [shapes["x"][2] for shapes in asked] == [512, 640]
+
+
+def test_a_number_can_be_a_list_of_one():
+    """VQFR: its fidelity has no dimension in the file, the caller sends [1]."""
+    binding = _binding({"ratio": torch.zeros(())})
+    binding.bind_input("ratio", "cuda", 0, None, [1], 1234)
+    assert binding.inputs == {"ratio": 1234}
+    with pytest.raises(ValueError):
+        binding.bind_input("ratio", "cuda", 0, None, [2], 1234)
+
+
+def test_recorded_tensorrt_models_exist():
+    from app.processors.models_data import models_list
+
+    known = {model["model_name"] for model in models_list}
+    assert grouped_launch.TENSORRT_MODELS <= known
+    # They work on two sizes of pictures, and are slower once recorded.
+    assert not {"RetinaFace", "SCRFD2.5g"} & grouped_launch.TENSORRT_MODELS
+
+
+def test_a_thread_ignores_the_recordings_of_the_others(monkeypatch):
+    """Else the driver refuses its calls while a model is recorded."""
+    asked = []
+
+    class Driver:
+        @staticmethod
+        def cuThreadExchangeStreamCaptureMode(mode):
+            asked.append((threading.get_ident(), mode._obj.value))
+            return 0
+
+    monkeypatch.setattr(grouped_launch, "_driver", lambda: Driver)
+    monkeypatch.setattr(grouped_launch, "_THREAD", threading.local())
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+
+    def work():
+        grouped_launch.ignore_recordings()
+        grouped_launch.ignore_recordings()  # asked once per thread
+
+    work()
+    other = threading.Thread(target=work)
+    other.start()
+    other.join()
+    assert [mode for _, mode in asked] == [1, 1]  # CU_STREAM_CAPTURE_MODE_THREAD_LOCAL
+    assert len({thread for thread, _ in asked}) == 2

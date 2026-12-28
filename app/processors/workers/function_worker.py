@@ -24,6 +24,7 @@ from app.processors.face_detailer import FaceDetailer
 from app.processors.face_mattings import FaceMattings
 from app.processors.frame_edits import FrameEdits
 from app.processors.models_data import arcface_mapping_model_dict
+from app.processors.utils import grouped_launch
 from app.processors.utils import platform_support
 from app.processors.utils import trt_rtx
 
@@ -56,7 +57,7 @@ class FunctionWorker:
         self._session_locks_mutex = threading.Lock()
         self._trt_shared_context_lock = threading.Lock()
 
-        # Sessions may run at the same time; only arena shrinking runs alone.
+        # Sessions may run at the same time; arena shrinking and recording run alone.
         self._ort_gate_condition = threading.Condition()
         self._ort_gate_readers = 0
         self._ort_gate_writer_active = False
@@ -223,6 +224,7 @@ class FunctionWorker:
 
     @contextmanager
     def _ort_inference_gate(self, exclusive: bool) -> Iterator[None]:
+        grouped_launch.ignore_recordings()
         if exclusive:
             with self._ort_gate_condition:
                 self._ort_gate_writers_waiting += 1

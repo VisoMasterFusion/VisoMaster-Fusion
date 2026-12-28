@@ -15,13 +15,53 @@ import os
 import re
 import threading
 import weakref
+from contextlib import AbstractContextManager, nullcontext
 from typing import Any, Callable, Mapping
 
+from app.processors.utils import grouped_launch
+from app.processors.utils.grouped_launch import own_stream as own_stream
 from app.processors.utils.trt_rtx_repairs import REPAIRS, mostly_fp16, to_fp32
 
 EP_NAME = "NvTensorRTRTXExecutionProvider"
 PROVIDER_NAME = "TensorRT-RTX"
 CACHE_ROOT = "tensorrt-rtx-cache"
+
+# Models whose operations are sent to the card in one go: all their sizes are fixed,
+# and their output is the same as without it. The upscalers gain nothing.
+GROUPED_MODELS = frozenset(
+    {
+        "Inswapper128",
+        "CSCS",
+        "CSCSArcFace",
+        "CSCSIDArcFace",
+        "SimSwapArcFace",
+        "GFPGANv1.4",
+        "GFPGAN1024",
+        "GPENBFR256",
+        "GPENBFR512",
+        "GPENBFR1024",
+        "GPENBFR2048",
+        "CodeFormer",
+        "RestoreFormerPlusPlus",
+        "VQFRv2",
+        "OSDFaceVAEEncoder",
+        "RefLDMVAEEncoder",
+        "RefLDMVAEDecoder",
+        "FaceLandmark68",
+        "FaceLandmark106",
+        "FaceLandmark203",
+        "FaceLandmarkORFormer98",
+        "YoloFace8n",
+        "YoloFace12nVR180",
+        "LivePortraitMotionExtractor",
+        "PerformRecastWarpingModule",
+        "XSeg",
+        "Occluder",
+        "MODNet",
+        "DeoldifyArt",
+        "DeoldifyStable",
+    }
+)
 
 SERIALIZE_LIMIT = 1_900_000_000  # bytes of weights; protobuf stops at 2 GB
 
@@ -425,12 +465,14 @@ def create_session(
     stream_handle: str | None = None,
     precision: str = "fp32",
     on_stage: Callable[[str], None] = lambda stage: None,
+    alone: Callable[[], AbstractContextManager[Any]] = nullcontext,
 ) -> Any:
     """Opens a session on TensorRT RTX, with CUDA for the nodes it cannot run.
 
     ``configure`` applies the caller's own settings to the new session options.
     ``precision`` is the one the model computes in: fp16 or fp32.
     ``on_stage`` receives a short text at each step, for a progress window.
+    ``alone`` keeps the other models from running while this one is recorded.
     Raises when the plugin or the model cannot be used; callers fall back to CUDA.
     """
     import onnxruntime
@@ -440,12 +482,13 @@ def create_session(
     cache_dir = cache_dir_for(model_name)
     os.makedirs(cache_dir, exist_ok=True)
 
+    grouped = model_name in GROUPED_MODELS and stream_handle is not None
     options = {
         "nv_runtime_cache_path": cache_dir,
-        # On by default in the plugin, against its own documentation. A capture is
-        # global to the process and supports one thread only: with several workers,
-        # calls fail or give wrong results.
-        "enable_cuda_graph": "0",
+        # On by default in the plugin, which then records at every call, from any
+        # thread: with several workers, calls fail or give wrong results. See
+        # grouped_launch for the way to record once.
+        "enable_cuda_graph": "1" if grouped else "0",
         # By default the working memory goes back to a pool shared by all sessions
         # as soon as a run is queued, before it has finished on the caller's stream.
         "nv_persistent_context_memory": "1",
@@ -468,4 +511,8 @@ def create_session(
     session = onnxruntime.InferenceSession(onnx_path, sess_options=session_options)
     if EP_NAME not in session.get_providers():
         raise RuntimeError(f"TensorRT RTX did not take any part of {model_name}.")
+    if grouped and stream_handle is not None:
+        return grouped_launch.group_launches(
+            session, gpu_id, int(stream_handle), alone
+        )
     return _own_output_memory(session, gpu_id)

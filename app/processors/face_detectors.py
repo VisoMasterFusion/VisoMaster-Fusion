@@ -799,12 +799,17 @@ class FaceDetectors:
         return_track_ids: bool = False,
         pad_frac: float = 0.0,
         large_face_pad_fallback: bool = True,
+        raw_only: bool = False,
+        raw_detections: tuple | None = None,
         **kwargs: Any,
     ) -> tuple:
         """
         Main dispatcher for running face detection. Selects and runs the appropriate model.
         Supports tracking via 'previous_detections'. Strictly typed to ensure inputs are pre-loaded
         to the correct device tensor before inference routing.
+
+        ``raw_only`` stops after the model and returns what it found; that result can be
+        given back later as ``raw_detections``, to do the rest without the model.
         """
         rotation_angles = rotation_angles or [0]
 
@@ -931,7 +936,9 @@ class FaceDetectors:
             )
 
         # Run the detector — returns (det, kpss_5, kpss, det_scores)
-        if pad_frac > 0.0:
+        if raw_detections is not None:
+            det, kpss_5, kpss, det_scores = raw_detections
+        elif pad_frac > 0.0:
             padded_img, pad_x, pad_y = self._pad_image_for_detection(
                 img, float(pad_frac)
             )
@@ -957,6 +964,9 @@ class FaceDetectors:
                     det, kpss_5, kpss = self._unpad_detection_outputs(
                         det, kpss_5, kpss, pad_x, pad_y
                     )
+
+        if raw_only:
+            return det, kpss_5, kpss, det_scores
 
         # BT-02: guarantee det_scores is always a 1-D array so downstream boolean
         # indexing and math operations behave consistently (some detectors return (N,1))
