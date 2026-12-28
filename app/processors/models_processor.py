@@ -43,6 +43,7 @@ from app.processors.utils import faceutil
 from app.processors.utils import gpu_memory
 from app.processors.utils import platform_support
 from app.processors.utils import trt_rtx
+from app.processors.utils.trt_rtx_repairs import gpen_fp32
 
 from PySide6 import QtCore
 
@@ -112,6 +113,7 @@ from app.processors.models_data import (
     fp16_safe_models_list,
     trt_context_memory_sharing_models,
     trt_rtx_models,
+    tensorrt_rewritten_models,
     tensorrt_shape_infer_models,
     trt_dynamic_shape_models,
     ARCFACE_DST,
@@ -825,6 +827,9 @@ class ModelsProcessor(QtCore.QObject):
         inference, then caching the result next to the original as
         ``*.trtshape.onnx``. The cached file is reused unless the source ONNX is
         newer. For models not in the list, the original path is returned as-is.
+
+        The models in ``tensorrt_rewritten_models`` get a faster form of their
+        network in that file instead.
         """
         if model_name not in tensorrt_shape_infer_models:
             return onnx_path
@@ -832,15 +837,15 @@ class ModelsProcessor(QtCore.QObject):
             return onnx_path
 
         sidecar_path = onnx_path[: -len(".onnx")] + ".trtshape.onnx"
+        rewritten = model_name in tensorrt_rewritten_models
+        step = "the faster form" if rewritten else "shape inference"
         try:
             if os.path.exists(sidecar_path) and (
                 os.path.getmtime(sidecar_path) >= os.path.getmtime(onnx_path)
             ):
                 return sidecar_path
 
-            print(
-                f"[INFO] Preparing TensorRT-ready (shape-inferred) ONNX for {model_name}..."
-            )
+            print(f"[INFO] Preparing TensorRT-ready ONNX ({step}) for {model_name}...")
             # This shape-inference pass can take a noticeable amount of time for
             # large graphs (the PerformRecast warping module is ~200 MB) and runs
             # *before* the engine-build probe, so without a dialog the UI looks
@@ -851,13 +856,11 @@ class ModelsProcessor(QtCore.QObject):
                 batch_hooks.get("on_stage") if isinstance(batch_hooks, dict) else None
             )
             if callable(batch_on_stage):
-                batch_on_stage(
-                    f"Running one-time symbolic shape inference for {model_name}..."
-                )
+                batch_on_stage(f"Preparing {model_name} once ({step})...")
             else:
                 self.show_build_dialog.emit(
                     "Preparing TensorRT Model",
-                    f"Running shape inference for:\n{model_name}\n\n"
+                    f"Preparing {step} for:\n{model_name}\n\n"
                     f"This one-time step prepares the model for the TensorRT engine "
                     f"build and may take a moment.",
                 )
@@ -867,18 +870,24 @@ class ModelsProcessor(QtCore.QObject):
                     SymbolicShapeInference,
                 )
 
-                model = onnx.load(onnx_path)
-                # Pin the dynamic 'batch' axis to 1 so symbolic dims (e.g.
-                # "50*batch") resolve to concrete values the TensorRT builder
-                # accepts.
-                try:
-                    make_dim_param_fixed(model.graph, "batch", 1)
-                except Exception as dim_err:
-                    # Not fatal — symbolic shape inference may still add shapes.
-                    print(f"[WARN] Could not pin batch dim for {model_name}: {dim_err}")
-                model = SymbolicShapeInference.infer_shapes(
-                    model, auto_merge=True, guess_output_rank=True
-                )
+                if rewritten:
+                    model = gpen_fp32(onnx_path)
+                else:
+                    model = onnx.load(onnx_path)
+                    # Pin the dynamic 'batch' axis to 1 so symbolic dims (e.g.
+                    # "50*batch") resolve to concrete values the TensorRT builder
+                    # accepts.
+                    try:
+                        make_dim_param_fixed(model.graph, "batch", 1)
+                    except Exception as dim_err:
+                        # Not fatal — symbolic shape inference may still add shapes.
+                        print(
+                            f"[WARN] Could not pin batch dim for {model_name}: "
+                            f"{dim_err}"
+                        )
+                    model = SymbolicShapeInference.infer_shapes(
+                        model, auto_merge=True, guess_output_rank=True
+                    )
                 tmp_sidecar_path = sidecar_path + ".tmp"
                 try:
                     onnx.save(model, tmp_sidecar_path)
@@ -895,15 +904,33 @@ class ModelsProcessor(QtCore.QObject):
             finally:
                 if not callable(batch_on_stage):
                     self.hide_build_dialog.emit()
-            print(f"[INFO] Wrote shape-inferred ONNX: {os.path.basename(sidecar_path)}")
+            print(f"[INFO] Wrote {os.path.basename(sidecar_path)}")
             return sidecar_path
         except Exception as e:
             print(
-                f"[WARN] Shape-inference preprocessing failed for {model_name} ({e}). "
+                f"[WARN] Preparing {step} failed for {model_name} ({e}). "
                 f"Falling back to the original ONNX."
             )
             traceback.print_exc()
             return onnx_path
+
+    @staticmethod
+    def _built_from_former_file(model_name: str, onnx_path: str, ctx_path: str) -> bool:
+        """True for an engine built before its model was rewritten.
+
+        Its name is the same, so it would be used in silence instead of the new one.
+        """
+        if model_name not in tensorrt_rewritten_models or not onnx_path.endswith(
+            ".trtshape.onnx"
+        ):
+            return False
+        try:
+            if os.path.getmtime(ctx_path) >= os.path.getmtime(onnx_path):
+                return False
+        except OSError:
+            return False
+        # Copied from another folder, for example: the dates say nothing.
+        return "vmf_rewritten" not in read_ctx_metadata(ctx_path)
 
     def _is_base_onnx_name_unique(self, base_onnx_name: str) -> bool:
         """Return True if at most one registered model uses ``base_onnx_name``."""
@@ -2034,6 +2061,8 @@ class ModelsProcessor(QtCore.QObject):
             ctx_file_path = os.path.join(ctx_search_dir, ctx_file_name)
 
             if not (os.path.exists(ctx_file_path) and os.path.isfile(ctx_file_path)):
+                continue
+            if self._built_from_former_file(model_name, onnx_path, ctx_file_path):
                 continue
 
             engine_names = self._extract_engine_names_from_ctx(ctx_file_path)
@@ -3397,6 +3426,11 @@ class ModelsProcessor(QtCore.QObject):
                                 ctx_meta["vmf_trt_version"] = current_env.trt_version
                             if current_env.gpu_sm:
                                 ctx_meta["vmf_gpu_sm"] = current_env.gpu_sm
+                            if (
+                                canonical_name in tensorrt_rewritten_models
+                                and onnx_path.endswith(".trtshape.onnx")
+                            ):
+                                ctx_meta["vmf_rewritten"] = "1"
                             stamp_ctx_metadata(post_ctx_path, ctx_meta)
                         if post_engine_dir:
                             model_trt_options["trt_dump_ep_context_model"] = False
@@ -3506,6 +3540,13 @@ class ModelsProcessor(QtCore.QObject):
                         session_providers = list(model_providers)
 
                 def _create_rtx_session() -> Any:
+                    trt_rtx.warn_if_not_official(
+                        canonical_name,
+                        target_precision,
+                        onnx_path,
+                        self.models_data.get(canonical_name, {}).get("hash", ""),
+                    )
+
                     def _configure(options: Any) -> None:
                         options.log_severity_level = 3
                         self._configure_session_options(options, model_providers)
@@ -3532,7 +3573,7 @@ class ModelsProcessor(QtCore.QObject):
                         )
 
                 def _create_ort_session() -> tuple[Any, Any]:
-                    nonlocal session_cuda_stream
+                    nonlocal session_cuda_stream, session_load_path
                     if is_rtx_load:
                         try:
                             return _create_rtx_session(), session_cuda_stream
@@ -3541,6 +3582,10 @@ class ModelsProcessor(QtCore.QObject):
                                 f"[WARN] TensorRT RTX could not load {canonical_name}; "
                                 f"using CUDA instead: {rtx_err}"
                             )
+                    if is_cuda_requested and not is_tensorrt_load and not is_rtx_load:
+                        session_load_path = trt_rtx.file_for_cuda(
+                            canonical_name, onnx_path, gpu_id_snapshot
+                        )
                     try:
                         return (
                             onnxruntime.InferenceSession(
@@ -3553,7 +3598,7 @@ class ModelsProcessor(QtCore.QObject):
                     except Exception as primary_err:
                         if session_load_path != onnx_path:
                             print(
-                                f"[WARN] Direct EPContext load failed for {canonical_name} "
+                                f"[WARN] Prepared file load failed for {canonical_name} "
                                 f"({os.path.basename(session_load_path)}); falling back to original ONNX: {primary_err}"
                             )
                             try:

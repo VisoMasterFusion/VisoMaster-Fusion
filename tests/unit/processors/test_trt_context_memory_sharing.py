@@ -258,6 +258,7 @@ def test_rtx_load_keeps_its_precision_when_the_provider_changes_meanwhile(tmp_pa
     mp.models_path["Inswapper128"] = str(onnx_file)
     mp.main_window.model_loading_signal = MagicMock()
     mp.main_window.model_loaded_signal = MagicMock()
+    mp.models_data = {}
     mp.cuda_ep_options = {}
     mp._batch_build_callbacks = {}  # no build window
 

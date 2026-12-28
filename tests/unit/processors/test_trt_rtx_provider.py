@@ -892,3 +892,210 @@ def test_motion_extractor_does_not_keep_the_weights_twice(tmp_path):
         return session.run(None, {"x": np.ones(size, np.float32)})[0]
 
     np.testing.assert_allclose(run(copy.SerializeToString()), run(source), rtol=1e-5)
+
+
+@pytest.mark.parametrize("enlarge", [False, True])
+@pytest.mark.parametrize("normalized", [False, True])
+def test_rewritten_gpen_layer_gives_the_same_picture(enlarge, normalized):
+    """The style multiplies the picture instead of the weights."""
+    import numpy as np
+    import onnx
+    import onnxruntime
+    from onnx import TensorProto, helper, numpy_helper
+
+    from app.processors.utils import trt_rtx_repairs
+
+    if enlarge and not normalized:
+        pytest.skip("not in GPEN")
+    random = np.random.default_rng(1)
+    inside, outside, side = 6, 4, 3
+    constants = {
+        "kernel": random.normal(size=(1, outside, inside, side, side)),
+        "style_shape": np.array([1, 1, inside, 1, 1], np.int64),
+        "two": np.array(2.0),
+        "eps": np.array(1e-8),
+        "one": np.array(1.0),
+        "norm_shape": np.array([1, outside, 1, 1, 1], np.int64),
+        "weight_shape": np.array(
+            [1, outside, inside, side, side]
+            if enlarge
+            else [outside, inside, side, side],
+            np.int64,
+        ),
+        "flat_shape": np.array([inside, outside, side, side], np.int64),
+    }
+    steps = [
+        ("Reshape", ["style", "style_shape"], "style_5d", {}),
+        ("Mul", ["kernel", "style_5d"], "styled", {}),
+    ]
+    if normalized:
+        steps += [
+            ("Pow", ["styled", "two"], "squares", {}),
+            ("ReduceSum", ["squares"], "sum", {"axes": [2, 3, 4], "keepdims": 0}),
+            ("Add", ["sum", "eps"], "safe", {}),
+            ("Sqrt", ["safe"], "size", {}),
+            ("Div", ["one", "size"], "factor", {}),
+            ("Reshape", ["factor", "norm_shape"], "factor_5d", {}),
+            ("Mul", ["styled", "factor_5d"], "ready", {}),
+        ]
+    last = "ready" if normalized else "styled"
+    if enlarge:
+        steps += [
+            ("Reshape", [last, "weight_shape"], "weights_5d", {}),
+            ("Transpose", ["weights_5d"], "turned", {"perm": [0, 2, 1, 3, 4]}),
+            ("Reshape", ["turned", "flat_shape"], "weights", {}),
+            ("ConvTranspose", ["picture", "weights"], "y", {"strides": [2, 2]}),
+        ]
+    else:
+        steps += [
+            ("Reshape", [last, "weight_shape"], "weights", {}),
+            ("Conv", ["picture", "weights"], "y", {"pads": [1, 1, 1, 1]}),
+        ]
+    size = 17 if enlarge else 8
+
+    def info(name, shape):
+        return helper.make_tensor_value_info(name, TensorProto.FLOAT, shape)
+
+    graph = helper.make_graph(
+        [helper.make_node(op, i, [o], name=o, **a) for op, i, o, a in steps],
+        "g",
+        [info("picture", [1, inside, 8, 8]), info("style", [1, inside])],
+        [info("y", [1, outside, size, size])],
+        [
+            numpy_helper.from_array(
+                v if v.dtype == np.int64 else v.astype(np.float32), n
+            )
+            for n, v in constants.items()
+        ],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 11)])
+    model.ir_version = 6
+    pictures = {
+        "picture": random.normal(size=(1, inside, 8, 8)).astype(np.float32),
+        "style": random.normal(size=(1, inside)).astype(np.float32) * 300,
+    }
+
+    def run(file):
+        session = onnxruntime.InferenceSession(
+            file.SerializeToString(), providers=["CPUExecutionProvider"]
+        )
+        return session.run(None, pictures)[0]
+
+    expected = run(model)
+    rewritten, precise = trt_rtx_repairs._efficient_gpen(model)
+    onnx.checker.check_model(rewritten)
+    (convolution,) = [
+        n for n in rewritten.graph.node if n.op_type in ("Conv", "ConvTranspose")
+    ]
+    assert convolution.input[1] in {i.name for i in rewritten.graph.initializer}
+    assert convolution.name not in precise
+    np.testing.assert_allclose(run(rewritten), expected, rtol=1e-3, atol=1e-4)
+
+
+@pytest.mark.parametrize("grouped_before", [False, True])
+@pytest.mark.parametrize("grouped_after", [False, True])
+def test_gpen_blur_is_rewritten_in_both_forms(grouped_before, grouped_after):
+    """onnxruntime does not always group the changes of order around a blur."""
+    import numpy as np
+    import onnx
+    import onnxruntime
+    from onnx import TensorProto, helper, numpy_helper
+
+    from app.processors.utils import trt_rtx_repairs
+
+    channels, side = 3, 8
+    line = np.array([1, 3, 3, 1], np.float32)
+    constants = {
+        "kernel": (np.outer(line, line) / 64)[None, None],
+        "split": np.array([-1, side, 1, side, 1, channels], np.int64),
+        "split_first": np.array([1, 1, channels, side, 1, side], np.int64),
+        "joined": np.array([-1, side, side, channels], np.int64),
+        "start": np.array([0], np.int64),
+        "end": np.array([side + 3], np.int64),
+        "one": np.array([1], np.int64),
+        "two": np.array([2], np.int64),
+        "single": np.array([-1, 1, side + 3, side + 3], np.int64),
+        "shape": np.array([1, channels, side, side], np.int64),
+    }
+    if grouped_before:
+        steps = [
+            ("Reshape", ["picture", "split_first"], "a", {}),
+            ("Transpose", ["a"], "b", {"perm": [0, 3, 4, 5, 1, 2]}),
+        ]
+    else:
+        steps = [
+            ("Transpose", ["picture"], "a", {"perm": [0, 2, 3, 1]}),
+            ("Reshape", ["a", "split"], "b", {}),
+        ]
+    steps += [
+        ("Pad", ["b"], "c", {"pads": [0] * 12}),
+        ("Reshape", ["c", "joined"], "d", {}),
+        ("Pad", ["d"], "e", {"pads": [0, 2, 2, 0, 0, 1, 1, 0]}),
+        ("Slice", ["e", "start", "end", "one", "one"], "f", {}),
+        ("Slice", ["f", "start", "end", "two", "one"], "g", {}),
+    ]
+    if grouped_after:
+        steps.append(("Transpose", ["g"], "h", {"perm": [3, 0, 1, 2]}))
+    else:
+        steps += [
+            ("Transpose", ["g"], "g2", {"perm": [0, 3, 1, 2]}),
+            ("Reshape", ["g2", "single"], "h", {}),
+        ]
+    steps += [
+        ("Conv", ["h", "kernel"], "i", {}),
+        ("Reshape", ["i", "shape"], "y", {}),
+    ]
+    sizes = [1, channels, side, side]
+    graph = helper.make_graph(
+        [helper.make_node(op, i, [o], name=o, **a) for op, i, o, a in steps],
+        "blur",
+        [helper.make_tensor_value_info("picture", TensorProto.FLOAT, sizes)],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, sizes)],
+        [numpy_helper.from_array(value, name) for name, value in constants.items()],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 10)])
+    model.ir_version = 8
+    picture = np.random.default_rng(1).normal(size=sizes).astype(np.float32)
+
+    def run(tested):
+        session = onnxruntime.InferenceSession(
+            tested.SerializeToString(), providers=["CPUExecutionProvider"]
+        )
+        return session.run(None, {"picture": picture})[0]
+
+    expected = run(model)
+    copy = onnx.ModelProto.FromString(model.SerializeToString())
+    rewritten, _ = trt_rtx_repairs._efficient_gpen(copy)
+    assert [node.op_type for node in rewritten.graph.node] == ["Conv"]
+    assert np.allclose(run(rewritten), expected, atol=1e-5)
+
+
+def test_a_changed_file_is_reported(tmp_path, capsys):
+    """After "Optimize Models", the rewritten models no longer match their file."""
+    from app.helpers.integrity_checker import get_file_hash
+
+    file = tmp_path / "model.onnx"
+    file.write_bytes(b"official")
+    official = get_file_hash(str(file))
+    ask = trt_rtx.warn_if_not_official
+    assert not ask("GPENBFR1024", "fp16", str(file), official)
+    file.write_bytes(b"changed file")
+    assert ask("GPENBFR1024", "fp16", str(file), official)
+    assert "Revert to Original Models" in capsys.readouterr().out
+    assert not ask("Inswapper128", "fp16", str(file), official)  # never rewritten
+
+
+def test_plain_cuda_gets_the_rewritten_gpen_only(monkeypatch, tmp_path, capsys):
+    from app.processors.utils import trt_rtx
+
+    monkeypatch.setattr(trt_rtx, "CACHE_ROOT", str(tmp_path / "cache"))
+    monkeypatch.setattr(trt_rtx, "_file_in_precision", lambda *a: "rewritten.onnx")
+    assert trt_rtx.file_for_cuda("GPENBFR1024", "gpen.onnx") == "rewritten.onnx"
+    assert trt_rtx.file_for_cuda("GFPGANv1.4", "gfpgan.onnx") == "gfpgan.onnx"
+
+    def full_disk(*args):
+        raise OSError("no space left")
+
+    monkeypatch.setattr(trt_rtx, "_file_in_precision", full_disk)
+    assert trt_rtx.file_for_cuda("GPENBFR1024", "gpen.onnx") == "gpen.onnx"
+    assert "keeps its original file" in capsys.readouterr().out

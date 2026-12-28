@@ -27,7 +27,7 @@ SERIALIZE_LIMIT = 1_900_000_000  # bytes of weights; protobuf stops at 2 GB
 
 # Raise the number of a kind when the code that makes it changes its result: the copies
 # on users' disks are then made again. Version 1 has no mark in the file name.
-COPY_VERSIONS = {"fp16": 1, "fp16_repaired": 1, "fp32": 1, "fp32_repaired": 1}
+COPY_VERSIONS = {"fp16": 1, "fp16_repaired": 4, "fp32": 1, "fp32_repaired": 1}
 
 # Sizes that are variable in the file but constant in VisoMaster (512 px faces).
 # TensorRT RTX refuses these graphs, or crashes, while they are left variable.
@@ -299,6 +299,48 @@ def _file_in_precision(
             onnx_path, cache_dir, "fp32", lambda path: to_fp32(onnx.load(path))
         )
     return onnx_path
+
+
+def file_for_cuda(model_name: str, onnx_path: str, gpu_id: int = 0) -> str:
+    """The rewritten GPEN also runs three to four times faster on plain CUDA."""
+    if not model_name.startswith("GPENBFR"):
+        return onnx_path
+    try:
+        cache_dir = cache_dir_for(model_name)
+        os.makedirs(cache_dir, exist_ok=True)
+        return _file_in_precision(model_name, onnx_path, cache_dir, "fp16", gpu_id)
+    except Exception as error:  # a full disk, for example
+        print(f"[WARN] {model_name} keeps its original file: {error}")
+        return onnx_path
+
+
+_official_files: dict[tuple[str, int, int], bool] = {}
+
+
+def warn_if_not_official(
+    model_name: str, precision: str, onnx_path: str, official_hash: str
+) -> bool:
+    """Says so when a file that gets rewritten here is not the one it was written for.
+
+    The rewrites look for parts of the network by their names. "Optimize Models" of the
+    launcher changes them: the model can then lose its speed, or part of its precision.
+    """
+    if (model_name, precision) not in REPAIRS or not official_hash:
+        return False
+    from app.helpers.integrity_checker import check_file_integrity
+
+    file = os.stat(onnx_path)
+    key = (os.path.abspath(onnx_path), file.st_size, file.st_mtime_ns)
+    if key not in _official_files:
+        _official_files[key] = check_file_integrity(onnx_path, official_hash)
+    if _official_files[key]:
+        return False
+    print(
+        f"[WARN] {model_name}: this is not the original file (changed by 'Optimize "
+        "Models'?). It can be slower or less exact with TensorRT RTX. In the launcher, "
+        "use 'Revert to Original Models'."
+    )
+    return True
 
 
 _OUTPUT_TYPES = {

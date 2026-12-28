@@ -623,9 +623,19 @@ trt_context_memory_sharing_models = [
 # the FP16 engine builds in ~35 s using ~2.4 GiB. The reflect-pad Shape/Gather
 # chains PyTorch generates are what defeat plain inference here, so the symbolic
 # pass is required.
+#
+# GPEN gets the same kind of sidecar, but rewritten (see ``gpen_fp32``): its engine
+# runs 15 to 20 % faster and gives the same pictures.
+tensorrt_rewritten_models = [
+    "GPENBFR256",
+    "GPENBFR512",
+    "GPENBFR1024",
+    "GPENBFR2048",
+]
 tensorrt_shape_infer_models = [
     "PerformRecastWarpingModule",
     "AlphaFace",
+    *tensorrt_rewritten_models,
 ]
 
 # Models whose dynamic input tensor dimensions legitimately vary across runtime

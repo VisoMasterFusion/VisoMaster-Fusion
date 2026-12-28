@@ -276,6 +276,284 @@ def style_fp16(path: str, _gpu_id: int = 0) -> Any:
     return model
 
 
+def _walk_back(producers: dict[str, Any], name: str, *ops: str) -> list[Any]:
+    """The chain of nodes that makes ``name``, last one first; raises if it differs."""
+    chain = []
+    for op in ops:
+        node = producers.get(name)
+        if node is None or node.op_type != op:
+            raise RuntimeError(f"Unexpected GPEN file: {op} expected before {name}.")
+        chain.append(node)
+        name = node.input[0]
+    return chain
+
+
+def _compute_constants(model: Any) -> Any:
+    """Computes once the nodes that do not depend on the picture.
+
+    onnxruntime can do it too, but it also moves other nodes around, and not in the
+    same way on every computer: the layers could no longer be recognised.
+    """
+    from onnx import helper, numpy_helper
+    from onnx.reference import ReferenceEvaluator
+
+    graph = model.graph
+    constants = {i.name: numpy_helper.to_array(i) for i in graph.initializer}
+    left = []
+    for node in graph.node:
+        if any(name and name not in constants for name in node.input):
+            left.append(node)
+            continue
+        alone = helper.make_graph(
+            [node],
+            "constant",
+            [helper.make_empty_tensor_value_info(name) for name in node.input if name],
+            [helper.make_empty_tensor_value_info(name) for name in node.output],
+        )
+        values = ReferenceEvaluator(
+            helper.make_model(alone, opset_imports=model.opset_import)
+        ).run(None, {name: constants[name] for name in node.input if name})
+        for name, value in zip(node.output, values):
+            constants[name] = value
+            graph.initializer.append(numpy_helper.from_array(value, name))
+    del graph.node[:]
+    graph.node.extend(left)
+    return model
+
+
+def _efficient_gpen(model: Any) -> tuple[Any, set[str]]:
+    """The same network, written so that the card can run it fast.
+
+    - Each blur reorders the whole picture several times to filter one channel at a
+      time: it becomes one grouped convolution.
+    - The style of the face multiplies the weights of the convolutions, so TensorRT
+      cannot prepare them. It multiplies the picture instead, which gives the same
+      product, and the weights become constant.
+
+    Returns the model and the names of the nodes to keep in FP32: the style numbers.
+    """
+    import numpy as np
+    import onnx
+    from onnx import helper, numpy_helper
+
+    model = onnx.shape_inference.infer_shapes(model)
+    graph = model.graph
+    constants = {i.name: numpy_helper.to_array(i) for i in graph.initializer}
+    shapes = {
+        value.name: [d.dim_value for d in value.type.tensor_type.shape.dim]
+        for value in [*graph.value_info, *graph.input, *graph.output]
+    }
+    producers, users = _producers(graph), _users(graph)
+    replaced: dict[int, list[Any]] = {}
+    precise: set[str] = set()
+
+    def constant(value: Any) -> str:
+        name = f"efficient_constant_{len(graph.initializer)}"
+        graph.initializer.append(numpy_helper.from_array(np.asarray(value), name))
+        return name
+
+    def ints(node: Any, attribute: str) -> list[int]:
+        return next(list(a.ints) for a in node.attribute if a.name == attribute)
+
+    for index, node in enumerate(graph.node):
+        if node.op_type not in ("Conv", "ConvTranspose"):
+            continue
+        source, weights = node.input[0], node.input[1]
+        name = f"efficient_{index}"
+
+        if weights in constants:
+            kernel = constants[weights]
+            if kernel.shape != (1, 1, 4, 4):
+                continue
+            # onnxruntime may or may not have grouped the changes of order at each end.
+            made_by = producers.get(source)
+            chain = _walk_back(
+                producers,
+                source,
+                *(["Reshape"] if made_by and made_by.op_type == "Reshape" else []),
+                *("Transpose", "Slice", "Slice", "Pad", "Reshape", "Pad"),
+            )
+            made_by = producers.get(chain[-1].input[0])
+            order = ["Transpose", "Reshape"]
+            if made_by and made_by.op_type == "Reshape":
+                order.reverse()
+            picture = _walk_back(producers, chain[-1].input[0], *order)[-1].input[0]
+            border, zeros = (
+                ints(step, "pads") for step in chain if step.op_type == "Pad"
+            )
+            (reshape,) = users[node.output[0]]
+            if reshape.op_type != "Reshape" or not np.allclose(
+                kernel, kernel[:, :, ::-1, ::-1]
+            ):
+                raise RuntimeError("Unexpected GPEN file: other kind of blur.")
+            channels = shapes[picture][1]
+            inputs = [picture, constant(np.repeat(kernel, channels, 0))]
+            common = {"name": name, "group": channels, "kernel_shape": [4, 4]}
+            sides = [border[1], border[2], border[5], border[6]]
+            if not any(zeros):
+                blur = helper.make_node(
+                    "Conv", inputs, reshape.output, pads=sides, **common
+                )
+            elif zeros[8] == zeros[10] == sum(zeros) / 2 == 1 and sides == [2, 2, 1, 1]:
+                blur = helper.make_node(
+                    "ConvTranspose",
+                    inputs,
+                    reshape.output,
+                    strides=[2, 2],
+                    pads=[1, 1, 1, 1],
+                    **common,
+                )
+            else:
+                raise RuntimeError("Unexpected GPEN file: other enlargement.")
+            replaced[id(reshape)] = [blur]
+            continue
+
+        if node.op_type == "ConvTranspose":
+            chain = _walk_back(producers, weights, "Reshape", "Transpose")
+            weights = chain[-1].input[0]
+        weights = _walk_back(producers, weights, "Reshape")[0].input[0]
+        while producers[weights].op_type == "Reshape":
+            weights = producers[weights].input[0]
+        product = _walk_back(producers, weights, "Mul")[0]
+        normalized = product.input[0] not in constants
+        if normalized:
+            product = _walk_back(producers, product.input[0], "Mul")[0]
+        kernel = constants[product.input[0]][0].astype(np.float32)
+        style = _walk_back(producers, product.input[1], "Reshape")[0].input[0]
+        out_channels, in_channels = kernel.shape[:2]
+        if shapes[style] != [1, in_channels]:
+            raise RuntimeError("Unexpected GPEN file: other kind of style.")
+
+        nodes: list[Any] = []
+
+        def add(op: str, inputs: list[str], suffix: str, **attributes: Any) -> str:
+            output = f"{name}_{suffix}"
+            nodes.append(
+                helper.make_node(op, inputs, [output], name=output, **attributes)
+            )
+            return output
+
+        if normalized:
+            # The style is brought to a size of 1 first, or the picture could pass
+            # the largest FP16 number. The normalisation cancels that change.
+            size = add("Mul", [style, style], "square")
+            size = add("ReduceMean", [size], "mean", axes=[1], keepdims=1)
+            style = add("Div", [style, add("Sqrt", [size], "size")], "unit")
+            total = add("Mul", [style, style], "unit_square")
+            energy = (kernel.astype(np.float64) ** 2).sum((2, 3)).T
+            total = add(
+                "MatMul", [total, constant(energy.astype(np.float32))], "energy"
+            )
+            total = add("Add", [total, constant(np.float32(1e-8))], "energy_safe")
+            norm = add("Reciprocal", [add("Sqrt", [total], "norm")], "scale")
+            norm = add(
+                "Reshape",
+                [norm, constant(np.array([1, out_channels, 1, 1], np.int64))],
+                "scale_4d",
+            )
+        style = add(
+            "Reshape",
+            [style, constant(np.array([1, in_channels, 1, 1], np.int64))],
+            "style_4d",
+        )
+        precise |= {n.name for n in nodes}
+        styled = add("Mul", [source, style], "styled")
+        if node.op_type == "ConvTranspose":
+            kernel = kernel.transpose(1, 0, 2, 3)
+        output = f"{name}_conv" if normalized else node.output[0]
+        convolution = helper.make_node(
+            node.op_type, [styled, constant(kernel)], [output], name=f"{name}_conv"
+        )
+        convolution.attribute.extend(node.attribute)
+        nodes.append(convolution)
+        if normalized:
+            nodes.append(
+                helper.make_node(
+                    "Mul", [output, norm], node.output, name=f"{name}_scaled"
+                )
+            )
+        replaced[id(node)] = nodes
+
+    if not replaced:
+        raise RuntimeError("Unexpected GPEN file: nothing to rewrite.")
+    nodes = [new for node in graph.node for new in replaced.get(id(node), [node])]
+    del graph.node[:]
+    graph.node.extend(nodes)
+    _drop_unused_nodes(graph)
+    _sort_nodes(graph)
+    used = {name for node in graph.node for name in node.input}
+    kept = [i for i in graph.initializer if i.name in used]
+    del graph.initializer[:]
+    graph.initializer.extend(kept)
+    del graph.value_info[:]
+    for index, node in enumerate(graph.node):
+        node.name = node.name or f"unnamed_{index}"
+    # The numbers of the style network have no height and width.
+    model = onnx.shape_inference.infer_shapes(model)
+    pictures = {
+        value.name
+        for value in [*model.graph.value_info, *model.graph.output]
+        if len(value.type.tensor_type.shape.dim) == 4
+    }
+    precise |= {
+        n.name for n in model.graph.node if not pictures.intersection(n.output)
+    }
+    return model, precise
+
+
+def _sort_nodes(graph: Any) -> None:
+    """Puts every node after the ones it depends on, as the format requires."""
+    waiting, known = list(graph.node), {i.name for i in graph.initializer}
+    known |= {i.name for i in graph.input} | {""}
+    ordered = []
+    while waiting:
+        ready = [n for n in waiting if known.issuperset(n.input)]
+        if not ready:
+            raise RuntimeError("The rewritten model has a loop.")
+        ordered += ready
+        known.update(name for node in ready for name in node.output)
+        done = {id(node) for node in ready}
+        waiting = [node for node in waiting if id(node) not in done]
+    del graph.node[:]
+    graph.node.extend(ordered)
+
+
+def _rewritten_gpen(path: str) -> tuple[Any, set[str]]:
+    """``_efficient_gpen`` of the file as it is published."""
+    import onnx
+
+    model = onnx.load(path)
+    constants = {i.name for i in model.graph.initializer}
+    for graph_input in list(model.graph.input):  # the file lists its weights there
+        if graph_input.name in constants:
+            model.graph.input.remove(graph_input)
+    return _efficient_gpen(_compute_constants(model))
+
+
+def gpen_fp32(path: str) -> Any:
+    """GPEN for the classic TensorRT, whose FP16 engines of it give wrong pictures."""
+    return _rewritten_gpen(path)[0]
+
+
+def gpen_fp16(path: str, gpu_id: int = 0) -> Any:
+    """FP16 copy of GPEN, two to three times faster than the file as it is written."""
+    from onnxruntime.transformers.float16 import convert_float_to_float16
+
+    try:
+        model, precise = _rewritten_gpen(path)
+    except (RuntimeError, KeyError, ValueError, StopIteration) as error:
+        print(f"[WARN] GPEN keeps its original form: {error}")
+        return style_fp16(path, gpu_id)
+    model = convert_float_to_float16(
+        model,
+        keep_io_types=True,
+        op_block_list=_FP32_OPS,
+        node_block_list=sorted(precise),
+    )
+    _remove_fp16_round_trips(model.graph)
+    return model
+
+
 def vqfr(path: str, _gpu_id: int = 0) -> Any:
     """FP16 copy of VQFR that keeps in FP32 everything up to the choice of the codes.
 
@@ -366,10 +644,10 @@ REPAIRS: dict[tuple[str, str], Callable[[str, int], Any]] = {
     ("CodeFormer", "fp32"): lambda path, gpu_id: to_fp32(codeformer(path, gpu_id)),
     ("GFPGANv1.4", "fp16"): style_fp16,
     ("GFPGAN1024", "fp16"): style_fp16,
-    ("GPENBFR256", "fp16"): style_fp16,
-    ("GPENBFR512", "fp16"): style_fp16,
-    ("GPENBFR1024", "fp16"): style_fp16,
-    ("GPENBFR2048", "fp16"): style_fp16,
+    ("GPENBFR256", "fp16"): gpen_fp16,
+    ("GPENBFR512", "fp16"): gpen_fp16,
+    ("GPENBFR1024", "fp16"): gpen_fp16,
+    ("GPENBFR2048", "fp16"): gpen_fp16,
     ("LivePortraitMotionExtractor", "fp32"): motion_extractor,
     ("VQFRv2", "fp16"): vqfr,
 }
