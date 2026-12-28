@@ -3288,7 +3288,7 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
                     media_capture = misc_helpers.open_video_capture(
                         media_path,
                         prefer_gpu=bool(
-                            main_window.control.get("PyNvVideoCodecDecodeToggle", True)
+                            main_window.control.get("PyNvVideoCodecDecodeToggle", False)
                         ),
                         gpu_id=getattr(
                             getattr(main_window, "models_processor", None),
@@ -3598,7 +3598,7 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
                 new_capture = misc_helpers.open_video_capture(
                     original_media_path,
                     prefer_gpu=bool(
-                        main_window.control.get("PyNvVideoCodecDecodeToggle", True)
+                        main_window.control.get("PyNvVideoCodecDecodeToggle", False)
                     ),
                     gpu_id=getattr(
                         getattr(main_window, "models_processor", None),

@@ -739,7 +739,7 @@ class IssueScanner:
         prefer_gpu_decode = bool(
             (
                 base_control if base_control is not None else self.main_window.control
-            ).get("PyNvVideoCodecDecodeToggle", True)
+            ).get("PyNvVideoCodecDecodeToggle", False)
         )
         capture = None
         state_snapshotted = False

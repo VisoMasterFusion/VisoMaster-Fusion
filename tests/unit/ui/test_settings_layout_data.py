@@ -225,7 +225,7 @@ def test_the_hrffa_head_detector_is_not_a_selectable_face_detector():
 def test_pynv_playback_and_recording_settings_exist():
     playback = SETTINGS_LAYOUT_DATA["Video Playback Settings"]
     decode_toggle = playback["PyNvVideoCodecDecodeToggle"]
-    assert decode_toggle["default"] is True
+    assert decode_toggle["default"] is False
     assert callable(decode_toggle.get("exec_function"))
 
     recording = SETTINGS_LAYOUT_DATA["Video Recording Settings"]
