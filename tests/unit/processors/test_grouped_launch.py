@@ -216,6 +216,13 @@ def test_other_sizes_replace_the_recording_even_for_what_is_already_bound(monkey
     session.run_with_iobinding(first)
     session.run_with_iobinding(second)
     assert opened == [None, None] and copies == ["recorded", "plain", "plain"]
+    # From now on the addresses of the callers are used, without any copy.
+    monkeypatch.setattr(
+        "onnxruntime.IOBinding", lambda used: SimpleNamespace(_iobinding=used)
+    )
+    session._sess.run_with_iobinding = lambda given, _: copies.append(given)
+    session.run_with_iobinding(session.io_binding())
+    assert copies[-1] is session
 
 
 def test_a_number_can_be_a_list_of_one():

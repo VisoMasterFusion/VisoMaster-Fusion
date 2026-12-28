@@ -15,6 +15,7 @@ import threading
 import weakref
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, nullcontext
+from types import SimpleNamespace
 from typing import Any
 
 # Models of the classic TensorRT provider to record: the whole model runs on TensorRT,
@@ -401,6 +402,21 @@ def _not_loaded(options: Any) -> None:
     raise RuntimeError("This model could not be loaded again.")
 
 
+def _free(session: Any) -> None:
+    """Empties ``session``. The description of its inputs and outputs also keeps the
+    model in VRAM: a copy takes its place."""
+    for name in ("_inputs_meta", "_outputs_meta", "_overridable_initializers"):
+        values = getattr(session, name, None) or []
+        copies = [
+            SimpleNamespace(name=v.name, shape=list(v.shape), type=v.type)
+            for v in values
+        ]
+        setattr(session, name, copies)
+    for name in ("_input_meminfos", "_output_meminfos", "_input_epdevices", "_sess"):
+        setattr(session, name, None)
+    gc.collect()
+
+
 def _is_known(shape: Any) -> bool:
     return all(isinstance(size, int) and size > 0 for size in shape)
 
@@ -422,8 +438,10 @@ def group_launches(
     ``open_plain`` opens the same model without CUDA graphs, to measure its outputs. It
     also allows sizes that are only known at the first call: the model is recorded then.
     If others come later, the session without graphs replaces it for all sizes, because
-    two recordings of a big model would take twice the VRAM.
+    two recordings of a big model would take twice the VRAM. It then works as usual,
+    with the addresses of the callers.
     """
+    import onnxruntime
     import torch
 
     on_card, to_card = _copies()
@@ -467,24 +485,26 @@ def group_launches(
                     torch.cuda.synchronize(gpu_id)
                     for used in known.values():
                         used.run = _not_loaded
-                    owner()._sess = None  # frees the recorded one first
-                    gc.collect()
-                    owner()._sess = open_plain()._sess
+                    _free(owner())
+                    vars(owner()).update(vars(open_plain()))
                     for sizes_of, used in known.items():
                         same = dict(zip(shapes, sizes_of))
                         plain = _record(owner(), gpu_id, same, nullcontext, runs=0)
                         used.memory, used.run = plain.memory, plain.run
+                known.clear()
+                owner().io_binding = lambda: onnxruntime.IOBinding(owner())
                 replaced = True
-            if key not in known:
-                known[key] = _record(owner(), gpu_id, given, nullcontext, runs=0)
-            return known[key]
+            return _record(owner(), gpu_id, given, nullcontext, runs=0)
 
     def move(target: int, source: int, size: int, copy: Any = on_card) -> None:
         error = copy(target, source, size, stream_handle)
         if error:
             raise RuntimeError(f"Copy on the card failed (CUDA error {error}).")
 
-    def run_grouped(binding: _Binding, run_options: Any = None) -> None:
+    def run_grouped(binding: Any, run_options: Any = None) -> None:
+        if not isinstance(binding, _Binding):
+            owner()._sess.run_with_iobinding(binding._iobinding, run_options)
+            return
         used = binding.recorded
         if used is None:
             raise RuntimeError("The inputs must be bound before the outputs.")
