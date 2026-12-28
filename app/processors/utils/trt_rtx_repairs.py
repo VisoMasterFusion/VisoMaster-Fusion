@@ -438,6 +438,7 @@ def _efficient_gpen(model: Any) -> tuple[Any, set[str]]:
             # the largest FP16 number. The normalisation cancels that change.
             size = add("Mul", [style, style], "square")
             size = add("ReduceMean", [size], "mean", axes=[1], keepdims=1)
+            size = add("Add", [size, constant(np.float32(1e-12))], "mean_safe")
             style = add("Div", [style, add("Sqrt", [size], "size")], "unit")
             total = add("Mul", [style, style], "unit_square")
             energy = (kernel.astype(np.float64) ** 2).sum((2, 3)).T

@@ -324,6 +324,15 @@ class FunctionWorker:
                 self._low_vram_purge_cooldown_sec = 5.0
             return True, after_free
 
+    def _runs_alone(self, session: Any, run_options: Any, ort_stream: Any) -> bool:
+        """Whether no other model may run at the same time.
+
+        GFPGAN shares nothing with the others once it has a CUDA stream of its own.
+        """
+        return run_options is not None or (
+            ort_stream is None and self.mp.models.get("GFPGANv1.4") is session
+        )
+
     def run_ort_with_iobinding(
         self, session: Any, io_binding: Any, *, sync_outputs: bool = False
     ) -> None:
@@ -338,9 +347,9 @@ class FunctionWorker:
         """
         session_lock = self._get_session_lock(session)
         run_options = self._ort_run_options(session)
-        exclusive = run_options is not None
         get_stream = getattr(self.mp, "get_session_cuda_stream", None)
         ort_stream = get_stream(session) if callable(get_stream) else None
+        exclusive = self._runs_alone(session, run_options, ort_stream)
         use_async_stream = (
             self.mp.device_type == "cuda"
             and ort_stream is not None
@@ -406,9 +415,9 @@ class FunctionWorker:
             return
         session_lock = self._get_session_lock(session)
         run_options = self._ort_run_options(session)
-        exclusive = run_options is not None
         get_stream = getattr(self.mp, "get_session_cuda_stream", None)
         ort_stream = get_stream(session) if callable(get_stream) else None
+        exclusive = self._runs_alone(session, run_options, ort_stream)
         use_async_stream = (
             self.mp.device_type == "cuda"
             and ort_stream is not None
@@ -469,9 +478,9 @@ class FunctionWorker:
         """Thread-safe session.run() wrapper mirroring run_ort_with_iobinding locking."""
         session_lock = self._get_session_lock(session)
         run_options = self._ort_run_options(session)
-        exclusive = run_options is not None
         get_stream = getattr(self.mp, "get_session_cuda_stream", None)
         ort_stream = get_stream(session) if callable(get_stream) else None
+        exclusive = self._runs_alone(session, run_options, ort_stream)
 
         with self._ort_inference_gate(exclusive):
             if (
