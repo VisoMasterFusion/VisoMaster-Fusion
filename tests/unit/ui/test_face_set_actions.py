@@ -1615,6 +1615,73 @@ def test_embedding_added_with_ctrl_keeps_the_set_highlighted(
     assert selected_sets(window) == ["Set"]
 
 
+@pytest.fixture
+def set_with_embedding(window, monkeypatch, tmp_path):
+    """A target face that uses a set, and an embedding added with Ctrl+click."""
+    card = add_embedding(window)
+    target = add_target(window, "a")
+    target.click()
+    face_set = save_set(window, "Set", make_photos(tmp_path / "photos", 2))
+    click_set(window, face_set)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            widget_components.QtWidgets.QApplication,
+            "keyboardModifiers",
+            staticmethod(lambda: QtCore.Qt.KeyboardModifier.ControlModifier),
+        )
+        card.click()
+    return face_set, target, card
+
+
+def test_click_on_a_set_with_an_embedding_releases_only_the_set(
+    window, set_with_embedding
+):
+    face_set, target, card = set_with_embedding
+    click_set(window, face_set)
+    assert not target.assigned_input_faces and selected_sets(window) == []
+    assert list(target.assigned_merged_embeddings) == ["e"] and card.isChecked()
+    assert not any(photo.isChecked() for photo in window.input_faces.values())
+
+
+def test_edit_a_set_with_an_embedding(window, monkeypatch, answer, set_with_embedding):
+    face_set, target, card = set_with_embedding
+    monkeypatch.setattr(face_set_actions, "send2trash", lambda p: Path(p).unlink())
+    monkeypatch.setattr(face_set_actions, "_confirm", lambda *_: True)
+
+    def remove_first(dialog):
+        dialog.photo_list.setCurrentRow(0)
+        dialog._remove_current()
+
+    answer(remove_first)
+    face_set_actions.edit_face_set(window, face_set.path)
+    settle(window)
+    assert len(target.assigned_input_faces) == 1
+    assert list(target.assigned_merged_embeddings) == ["e"] and card.isChecked()
+    assert selected_sets(window) == ["Set"]
+
+
+def test_delete_a_set_with_an_embedding_warns(window, monkeypatch, set_with_embedding):
+    face_set, target, _card = set_with_embedding
+    asked = []
+    monkeypatch.setattr(face_set_actions, "send2trash", lambda _path: None)
+    monkeypatch.setattr(
+        face_set_actions, "_confirm", lambda _mw, _title, text: asked.append(text)
+    )
+    face_set_actions.delete_face_set(window, face_set.path, "Set")
+    settle(window)
+    assert "1 target face" in asked[0]
+
+
+def test_embedding_wins_over_a_set_still_loading(window, tmp_path):
+    card = add_embedding(window)
+    face_set = save_set(window, "Set", make_photos(tmp_path / "photos", 2))
+    face_set_actions.load_face_set(window, face_set.path)
+    card.click()
+    settle(window)
+    assert card.isChecked()
+    assert not any(photo.isChecked() for photo in window.input_faces.values())
+
+
 def test_embedding_leaves_photos_picked_by_hand(window, monkeypatch, tmp_path):
     card = add_embedding(window)
     target = add_target(window, "a")
