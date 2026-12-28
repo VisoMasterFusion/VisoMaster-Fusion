@@ -14,6 +14,7 @@ from collections import Counter
 from collections.abc import Callable, Sequence
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from PySide6 import QtCore, QtWidgets
@@ -276,8 +277,23 @@ def sync_active_face_set(main_window: "MainWindow") -> None:
     if panel is not None:
         target = _current_target(main_window)
         panel.set_active(
-            face_sets.active_face_set(main_window, target) if target else None
+            face_sets.active_face_set(main_window, target, with_embeddings=True)
+            if target
+            else None
         )
+
+
+def release_face_set(main_window: "MainWindow") -> None:
+    """An embedding is chosen instead of the set: release the photos of the set."""
+    target = _current_target(main_window)
+    checked = [i for i, face in main_window.input_faces.items() if face.isChecked()]
+    user = target or SimpleNamespace(assigned_input_faces=checked)
+    if face_sets.active_face_set(main_window, user, with_embeddings=True) is None:
+        return
+    for face_id in list(user.assigned_input_faces):
+        main_window.input_faces[face_id].setChecked(False)
+    if target:
+        target.assigned_input_faces = {}
 
 
 # ---------------------------------------------------------------------------
