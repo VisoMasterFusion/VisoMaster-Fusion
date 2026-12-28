@@ -1565,6 +1565,14 @@ class PipelineProcessor:
                         dfm_input,
                         parameters["DFMAmpMorphSlider"] / 100,
                         rct=parameters["DFMRCTColorToggle"],
+                        settings={
+                            name: parameters.get(key, 0) / 100
+                            for name, key in (
+                                ("style_guidance", "DFMStyleSlider"),
+                                ("latent_sharpen", "DFMLatentSharpenSlider"),
+                                ("projection_sharpen", "DFMProjectionSharpenSlider"),
+                            )
+                        },
                     )
 
                 # Standardize output scale without forcing a GPU->CPU sync (MEM-11)

@@ -1,5 +1,6 @@
 import os
 import re
+from collections.abc import Mapping
 from typing import Any
 
 import torch
@@ -93,20 +94,46 @@ def _fix_amp_mixing(model: Any) -> bool:
             graph.node.remove(node)
 
 
+# Other settings some recent models have, with the value that changes nothing: it is
+# used when the author of the model did not write a better one in the file
+_SETTINGS = {"latent_sharpen": 0.0, "projection_sharpen": 0.0, "style_guidance": 1.0}
+_AUTHOR = "author_"
+
+
+def _free_settings(model: Any) -> bool:
+    """Makes real inputs of the settings that have a value in the file.
+
+    TensorRT would keep this value for good. It is noted in the properties of the model.
+    """
+    from onnx import numpy_helper
+
+    graph, found = model.graph, False
+    for value in list(graph.initializer):
+        name = value.name.split(":")[0]
+        if name in _SETTINGS and value.name in {i.name for i in graph.input}:
+            number = float(numpy_helper.to_array(value).ravel()[0])
+            model.metadata_props.add(key=_AUTHOR + name, value=str(number))
+            graph.initializer.remove(value)
+            found = True
+    return found
+
+
 def _load_model_file(model_path: str, one_picture: bool) -> tuple[bytes, bool]:
     """Returns the model made ready for TensorRT, and whether its graph was changed.
 
     DFM models exported by MVE PyTorch Trainer (and similar tools) often lack the shape
     of the intermediate tensors, which TensorRT requires. ``one_picture`` also fixes the
-    number of pictures, for TensorRT RTX. The file on disk is not modified.
+    number of pictures, for TensorRT RTX. The file on disk is not modified. The weights
+    that are in files of their own stay there: they can be too big for one file.
     """
     try:
         import onnx
 
-        model = onnx.load(str(model_path))
+        model = onnx.load(str(model_path), load_external_data=False)
         changed = _fix_amp_mixing(model)
         if changed:
             del model.graph.value_info[:]  # The old sizes of the mixing step
+        changed = _free_settings(model) or changed
         if one_picture:
             if mostly_fp16(model):  # FP16 gives wrong pictures with these models
                 for value in (*model.graph.input, *model.graph.output):
@@ -116,14 +143,32 @@ def _load_model_file(model_path: str, one_picture: bool) -> tuple[bytes, bool]:
             for value in (*model.graph.input, *model.graph.output):
                 size = value.type.tensor_type.shape.dim[:1]
                 if size and size[0].dim_value < 1:
-                    if "morph_value" not in value.name:
-                        size[0].dim_value = 1
+                    size[0].dim_value = 1
         model = onnx.shape_inference.infer_shapes(model)
         return model.SerializeToString(), changed
     except Exception as error:
         print(f"[WARN] DFM model used as it is, it could not be prepared: {error}")
         with open(str(model_path), "rb") as f:
             return f.read(), False
+
+
+def _weights_folder(content: bytes, model_path: str) -> tuple[str, bool]:
+    """Folder of the weights of a "split" model, "" when the file holds them all.
+
+    Also tells whether they are in FP16.
+    """
+    try:
+        import onnx
+
+        model = onnx.load_from_string(content)
+        apart = onnx.TensorProto.EXTERNAL
+        if any(weight.data_location == apart for weight in model.graph.initializer):
+            return os.path.dirname(os.path.abspath(model_path)), mostly_fp16(model)
+    except Exception:
+        pass
+    return "", False
+
+
 
 
 def _size_from_name(model_path: str) -> int:
@@ -161,9 +206,19 @@ class DFMModel:
                 for p in providers
             ]
 
+        weights_folder, fp16_apart = _weights_folder(model_bytes, model_path)
+        if fp16_apart and use_rtx:
+            use_rtx = False  # They stay in FP16, wrong with TensorRT RTX
+            print("[WARN] This DFM keeps FP16 weights in other files; using CUDA.")
+
         def _make_session_options(provider_list, sess_opts=None):
             sess_opts = sess_opts or onnxruntime.SessionOptions()
             sess_opts.log_severity_level = 3
+            if weights_folder:
+                sess_opts.add_session_config_entry(
+                    "session.model_external_initializers_file_folder_path",
+                    weights_folder,
+                )
             sess_opts.inter_op_num_threads = 1
             try:
                 sess_opts.execution_mode = onnxruntime.ExecutionMode.ORT_SEQUENTIAL
@@ -258,11 +313,29 @@ class DFMModel:
         inputs = {name: i for i in sess.get_inputs() for name in [i.name.split(":")[0]]}
         self._face_input = inputs.pop("in_face", None)
         self._morph_input = inputs.pop("morph_value", None)
+        self._setting_inputs = {
+            name: inputs.pop(name) for name in _SETTINGS if name in inputs
+        }
         if self._face_input is None or inputs:
             raise ValueError(
                 f"This file is not a DFM model: {os.path.basename(model_path)}"
             )
         self._model_type = 1 if self._morph_input is None else 2
+
+        # Some recent models go further than their own face, up to 200% for example, and
+        # then count the morph value as a part of this maximum.
+        self._morph_max, self._morph_unit = 1.0, 1.0
+        about = sess.get_modelmeta().custom_metadata_map
+        try:
+            self._morph_max = max(float(about.get("morph_max", 1.0)), 1.0)
+        except ValueError:
+            pass
+        if about.get("morph_convention") == "fraction_of_morph_max":
+            self._morph_unit = self._morph_max
+        self._setting_values = {
+            name: float(about.get(_AUTHOR + name, _SETTINGS[name]))
+            for name in self._setting_inputs
+        }
 
         height, width = self._face_input.shape[1:3]
         if not (isinstance(height, int) and isinstance(width, int)):
@@ -322,10 +395,13 @@ class DFMModel:
         img: torch.Tensor,
         morph_factor: float = 0.75,
         rct: bool = False,
+        settings: Mapping[str, float] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         img    torch.Tensor  CHW uint8,float32
-        morph_factor   float   used if model supports it
+        morph_factor   float   used if model supports it, 1 is the face of the model
+        settings   added to the values of latent_sharpen... chosen by the author of the
+                   model, used if it has them
         returns:
          img        NHW3  same dtype as img
          celeb_mask NHW1  same dtype as img
@@ -370,21 +446,30 @@ class DFMModel:
             buffer_ptr=model_input.data_ptr(),
         )
 
-        # Bind morph factor if the model supports it
-        if self._model_type == 2:
-            morph_type = self._morph_input.type
-            morph_factor_t = torch.tensor(
-                [morph_factor],
-                dtype=self.onnx_to_torch_dtype[morph_type],
-                device=self.device,
+        # Bind the morph factor and the other settings the model supports
+        values = []
+        if self._morph_input is not None:
+            morph = min(morph_factor, self._morph_max) / self._morph_unit
+            values.append((self._morph_input, morph))
+        for name, setting in self._setting_inputs.items():
+            chosen = self._setting_values[name] + (settings or {}).get(name, 0.0)
+            values.append((setting, max(chosen, 0.0)))
+        bound = []  # Keeps the tensors until the end of the run
+        for model_value, number in values:
+            bound.append(
+                torch.tensor(
+                    [number],
+                    dtype=self.onnx_to_torch_dtype[model_value.type],
+                    device=self.device,
+                )
             )
             io_binding.bind_input(
-                name=self._morph_input.name,
+                name=model_value.name,
                 device_type=self.device_type,
                 device_id=self.binding_device_id,
-                element_type=self.onnx_to_numpy_dtype[morph_type],
-                shape=morph_factor_t.shape,
-                buffer_ptr=morph_factor_t.data_ptr(),
+                element_type=self.onnx_to_numpy_dtype[model_value.type],
+                shape=bound[-1].shape,
+                buffer_ptr=bound[-1].data_ptr(),
             )
 
         # Prepare output tensors and bind them

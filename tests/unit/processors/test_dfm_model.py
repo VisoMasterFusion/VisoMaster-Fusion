@@ -136,6 +136,31 @@ def test_formats(tmp_path, options):
     assert (face, celeb_mask, face_mask) == pytest.approx((100, 191, 63), abs=1)
 
 
+@pytest.mark.parametrize("use_rtx", [False, True])
+@pytest.mark.parametrize("dtype", [TensorProto.FLOAT, TensorProto.FLOAT16])
+def test_a_model_with_its_weights_in_other_files(tmp_path, monkeypatch, dtype, use_rtx):
+    # PyTorch writes so the models of more than 2 GB: one file for each weight
+    folder = tmp_path / "Someone"
+    folder.mkdir()
+    path = make_model(folder / "a.dfm", dtype=dtype)
+    model = onnx.load(path)
+    onnx.save(
+        model,
+        path,
+        save_as_external_data=True,
+        size_threshold=0,
+        all_tensors_to_one_file=False,
+    )
+    assert len(list(folder.iterdir())) > 1
+    monkeypatch.chdir(tmp_path)
+    create = MagicMock(side_effect=OSError)
+    monkeypatch.setattr(trt_rtx, "create_session", create)
+
+    _model, values = convert(path, use_rtx=use_rtx)
+    assert values == pytest.approx((100, 191, 63), abs=1)
+    assert create.called == (use_rtx and dtype == TensorProto.FLOAT)
+
+
 def test_a_model_without_the_mask_of_the_target_face(tmp_path):
     order = ("out_celeb_face", "out_celeb_face_mask")
     _model, (face, *masks) = convert(make_model(tmp_path / "a.dfm", order=order))
@@ -175,6 +200,73 @@ def test_amp_mixing_has_fixed_sizes_and_gives_the_same_result(tmp_path, options)
         original = [convert(path, morph)[1] for morph in values]
     assert fixed == original
     assert [round(face / 255 * CHANNELS) for face, *_ in fixed] == [0, 2, 4, 6, 8]
+
+
+def make_model_with_settings(path, metadata=None, extra=()):
+    """The face is 0.1 x morph + 0.2 x sharpen + 0.3 x style, whatever the picture."""
+    model = onnx.load(make_model(path))
+    graph = model.graph
+    names = ["morph_value", "latent_sharpen", "style_guidance", *extra]
+    graph.node.remove(next(n for n in graph.node if "out_celeb_face:0" in n.output))
+    total = "nothing"
+    for number, name in enumerate(names, 1):
+        value = helper.make_tensor_value_info(f"{name}:0", TensorProto.FLOAT, ["n"])
+        graph.input.append(value)
+        weight = numpy_helper.from_array(np.float32(number / 10), f"w{number}")
+        graph.initializer.append(weight)
+        graph.node.append(
+            helper.make_node("Mul", [f"{name}:0", f"w{number}"], [f"part{number}"])
+        )
+        result = "out_celeb_face:0" if name == names[-1] else f"sum{number}"
+        graph.node.append(
+            helper.make_node("Add", [total, f"part{number}"], [result])
+        )
+        total = result
+    next(o for o in graph.output if o.name == "out_celeb_face:0").type.CopyFrom(
+        next(o for o in graph.output if o.name == "out_face_mask:0").type
+    )
+    helper.set_model_props(model, metadata or {})
+    onnx.save(model, str(path))
+    return str(path)
+
+
+def test_the_settings_of_recent_models(tmp_path):
+    up_to_200 = {"morph_max": "2.0", "morph_convention": "fraction_of_morph_max"}
+    picture = torch.zeros((3, 32, 32), dtype=torch.uint8)
+
+    def face(path, morph, settings=None):
+        model = DFMModel(path, ["CPUExecutionProvider"], "cpu")
+        out = model.convert(picture, morph, settings=settings)[0]
+        return out.float().mean().item() / 255
+
+    fraction = make_model_with_settings(tmp_path / "a.dfm", up_to_200)
+    assert face(fraction, 1.0) == pytest.approx(0.05 + 0.3, abs=0.01)
+    assert face(fraction, 2.0) == pytest.approx(0.1 + 0.3, abs=0.01)
+    more = {"latent_sharpen": 0.5, "style_guidance": 1.0, "projection_sharpen": 1}
+    assert face(fraction, 2.0, more) == pytest.approx(0.1 + 0.1 + 0.6, abs=0.01)
+
+    # The author wrote the values in the file: the settings are added to them
+    model = onnx.load(fraction)
+    for name, value in (("latent_sharpen:0", 0.5), ("style_guidance:0", 1.5)):
+        written = numpy_helper.from_array(np.array([value], np.float32), name)
+        model.graph.initializer.append(written)
+    author = str(tmp_path / "d.dfm")
+    onnx.save(model, author)
+    assert face(author, 1.0) == pytest.approx(0.05 + 0.1 + 0.45, abs=0.01)
+    less = {"latent_sharpen": -1.0, "style_guidance": 0.5}
+    assert face(author, 1.0, less) == pytest.approx(0.05 + 0.6, abs=0.01)
+    # TensorRT would keep for good the value of an initializer
+    content, changed = dfm_model._load_model_file(author, one_picture=True)
+    graph = onnx.load_from_string(content).graph
+    left = {value.name for value in graph.initializer}
+    assert changed and not left & {"latent_sharpen:0", "style_guidance:0"}
+
+    plain = make_model_with_settings(tmp_path / "b.dfm", {"morph_max": "?"})
+    assert face(plain, 2.0) == face(plain, 1.0) == pytest.approx(0.4, abs=0.01)
+
+    unknown = make_model_with_settings(tmp_path / "c.dfm", extra=["something"])
+    with pytest.raises(ValueError, match="not a DFM model"):
+        face(unknown, 1.0)
 
 
 @pytest.mark.parametrize("amp", [False, True])
@@ -296,3 +388,47 @@ def test_upper_case_file_names_are_listed(tmp_path):
         "a.DFM",
         "b.onnx",
     ]
+
+
+def test_a_model_in_a_folder_is_listed_like_the_others(tmp_path):
+    for name in ("a.dfm", "Someone/b.dfm", "Someone/weight", "Other/a.dfm"):
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).touch()
+    models = DFMModelManager(str(tmp_path)).get_models_data()
+    assert list(models) == ["a.dfm", "Other/a.dfm", "b.dfm"]
+    assert models["b.dfm"] == str(tmp_path / "Someone" / "b.dfm")
+
+
+def test_sliders_only_show_for_the_models_that_have_them(tmp_path):
+    from types import SimpleNamespace
+
+    from app.ui.widgets.actions import common_actions
+    from app.ui.widgets.swapper_layout_data import SWAPPER_LAYOUT_DATA
+
+    make_model_with_settings(str(tmp_path / "recent.dfm"))
+    make_model(str(tmp_path / "usual.dfm"))
+    (tmp_path / "broken.dfm").write_bytes(b"\x08\x01broken")
+    manager = DFMModelManager(str(tmp_path))
+    group = next(g for g in SWAPPER_LAYOUT_DATA.values() if "DFMStyleSlider" in g)
+    chosen = {"SwapModelSelection": "DeepFaceLive (DFM)"}
+    window = SimpleNamespace(
+        dfm_model_manager=manager,
+        parameter_widgets={
+            name: SimpleNamespace(currentText=lambda n=name: chosen[n])
+            for name in ("SwapModelSelection", "DFMModelSelection")
+        },
+    )
+    sliders = ["DFMAmpMorphSlider", "DFMStyleSlider", "DFMLatentSharpenSlider"]
+
+    def shown(model):
+        chosen["DFMModelSelection"] = model
+        look = common_actions._is_widget_layout_visible
+        return [look(window, group, name) for name in sliders]
+
+    assert shown("recent.dfm") == [True, True, True]
+    assert shown("usual.dfm") == [False, False, False]
+    assert shown("broken.dfm") == [True, True, True]  # Unknown: hide nothing
+    for name in sliders:  # A change of model checks them again
+        assert common_actions._widget_depends_on(group, name, "DFMModelSelection")
+    chosen["SwapModelSelection"] = "Inswapper128"
+    assert shown("recent.dfm") == [False, False, False]
