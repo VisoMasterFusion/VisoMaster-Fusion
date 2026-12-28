@@ -4234,6 +4234,7 @@ class ModelsProcessor(QtCore.QObject):
                 dfm_outcome: Dict[str, Any] = {}
 
                 def _load_dfm_worker() -> None:
+                    grouped_launch.ignore_recordings()
                     try:
                         dfm_outcome["instance"] = DFMModel(
                             model_path,
