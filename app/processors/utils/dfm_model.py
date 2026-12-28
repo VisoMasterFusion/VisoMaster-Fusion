@@ -169,8 +169,6 @@ def _weights_folder(content: bytes, model_path: str) -> tuple[str, bool]:
     return "", False
 
 
-
-
 def _size_from_name(model_path: str) -> int:
     """Resolution of a model whose file does not tell it, such as ``Name 320.dfm``."""
     sizes = re.findall(r"(?<!\d)(\d{3})(?!\d)", os.path.basename(model_path))
