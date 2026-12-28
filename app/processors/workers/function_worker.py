@@ -57,7 +57,7 @@ class FunctionWorker:
         self._session_locks_mutex = threading.Lock()
         self._trt_shared_context_lock = threading.Lock()
 
-        # GFPGAN runs exclusively; all other ORT sessions may run concurrently.
+        # Sessions may run at the same time; only arena shrinking runs alone.
         self._ort_gate_condition = threading.Condition()
         self._ort_gate_readers = 0
         self._ort_gate_writer_active = False
@@ -325,13 +325,22 @@ class FunctionWorker:
                 self._low_vram_purge_cooldown_sec = 5.0
             return True, after_free
 
+    def _runs_alone(self, session: Any, run_options: Any, ort_stream: Any) -> bool:
+        """Whether no other model may run at the same time.
+
+        GFPGAN shares nothing with the others once it has a CUDA stream of its own.
+        """
+        return run_options is not None or (
+            ort_stream is None and self.mp.models.get("GFPGANv1.4") is session
+        )
+
     def run_ort_with_iobinding(
         self, session: Any, io_binding: Any, *, sync_outputs: bool = False
     ) -> None:
-        """Serialize each session and isolate GFPGAN/arena-shrinkage runs.
+        """Serialize each session and isolate arena-shrinkage runs.
 
         When the session owns a dedicated CUDA compute stream (Phase 4A) and no
-        exclusive isolation (GFPGAN / arena-shrinkage) is required, hands off
+        exclusive isolation (arena-shrinkage) is required, hands off
         execution via lightweight GPU-to-GPU ``torch.cuda.Event`` synchronization.
         Pass ``sync_outputs=True`` whenever the caller will immediately read outputs
         on the CPU (e.g. ``io_binding.copy_outputs_to_cpu()``) so ``ort_stream`` is
@@ -339,11 +348,9 @@ class FunctionWorker:
         """
         session_lock = self._get_session_lock(session)
         run_options = self._ort_run_options(session)
-        exclusive = (self.mp.models.get("GFPGANv1.4") is session) or (
-            run_options is not None
-        )
         get_stream = getattr(self.mp, "get_session_cuda_stream", None)
         ort_stream = get_stream(session) if callable(get_stream) else None
+        exclusive = self._runs_alone(session, run_options, ort_stream)
         use_async_stream = (
             self.mp.device_type == "cuda"
             and ort_stream is not None
@@ -378,7 +385,7 @@ class FunctionWorker:
         elif self.mp.device_type != "cpu":
             self.mp.syncvec.cpu()
 
-        # 2. Keep GFPGAN and arena-shrinking runs strictly isolated from all in-flight
+        # 2. Keep arena-shrinking runs strictly isolated from all in-flight
         # GPU work on sibling async streams.
         with self._ort_inference_gate(exclusive):
             if (
@@ -409,11 +416,9 @@ class FunctionWorker:
             return
         session_lock = self._get_session_lock(session)
         run_options = self._ort_run_options(session)
-        exclusive = (self.mp.models.get("GFPGANv1.4") is session) or (
-            run_options is not None
-        )
         get_stream = getattr(self.mp, "get_session_cuda_stream", None)
         ort_stream = get_stream(session) if callable(get_stream) else None
+        exclusive = self._runs_alone(session, run_options, ort_stream)
         use_async_stream = (
             self.mp.device_type == "cuda"
             and ort_stream is not None
@@ -474,11 +479,9 @@ class FunctionWorker:
         """Thread-safe session.run() wrapper mirroring run_ort_with_iobinding locking."""
         session_lock = self._get_session_lock(session)
         run_options = self._ort_run_options(session)
-        exclusive = (self.mp.models.get("GFPGANv1.4") is session) or (
-            run_options is not None
-        )
         get_stream = getattr(self.mp, "get_session_cuda_stream", None)
         ort_stream = get_stream(session) if callable(get_stream) else None
+        exclusive = self._runs_alone(session, run_options, ort_stream)
 
         with self._ort_inference_gate(exclusive):
             if (
