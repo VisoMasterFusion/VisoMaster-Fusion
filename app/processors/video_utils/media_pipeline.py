@@ -18,8 +18,7 @@ os.environ["QT_LOGGING_RULES"] = "qt.multimedia.*=false"
 os.environ["FFMPEG_LOG_LEVEL"] = "quiet"
 os.environ["AV_LOG_LEVEL"] = "quiet"
 
-from PySide6.QtCore import QObject, QTimer, Qt, Signal, Slot, QUrl
-from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
+from PySide6.QtCore import QObject, QTimer, Qt, Signal, Slot
 
 from app.helpers.typing_helper import ControlTypes, FacesParametersTypes
 import app.helpers.miscellaneous as misc_helpers
@@ -29,6 +28,7 @@ from app.ui.widgets.actions import (
     video_control_actions,
     common_actions as common_widget_actions,
 )
+from app.processors.video_utils.live_sound import LiveSound
 from app.processors.video_utils.sequential_detector import FrameDetections
 
 if TYPE_CHECKING:
@@ -86,12 +86,16 @@ class MediaPipeline(QObject):
 
     Responsibilities:
     - Producer: Reads raw frames (cv2/ffmpeg), isolates UI state, runs Sequential Detection, and feeds the WorkerPool.
-    - Consumer: The Metronome (QTimer) pulls finished frames, syncs audio (ffplay), and updates the UI/FFmpeg outputs.
+    - Consumer: The Metronome (QTimer) pulls finished frames, leads the live sound, and updates the UI/FFmpeg outputs.
     - Safety: Strictly guards the UI state using Locks and `fast_state_copy` to prevent Thread Bleed.
     """
 
     recording_preview_signal = Signal(int, int, int, object)
     recording_drain_complete_signal = Signal(int, bool)
+
+    # Replaced for each pipeline in __init__.
+    _frame_times: Dict[int, float] = {}
+    live_sound: LiveSound = LiveSound()
 
     def __init__(self, vp: "VideoProcessor", main_window: "MainWindow"):
         super().__init__()
@@ -102,15 +106,11 @@ class MediaPipeline(QObject):
         self.feeder_thread: Optional[threading.Thread] = None
         self.detector_thread: Optional[threading.Thread] = None
 
-        # --- Audio State (Native Qt) ---
-        self.audio_output: Optional[QAudioOutput] = None
-        self.media_player: Optional[QMediaPlayer] = None
-        # Set only when Accurate Audio-Video Sync is enabled for a preview.
-        self.live_sound_seek_time: Optional[float] = None
-        self._audio_session_id: int = 0
-        self._pending_audio_seek_ms: Optional[int] = None
-        self._pending_audio_seek_session: int = 0
-        self._metronome_start_session_id: int = 0
+        # --- Live sound ---
+        self.live_sound = LiveSound()
+        # Time in the video, in seconds, of the frames read and not shown yet. In a
+        # video with an irregular frame rate it is not "frame number / fps".
+        self._frame_times: Dict[int, float] = {}
 
         # --- Timers (Consumer) ---
         self.preroll_timer = QTimer(self)
@@ -276,7 +276,7 @@ class MediaPipeline(QObject):
             self._last_applied_display_marker_key = None
             self._pending_preceding_marker_sync = False
             self._webcam_consecutive_read_errors = 0
-        self._metronome_start_session_id += 1
+            self._frame_times.clear()
         self.precise_metronome.stop()
 
     def store_frame_to_display(
@@ -346,6 +346,11 @@ class MediaPipeline(QObject):
                 ):
                     new_path: set[int] = set()
                     sim_curr: int = curr
+                    if wrap_target != -1 and curr > wrap_target:
+                        # The last frame has been shown, the next tick goes back
+                        # to the start of the video, or of the looped segment: its
+                        # frames are the ones to keep.
+                        sim_curr = jumps.get(wrap_target, 0)
                     for _ in range(lookahead):
                         new_path.add(sim_curr)
                         if sim_curr in jumps:
@@ -827,6 +832,15 @@ class MediaPipeline(QObject):
                         self.vp.media_rotation,
                         preview_target_height=target_height,
                     )
+                    if ret and not (
+                        self.vp.recording or self.vp.is_processing_segments
+                    ):
+                        shown_at = capture.get(cv2.CAP_PROP_POS_MSEC)
+                        if shown_at > 0:
+                            with self.state_lock:
+                                self._frame_times[self.vp.current_frame_number] = (
+                                    shown_at / 1000
+                                )
                 else:
                     ret, frame_raw = False, None
 
@@ -1272,7 +1286,9 @@ class MediaPipeline(QObject):
         for _ in range(count):
             if use_pinned:
                 try:
-                    t = torch.empty(frame_shape, dtype=torch.uint8).pin_memory()
+                    # Not .pin_memory(): it copies, and the copy leaves a group of idle
+                    # processor threads behind in each new thread that calls it.
+                    t = torch.empty(frame_shape, dtype=torch.uint8, pin_memory=True)
                     buffers.append(t.numpy())
                     continue
                 except (RuntimeError, MemoryError, OSError) as e:
@@ -1622,6 +1638,11 @@ class MediaPipeline(QObject):
                         self.vp.sequential_detector, "run_bundle", None
                     )
                     if callable(run_bundle_fn):
+                        self.vp.sequential_detector.remember_frame(
+                            self.vp.media_path,
+                            frame_num_to_process,
+                            local_control_for_worker,
+                        )
                         detections_bundle = run_bundle_fn(
                             frame_rgb=frame_rgb_cpu,
                             local_control_for_worker=local_control_for_worker,
@@ -2093,6 +2114,10 @@ class MediaPipeline(QObject):
         if source_fps > 0.0:
             return source_fps
         return float(getattr(self.vp, "fps", 0.0) or 0.0)
+
+    def _time_in_video(self, frame_number: int) -> float:
+        """Seconds, for a constant frame rate."""
+        return frame_number / (self._source_video_fps() or 30.0)
 
     def _set_playback_fps_text(self, playback_fps: float) -> None:
         fps_widget = getattr(self.main_window, "videoFpsLineEdit", None)
@@ -2838,7 +2863,7 @@ class MediaPipeline(QObject):
         """
         The Core Consumer Loop.
         Pulls a finished frame, updates PySide6 GUI, and writes to FFmpeg.
-        Audio plays independently via QMediaPlayer to prevent stuttering.
+        The live sound follows the frames shown here.
         """
         if not self.vp.processing:
             return
@@ -2922,14 +2947,6 @@ class MediaPipeline(QObject):
                             self.vp.next_frame_to_display
                         )
                         self.main_window.videoSeekSlider.blockSignals(False)
-
-                        self.stop_live_sound()
-                        # The loop/segment wrap continues video at its exact
-                        # target frame, so it must not reuse the initial
-                        # keyframe origin selected for preview startup.
-                        self.live_sound_seek_time = None
-                        if self.main_window.liveSoundButton.isChecked():
-                            self.start_live_sound()
                     else:
                         print("[INFO] End of media reached.")
                         should_stop_playback = True
@@ -3024,16 +3041,6 @@ class MediaPipeline(QObject):
                     self.main_window.videoSeekSlider.blockSignals(True)
                     self.main_window.videoSeekSlider.setValue(skipped_jump_target)
                     self.main_window.videoSeekSlider.blockSignals(False)
-                if hasattr(self, "stop_live_sound"):
-                    self.stop_live_sound()
-                self.live_sound_seek_time = None
-                live_btn = getattr(self.main_window, "liveSoundButton", None)
-                if (
-                    live_btn is not None
-                    and live_btn.isChecked()
-                    and hasattr(self, "start_live_sound")
-                ):
-                    self.start_live_sound()
             elif frame_number_to_display > original_frame:
                 skipped_count = frame_number_to_display - original_frame
                 print(
@@ -3278,6 +3285,7 @@ class MediaPipeline(QObject):
                 graphics_view_actions.update_graphics_view(
                     self.main_window, pixmap, slider_display_frame
                 )
+                self._tell_live_sound(frame_number_to_display)
         self._update_playback_fps_display()
 
         self.main_window.models_processor.check_deferred_unloads(
@@ -3304,13 +3312,6 @@ class MediaPipeline(QObject):
                 self.main_window.videoSeekSlider.setValue(next_f)
                 self.main_window.videoSeekSlider.blockSignals(False)
 
-                self.stop_live_sound()
-                # The feeder continues from the exact segment boundary; do
-                # not reuse an earlier keyframe selected for initial playback.
-                self.live_sound_seek_time = None
-                if self.main_window.liveSoundButton.isChecked():
-                    self.start_live_sound()
-
             if not jump_occurred:
                 with self.state_lock:
                     self.vp.next_frame_to_display = max(
@@ -3318,239 +3319,41 @@ class MediaPipeline(QObject):
                         frame_number_to_display + 1,
                     )
 
-    # --- AUDIO SYNCHRONIZATION ---
-    def resolve_live_preview_start(
-        self, requested_frame: int, source_fps: float
-    ) -> tuple[int, float]:
-        """Return the preceding video keyframe used as the preview origin."""
-        requested_frame = max(0, int(requested_frame))
-        if not self.vp.media_path or source_fps <= 0:
-            return requested_frame, requested_frame / max(source_fps, 1.0)
-
-        requested_time = requested_frame / float(source_fps)
-        args = [
-            "ffprobe",
-            "-v",
-            "error",
-            "-read_intervals",
-            f"{requested_time:.6f}%+0.25",
-            "-select_streams",
-            "v:0",
-            "-skip_frame",
-            "nokey",
-            "-show_entries",
-            "frame=best_effort_timestamp_time",
-            "-of",
-            "csv=p=0",
-            self.vp.media_path,
-        ]
-        try:
-            run_kwargs: Dict[str, Any] = {
-                "capture_output": True,
-                "text": True,
-                "timeout": 15,
-                "check": False,
-            }
-            if os.name == "nt":
-                run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            result = subprocess.run(args, **run_kwargs)
-            if result.returncode != 0:
-                raise RuntimeError(result.stderr.strip() or "ffprobe failed")
-
-            keyframe_times: list[float] = []
-            for line in result.stdout.splitlines():
-                try:
-                    timestamp = float(line.split(",", 1)[0].strip())
-                except ValueError:
-                    continue
-                if 0 <= timestamp <= requested_time + (1.0 / source_fps):
-                    keyframe_times.append(timestamp)
-            if not keyframe_times:
-                raise RuntimeError("no preceding video keyframe returned")
-
-            keyframe_time = max(keyframe_times)
-            keyframe_frame = min(
-                requested_frame,
-                max(0, int(round(keyframe_time * source_fps))),
-            )
-            print(
-                "[INFO] Live preview keyframe alignment: "
-                f"requested frame {requested_frame} ({requested_time:.3f}s) -> "
-                f"frame {keyframe_frame} ({keyframe_time:.3f}s)."
-            )
-            return keyframe_frame, keyframe_time
-        except Exception as e:
-            print(
-                "[WARN] Could not resolve a live-preview keyframe; "
-                f"using requested frame {requested_frame}: {e}"
-            )
-            return requested_frame, requested_time
-
+    # --- LIVE SOUND ---
     def start_live_sound(self) -> None:
-        """Starts QMediaPlayer audio synced exactly to the current metronome frame."""
-        if not self.vp.media_capture:
-            print("[WARN] start_live_sound: media_capture is None, cannot start audio.")
+        """Plays the sound of the video, which follows the frames shown."""
+        if not self.vp.media_capture or not self.vp.media_path:
+            print("[WARN] start_live_sound: no video is open, cannot start the sound.")
             return
+        self._set_live_sound_volume()
+        self.live_sound.start(
+            str(self.vp.media_path),
+            self._time_in_video(self.vp.next_frame_to_display),
+        )
 
-        fps = self.vp.media_capture.get(cv2.CAP_PROP_FPS)
-        if fps <= 0:
-            fps = 30.0
-
-        # Default mode keeps the requested-frame seek. Accurate-sync mode uses
-        # the keyframe timestamp resolved before the feeder starts.
-        seek_time = self.live_sound_seek_time
-        if seek_time is None:
-            seek_time = self.vp.next_frame_to_display / fps
-        seek_time_ms = int(seek_time * 1000)
-
-        playback_rate = 1.0
-        if (
-            self.main_window.control.get("VideoPlaybackCustomFpsToggle", False)
-            and not self.vp.recording
-        ):
-            fpscust = self.main_window.control.get("VideoPlaybackCustomFpsSlider", fps)
-            if fps > 0 and fpscust > 0:
-                playback_rate = fpscust / fps
-
-        # SAFETY: Qt does not support negative rates or exactly 0.0.
-        if playback_rate < 0.01:
-            playback_rate = 0.01
-
-        # 0. Lazy load QtMultimedia to save VRAM on idle workspaces
-        if self.media_player is None:
-            self.audio_output = QAudioOutput(self)
-            self.media_player = QMediaPlayer(self)
-            self.media_player.setAudioOutput(self.audio_output)
-            self.media_player.mediaStatusChanged.connect(
-                self._on_media_player_status_changed
-            )
-
-        self._audio_session_id += 1
-        session_id = self._audio_session_id
-
-        # 1. Prevent reloading the same source to keep the media in memory
-        media_url = QUrl.fromLocalFile(str(self.vp.media_path))
-        is_new_source = self.media_player.source() != media_url
-
-        # Keep pending seek disarmed while calling setSource() so a synchronous
-        # mediaStatusChanged(LoadedMedia) fired before play() never consumes it.
-        self._pending_audio_seek_ms = None
-        if is_new_source:
-            if (
-                self.media_player.playbackState()
-                != QMediaPlayer.PlaybackState.StoppedState
-            ):
-                self.media_player.stop()
-            self.media_player.setSource(media_url)
-
-        # Set volume (Qt handles volume linearly from 0.0 to 1.0)
-        volume = float(
+    def _set_live_sound_volume(self) -> None:
+        self.live_sound.volume = float(
             self.main_window.control.get("LiveSoundVolumeDecimalSlider", 1.0)
         )
-        if self.audio_output:
-            self.audio_output.setVolume(volume)
 
-        # Set speed
-        self.media_player.setPlaybackRate(playback_rate)
-
-        # 2. Start the media player engine to transition its state
-        self.media_player.play()
-
-        # 3. Attempt immediate seek
-        self.media_player.setPosition(seek_time_ms)
-
-        # 4. ASYNC SAFETY NET FOR FIRST LOAD (armed AFTER play() so synchronous
-        #    LoadedMedia during setSource() cannot clear it prematurely)
-        if is_new_source:
-            self._pending_audio_seek_ms = seek_time_ms
-            self._pending_audio_seek_session = session_id
-            QTimer.singleShot(
-                40,
-                lambda sid=session_id: self._apply_pending_audio_seek(sid),
-            )
-
-        print(
-            f"[INFO] Native audio started at {seek_time_ms}ms with {playback_rate:.2f}x speed."
-        )
-
-    def _on_media_player_status_changed(self, status: QMediaPlayer.MediaStatus) -> None:
-        """Applies deferred audio seek once a newly loaded source is buffered and playing."""
-        if status == QMediaPlayer.MediaStatus.BufferedMedia:
-            self._apply_pending_audio_seek(self._audio_session_id)
-
-    def _apply_pending_audio_seek(self, session_id: int) -> None:
-        """Seeks QMediaPlayer for an active newly-loaded audio session once ready."""
-        if (
-            self._pending_audio_seek_ms is None
-            or session_id != self._audio_session_id
-            or session_id != self._pending_audio_seek_session
-            or not self.vp.processing
-            or self.media_player is None
-        ):
-            return
-        if self.media_player.mediaStatus() in (
-            QMediaPlayer.MediaStatus.NoMedia,
-            QMediaPlayer.MediaStatus.LoadingMedia,
-        ):
-            # Still probing; leave pending seek armed for mediaStatusChanged(BufferedMedia).
-            return
-        if self.media_player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
-            return
-        target_ms = self._pending_audio_seek_ms
-        self._pending_audio_seek_ms = None
-        self.media_player.setPosition(target_ms)
+    def _tell_live_sound(self, frame_number: int) -> None:
+        """The sound follows the picture: tells it where the frame just shown is."""
+        with self.state_lock:
+            position = self._frame_times.pop(frame_number, None)
+            if len(self._frame_times) > 1000:  # frames that were never shown
+                self._frame_times.clear()
+        if self.live_sound.playing:
+            if position is None:
+                position = self._time_in_video(frame_number)
+            self._set_live_sound_volume()
+            self.live_sound.frame_shown(position)
 
     def _start_synchronized_playback(self) -> None:
-        """Triggered when the preroll buffer is full. Starts audio and video simultaneously."""
-        self._metronome_start_session_id += 1
-        start_session_id = self._metronome_start_session_id
-
+        """Triggered when the preroll buffer is full."""
         if self.main_window.liveSoundButton.isChecked() and not self.vp.recording:
-            print("[INFO] Starting native audio playback (QMediaPlayer)...")
             self.start_live_sound()
-
-            # A 50ms micro-delay is plenty for the Qt audio buffer to initialize.
-            AUDIO_STARTUP_LATENCY_MS = 50
-            print(
-                f"[INFO] Waiting {AUDIO_STARTUP_LATENCY_MS}ms for audio buffer to initialize..."
-            )
-
-            QTimer.singleShot(
-                int(AUDIO_STARTUP_LATENCY_MS),
-                lambda sid=start_session_id: (
-                    self._start_video_metronome_after_audio_delay(sid)
-                ),
-            )
-        else:
-            print("[INFO] No audio. Starting video metronome immediately.")
-            self.start_metronome(self.vp.fps, is_first_start=True)
-
-    @Slot()
-    def _start_video_metronome_after_audio_delay(
-        self, session_id: Optional[int] = None
-    ) -> None:
-        """Slot invoked by the QTimer to start the metronome after the audio delay."""
-        if not self.vp.processing:
-            return
-        if session_id is not None and session_id != self._metronome_start_session_id:
-            return
-        print("[INFO] Audio startup delay complete. Starting video metronome.")
         self.start_metronome(self.vp.fps, is_first_start=True)
 
     def stop_live_sound(self) -> None:
-        """Stops the native Qt audio playback cleanly without zombie processes."""
-        self._audio_session_id += 1
-        self._pending_audio_seek_ms = None
-        if (
-            self.media_player
-            and self.media_player.playbackState()
-            != QMediaPlayer.PlaybackState.StoppedState
-        ):
-            self.media_player.stop()
-            print("[INFO] Native audio playback stopped cleanly.")
-
-    def release_live_sound_source(self) -> None:
-        """Releases the loaded QMediaPlayer source when switching or closing media."""
-        self.stop_live_sound()
-        if self.media_player is not None and not self.media_player.source().isEmpty():
-            self.media_player.setSource(QUrl())
+        """Stops the sound and closes the file it is read from."""
+        self.live_sound.stop()

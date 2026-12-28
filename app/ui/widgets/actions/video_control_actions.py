@@ -2051,6 +2051,7 @@ def play_video(main_window: "MainWindow", checked: bool):
             )
             video_processor.stop_processing()
         print("[INFO] Starting webcam stream processing.")
+        common_widget_actions.forget_cancelled_builds(main_window)
         set_play_button_icon_to_stop(main_window)
         video_processor.process_webcam()
         return
@@ -2076,6 +2077,7 @@ def play_video(main_window: "MainWindow", checked: bool):
             video_processor.current_frame_number = 0
 
         print("[INFO] Starting video processing.")
+        common_widget_actions.forget_cancelled_builds(main_window)
         set_play_button_icon_to_stop(main_window)
         video_processor.process_video()
     else:
@@ -2137,6 +2139,7 @@ def _start_recording_with_recovery(main_window: "MainWindow", start) -> None:
     from app.processors.video_utils.recovery_session import exit_on_cuda_error
 
     processor = main_window.video_processor
+    common_widget_actions.forget_cancelled_builds(main_window)
     try:
         start()
     except Exception as exc:
@@ -2736,7 +2739,6 @@ PROTECTED_MARKER_CONTROL_KEYS = APPLICATION_CONTROL_KEYS | {
     "VideoPlaybackLoopToggle",
     "FrameSkipStepSlider",
     "LiveSoundVolumeDecimalSlider",
-    "AccurateAudioVideoSyncToggle",
     "WebcamMaxNoSelection",
     "WebcamBackendSelection",
     "WebcamMaxResSelection",
@@ -2965,6 +2967,8 @@ def process_swap_faces(main_window: "MainWindow"):
     emitted before each TensorRT build; those signals call processEvents() so the
     dialog paints even while the main thread is occupied.
     """
+    if main_window.swapfacesButton.isChecked():
+        common_widget_actions.forget_cancelled_builds(main_window)
     video_processor = main_window.video_processor
     video_processor.process_current_frame(synchronous=True)
 
@@ -2974,6 +2978,8 @@ def process_edit_faces(main_window: "MainWindow"):
 
     Runs synchronously for the same reason as process_swap_faces.
     """
+    if main_window.editFacesButton.isChecked():
+        common_widget_actions.forget_cancelled_builds(main_window)
     video_processor = main_window.video_processor
     video_processor.process_current_frame(synchronous=True)
 
@@ -3064,6 +3070,8 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
             main_window,
         )
         return
+
+    common_widget_actions.forget_cancelled_builds(main_window)
 
     # 2. Collect all media paths from the target list
     media_files_to_process = []  # List of tuples: (media_path, file_type)
@@ -3652,18 +3660,18 @@ def toggle_live_sound(main_window: "MainWindow", toggle_value: bool):
     """
     Enables or disables live audio playback during video preview.
 
-    If video was already playing, it is stopped and restarted so the audio
-    subprocess is created (or destroyed) with the new setting in effect.
+    A video that is playing goes on, the sound joins it or stops.
     """
     video_processor = main_window.video_processor
-    was_processing = video_processor.processing
-
-    # If the video was playing, then stop and start it again to enable the audio
-    # Otherwise, just the toggle value so that the next time the play button is hit, it would automatically enable/disable the audio
-    # The play button is clicked twice in the below block to simulate the above mentioned behaviour. It should be changed into a set up in the next refactor
-    if was_processing:
-        main_window.buttonMediaPlay.click()
-        main_window.buttonMediaPlay.click()
+    if not toggle_value:
+        video_processor.media_pipeline.stop_live_sound()
+    elif (
+        video_processor.processing
+        and video_processor.file_type == "video"
+        and not video_processor.recording
+        and not video_processor.is_processing_segments
+    ):
+        video_processor.media_pipeline.start_live_sound()
 
 
 def _set_media_controls_visible(main_window: "MainWindow", visible: bool):

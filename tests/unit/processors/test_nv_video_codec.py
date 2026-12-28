@@ -1235,6 +1235,53 @@ def test_nv_video_capture_midstream_read_error_falls_back_to_opencv(
         misc_helpers.release_capture(cap2)
 
 
+def test_nv_video_capture_gives_the_time_of_an_irregular_video(tmp_path, monkeypatch):
+    from app.processors.video_utils import nv_video_codec
+
+    src_mp4 = str(tmp_path / "irregular.mp4")
+    _write_colored_test_mp4(src_mp4, num_frames=12)
+    times = [7000, 7500, 9000]  # in 1/15000 s, the first picture is not at 0
+
+    class _Decoder:
+        def __init__(self, path, **kwargs):
+            self.pos = 0
+
+        def get_stream_metadata(self):
+            return SimpleNamespace(
+                width=160,
+                height=96,
+                num_frames=12,
+                average_fps=25.0,
+                bitrate=0,
+                codec_name="h264",
+            )
+
+        def seek_to_index(self, idx):
+            self.pos = int(idx)
+
+        def get_batch_frames(self, n):
+            picture = torch.zeros((3, 96, 160), dtype=torch.uint8)
+            picture.timestamp = times[self.pos]
+            self.pos += 1
+            return [picture]
+
+    demuxer = SimpleNamespace(
+        GetTimebaseNum=lambda: 1.0, GetTimebaseDen=lambda: 15000.0
+    )
+    for known in (True, False):
+        _install_mock_simple_decoder(monkeypatch, _Decoder)
+        if known:
+            nvc = nv_video_codec._PYNV_MODULE
+            nvc.CreateDemuxer = lambda filename: demuxer
+        cap = NvVideoCapture(src_mp4)
+        shown = []
+        for _ in times:
+            assert cap.read_gpu()[0]
+            shown.append(round(cap.get(cv2.CAP_PROP_POS_MSEC), 1))
+        assert shown == ([0.0, 33.3, 133.3] if known else [0.0, 0.0, 0.0])
+        cap.release()
+
+
 def test_nv_video_capture_seek_error_falls_back_to_opencv(tmp_path, monkeypatch):
     src_mp4 = str(tmp_path / "seek_fail.mp4")
     _write_colored_test_mp4(src_mp4, num_frames=12)

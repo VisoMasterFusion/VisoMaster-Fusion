@@ -549,11 +549,6 @@ class TargetMediaCardButton(CardButton):
 
         # Stop the current video processing
         main_window.video_processor.stop_processing(refresh_current_frame=False)
-        media_pipeline = getattr(main_window.video_processor, "media_pipeline", None)
-        if media_pipeline is not None and hasattr(
-            media_pipeline, "release_live_sound_source"
-        ):
-            media_pipeline.release_live_sound_source()
 
     def reset_related_widgets_and_values(self, *, keep_target_faces=False):
         main_window = self.main_window
@@ -638,13 +633,8 @@ class TargetMediaCardButton(CardButton):
                     prev_btn.toggle()
             main_window.selected_video_button = None
 
-        # Stop the current video processing and unload any previous QMediaPlayer source
+        # Stop the current video processing
         main_window.video_processor.stop_processing(refresh_current_frame=False)
-        media_pipeline = getattr(main_window.video_processor, "media_pipeline", None)
-        if media_pipeline is not None and hasattr(
-            media_pipeline, "release_live_sound_source"
-        ):
-            media_pipeline.release_live_sound_source()
         main_window.video_processor._clear_single_frame_preview_caches()
         # Clear module-level VR/grid GPU caches on media switch even when idle
         from app.processors.utils import platform_support as _platform_support
@@ -1127,16 +1117,6 @@ class TargetMediaCardButton(CardButton):
                 main_window.video_processor.stop_processing(refresh_current_frame=False)
             except Exception:
                 pass
-            media_pipeline = getattr(
-                main_window.video_processor, "media_pipeline", None
-            )
-            if media_pipeline is not None and hasattr(
-                media_pipeline, "release_live_sound_source"
-            ):
-                try:
-                    media_pipeline.release_live_sound_source()
-                except Exception:
-                    pass
             if main_window.video_processor.media_capture:
                 try:
                     misc_helpers.release_capture(
@@ -3657,6 +3637,12 @@ class EmbeddingCardButton(CardButton):
         ):
             main_window.cur_selected_target_face_button = None
             cur_selected_target_face_button = None
+
+        if (
+            self.isChecked()
+            and QtWidgets.QApplication.keyboardModifiers() != QtCore.Qt.ControlModifier
+        ):
+            face_set_actions.release_face_set(main_window)
 
         if cur_selected_target_face_button:
             if (

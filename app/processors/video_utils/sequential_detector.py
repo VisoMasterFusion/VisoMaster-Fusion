@@ -141,6 +141,88 @@ class SequentialDetector:
         # without ever blocking the GUI thread on GPU inference.
         self._run_lock = threading.RLock()
         self._pending_reset = threading.Event()
+        # What was known before each of the last frames of playback, see remember_frame
+        self._frame_memory: Dict[Tuple[Any, int], Tuple[Any, Dict[str, Any]]] = {}
+        # The state of the face tracker to start from. None: the tracker of playback.
+        self._own_tracking: Optional[Dict[str, Any]] = None
+
+    # What run_bundle() carries over from one frame to the next
+    _CARRIED_STATE = (
+        "_smoothed_kps",
+        "_smoothed_dense_kps",
+        "_smoothed_dense_kps_203",
+        "_dense_kps_203_misses",
+        "_smoothed_track_missed",
+        "_last_rotation_key",
+        "_last_smoothing_config",
+        "_temporal_memory",
+        "_track_identity_memory",
+        "_next_local_track_id",
+        "_last_local_track_bboxes",
+    )
+    # Playback searches faces ahead of the frame on screen
+    _FRAME_MEMORY_SIZE = 128
+    # What is carried over cannot be used any more once one of these has changed
+    _MEMORY_SETTINGS = (
+        "FaceTrackingEnableToggle",
+        "ByteTrackTrackThreshSlider",
+        "ByteTrackMatchThreshSlider",
+        "ByteTrackTrackBufferSlider",
+        "RecognitionModelSelection",
+        "GlobalInputResizeToggle",
+        "GlobalInputResizeSizeSelection",
+    )
+
+    def _memory_made_with(self, control: Mapping[str, Any]) -> Tuple[Any, ...]:
+        settings = tuple(control.get(name) for name in self._MEMORY_SETTINGS)
+        return settings, tuple(self.main_window.target_faces)
+
+    def remember_frame(
+        self, media: Any, frame_number: int, control: Mapping[str, Any]
+    ) -> None:
+        """Keep what is known before ``run_bundle`` for this frame.
+
+        Playback keeps a hidden face for a few frames thanks to the previous ones.
+        A frame searched again on pause needs the same memory to show the same swap.
+        Nothing is kept during a recording: with a limit of frames per second, its
+        frames do not have the same numbers as in the video.
+        """
+        memory = self._frame_memory
+        player = self.main_window.video_processor
+        with self._run_lock:
+            if self._pending_reset.is_set():
+                self._pending_reset.clear()
+                self._apply_reset_locked()
+            if player.recording or player.is_processing_segments:
+                return
+            known = {
+                name: copy.deepcopy(getattr(self, name)) for name in self._CARRIED_STATE
+            }
+            worker = self.main_window.function_worker
+            known["_own_tracking"] = worker.copy_face_tracking()
+            memory.pop((media, frame_number), None)
+            memory[(media, frame_number)] = (self._memory_made_with(control), known)
+            while len(memory) > self._FRAME_MEMORY_SIZE:
+                del memory[next(iter(memory))]
+
+    def recall_frame(
+        self,
+        playback: "SequentialDetector",
+        media: Any,
+        frame_number: int,
+        control: Mapping[str, Any],
+    ) -> None:
+        """Start from what ``playback`` knew before this frame, if it was there.
+
+        The tracker of playback is not used any more: refreshing the same frame must
+        not change it.
+        """
+        self._own_tracking = {}
+        made_with, known = playback._frame_memory.get((media, frame_number), (None, {}))
+        if made_with != self._memory_made_with(control):
+            return
+        for name, value in known.items():
+            setattr(self, name, copy.deepcopy(value))
 
     def _apply_reset_locked(self) -> None:
         """Clear all temporal smoothing/tracking state. Caller MUST hold ``self._run_lock``."""
@@ -170,7 +252,9 @@ class SequentialDetector:
         self._last_frame_face_metadata = []
         self._last_frame_head_bboxes = None
 
-        if hasattr(self.main_window, "function_worker") and hasattr(
+        if self._own_tracking is not None:
+            self._own_tracking = {}  # the tracker of playback is left alone
+        elif hasattr(self.main_window, "function_worker") and hasattr(
             self.main_window.function_worker, "reset_face_tracker"
         ):
             self.main_window.function_worker.reset_face_tracker()
@@ -1150,6 +1234,8 @@ class SequentialDetector:
             "return_scores": True,
             "return_track_ids": not stateless,
         }
+        if self._own_tracking is not None:
+            det_call_kwargs["tracking"] = self._own_tracking
         try:
             det_res = self.main_window.function_worker.run_detect(
                 detect_input_tensor, detect_mode, **det_call_kwargs

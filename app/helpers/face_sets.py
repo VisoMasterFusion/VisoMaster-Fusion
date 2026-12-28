@@ -419,13 +419,20 @@ def _next_photo_number(folder: Path) -> int:
 # ``main_window.loaded_face_sets`` maps the folder of each loaded set to its FaceSet.
 # Which set a target face uses is never stored: it is deduced from the photos selected
 # for that face. Any way of changing the selection therefore stays correct.
-def active_face_set(main_window: Any, target_face: Any) -> FaceSet | None:
-    """Return the set whose loaded photos are exactly the ones selected for the face."""
+def active_face_set(
+    main_window: Any, target_face: Any, with_embeddings: bool = False
+) -> FaceSet | None:
+    """Return the set whose loaded photos are exactly the ones selected for the face.
+
+    With embeddings added to the set, it is only returned if ``with_embeddings``.
+    """
     loaded = getattr(main_window, "loaded_face_sets", None)
     if not isinstance(loaded, dict) or not loaded:
         return None
     assigned = getattr(target_face, "assigned_input_faces", None)
-    if not assigned or getattr(target_face, "assigned_merged_embeddings", None):
+    if not assigned:
+        return None
+    if not with_embeddings and getattr(target_face, "assigned_merged_embeddings", None):
         return None
     input_faces = getattr(main_window, "input_faces", None) or {}
     selected: set[str] = set()

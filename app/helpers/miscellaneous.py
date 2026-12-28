@@ -436,6 +436,54 @@ class ThumbnailManager:
         return existing_thumb, metadata
 
 
+def read_onnx_input_names(path: str) -> set[str] | None:
+    """Names of the inputs of an ONNX model, without reading its weights.
+
+    None if the file cannot be read this way. Fast even with a model of several GB.
+    """
+
+    def number(file) -> int:
+        value = shift = 0
+        while byte := file.read(1):
+            value |= (byte[0] & 0x7F) << shift
+            if byte[0] < 0x80:
+                return value
+            shift += 7
+        raise EOFError
+
+    def fields(file, end: int):
+        """Number and size of each field; the caller may read it or not."""
+        while file.tell() < end:
+            key = number(file)
+            kind = key & 7
+            if kind == 0:
+                number(file)
+                continue
+            size = {1: 8, 5: 4}.get(kind) or number(file)
+            after = file.tell() + size
+            if kind not in (1, 2, 5) or after > end:
+                raise ValueError("not an ONNX file")
+            yield key >> 3, size
+            file.seek(after)
+
+    names = set()
+    try:
+        with open(path, "rb") as file:
+            for field, size in fields(file, os.path.getsize(path)):
+                if field != 7:  # ModelProto.graph
+                    continue
+                for part, part_size in fields(file, file.tell() + size):
+                    if part != 11:  # GraphProto.input
+                        continue
+                    for item, length in fields(file, file.tell() + part_size):
+                        if item == 1:  # ValueInfoProto.name
+                            name = file.read(length).decode("utf-8")
+                            names.add(name.split(":")[0])
+    except (OSError, EOFError, ValueError):
+        return None
+    return names or None
+
+
 class DFMModelManager:
     """
     Manages the discovery and retrieval of DeepFace Model (DFM) files.
@@ -453,6 +501,7 @@ class DFMModelManager:
         """
         self.models_path = models_path
         self.models_data: Dict[str, str] = {}
+        self._inputs: Dict[str, set[str] | None] = {}
         self.refresh_models()
 
     def refresh_models(self) -> None:
@@ -460,17 +509,35 @@ class DFMModelManager:
         Scans the model directory and updates the internal dictionary of found models.
         """
         self.models_data.clear()
+        self._inputs.clear()
         if not os.path.isdir(self.models_path):
             print(f"[WARN] DFM models directory not found at: {self.models_path}")
             return
 
-        for dfm_file in os.listdir(self.models_path):
-            if dfm_file.endswith((".dfm", ".onnx")):
-                self.models_data[dfm_file] = os.path.join(self.models_path, dfm_file)
+        # A model with its weights in files of their own is a folder.
+        folders = sorted(
+            entry.path for entry in os.scandir(self.models_path) if entry.is_dir()
+        )
+        for folder in (self.models_path, *folders):
+            for dfm_file in os.listdir(folder):
+                if dfm_file.lower().endswith((".dfm", ".onnx")):
+                    path = os.path.join(folder, dfm_file)
+                    name = dfm_file
+                    if name in self.models_data:
+                        name = f"{os.path.basename(folder)}/{dfm_file}"
+                    self.models_data[name] = path
 
     def get_models_data(self) -> dict:
         """Returns the dictionary mapping model filenames to their full paths."""
         return self.models_data
+
+    def model_has_input(self, model: str, name: str) -> bool:
+        """Whether a model has an input, such as "morph_value". True if unknown."""
+        if model not in self._inputs:
+            path = self.models_data.get(model)
+            self._inputs[model] = read_onnx_input_names(path) if path else None
+        inputs = self._inputs[model]
+        return inputs is None or name in inputs
 
     def get_selection_values(self) -> list:
         """Returns a list of model filenames for use in selection widgets."""
