@@ -2197,14 +2197,6 @@ def delete_all_target_media_to_trash(main_window: "MainWindow") -> bool:
 
     vp = main_window.video_processor
     vp.stop_processing(refresh_current_frame=False)
-    media_pipeline = getattr(vp, "media_pipeline", None)
-    if media_pipeline is not None and hasattr(
-        media_pipeline, "release_live_sound_source"
-    ):
-        try:
-            media_pipeline.release_live_sound_source()
-        except Exception:
-            pass
     vp.media_path = None
     vp.file_type = None
     vp.current_frame = None

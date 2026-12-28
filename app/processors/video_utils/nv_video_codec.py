@@ -649,6 +649,10 @@ class NvVideoCapture:
         self._fallback_cv: Optional[cv2.VideoCapture] = None
         self._fallback_prefetched_bgr: Optional[np.ndarray] = None
         self._orientation_auto = hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO")
+        # Time in the video of the last frame read, for CAP_PROP_POS_MSEC
+        self._tick_ms = 0.0
+        self._first_timestamp = 0
+        self._timestamp = 0
 
         if not media_path or not os.path.isfile(media_path):
             self._closed = True
@@ -718,6 +722,7 @@ class NvVideoCapture:
                         raise RuntimeError(
                             "PyNvVideoCodec returned empty batch on frame 0"
                         )
+                    self._read_time_unit(nvc, test_batch[0])
                     test_tensor = torch.from_dlpack(test_batch[0])
                     prefetched_frame0 = _decoded_rgbp_to_uint8_chw(test_tensor)
             finally:
@@ -730,6 +735,16 @@ class NvVideoCapture:
         except Exception:
             self.release()
             raise
+
+    def _read_time_unit(self, nvc: Any, first_frame: Any) -> None:
+        """The decoder gives the time of a frame in the unit of the file only."""
+        try:
+            demuxer = nvc.CreateDemuxer(filename=self.media_path)
+            numerator = float(demuxer.GetTimebaseNum())
+            self._tick_ms = 1000.0 * numerator / float(demuxer.GetTimebaseDen())
+            self._first_timestamp = self._timestamp = int(first_frame.timestamp)
+        except Exception:
+            self._tick_ms = 0.0  # unknown: callers then count the frames
 
     @property
     def is_gpu_backed(self) -> bool:
@@ -864,6 +879,8 @@ class NvVideoCapture:
                 return float(self._num_frames)
             if prop_id == cv2.CAP_PROP_POS_FRAMES:
                 return float(self._pos)
+            if prop_id == cv2.CAP_PROP_POS_MSEC:
+                return (self._timestamp - self._first_timestamp) * self._tick_ms
             if prop_id == cv2.CAP_PROP_BITRATE:
                 return (
                     float(self._bitrate_bps / 1000.0) if self._bitrate_bps > 0 else 0.0
@@ -983,6 +1000,7 @@ class NvVideoCapture:
                 ):
                     tensor_chw = self._prefetched_frame0_gpu
                     self._prefetched_frame0_gpu = None
+                    self._timestamp = self._first_timestamp
                     with torch.cuda.stream(self._stream):
                         if self._orientation_auto:
                             total_rot = self._container_rotation % 360
@@ -1045,6 +1063,9 @@ class NvVideoCapture:
                         return False, None
 
                     decoded_frame = batch[0]
+                    self._timestamp = int(
+                        getattr(decoded_frame, "timestamp", self._first_timestamp)
+                    )
                     # Detach out of NVDEC's internal surface pool (and convert 10/12-bit
                     # uint16 RGBP to uint8 in VRAM) so downstream queues never alias surfaces.
                     raw_tensor = torch.from_dlpack(decoded_frame)
