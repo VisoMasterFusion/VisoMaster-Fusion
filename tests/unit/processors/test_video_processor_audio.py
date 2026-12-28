@@ -1760,6 +1760,17 @@ def test_store_frame_to_display_never_evicts_future_frames_past_60_frame_burst()
         assert fn in pipe.frames_to_display
 
 
+def test_loop_keeps_the_first_frames_once_the_last_one_has_been_shown():
+    """The frames of the start arrive between the last frame and the wrap."""
+    pipe = _make_store_frame_pipeline(next_frame=1000, max_size=4)
+    pipe._wrap_frame_target = 999
+
+    for fn in range(10):
+        pipe.store_frame_to_display(fn, np.zeros((2, 2, 3), dtype=np.uint8))
+
+    assert sorted(pipe.frames_to_display) == list(range(10))
+
+
 def test_store_frame_to_display_preserves_future_frames_across_loop_wrap():
     pipe = _make_store_frame_pipeline(next_frame=995, max_size=8)
     pipe._wrap_frame_target = 999

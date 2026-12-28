@@ -916,11 +916,15 @@ def test_media_pipeline_ring_buffer_falls_back_to_pageable_ram_on_pin_memory_err
             "app.processors.video_utils.media_pipeline.torch.cuda.is_initialized",
             return_value=True,
         ),
-        patch.object(
-            torch.Tensor, "pin_memory", side_effect=RuntimeError("CUDA pinned OOM")
-        ),
+        patch(
+            "app.processors.video_utils.media_pipeline.torch.empty",
+            side_effect=RuntimeError("CUDA pinned OOM"),
+        ) as reserve,
     ):
         bufs = mp_pipe._allocate_ring_buffer((16, 16, 3), 4)
+
+    # Reserved directly as pinned memory: a copy would leave idle threads behind.
+    reserve.assert_called_once_with((16, 16, 3), dtype=torch.uint8, pin_memory=True)
 
     assert len(bufs) == 4
     assert all(isinstance(b, np.ndarray) and b.shape == (16, 16, 3) for b in bufs)
