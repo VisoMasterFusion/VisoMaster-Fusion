@@ -1339,6 +1339,8 @@ class MediaPipeline(QObject):
                 if swapping and len(self.main_window.target_faces) > 0:
                     search = prefetcher.submit(item[1], control)
             frames.append((item, search))
+            if search is None:
+                return  # Nothing to gain by keeping more frames in memory
 
     @staticmethod
     def _result_ahead(search: Any) -> Any:
@@ -2399,6 +2401,7 @@ class MediaPipeline(QObject):
 
     def _recording_writer_loop(self, session_id: int = 0) -> None:
         """Background consumer draining ordered frames directly to FFmpeg/NVENC off the GUI thread."""
+        grouped_launch.ignore_recordings()
         while not self._recording_writer_stop.is_set() and (
             self.vp.processing or self.vp.is_processing_segments
         ):

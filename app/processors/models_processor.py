@@ -308,6 +308,7 @@ class ModelsProcessor(QtCore.QObject):
                 Defaults to the best backend this machine actually has.
         """
         super().__init__()
+        grouped_launch.ignore_recordings()  # The thread of the window
         self.main_window = main_window
         self.gpu_id = getattr(main_window, "gpu_id", 0)
         self._nvidia_smi_missing = False
@@ -3611,15 +3612,24 @@ class ModelsProcessor(QtCore.QObject):
 
                     worker = getattr(self.main_window, "function_worker", None)
                     gate = getattr(worker, "_ort_inference_gate", None)
+                    alone = (
+                        partial(gate, exclusive=True) if callable(gate) else nullcontext
+                    )
+                    names = ("batch", "batch_size", "N", "None", "unk__358")
+                    sizes = dict.fromkeys(names, 1)
+                    outputs = None
+                    if canonical_name in grouped_launch.MEASURED_FIRST:
+                        outputs = grouped_launch.output_sizes(
+                            _open(graph=False), gpu_id_snapshot, alone, sizes
+                        )
                     return grouped_launch.group_launches(
                         _open(),
                         gpu_id_snapshot,
                         int(stream.cuda_stream),
-                        partial(gate, exclusive=True)
-                        if callable(gate)
-                        else nullcontext,
-                        dict.fromkeys(("batch", "batch_size", "N", "None"), 1),
+                        alone,
+                        sizes,
                         partial(_open, graph=False),
+                        outputs,
                     )
 
                 def _create_ort_session() -> tuple[Any, Any]:
@@ -3716,6 +3726,7 @@ class ModelsProcessor(QtCore.QObject):
                     load_outcome: Dict[str, Any] = {}
 
                     def _load_session_worker() -> None:
+                        grouped_launch.ignore_recordings()
                         try:
                             inst, stream_obj = _create_ort_session()
                             load_outcome["instance"] = inst

@@ -1,6 +1,7 @@
 """Face search in advance: what is searched, on which threads, when it is refused."""
 
 import threading
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -105,3 +106,26 @@ def test_a_failed_search_falls_back_to_the_usual_one(capsys):
     assert MediaPipeline._result_ahead(failed) is None
     assert "no memory left" in capsys.readouterr().out
     prefetcher.close()
+
+
+@pytest.mark.parametrize("found, taken", [("search", 5), (None, 1)])
+def test_frames_are_only_kept_when_their_faces_are_searched(found, taken):
+    """Decoded by the card, they are not searched ahead and would fill its memory."""
+    import queue
+    import threading
+    from collections import deque
+
+    from app.processors.video_utils.media_pipeline import MediaPipeline
+
+    pipeline = SimpleNamespace(
+        raw_frame_queue=queue.Queue(),
+        state_lock=threading.Lock(),
+        feeder_control={"swap_enabled": True},
+        main_window=SimpleNamespace(target_faces={"a": 1}),
+    )
+    for number in range(8):
+        pipeline.raw_frame_queue.put((number, "picture"))
+    frames = deque()
+    prefetcher = SimpleNamespace(submit=lambda *_: found)
+    MediaPipeline._pull_ahead(pipeline, prefetcher, frames, 5)
+    assert [item[0] for item, _ in frames] == list(range(taken))

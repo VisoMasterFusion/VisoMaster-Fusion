@@ -76,6 +76,17 @@ TENSORRT_MODELS: frozenset[str] = frozenset(
         "DDcolor",
     }
 )
+# Those whose file does not tell the sizes of the outputs: they are measured before the
+# model is opened to be recorded, so that it is not in VRAM twice.
+MEASURED_FIRST: frozenset[str] = frozenset(
+    {
+        "SimSwap512",
+        "RestoreFormerPlusPlus",
+        "FaceParser",
+        "PerformRecastAppearanceFeatureExtractor",
+        "PerformRecastSpadeGenerator",
+    }
+)
 
 _TYPES = {  # onnxruntime -> torch and numpy
     "tensor(float)": "float32",
@@ -85,7 +96,9 @@ _TYPES = {  # onnxruntime -> torch and numpy
     "tensor(int32)": "int32",
     "tensor(bool)": "bool",
 }
-_RECORDING = threading.Lock()  # the driver records for one thread at a time
+# The driver records for one thread at a time. Taken before the lock that keeps the
+# other models from running, never after.
+_RECORDING = threading.RLock()
 _RECORDING_RUNS = 4  # TensorRT records during the second or the third run
 _NON_BLOCKING = 1  # CU_STREAM_NON_BLOCKING, as torch.cuda.Stream()
 _OWN_RECORDINGS_ONLY = 1  # CU_STREAM_CAPTURE_MODE_THREAD_LOCAL
@@ -118,11 +131,15 @@ def ignore_recordings() -> None:
         return
     import torch
 
-    if not (torch.cuda.is_available() and torch.cuda.is_initialized()):
+    if not torch.cuda.is_available():
         return
     mode = ctypes.c_int(_OWN_RECORDINGS_ONLY)
     try:
-        error = _driver().cuThreadExchangeStreamCaptureMode(ctypes.byref(mode))
+        driver = _driver()
+        # A thread can come here before the card was used at all.
+        error = driver.cuInit(0) or driver.cuThreadExchangeStreamCaptureMode(
+            ctypes.byref(mode)
+        )
     except (OSError, AttributeError):
         error = 0  # no such driver here: nothing is recorded either
     _THREAD.ready = not error
@@ -147,6 +164,7 @@ def own_stream(gpu_id: int) -> Any:
     """
     import torch
 
+    ignore_recordings()
     with _STREAMS:
         waiting = _free_streams.setdefault(gpu_id, [])
         handle = waiting.pop() if waiting else None
@@ -316,13 +334,14 @@ def _record(
     alone: Callable[[], AbstractContextManager[Any]],
     runs: int = _RECORDING_RUNS,
     open_plain: Callable[[], Any] | None = None,
+    outputs: Mapping[str, tuple[int, ...]] | None = None,
 ) -> _Recorded:
     """Gives ``session`` its own addresses for inputs of these sizes, and records it.
 
     A session opened without CUDA graphs works in the same way with no ``runs``.
     When the file does not tell the sizes of the outputs, ``open_plain`` opens such a
     session to measure them: the classic provider records at the very first run, so
-    that one must already use the final addresses.
+    that one must already use the final addresses. ``outputs`` gives the known ones.
     """
     import numpy as np
     import onnxruntime
@@ -370,7 +389,7 @@ def _record(
         for size, given in zip(value.shape, shapes[value.name])
     }
     named = {size: given for size, given in pairs if isinstance(size, str)}
-    outputs = {
+    outputs = outputs or {
         value.name: tuple(named.get(size, size) for size in value.shape)
         for value in session.get_outputs()
     }
@@ -398,6 +417,25 @@ def _record(
     )
 
 
+def output_sizes(
+    session: Any,
+    gpu_id: int,
+    alone: Callable[[], AbstractContextManager[Any]] = nullcontext,
+    sizes: Mapping[str, int] | None = None,
+) -> dict[str, tuple[int, ...]]:
+    """Measures the outputs of a model, opened without CUDA graphs."""
+    sizes = sizes or {}
+    shapes = {
+        value.name: tuple(sizes.get(size, size) for size in value.shape)
+        for value in session.get_inputs()
+    }
+    recorded = _record(session, gpu_id, shapes, alone, runs=0)
+    return {
+        value.name: tuple(recorded.memory[value.name].shape)
+        for value in session.get_outputs()
+    }
+
+
 def _not_loaded(options: Any) -> None:
     raise RuntimeError("This model could not be loaded again.")
 
@@ -412,6 +450,11 @@ def _free(session: Any) -> None:
             for v in values
         ]
         setattr(session, name, copies)
+    about = getattr(session, "_model_meta", None)
+    names = ("producer_name", "graph_name", "graph_description", "domain")
+    names += ("description", "version", "custom_metadata_map")
+    copy = SimpleNamespace(**{name: getattr(about, name, None) for name in names})
+    session._model_meta = copy
     for name in ("_input_meminfos", "_output_meminfos", "_input_epdevices", "_sess"):
         setattr(session, name, None)
     gc.collect()
@@ -428,6 +471,7 @@ def group_launches(
     alone: Callable[[], AbstractContextManager[Any]] = nullcontext,
     sizes: Mapping[str, int] | None = None,
     open_plain: Callable[[], Any] | None = None,
+    outputs: Mapping[str, tuple[int, ...]] | None = None,
 ) -> Any:
     """Gives ``session`` its own addresses, and records its operations.
 
@@ -435,6 +479,7 @@ def group_launches(
     ``alone`` keeps the other models from running: while the driver records, their
     calls can fail ("operation not permitted when stream is capturing").
     ``sizes`` gives a number to the sizes that only have a name in the file.
+    ``outputs`` gives the sizes of the outputs, when they were measured before.
     ``open_plain`` opens the same model without CUDA graphs, to measure its outputs. It
     also allows sizes that are only known at the first call: the model is recorded then.
     If others come later, the session without graphs replaces it for all sizes, because
@@ -455,7 +500,7 @@ def group_launches(
     known: dict[tuple[tuple[int, ...], ...], _Recorded] = {}
     if not unknown:
         first = known[tuple(shapes.values())] = _record(
-            session, gpu_id, shapes, alone, open_plain=open_plain
+            session, gpu_id, shapes, alone, open_plain=open_plain, outputs=outputs
         )
     elif open_plain is None:
         raise RuntimeError(f"The sizes of {', '.join(unknown)} are not known.")
@@ -467,10 +512,12 @@ def group_launches(
         nonlocal replaced
         key = tuple(given[name] for name in shapes)
         with opening:
-            if key in known:
-                return known[key]
+            used = known.get(key)
+            # Not one that is left from a replacement that failed: it is tried again.
+            if used is not None and used.run is not _not_loaded:
+                return used
             assert open_plain is not None
-            if not known and not replaced:
+            if not known and not replaced and owner()._sess is not None:
                 try:
                     known[key] = _record(
                         owner(), gpu_id, given, alone, open_plain=open_plain
@@ -481,7 +528,7 @@ def group_launches(
             if not replaced:
                 # Nobody runs the recorded one while it is replaced, and what is
                 # already bound to it goes on with the other one.
-                with alone():
+                with _RECORDING, alone():
                     torch.cuda.synchronize(gpu_id)
                     for used in known.values():
                         used.run = _not_loaded
@@ -494,7 +541,7 @@ def group_launches(
                 known.clear()
                 owner().io_binding = lambda: onnxruntime.IOBinding(owner())
                 replaced = True
-            return _record(owner(), gpu_id, given, nullcontext, runs=0)
+            return _record(owner(), gpu_id, given, alone, runs=0)
 
     def move(target: int, source: int, size: int, copy: Any = on_card) -> None:
         error = copy(target, source, size, stream_handle)

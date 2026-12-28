@@ -1,6 +1,7 @@
 """Models sent to the card in one go: which ones, and what their bindings accept."""
 
 import re
+import sys
 import threading
 from contextlib import nullcontext
 from pathlib import Path
@@ -164,7 +165,10 @@ def test_binding_refuses_another_type_or_a_smaller_result():
         binding.bind_output("y", "cuda", 0, np.float64, [1, 4], 1234)
 
 
-def test_other_sizes_replace_the_recording_even_for_what_is_already_bound(monkeypatch):
+@pytest.mark.parametrize("again", [1, 4])  # The new size, or the one already known
+def test_other_sizes_replace_the_recording_even_for_what_is_already_bound(
+    monkeypatch, again
+):
     """The denoiser with a CFG scale: two sizes at each step."""
     opened, copies = [], []
 
@@ -178,7 +182,7 @@ def test_other_sizes_replace_the_recording_even_for_what_is_already_bound(monkey
         def get_outputs(self):
             return [_value("y", [1, 1])]
 
-    def record(session, gpu_id, given, alone, runs=4, open_plain=None):
+    def record(session, gpu_id, given, alone, runs=4, open_plain=None, outputs=None):
         kind = session._sess.kind
         return grouped_launch._Recorded(
             {"x": torch.zeros(given["x"]), "y": torch.zeros(1, 1)},
@@ -212,7 +216,7 @@ def test_other_sizes_replace_the_recording_even_for_what_is_already_bound(monkey
         bind(1)
     with pytest.raises(RuntimeError, match="loaded again"):
         session.run_with_iobinding(first)
-    second = bind(1)  # there is memory again
+    second = bind(again)  # there is memory again
     session.run_with_iobinding(first)
     session.run_with_iobinding(second)
     assert opened == [None, None] and copies == ["recorded", "plain", "plain"]
@@ -249,6 +253,10 @@ def test_a_thread_ignores_the_recordings_of_the_others(monkeypatch):
 
     class Driver:
         @staticmethod
+        def cuInit(flags):  # The card may not have been used yet
+            return 0
+
+        @staticmethod
         def cuThreadExchangeStreamCaptureMode(mode):
             asked.append((threading.get_ident(), mode._obj.value))
             return 0
@@ -256,7 +264,7 @@ def test_a_thread_ignores_the_recordings_of_the_others(monkeypatch):
     monkeypatch.setattr(grouped_launch, "_driver", lambda: Driver)
     monkeypatch.setattr(grouped_launch, "_THREAD", threading.local())
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
 
     def work():
         grouped_launch.ignore_recordings()
@@ -268,3 +276,83 @@ def test_a_thread_ignores_the_recordings_of_the_others(monkeypatch):
     other.join()
     assert [mode for _, mode in asked] == [1, 1]  # CU_STREAM_CAPTURE_MODE_THREAD_LOCAL
     assert len({thread for thread, _ in asked}) == 2
+
+
+def _small_session():
+    """A real session on the processor, y = x + x."""
+    import onnxruntime
+    from onnx import TensorProto, helper
+
+    sizes = {"x": [1, 2], "y": ["unknown", 2]}
+    x, y = (
+        helper.make_tensor_value_info(name, TensorProto.FLOAT, size)
+        for name, size in sizes.items()
+    )
+    graph = helper.make_graph([helper.make_node("Add", ["x", "x"], ["y"])], "g", [x], [y])
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    model.ir_version = 8
+    return onnxruntime.InferenceSession(
+        model.SerializeToString(), providers=["CPUExecutionProvider"]
+    )
+
+
+def test_a_replaced_model_is_really_released():
+    """Its description keeps it in VRAM too, whatever the session object says."""
+    session = _small_session()
+    inside = session._sess
+    grouped_launch._free(session)
+    assert sys.getrefcount(inside) == 2  # Only this test
+    assert session.get_inputs()[0].name == "x" and session.get_inputs()[0].shape == [1, 2]
+    assert session.get_modelmeta().graph_name == "g"
+
+
+def test_recording_and_replacing_take_their_locks_in_the_same_order(monkeypatch):
+    """Two models at the same time would else wait for each other for ever."""
+    taken = []
+
+    class Lock:
+        def __init__(self, name):
+            self.name = name
+
+        def __enter__(self):
+            taken.append(self.name)
+
+        def __exit__(self, *_):
+            taken.append(f"/{self.name}")
+
+    monkeypatch.setattr(grouped_launch, "_RECORDING", Lock("recording"))
+    monkeypatch.setattr(grouped_launch, "_copies", lambda: (None, None))
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda gpu_id: None)
+    monkeypatch.setattr(
+        torch, "zeros", lambda size, dtype=None, device=None: torch.empty(size)
+    )
+    run = SimpleNamespace(run_with_iobinding=lambda *_: None)
+
+    class Session:
+        def __init__(self):
+            self._sess = run
+
+        def get_inputs(self):
+            return [_value("x", [1, "n"])]
+
+        def get_outputs(self):
+            return [_value("y", [1, 1])]
+
+    plain = SimpleNamespace(
+        _iobinding=None, bind_input=lambda *_: None, bind_output=lambda *_: None
+    )
+    monkeypatch.setattr("onnxruntime.IOBinding", lambda used: plain)
+    session = Session()
+    grouped_launch.group_launches(
+        session, 0, 1, lambda: Lock("models"), open_plain=Session
+    )
+    for size in (4, 5):  # Recorded, then replaced
+        binding = session.io_binding()
+        binding.bind_input("x", "cuda", 0, np.float32, [1, size], 1234)
+        binding.bind_output("y", "cuda", 0, np.float32, [1, 1], 1234)
+    held = []
+    for name in taken:
+        if name == "recording":
+            assert "models" not in held or "recording" in held
+        held.remove(name[1:]) if name[0] == "/" else held.append(name)
+    assert taken.count("models") >= 2

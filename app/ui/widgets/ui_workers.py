@@ -14,6 +14,7 @@ from PySide6 import QtCore as qtc
 from PySide6.QtGui import QImage
 
 from app.helpers import miscellaneous as misc_helpers
+from app.processors.utils import grouped_launch
 from app.processors.utils.faceutil import FaceAlignmentError
 from app.ui.widgets.actions import common_actions as common_widget_actions
 from app.ui.widgets.actions import filter_actions
@@ -125,6 +126,7 @@ class TargetMediaLoaderWorker(qtc.QThread):
         )
 
     def run(self):
+        grouped_launch.ignore_recordings()
         started = time.perf_counter() if os.getenv("VMF_MEDIA_TIMING") == "1" else None
         self.media_timing_started_at = started
         self.media_timing_first_batch_logged = False
@@ -530,6 +532,7 @@ class IssueScanWorker(qtc.QThread):
         self._cancel_event.set()
 
     def run(self):
+        grouped_launch.ignore_recordings()
         try:
             if self._cancel_event.is_set():
                 self.cancelled.emit()
@@ -654,6 +657,7 @@ class InputFacesLoaderWorker(qtc.QThread):
         """
         Main worker thread execution. Loads models first, then processes files.
         """
+        grouped_launch.ignore_recordings()
         try:
             has_work = bool(self.folder_name or self.folders_list or self.files_list)
             if has_work and self._running:
