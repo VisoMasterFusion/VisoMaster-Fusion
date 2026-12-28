@@ -179,9 +179,12 @@ def test_the_first_frame_of_a_recording_forgets_the_preview(calls, state):
     assert calls.recalled == (None, 7, CONTROL)
 
 
-def make_detector(targets=("face",)):
+def make_detector(targets=("face",), recording=False, is_processing_segments=False):
+    player = SimpleNamespace(
+        recording=recording, is_processing_segments=is_processing_segments
+    )
     return sequential_detector.SequentialDetector(
-        MagicMock(target_faces=dict.fromkeys(targets))
+        MagicMock(target_faces=dict.fromkeys(targets), video_processor=player)
     )
 
 
@@ -259,3 +262,13 @@ def test_only_the_last_frames_are_kept():
         playback.remember_frame("clip.mp4", number, CONTROL)
     assert len(playback._frame_memory) == playback._FRAME_MEMORY_SIZE
     assert ("clip.mp4", 199) in playback._frame_memory
+
+
+@pytest.mark.parametrize("state", ["recording", "is_processing_segments"])
+def test_nothing_is_kept_during_a_recording(state):
+    detector = make_detector(**{state: True})
+    detector._next_local_track_id = 4
+    detector._pending_reset.set()
+    detector.remember_frame("clip.mp4", 7, CONTROL)
+    assert detector._frame_memory == {}
+    assert not detector._pending_reset.is_set()  # still forgets the preview

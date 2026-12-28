@@ -184,12 +184,17 @@ class SequentialDetector:
 
         Playback keeps a hidden face for a few frames thanks to the previous ones.
         A frame searched again on pause needs the same memory to show the same swap.
+        Nothing is kept during a recording: with a limit of frames per second, its
+        frames do not have the same numbers as in the video.
         """
         memory = self._frame_memory
+        player = self.main_window.video_processor
         with self._run_lock:
             if self._pending_reset.is_set():
                 self._pending_reset.clear()
                 self._apply_reset_locked()
+            if player.recording or player.is_processing_segments:
+                return
             known = {
                 name: copy.deepcopy(getattr(self, name)) for name in self._CARRIED_STATE
             }
