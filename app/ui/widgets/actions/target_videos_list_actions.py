@@ -302,13 +302,8 @@ def _remove_target_items(
                 pass
         vp = getattr(main_window, "video_processor", None)
         media_pipeline = getattr(vp, "media_pipeline", None) if vp is not None else None
-        if media_pipeline is not None and hasattr(
-            media_pipeline, "release_live_sound_source"
-        ):
-            try:
-                media_pipeline.release_live_sound_source()
-            except Exception:
-                pass
+        if media_pipeline is not None:
+            media_pipeline.stop_live_sound()  # it reads the file being deleted
 
     list_widget = getattr(main_window, "targetVideosList", None)
     use_batch = isinstance(list_widget, sortable_widgets.SortableListWidget)

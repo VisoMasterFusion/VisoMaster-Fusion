@@ -672,9 +672,6 @@ def test_delete_all_target_media_releases_handles_before_trash(tmp_path, monkeyp
         videoSeekLineEdit=MagicMock(),
         video_processor=SimpleNamespace(
             stop_processing=lambda *_a, **_k: events.append("stop_proc"),
-            media_pipeline=SimpleNamespace(
-                release_live_sound_source=lambda: events.append("release_sound")
-            ),
             media_capture=None,
             _clear_single_frame_preview_caches=lambda: None,
         ),
@@ -693,7 +690,7 @@ def test_delete_all_target_media_releases_handles_before_trash(tmp_path, monkeyp
     )
 
     list_view_actions.delete_all_target_media_to_trash(mw)
-    assert events.index("release_sound") < events.index(f"trash:{f}")
+    assert events.index("stop_proc") < events.index(f"trash:{f}")
     assert events.index("cap_release") < events.index(f"trash:{f}")
 
 

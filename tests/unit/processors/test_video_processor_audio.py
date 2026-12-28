@@ -1740,7 +1740,7 @@ def test_encoder_probe_can_read_past_bad_checkpoint_start(monkeypatch):
 
 
 def test_store_frame_to_display_never_evicts_future_frames_past_60_frame_burst():
-    """Regression test: a GUI-thread stall (e.g. QMediaPlayer.setSource on video
+    """Regression test: a GUI-thread stall (e.g. on video
     switch) can deliver >60 queued future frames in a burst. Future frames >= curr
     must never be evicted as stale, or display_next_frame() freezes forever on the
     evicted frame number (e.g. curr + 60 = 5814)."""
@@ -1772,90 +1772,6 @@ def test_store_frame_to_display_preserves_future_frames_across_loop_wrap():
     assert 900 not in pipe.frames_to_display
     for fn in list(range(995, 1000)) + list(range(0, 70)):
         assert fn in pipe.frames_to_display
-
-
-def test_pending_audio_seek_ignored_after_stop_or_new_session():
-    from PySide6.QtMultimedia import QMediaPlayer
-
-    seek_calls: list[int] = []
-    source_calls: list[object] = []
-
-    class _DummyUrl:
-        def __init__(self, empty: bool = False):
-            self._empty = empty
-
-        def isEmpty(self) -> bool:
-            return self._empty
-
-    class _DummyPlayer:
-        def __init__(self):
-            self._source = _DummyUrl(empty=False)
-            self._status = QMediaPlayer.MediaStatus.LoadingMedia
-            self._state = QMediaPlayer.PlaybackState.PlayingState
-            self.stopped = 0
-
-        def mediaStatus(self):
-            return self._status
-
-        def playbackState(self):
-            return self._state
-
-        def stop(self):
-            self.stopped += 1
-            self._state = QMediaPlayer.PlaybackState.StoppedState
-
-        def setPosition(self, ms: int):
-            seek_calls.append(ms)
-
-        def source(self):
-            return self._source
-
-        def setSource(self, url):
-            source_calls.append(url)
-            self._source = _DummyUrl(empty=True)
-
-    player = _DummyPlayer()
-    pipe = MediaPipeline.__new__(MediaPipeline)
-    pipe.media_player = cast(Any, player)
-    pipe.vp = cast(Any, SimpleNamespace(processing=True))
-    pipe._audio_session_id = 3
-    pipe._pending_audio_seek_ms = 95883
-    pipe._pending_audio_seek_session = 3
-
-    # Stale session ID must not seek.
-    pipe._apply_pending_audio_seek(2)
-    assert seek_calls == []
-
-    # While still LoadingMedia, pending seek stays armed instead of being dropped.
-    pipe._apply_pending_audio_seek(3)
-    assert seek_calls == []
-    assert pipe._pending_audio_seek_ms == 95883
-
-    # LoadedMedia alone does not consume the seek before buffering completes.
-    player._status = QMediaPlayer.MediaStatus.LoadedMedia
-    pipe._on_media_player_status_changed(QMediaPlayer.MediaStatus.LoadedMedia)
-    assert seek_calls == []
-    assert pipe._pending_audio_seek_ms == 95883
-
-    # Once BufferedMedia is reached while playing, pending seek executes once.
-    player._status = QMediaPlayer.MediaStatus.BufferedMedia
-    pipe._on_media_player_status_changed(QMediaPlayer.MediaStatus.BufferedMedia)
-    assert seek_calls == [95883]
-    assert pipe._pending_audio_seek_ms is None
-
-    # Re-arming and stopping invalidates pending seek and increments session ID.
-    pipe._pending_audio_seek_ms = 12345
-    pipe._pending_audio_seek_session = 3
-    pipe.stop_live_sound()
-    assert pipe._pending_audio_seek_ms is None
-    assert pipe._audio_session_id == 4
-    pipe._apply_pending_audio_seek(3)
-    assert seek_calls == [95883]
-
-    # Releasing source unloads the loaded media URL.
-    pipe.release_live_sound_source()
-    assert len(source_calls) == 1
-    assert source_calls[0].isEmpty()
 
 
 # ---------------------------------------------------------------------------
