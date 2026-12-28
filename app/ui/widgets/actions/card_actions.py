@@ -294,6 +294,7 @@ def find_target_faces(main_window: "MainWindow", clear_removed_faces: bool = Fal
 
     if video_control_actions.block_if_issue_scan_active(main_window, "find faces"):
         return
+    main_window.models_processor.forget_cancelled_builds()
 
     # Manual "Find Faces" clears the ignore list so removed faces can be found again
     if clear_removed_faces:

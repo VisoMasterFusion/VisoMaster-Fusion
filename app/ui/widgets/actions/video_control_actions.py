@@ -2044,6 +2044,8 @@ def play_video(main_window: "MainWindow", checked: bool):
     When *checked* is False: stops any active processing and resets button states.
     """
     video_processor = main_window.video_processor
+    if checked:
+        main_window.models_processor.forget_cancelled_builds()
     if checked and video_processor.file_type == "webcam":
         if video_processor.processing:
             print(
@@ -2076,7 +2078,6 @@ def play_video(main_window: "MainWindow", checked: bool):
             video_processor.current_frame_number = 0
 
         print("[INFO] Starting video processing.")
-        main_window.models_processor.forget_cancelled_builds()
         set_play_button_icon_to_stop(main_window)
         video_processor.process_video()
     else:
@@ -2967,6 +2968,7 @@ def process_swap_faces(main_window: "MainWindow"):
     emitted before each TensorRT build; those signals call processEvents() so the
     dialog paints even while the main thread is occupied.
     """
+    main_window.models_processor.forget_cancelled_builds()
     video_processor = main_window.video_processor
     video_processor.process_current_frame(synchronous=True)
 
@@ -2976,6 +2978,7 @@ def process_edit_faces(main_window: "MainWindow"):
 
     Runs synchronously for the same reason as process_swap_faces.
     """
+    main_window.models_processor.forget_cancelled_builds()
     video_processor = main_window.video_processor
     video_processor.process_current_frame(synchronous=True)
 
@@ -3066,6 +3069,8 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
             main_window,
         )
         return
+
+    main_window.models_processor.forget_cancelled_builds()
 
     # 2. Collect all media paths from the target list
     media_files_to_process = []  # List of tuples: (media_path, file_type)

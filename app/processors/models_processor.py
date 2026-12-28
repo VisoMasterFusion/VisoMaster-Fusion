@@ -2595,8 +2595,14 @@ class ModelsProcessor(QtCore.QObject):
 
     def _is_build_refused(self, model_name: str) -> bool:
         """The build was cancelled, and the TensorRT manager is not asking for it."""
-        return model_name in getattr(self, "_cancelled_builds", ()) and not isinstance(
-            getattr(self, "_batch_build_callbacks", None), dict
+        if model_name not in getattr(self, "_cancelled_builds", ()):
+            return False
+        if isinstance(getattr(self, "_batch_build_callbacks", None), dict):
+            return False
+        # Only the classic TensorRT provider builds an engine.
+        provider = getattr(self, "provider_name", None)
+        return provider in ("TensorRT", "TensorRT-Engine") or (
+            provider == trt_rtx.PROVIDER_NAME and model_name not in trt_rtx_models
         )
 
     def _refuse_build(self, model_name: str) -> None:
@@ -2606,8 +2612,8 @@ class ModelsProcessor(QtCore.QObject):
             self._cancelled_builds = set()
         self._cancelled_builds.add(model_name)
         print(
-            f"[INFO] {model_name} is not loaded: its build was cancelled. Choose it "
-            "again, or press Play or Record, to build it."
+            f"[INFO] {model_name} is not loaded: its build was cancelled. Press Play "
+            "or Record, or turn its option off and on, to build it."
         )
 
     def forget_cancelled_builds(self) -> None:
@@ -2639,6 +2645,8 @@ class ModelsProcessor(QtCore.QObject):
 
         # Decompose compound pipelines into atomic ONNX sessions
         if canonical_name in compound_models_mapping:
+            if any(map(self._is_build_refused, compound_models_mapping[canonical_name])):
+                return None  # Do not load the other parts for nothing
             compound_sessions = {}
             newly_loaded: list[str] = []
             all_successful = True
@@ -3852,6 +3860,11 @@ class ModelsProcessor(QtCore.QObject):
                             if extracted_emap is not None:
                                 self.emap = extracted_emap
                             self.models[canonical_name] = model_instance
+                            if model_instance is not None:
+                                # Built since, for example in the TensorRT manager
+                                getattr(self, "_cancelled_builds", set()).discard(
+                                    canonical_name
+                                )
                             if is_tensorrt_load:
                                 loaded_precisions = getattr(
                                     self, "_loaded_model_precisions", None
@@ -4235,6 +4248,7 @@ class ModelsProcessor(QtCore.QObject):
             if hasattr(self, "models_pending_build"):
                 self.models_pending_build.clear()
             model_names_to_unload = list(self.models.keys())
+        self.forget_cancelled_builds()  # Clear VRAM, or another provider
         for model_name in model_names_to_unload:
             self.unload_model(model_name)
         if not self.force_unload_in_progress:

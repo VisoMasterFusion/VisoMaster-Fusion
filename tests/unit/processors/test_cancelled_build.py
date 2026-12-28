@@ -48,28 +48,74 @@ def test_a_cancelled_build_waits_for_the_user(processor, capsys):
     assert processor._run_build_probe.call_count == 2
 
 
-def test_the_manager_can_still_build_it(processor):
-    processor.load_model("RetinaFace")
-    processor._batch_build_callbacks = {}
+def test_cancelling_in_the_manager_refuses_nothing(processor):
+    with processor.batch_build_session():
+        processor.load_model("RetinaFace")
+    assert processor._run_build_probe.call_count == 1
     processor.load_model("RetinaFace")
     assert processor._run_build_probe.call_count == 2
-    processor._batch_build_callbacks = None
-    processor.forget_cancelled_builds()
-    processor.load_model("RetinaFace")  # Cancelling in the manager refused nothing
-    assert processor._run_build_probe.call_count == 3
+
+
+def test_a_model_built_in_the_manager_is_used_afterwards(processor):
+    assert processor.load_model("RetinaFace") is None
+    processor._check_tensorrt_cache_state.return_value = "epcontext"  # Built
+    with (
+        patch("app.processors.models_processor.onnxruntime.InferenceSession") as made,
+        processor.batch_build_session(),
+    ):
+        assert processor.load_model("RetinaFace") is made.return_value
+    processor.unload_model("RetinaFace", force_immediate=True)
+    assert not processor._is_build_refused("RetinaFace")
 
 
 @pytest.mark.parametrize(
-    "old, new, asked",
+    "provider, model, refused",
     [
-        ("Yolov11 VR180", "Yolov12 VR180", True),
-        (False, True, True),
-        ("RetinaFace", "RetinaFace", False),
-        (True, False, False),
-        (50, 60, False),
+        ("TensorRT", "Inswapper128", True),
+        ("CUDA", "Inswapper128", False),
+        ("CPU", "Inswapper128", False),
+        ("TensorRT-RTX", "Inswapper128", False),
+        ("TensorRT-RTX", "RetinaFace", True),  # Still on the classic TensorRT
     ],
 )
-def test_a_new_choice_allows_the_build_again(old, new, asked):
+def test_only_the_provider_that_builds_refuses(processor, provider, model, refused):
+    processor._cancelled_builds = {model}
+    processor.provider_name = provider
+    assert processor._is_build_refused(model) is refused
+
+
+def test_a_refused_part_does_not_load_the_others(processor):
+    processor._cancelled_builds = {"OSDFaceUNet"}
+    processor.models["OSDFaceUNet"] = None
+    with patch.object(processor, "_inspect_tensorrt_cache_for_precision") as inspect:
+        assert processor.load_model("OSDFace") is None
+    assert not inspect.called and not processor._run_build_probe.called
+
+
+def test_clear_vram_allows_the_build_again(processor):
+    processor.load_model("RetinaFace")
+    processor.delete_models()
+    assert not processor._is_build_refused("RetinaFace")
+
+
+@pytest.mark.parametrize(
+    "name, old, new, asked",
+    [
+        ("DetectorModelSelection", "RetinaFace", "Yunet", True),
+        ("FaceRestorerType2Selection", "GFPGAN-v1.4", "GPEN-512", True),
+        ("SwapperResSelection", "128", "256", True),
+        ("FaceRestorerEnable2Toggle", False, True, True),
+        ("LandmarkDetectToggle", False, True, True),
+        ("SemanticOcclusionGateToggle", False, True, True),
+        ("DetectorModelSelection", "RetinaFace", "RetinaFace", False),
+        ("FaceRestorerEnableToggle", True, False, False),
+        ("FaceRestorerBlendSlider", 50, 60, False),
+        ("OutputMediaFolder", "a", "b", False),
+        ("AutoColorTransferTypeSelection", "RCT", "Test", False),
+        ("VideoPlaybackLoopToggle", False, True, False),
+    ],
+)
+def test_a_new_choice_allows_the_build_again(name, old, new, asked):
     window = SimpleNamespace(models_processor=MagicMock())
-    common_actions._allow_cancelled_builds(window, old, new)
+    common_actions._allow_cancelled_builds(window, name, old, new)
     assert window.models_processor.forget_cancelled_builds.called is asked

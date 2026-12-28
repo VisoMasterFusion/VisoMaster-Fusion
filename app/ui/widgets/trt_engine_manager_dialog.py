@@ -2565,6 +2565,9 @@ class TrtEngineManagerDialog(QtWidgets.QDialog):
             )
 
         self._has_unsaved_precision_changes = False
+        if changed_models or changed_opt_models:
+            # The engine for the new settings can exist already.
+            self.models_processor.forget_cancelled_builds()
 
         unloaded: list[str] = []
         if changed_models:
