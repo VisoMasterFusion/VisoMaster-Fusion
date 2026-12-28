@@ -376,7 +376,7 @@ def _own_output_memory(session: Any, gpu_id: int) -> Any:
 
 def create_session(
     model_name: str,
-    onnx_path: str,
+    onnx_path: str | bytes,
     gpu_id: int,
     configure: Callable[[Any], None],
     cuda_options: Mapping[str, Any],
@@ -386,6 +386,7 @@ def create_session(
 ) -> Any:
     """Opens a session on TensorRT RTX, with CUDA for the nodes it cannot run.
 
+    ``onnx_path`` can also be the content of a model, which is then used as it is.
     ``configure`` applies the caller's own settings to the new session options.
     ``precision`` is the one the model computes in: fp16 or fp32.
     ``on_stage`` receives a short text at each step, for a progress window.
@@ -414,7 +415,10 @@ def create_session(
         cuda["user_compute_stream"] = stream_handle
 
     on_stage(f"Preparing the {precision.upper()} model...")
-    onnx_path = _file_in_precision(model_name, onnx_path, cache_dir, precision, gpu_id)
+    if isinstance(onnx_path, str):
+        onnx_path = _file_in_precision(
+            model_name, onnx_path, cache_dir, precision, gpu_id
+        )
     on_stage("Building the TensorRT RTX engine...")
 
     session_options = onnxruntime.SessionOptions()

@@ -549,6 +549,15 @@ def _is_widget_layout_visible(
         ):
             return False
 
+    # A setting that only some DFM models have
+    model_input = layout_info.get("requiredDFMInput")
+    if model_input:
+        models = main_window.parameter_widgets.get("DFMModelSelection")
+        if models and not main_window.dfm_model_manager.model_has_input(
+            models.currentText(), model_input
+        ):
+            return False
+
     # 2. Check Toggle Condition (and recursive parent visibility)
     parent_toggles = layout_info.get("parentToggle", "")
     if parent_toggles:
@@ -646,6 +655,8 @@ def _widget_depends_on(
         parents.append(p_sel.strip())
     elif isinstance(p_sel, (list, tuple)):
         parents.extend(str(s).strip() for s in p_sel if s)
+    if layout_info.get("requiredDFMInput"):
+        parents.append("DFMModelSelection")
 
     p_tog = layout_info.get("parentToggle", "")
     if isinstance(p_tog, str) and p_tog:
