@@ -346,6 +346,11 @@ class MediaPipeline(QObject):
                 ):
                     new_path: set[int] = set()
                     sim_curr: int = curr
+                    if wrap_target != -1 and curr > wrap_target:
+                        # The last frame has been shown, the next tick goes back
+                        # to the start of the video, or of the looped segment: its
+                        # frames are the ones to keep.
+                        sim_curr = jumps.get(wrap_target, 0)
                     for _ in range(lookahead):
                         new_path.add(sim_curr)
                         if sim_curr in jumps:
@@ -1272,7 +1277,9 @@ class MediaPipeline(QObject):
         for _ in range(count):
             if use_pinned:
                 try:
-                    t = torch.empty(frame_shape, dtype=torch.uint8).pin_memory()
+                    # Not .pin_memory(): it copies, and the copy leaves a group of idle
+                    # processor threads behind in each new thread that calls it.
+                    t = torch.empty(frame_shape, dtype=torch.uint8, pin_memory=True)
                     buffers.append(t.numpy())
                     continue
                 except (RuntimeError, MemoryError, OSError) as e:
