@@ -55,6 +55,8 @@ class VideoProbeInfo:
     rotation: int = 0
     has_video: bool = False
     probed: bool = False
+    color_space: str = ""
+    color_transfer: str = ""
 
 
 # Cache ffprobe container/stream/rotation metadata per (path, mtime_ns, size)
@@ -445,6 +447,12 @@ def probe_video_info_ffprobe(media_path: str) -> VideoProbeInfo:
                     rotation=rotation,
                     has_video=True,
                     probed=True,
+                    color_space=str(video_stream.get("color_space") or "")
+                    .strip()
+                    .lower(),
+                    color_transfer=str(video_stream.get("color_transfer") or "")
+                    .strip()
+                    .lower(),
                 )
             else:
                 info = VideoProbeInfo(
@@ -462,6 +470,60 @@ def probe_video_info_ffprobe(media_path: str) -> VideoProbeInfo:
             _PROBE_CACHE[cache_key] = info
 
     return info
+
+
+# OpenCV reads every video with the BT.601 colors of SD video. This matrix undoes that
+# and applies the BT.709 colors of HD video, on ``B, G, R`` pixels.
+_BT601_TO_BT709_BGR = np.array(
+    [
+        [1.04180, -0.02769, -0.01411],
+        [0.05840, 0.84505, 0.09655],
+        [-0.01405, -0.07235, 1.08640],
+    ],
+    dtype=np.float32,
+)
+
+
+class HdVideoCapture:
+    """OpenCV video reader that returns the right colors for BT.709 videos.
+
+    It holds the reader: a Python subclass of ``cv2.VideoCapture`` crashes when freed.
+    """
+
+    def __init__(self, capture: cv2.VideoCapture) -> None:
+        self._capture = capture
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._capture, name)
+
+    def read(self, *args: Any) -> Tuple[bool, Optional[np.ndarray]]:
+        ok, frame = self._capture.read(*args)
+        if ok and frame is not None and frame.ndim == 3 and frame.shape[2] == 3:
+            frame = cv2.transform(frame, _BT601_TO_BT709_BGR)
+        return ok, frame
+
+
+def has_bt709_colors(info: VideoProbeInfo) -> bool:
+    """Tells if a video has HD colors; without a tag, its size decides, as in players."""
+    if not info.has_video or not info.pix_fmt.startswith(("yuv", "nv", "p0")):
+        return False
+    if info.color_space and info.color_space != "unknown":
+        return info.color_space == "bt709"
+    if info.pix_fmt.startswith("yuvj"):
+        return False
+    if info.color_transfer in ("smpte2084", "arib-std-b67"):  # HDR: BT.2020 colors
+        return False
+    return info.width >= 1280 or info.height > 576
+
+
+def opencv_capture(
+    media_path: str, *args: Any
+) -> Union[cv2.VideoCapture, HdVideoCapture]:
+    """Opens a video file with OpenCV, with the right colors when it is an HD one."""
+    capture = cv2.VideoCapture(media_path, *args)
+    if has_bt709_colors(probe_video_info_ffprobe(media_path)):
+        return HdVideoCapture(capture)
+    return capture
 
 
 def probe_video_rotation_ffprobe(media_path: str) -> int:
@@ -799,7 +861,7 @@ class NvVideoCapture:
         cap_cv: Optional[cv2.VideoCapture] = prefetched_cv
         try:
             if cap_cv is None:
-                cap_cv = cv2.VideoCapture(self.media_path)
+                cap_cv = opencv_capture(self.media_path)
                 if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
                     cap_cv.set(
                         cv2.CAP_PROP_ORIENTATION_AUTO,
@@ -1035,7 +1097,7 @@ class NvVideoCapture:
                         if self._num_frames > 0 and self._pos < max(
                             0, self._num_frames - 5
                         ):
-                            probe_cv = cv2.VideoCapture(self.media_path)
+                            probe_cv = opencv_capture(self.media_path)
                             try:
                                 if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
                                     probe_cv.set(
@@ -1153,7 +1215,7 @@ def open_opencv_video_capture(
     *,
     open_timeout_ms: int | None = None,
     thumbnail: bool = False,
-) -> cv2.VideoCapture:
+) -> Union[cv2.VideoCapture, HdVideoCapture]:
     open_timeout = getattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC", None)
     registry = getattr(cv2, "videoio_registry", None)
     if (
@@ -1161,7 +1223,7 @@ def open_opencv_video_capture(
         or open_timeout is None
         or not (registry and registry.hasBackend(cv2.CAP_FFMPEG))
     ):
-        return cv2.VideoCapture(media_path)
+        return opencv_capture(media_path)
 
     params = [open_timeout, open_timeout_ms]
     if thumbnail:
@@ -1169,7 +1231,9 @@ def open_opencv_video_capture(
             params.extend([cv2.CAP_PROP_READ_TIMEOUT_MSEC, open_timeout_ms])
         if hasattr(cv2, "CAP_PROP_N_THREADS"):
             params.extend([cv2.CAP_PROP_N_THREADS, 1])
-    return cv2.VideoCapture(media_path, cv2.CAP_FFMPEG, params)
+    if thumbnail:  # no ffprobe here: it can be slow on a network drive
+        return cv2.VideoCapture(media_path, cv2.CAP_FFMPEG, params)
+    return opencv_capture(media_path, cv2.CAP_FFMPEG, params)
 
 
 def open_video_capture(
@@ -1178,7 +1242,7 @@ def open_video_capture(
     gpu_id: Optional[int] = None,
     *,
     opencv_open_timeout_ms: int | None = None,
-) -> Union[NvVideoCapture, cv2.VideoCapture]:
+) -> Union[NvVideoCapture, cv2.VideoCapture, HdVideoCapture]:
     """Opens a video file using NVDEC (``NvVideoCapture``) with OpenCV fallback.
 
     Falls back automatically to ``cv2.VideoCapture`` when:

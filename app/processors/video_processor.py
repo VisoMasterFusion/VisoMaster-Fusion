@@ -2478,6 +2478,14 @@ class VideoProcessor(QObject):
             f"fps={target_fps:.6f}"
             + (":start_time=0" if fast_seek_frame is not None else "")
         ]
+        from app.processors.video_utils.nv_video_codec import (
+            has_bt709_colors,
+            probe_video_info_ffprobe,
+        )
+
+        if has_bt709_colors(probe_video_info_ffprobe(str(self.media_path))):
+            # Same colors as the OpenCV reader for the HD videos without a color tag.
+            vf_filters.insert(0, "setparams=colorspace=bt709")
         origin = fast_seek_frame if fast_seek_frame is not None else checkpoint_origin
         seek_seconds = (start_frame if origin is None else origin) / target_fps
         if checkpoint_origin:

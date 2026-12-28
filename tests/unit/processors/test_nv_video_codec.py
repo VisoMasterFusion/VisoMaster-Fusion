@@ -19,9 +19,12 @@ import torch
 import app.helpers.miscellaneous as misc_helpers
 from app.helpers.vr_utils import EquirectangularConverter, PerspectiveConverter
 from app.processors.video_utils.nv_video_codec import (
+    HdVideoCapture,
     NvVideoCapture,
     NvVideoEncoder,
+    VideoProbeInfo,
     apply_gpu_rotation,
+    has_bt709_colors,
     is_pynv_available,
     open_video_capture,
     reset_pynv_availability_cache,
@@ -1811,3 +1814,56 @@ def test_probe_video_info_ffprobe_reused_without_double_spawn(tmp_path, monkeypa
             misc_helpers.release_capture(cap2)
     finally:
         misc_helpers.release_capture(cap)
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="needs ffmpeg and ffprobe",
+)
+@pytest.mark.parametrize(
+    "size, written, tag, corrected",
+    [
+        ("1280x720", "bt709", "bt709", True),
+        ("1280x720", "bt709", None, True),  # no tag: HD size, HD colors
+        ("640x360", "bt709", "bt709", True),
+        ("640x360", "bt601", None, False),
+        ("1280x720", "bt601", "smpte170m", False),
+    ],
+)
+def test_opencv_reads_the_right_colors(tmp_path, size, written, tag, corrected):
+    path = str(tmp_path / "color.mp4")
+    red, green, blue = 200, 60, 90
+    command = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i"]
+    color = f"0x{red:02x}{green:02x}{blue:02x}"
+    command += [f"color={color}:s={size}:r=25:d=0.2,format=gbrp"]
+    command += ["-vf", f"scale=out_color_matrix={written}:out_range=tv,format=yuv420p"]
+    command += ["-c:v", "libx264", "-crf", "1"]
+    if tag:
+        command += ["-colorspace", tag]
+    if tag is None:
+        command += ["-bsf:v", "h264_metadata=matrix_coefficients=2"]
+    subprocess.run(command + [path], check=True)
+
+    cap = open_video_capture(path, prefer_gpu=False)
+    try:
+        assert isinstance(cap, HdVideoCapture) is corrected
+        ok, frame = cap.read()
+    finally:
+        cap.release()
+    assert ok
+    # OpenCV rounds by up to 3 levels; the wrong colors are 15 levels off.
+    assert np.abs(frame.mean((0, 1)) - (blue, green, red)).max() < 4
+
+
+@pytest.mark.parametrize("transfer", ["smpte2084", "arib-std-b67"])
+@pytest.mark.parametrize("space", ["bt2020nc", "unknown", ""])
+def test_hdr_videos_are_not_read_in_bt709(transfer, space):
+    info = VideoProbeInfo(
+        pix_fmt="yuv420p10le",
+        width=3840,
+        height=2160,
+        has_video=True,
+        color_space=space,
+        color_transfer=transfer,
+    )
+    assert not has_bt709_colors(info)
