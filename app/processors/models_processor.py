@@ -2594,23 +2594,35 @@ class ModelsProcessor(QtCore.QObject):
                     )
 
     def _is_build_refused(self, model_name: str) -> bool:
-        """The build was cancelled, and the TensorRT manager is not asking for it."""
-        if model_name not in getattr(self, "_cancelled_builds", ()):
+        """The build was cancelled, and the TensorRT manager is not asking for it.
+
+        The other parts of the same model (OSDFace) are of no use without this one.
+        """
+        with self.model_lock:
+            cancelled = set(getattr(self, "_cancelled_builds", ()))
+        if not cancelled:
             return False
         if isinstance(getattr(self, "_batch_build_callbacks", None), dict):
             return False
+        for parts in compound_models_mapping.values():
+            if model_name in parts:
+                cancelled &= set(parts)
+                break
+        else:
+            cancelled &= {model_name}
         # Only the classic TensorRT provider builds an engine.
         provider = getattr(self, "provider_name", None)
-        return provider in ("TensorRT", "TensorRT-Engine") or (
-            provider == trt_rtx.PROVIDER_NAME and model_name not in trt_rtx_models
-        )
+        if provider == trt_rtx.PROVIDER_NAME:
+            return bool(cancelled - set(trt_rtx_models))
+        return bool(cancelled) and provider in ("TensorRT", "TensorRT-Engine")
 
     def _refuse_build(self, model_name: str) -> None:
         if isinstance(getattr(self, "_batch_build_callbacks", None), dict):
             return  # Cancelled in the TensorRT manager, not asked by a frame
-        if not hasattr(self, "_cancelled_builds"):
-            self._cancelled_builds = set()
-        self._cancelled_builds.add(model_name)
+        with self.model_lock:
+            if not hasattr(self, "_cancelled_builds"):
+                self._cancelled_builds = set()
+            self._cancelled_builds.add(model_name)
         print(
             f"[INFO] {model_name} is not loaded: its build was cancelled. Press Play "
             "or Record, or turn its option off and on, to build it."
@@ -2618,7 +2630,8 @@ class ModelsProcessor(QtCore.QObject):
 
     def forget_cancelled_builds(self) -> None:
         """The user chose something, or started a video: the builds may run again."""
-        getattr(self, "_cancelled_builds", set()).clear()
+        with self.model_lock:
+            getattr(self, "_cancelled_builds", set()).clear()
 
     def load_model(
         self,
@@ -4248,7 +4261,7 @@ class ModelsProcessor(QtCore.QObject):
             if hasattr(self, "models_pending_build"):
                 self.models_pending_build.clear()
             model_names_to_unload = list(self.models.keys())
-        self.forget_cancelled_builds()  # Clear VRAM, or another provider
+            self.forget_cancelled_builds()  # Clear VRAM, or another provider
         for model_name in model_names_to_unload:
             self.unload_model(model_name)
         if not self.force_unload_in_progress:

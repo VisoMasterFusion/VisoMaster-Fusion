@@ -6,7 +6,11 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from app.processors.models_processor import BuildCancelledError
-from app.ui.widgets.actions import common_actions
+from app.ui.widgets.actions import (
+    common_actions,
+    job_manager_actions,
+    video_control_actions,
+)
 from tests.unit.processors.test_trt_context_memory_sharing import _bare_trt_mp
 
 
@@ -89,7 +93,14 @@ def test_a_refused_part_does_not_load_the_others(processor):
     processor.models["OSDFaceUNet"] = None
     with patch.object(processor, "_inspect_tensorrt_cache_for_precision") as inspect:
         assert processor.load_model("OSDFace") is None
+        # A frame asks for the parts one by one
+        for part in ("OSDFacePromptEncoder", "OSDFaceVAEEncoder"):
+            processor.models[part] = None
+            assert processor.load_model(part) is None
     assert not inspect.called and not processor._run_build_probe.called
+    assert not processor._is_build_refused("RetinaFace")
+    processor.provider_name = "CUDA"  # Builds nothing
+    assert not processor._is_build_refused("OSDFacePromptEncoder")
 
 
 def test_clear_vram_allows_the_build_again(processor):
@@ -119,3 +130,54 @@ def test_a_new_choice_allows_the_build_again(name, old, new, asked):
     window = SimpleNamespace(models_processor=MagicMock())
     common_actions._allow_cancelled_builds(window, name, old, new)
     assert window.models_processor.forget_cancelled_builds.called is asked
+
+
+def _window(processing=False, frame=0):
+    video = MagicMock(
+        processing=processing,
+        file_type="video",
+        current_frame_number=frame,
+        max_frame_number=100,
+        recording=False,
+        is_processing_segments=False,
+    )
+    window = MagicMock(video_processor=video, job_marker_pairs=[], markers={})
+    window.control = {"OutputMediaFolder": "somewhere"}
+    return window, window.models_processor.forget_cancelled_builds
+
+
+def test_only_a_real_start_allows_the_build_again():
+    window, forget = _window(processing=True)
+    video_control_actions.play_video(window, True)  # Stops the one that plays
+    video_control_actions.play_video(window, False)
+    assert not forget.called
+    window, forget = _window()
+    video_control_actions.play_video(window, True)
+    assert forget.called
+
+    start = MagicMock()
+    window, forget = _window()
+    video_control_actions._start_recording_with_recovery(window, start)
+    assert forget.called and start.called
+
+
+@pytest.mark.parametrize("name", ["swap", "edit"])
+@pytest.mark.parametrize("on", [True, False])
+def test_turning_the_swap_off_asks_for_nothing(name, on):
+    window, forget = _window()
+    button = window.swapfacesButton if name == "swap" else window.editFacesButton
+    button.isChecked.return_value = on
+    getattr(video_control_actions, f"process_{name}_faces")(window)
+    assert forget.called is on
+
+
+def test_a_queue_of_jobs_allows_the_build_again():
+    window, forget = _window()
+    window.job_processor = None
+    with patch.object(
+        job_manager_actions.common_widget_actions,
+        "forget_cancelled_builds",
+        side_effect=InterruptedError,  # Before anything is loaded
+    ):
+        with pytest.raises(InterruptedError):
+            job_manager_actions.start_job_processor(window, ["a"])

@@ -2044,8 +2044,6 @@ def play_video(main_window: "MainWindow", checked: bool):
     When *checked* is False: stops any active processing and resets button states.
     """
     video_processor = main_window.video_processor
-    if checked:
-        common_widget_actions.forget_cancelled_builds(main_window)
     if checked and video_processor.file_type == "webcam":
         if video_processor.processing:
             print(
@@ -2053,6 +2051,7 @@ def play_video(main_window: "MainWindow", checked: bool):
             )
             video_processor.stop_processing()
         print("[INFO] Starting webcam stream processing.")
+        common_widget_actions.forget_cancelled_builds(main_window)
         set_play_button_icon_to_stop(main_window)
         video_processor.process_webcam()
         return
@@ -2078,6 +2077,7 @@ def play_video(main_window: "MainWindow", checked: bool):
             video_processor.current_frame_number = 0
 
         print("[INFO] Starting video processing.")
+        common_widget_actions.forget_cancelled_builds(main_window)
         set_play_button_icon_to_stop(main_window)
         video_processor.process_video()
     else:
@@ -2139,6 +2139,7 @@ def _start_recording_with_recovery(main_window: "MainWindow", start) -> None:
     from app.processors.video_utils.recovery_session import exit_on_cuda_error
 
     processor = main_window.video_processor
+    common_widget_actions.forget_cancelled_builds(main_window)
     try:
         start()
     except Exception as exc:
@@ -2237,7 +2238,6 @@ def record_video(main_window: "MainWindow", checked: bool):
             return
         video_processor.last_recording_incomplete = False
         video_processor.last_processing_error = None
-        common_widget_actions.forget_cancelled_builds(main_window)
         if not str(main_window.control.get("OutputMediaFolder", "")).strip():
             reject_start(
                 "No Output Folder Selected",
@@ -2968,7 +2968,8 @@ def process_swap_faces(main_window: "MainWindow"):
     emitted before each TensorRT build; those signals call processEvents() so the
     dialog paints even while the main thread is occupied.
     """
-    common_widget_actions.forget_cancelled_builds(main_window)
+    if main_window.swapfacesButton.isChecked():
+        common_widget_actions.forget_cancelled_builds(main_window)
     video_processor = main_window.video_processor
     video_processor.process_current_frame(synchronous=True)
 
@@ -2978,7 +2979,8 @@ def process_edit_faces(main_window: "MainWindow"):
 
     Runs synchronously for the same reason as process_swap_faces.
     """
-    common_widget_actions.forget_cancelled_builds(main_window)
+    if main_window.editFacesButton.isChecked():
+        common_widget_actions.forget_cancelled_builds(main_window)
     video_processor = main_window.video_processor
     video_processor.process_current_frame(synchronous=True)
 
