@@ -2045,7 +2045,7 @@ def play_video(main_window: "MainWindow", checked: bool):
     """
     video_processor = main_window.video_processor
     if checked:
-        main_window.models_processor.forget_cancelled_builds()
+        common_widget_actions.forget_cancelled_builds(main_window)
     if checked and video_processor.file_type == "webcam":
         if video_processor.processing:
             print(
@@ -2237,7 +2237,7 @@ def record_video(main_window: "MainWindow", checked: bool):
             return
         video_processor.last_recording_incomplete = False
         video_processor.last_processing_error = None
-        main_window.models_processor.forget_cancelled_builds()
+        common_widget_actions.forget_cancelled_builds(main_window)
         if not str(main_window.control.get("OutputMediaFolder", "")).strip():
             reject_start(
                 "No Output Folder Selected",
@@ -2968,7 +2968,7 @@ def process_swap_faces(main_window: "MainWindow"):
     emitted before each TensorRT build; those signals call processEvents() so the
     dialog paints even while the main thread is occupied.
     """
-    main_window.models_processor.forget_cancelled_builds()
+    common_widget_actions.forget_cancelled_builds(main_window)
     video_processor = main_window.video_processor
     video_processor.process_current_frame(synchronous=True)
 
@@ -2978,7 +2978,7 @@ def process_edit_faces(main_window: "MainWindow"):
 
     Runs synchronously for the same reason as process_swap_faces.
     """
-    main_window.models_processor.forget_cancelled_builds()
+    common_widget_actions.forget_cancelled_builds(main_window)
     video_processor = main_window.video_processor
     video_processor.process_current_frame(synchronous=True)
 
@@ -3070,7 +3070,7 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
         )
         return
 
-    main_window.models_processor.forget_cancelled_builds()
+    common_widget_actions.forget_cancelled_builds(main_window)
 
     # 2. Collect all media paths from the target list
     media_files_to_process = []  # List of tuples: (media_path, file_type)

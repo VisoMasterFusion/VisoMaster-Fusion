@@ -77,6 +77,7 @@ from app.processors.trt_model_catalog import (
 )
 from app.processors.models_data import trt_rtx_models
 from app.processors.utils import platform_support, trt_rtx
+from app.ui.widgets.actions import common_actions
 
 if TYPE_CHECKING:
     from app.ui.main_ui import MainWindow
@@ -2567,7 +2568,7 @@ class TrtEngineManagerDialog(QtWidgets.QDialog):
         self._has_unsaved_precision_changes = False
         if changed_models or changed_opt_models:
             # The engine for the new settings can exist already.
-            self.models_processor.forget_cancelled_builds()
+            common_actions.forget_cancelled_builds(self.main_window)
 
         unloaded: list[str] = []
         if changed_models:

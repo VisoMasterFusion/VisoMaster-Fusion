@@ -120,6 +120,13 @@ _OTHER_MODEL_OPTIONS = {"LandmarkDetectToggle"} | {
 }
 
 
+def forget_cancelled_builds(main_window: "MainWindow") -> None:
+    """For a new action: a model whose build was cancelled can be asked for again."""
+    processor = getattr(main_window, "models_processor", None)
+    if hasattr(processor, "forget_cancelled_builds"):
+        processor.forget_cancelled_builds()
+
+
 def _allow_cancelled_builds(
     main_window: "MainWindow", name: str, old_value, value
 ) -> None:
@@ -127,9 +134,7 @@ def _allow_cancelled_builds(
     if not (_MODEL_OPTION.match(name) or name in _OTHER_MODEL_OPTIONS):
         return
     if value != old_value and (value is True or isinstance(value, str)):
-        processor = getattr(main_window, "models_processor", None)
-        if hasattr(processor, "forget_cancelled_builds"):
-            processor.forget_cancelled_builds()
+        forget_cancelled_builds(main_window)
 
 
 def update_control(
