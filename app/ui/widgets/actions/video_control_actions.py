@@ -2076,6 +2076,7 @@ def play_video(main_window: "MainWindow", checked: bool):
             video_processor.current_frame_number = 0
 
         print("[INFO] Starting video processing.")
+        main_window.models_processor.forget_cancelled_builds()
         set_play_button_icon_to_stop(main_window)
         video_processor.process_video()
     else:
@@ -2235,6 +2236,7 @@ def record_video(main_window: "MainWindow", checked: bool):
             return
         video_processor.last_recording_incomplete = False
         video_processor.last_processing_error = None
+        main_window.models_processor.forget_cancelled_builds()
         if not str(main_window.control.get("OutputMediaFolder", "")).strip():
             reject_start(
                 "No Output Folder Selected",

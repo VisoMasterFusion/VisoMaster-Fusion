@@ -108,6 +108,14 @@ def recording_parameters_locked(main_window: "MainWindow") -> bool:
     )
 
 
+def _allow_cancelled_builds(main_window: "MainWindow", old_value, value) -> None:
+    """A new choice or option can need a model whose build was cancelled before."""
+    if value != old_value and (value is True or isinstance(value, str)):
+        processor = getattr(main_window, "models_processor", None)
+        if hasattr(processor, "forget_cancelled_builds"):
+            processor.forget_cancelled_builds()
+
+
 def update_control(
     main_window: "MainWindow",
     control_name,
@@ -130,6 +138,10 @@ def update_control(
         main_window.markers[current_position].setdefault(
             "control", cast(ControlTypes, {})
         )[control_name] = control_value
+
+    _allow_cancelled_builds(
+        main_window, main_window.control.get(control_name), control_value
+    )
 
     if exec_function:
         # Only execute the function if the value is different from current
@@ -208,6 +220,8 @@ def update_parameter(
         and parameter_name in main_window.current_widget_parameters
     ):
         old_parameter_value = main_window.current_widget_parameters[parameter_name]
+
+    _allow_cancelled_builds(main_window, old_parameter_value, parameter_value)
 
     # --- Update the data dictionaries ---
 
