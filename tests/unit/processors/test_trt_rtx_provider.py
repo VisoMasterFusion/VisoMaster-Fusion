@@ -990,6 +990,8 @@ def test_rewritten_gpen_layer_gives_the_same_picture(enlarge, normalized):
     assert convolution.input[1] in {i.name for i in rewritten.graph.initializer}
     assert convolution.name not in precise
     np.testing.assert_allclose(run(rewritten), expected, rtol=1e-3, atol=1e-4)
+    pictures["style"][:] = 0
+    assert not run(rewritten).any()
 
 
 @pytest.mark.parametrize("grouped_before", [False, True])
@@ -1090,8 +1092,17 @@ def test_plain_cuda_gets_the_rewritten_gpen_only(monkeypatch, tmp_path, capsys):
 
     monkeypatch.setattr(trt_rtx, "CACHE_ROOT", str(tmp_path / "cache"))
     monkeypatch.setattr(trt_rtx, "_file_in_precision", lambda *a: "rewritten.onnx")
+    card = [(7, 0)]
+    monkeypatch.setattr("torch.cuda.get_device_capability", lambda _gpu: card[0])
     assert trt_rtx.file_for_cuda("GPENBFR1024", "gpen.onnx") == "rewritten.onnx"
     assert trt_rtx.file_for_cuda("GFPGANv1.4", "gfpgan.onnx") == "gfpgan.onnx"
+    asked = []
+    monkeypatch.setattr(trt_rtx, "warn_if_not_official", lambda *a: asked.append(a))
+    trt_rtx.file_for_cuda("GPENBFR1024", "gpen.onnx", 0, "hash")
+    assert asked == [("GPENBFR1024", "fp16", "gpen.onnx", "hash")]
+    card[0] = (6, 1)  # GTX 1080: FP16 is 32 times slower than FP32 there
+    assert trt_rtx.file_for_cuda("GPENBFR1024", "gpen.onnx") == "gpen.onnx"
+    card[0] = (8, 9)
 
     def full_disk(*args):
         raise OSError("no space left")

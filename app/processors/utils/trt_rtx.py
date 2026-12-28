@@ -341,11 +341,22 @@ def _file_in_precision(
     return onnx_path
 
 
-def file_for_cuda(model_name: str, onnx_path: str, gpu_id: int = 0) -> str:
-    """The rewritten GPEN also runs three to four times faster on plain CUDA."""
+def file_for_cuda(
+    model_name: str, onnx_path: str, gpu_id: int = 0, official_hash: str = ""
+) -> str:
+    """The rewritten GPEN also runs three to four times faster on plain CUDA.
+
+    It computes in FP16, which is very slow before the RTX 20 and GTX 16 cards: these
+    keep the original file.
+    """
     if not model_name.startswith("GPENBFR"):
         return onnx_path
     try:
+        import torch
+
+        if torch.cuda.get_device_capability(gpu_id)[0] < 7:
+            return onnx_path
+        warn_if_not_official(model_name, "fp16", onnx_path, official_hash)
         cache_dir = cache_dir_for(model_name)
         os.makedirs(cache_dir, exist_ok=True)
         return _file_in_precision(model_name, onnx_path, cache_dir, "fp16", gpu_id)
@@ -377,8 +388,8 @@ def warn_if_not_official(
         return False
     print(
         f"[WARN] {model_name}: this is not the original file (changed by 'Optimize "
-        "Models'?). It can be slower or less exact with TensorRT RTX. In the launcher, "
-        "use 'Revert to Original Models'."
+        "Models'?). It can be slower or less exact. In the launcher, use 'Revert to "
+        "Original Models'."
     )
     return True
 

@@ -921,18 +921,15 @@ class ModelsProcessor(QtCore.QObject):
         """True for an engine built before its model was rewritten.
 
         Its name is the same, so it would be used in silence instead of the new one.
+        The dates say nothing: an older VisoMaster may have built it since, and a copied
+        file is newer.
         """
-        if model_name not in tensorrt_rewritten_models or not onnx_path.endswith(
-            ".trtshape.onnx"
-        ):
+        if model_name not in tensorrt_rewritten_models:
             return False
-        try:
-            if os.path.getmtime(ctx_path) >= os.path.getmtime(onnx_path):
-                return False
-        except OSError:
-            return False
-        # Copied from another folder, for example: the dates say nothing.
-        return "vmf_rewritten" not in read_ctx_metadata(ctx_path)
+        rewritten = read_ctx_metadata(ctx_path).get("vmf_rewritten")
+        if rewritten == "0":  # the file could not be rewritten at that time
+            return onnx_path.endswith(".trtshape.onnx")
+        return rewritten is None
 
     def _is_base_onnx_name_unique(self, base_onnx_name: str) -> bool:
         """Return True if at most one registered model uses ``base_onnx_name``."""
@@ -3412,6 +3409,16 @@ class ModelsProcessor(QtCore.QObject):
                     ):
                         self._clean_tensorrt_cache(onnx_path, model_trt_options)
                         raise RuntimeError("TensorRT engine build cancelled by user.")
+                    built_ctx_path = str(
+                        model_trt_options.get("trt_ep_context_file_path", "")
+                    )
+                    if canonical_name in tensorrt_rewritten_models and os.path.isfile(
+                        built_ctx_path
+                    ):  # or it is taken for the engine of the former file
+                        is_new = onnx_path.endswith(".trtshape.onnx")
+                        stamp_ctx_metadata(
+                            built_ctx_path, {"vmf_rewritten": "1" if is_new else "0"}
+                        )
                     post_state, post_ctx_path, post_engine_dir = (
                         self._resolve_valid_tensorrt_cache(canonical_name, onnx_path)
                     )
@@ -3428,11 +3435,6 @@ class ModelsProcessor(QtCore.QObject):
                                 ctx_meta["vmf_trt_version"] = current_env.trt_version
                             if current_env.gpu_sm:
                                 ctx_meta["vmf_gpu_sm"] = current_env.gpu_sm
-                            if (
-                                canonical_name in tensorrt_rewritten_models
-                                and onnx_path.endswith(".trtshape.onnx")
-                            ):
-                                ctx_meta["vmf_rewritten"] = "1"
                             stamp_ctx_metadata(post_ctx_path, ctx_meta)
                         if post_engine_dir:
                             model_trt_options["trt_dump_ep_context_model"] = False
@@ -3642,8 +3644,12 @@ class ModelsProcessor(QtCore.QObject):
                                 f"using CUDA instead: {rtx_err}"
                             )
                     if is_cuda_requested and not is_tensorrt_load and not is_rtx_load:
+                        known_models = getattr(self, "models_data", None) or {}
                         session_load_path = trt_rtx.file_for_cuda(
-                            canonical_name, onnx_path, gpu_id_snapshot
+                            canonical_name,
+                            onnx_path,
+                            gpu_id_snapshot,
+                            known_models.get(canonical_name, {}).get("hash", ""),
                         )
                     try:
                         return (
