@@ -3658,6 +3658,12 @@ class EmbeddingCardButton(CardButton):
             main_window.cur_selected_target_face_button = None
             cur_selected_target_face_button = None
 
+        if (
+            self.isChecked()
+            and QtWidgets.QApplication.keyboardModifiers() != QtCore.Qt.ControlModifier
+        ):
+            face_set_actions.release_face_set(main_window)
+
         if cur_selected_target_face_button:
             if (
                 not QtWidgets.QApplication.keyboardModifiers()
