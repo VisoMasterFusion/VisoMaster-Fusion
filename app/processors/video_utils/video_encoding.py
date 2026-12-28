@@ -14,6 +14,8 @@ from app.processors.video_utils.nv_video_codec import (
     NvVideoEncoder,
     bt709_vui_bsf_for_codec,
     is_pynv_available,
+    key_frame_gop,
+    key_frame_seconds,
 )
 
 _FFMPEG_FILTER_CACHE: Dict[str, bool] = {}
@@ -683,7 +685,7 @@ class FFmpegEncoder:
         args.extend(["-vf", vf_filter])
 
         if fragmented:
-            gop_seconds = 10
+            gop_seconds = key_frame_seconds(control)
             gop_frames = max(1, round(fps * gop_seconds))
             resolved_vcodec = args[args.index("-c:v") + 1] if "-c:v" in args else ""
             is_nvenc_codec = resolved_vcodec.endswith("_nvenc")
@@ -718,6 +720,16 @@ class FFmpegEncoder:
                 ]
             )
             args.extend(frag_args)
+        else:
+            args.extend(["-g", str(key_frame_gop(control, fps))])
+            if "-c:v" in args and args[args.index("-c:v") + 1].endswith("_nvenc"):
+                args.extend(["-forced-idr", "1"])
+            args.extend(
+                [
+                    "-force_key_frames",
+                    f"expr:gte(t,n_forced*{key_frame_seconds(control)})",
+                ]
+            )
         args.append(output_filename)
 
         try:

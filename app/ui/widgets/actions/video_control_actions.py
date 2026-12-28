@@ -2718,6 +2718,7 @@ PROTECTED_MARKER_CONTROL_KEYS = APPLICATION_CONTROL_KEYS | {
     "OutputFpsCapEnableToggle",
     "OutputMaxFpsSlider",
     "FrameEnhancerDownToggle",
+    "KeyFrameIntervalSlider",
     "PyNvVideoCodecEncodeToggle",
     "HDREncodeToggle",
     "FFMpegOptionsToggle",

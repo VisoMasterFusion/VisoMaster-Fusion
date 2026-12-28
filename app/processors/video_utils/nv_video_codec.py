@@ -627,6 +627,23 @@ def _nvdec_skip_reason_from_probe(info: VideoProbeInfo) -> Optional[str]:
     return None
 
 
+def key_frame_seconds(control: Mapping[str, Any]) -> int:
+    """Time between two key frames of a recording, from the settings.
+
+    A player can only jump to a key frame, or must decode every frame since the last one.
+    """
+    try:
+        seconds = int(control.get("KeyFrameIntervalSlider", 10))
+    except (TypeError, ValueError):
+        seconds = 10
+    return max(1, min(10, seconds))
+
+
+def key_frame_gop(control: Mapping[str, Any], fps: float) -> int:
+    """Frames between two key frames, for the same time at any frame rate."""
+    return max(1, round(float(fps) * key_frame_seconds(control)))
+
+
 class NvVideoCapture:
     """``cv2.VideoCapture``-compatible GPU video decoder backed by PyNvVideoCodec.
 
@@ -1407,6 +1424,8 @@ class NvVideoEncoder:
                     "preset": preset_raw,
                     "tuning_info": tuning,
                     "fps": f"{float(fps):.6f}",
+                    "gop": str(key_frame_gop(control, fps)),
+                    "idrperiod": str(key_frame_gop(control, fps)),
                 }
                 if av1_near_lossless:
                     enc_kwargs["rc"] = "constqp"

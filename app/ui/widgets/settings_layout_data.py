@@ -429,6 +429,15 @@ SETTINGS_LAYOUT_DATA: Any = {
             "default": False,
             "help": "Select to resize the video to 1920*1080 (only on 16/9 format)",
         },
+        "KeyFrameIntervalSlider": {
+            "level": 1,
+            "label": "Key Frame Interval (seconds)",
+            "min_value": "1",
+            "max_value": "10",
+            "default": "10",
+            "step": 1,
+            "help": "Sets the time between two key frames in the recorded video, whatever its frame rate. A key frame is a complete picture, and many video players can only jump from one key frame to the next. With a lower value, you can move through the recorded video in smaller steps: 1 lets you jump to any second, while 10 only lets you jump every 10 seconds. Lower values also make the recorded file larger.",
+        },
         "OpenOutputToggle": {
             "level": 1,
             "label": "Open Output Folder After Recording",
