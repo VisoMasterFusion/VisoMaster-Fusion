@@ -52,7 +52,7 @@ from app.processors.trt_model_catalog import (
     get_ordered_build_plan,
     is_model_asset_present,
 )
-from app.processors.utils import faceutil
+from app.processors.utils import faceutil, grouped_launch
 
 if TYPE_CHECKING:
     from app.processors.models_processor import ModelsProcessor
@@ -257,7 +257,7 @@ class TrtEngineBuilder:
         gc.collect()
         if torch.cuda.is_available() and torch.cuda.is_initialized():
             try:
-                torch.cuda.synchronize(getattr(mp, "gpu_id", 0))
+                grouped_launch.wait_for_card(getattr(mp, "gpu_id", 0))
             except Exception:
                 pass
             torch.cuda.empty_cache()
@@ -287,7 +287,7 @@ class TrtEngineBuilder:
         gc.collect()
         if torch.cuda.is_available() and torch.cuda.is_initialized():
             try:
-                torch.cuda.synchronize(getattr(mp, "gpu_id", 0))
+                grouped_launch.wait_for_card(getattr(mp, "gpu_id", 0))
             except Exception:
                 pass
             torch.cuda.empty_cache()
@@ -528,7 +528,7 @@ class TrtEngineBuilder:
                             model_name, swap_context
                         )
                         if torch.cuda.is_available() and torch.cuda.is_initialized():
-                            torch.cuda.synchronize(getattr(mp, "gpu_id", 0))
+                            grouped_launch.wait_for_card(getattr(mp, "gpu_id", 0))
 
                 # 4. Verify cache creation & build result.
                 final_check_path = self._resolve_onnx_path_for_cache_check(model_name)

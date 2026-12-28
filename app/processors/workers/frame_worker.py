@@ -17,6 +17,7 @@ import torchvision
 import numpy as np
 
 from app.processors.utils import faceutil
+from app.processors.utils import grouped_launch
 from app.processors.utils import platform_support
 
 from app.helpers.miscellaneous import (
@@ -288,6 +289,7 @@ class FrameWorker(threading.Thread):
                 torch.cuda.set_device(gpu_id)
             except Exception:
                 pass
+            grouped_launch.ignore_recordings()
         if self.is_pool_worker:
             # --- Pool Worker Mode ---
 

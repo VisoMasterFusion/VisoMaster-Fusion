@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import threading
+from collections import deque
 from types import SimpleNamespace
+
+import pytest
 
 from app.processors.video_utils.media_pipeline import MediaPipeline
 
@@ -81,3 +85,40 @@ def test_fps_display_is_a_noop_without_the_widget() -> None:
     pipeline._update_playback_fps_display(now_sec=2.0)
 
     assert pipeline._display_fps_ema > 0.0
+
+
+def _steady_pipeline(times, waiting=0, recording=False):
+    pipeline = MediaPipeline.__new__(MediaPipeline)
+    pipeline.vp = SimpleNamespace(  # type: ignore[assignment]
+        file_type="video", recording=recording, is_processing_segments=False
+    )
+    pipeline.state_lock = threading.RLock()
+    pipeline._ready_times = deque(times)
+    pipeline.frames_to_display = dict.fromkeys(range(waiting))
+    pipeline.target_delay_sec = 1 / 24
+    return pipeline
+
+
+def test_groups_of_frames_are_shown_at_an_even_pace() -> None:
+    # Four frames at once, every 0.4 s: 10 frames per second.
+    times = [group * 0.4 for group in range(6) for _ in range(4)]
+
+    delay = _steady_pipeline(times)._display_delay_sec()
+    assert delay == pytest.approx(0.087, abs=0.01)
+
+
+def test_the_display_catches_up_when_frames_pile_up() -> None:
+    times = [n * 0.1 for n in range(24)]
+    slow = _steady_pipeline(times, waiting=6)._display_delay_sec()
+    fast = _steady_pipeline(times, waiting=12)._display_delay_sec()
+
+    assert slow == pytest.approx(0.1)
+    assert fast == pytest.approx(0.05)
+
+
+def test_the_video_is_never_shown_faster_or_a_recording_slowed() -> None:
+    fast = _steady_pipeline([n * 0.01 for n in range(24)])
+    assert fast._display_delay_sec() == 1 / 24
+    slow = [n * 0.2 for n in range(24)]
+    assert _steady_pipeline(slow, recording=True)._display_delay_sec() == 1 / 24
+    assert _steady_pipeline(slow[:3])._display_delay_sec() == 1 / 24

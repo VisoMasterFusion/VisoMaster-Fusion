@@ -691,7 +691,7 @@ class TargetMediaCardButton(CardButton):
             media_capture = misc_helpers.open_video_capture(
                 self.media_path,
                 prefer_gpu=bool(
-                    main_window.control.get("PyNvVideoCodecDecodeToggle", True)
+                    main_window.control.get("PyNvVideoCodecDecodeToggle", False)
                 ),
                 gpu_id=getattr(
                     getattr(main_window, "models_processor", None), "gpu_id", None

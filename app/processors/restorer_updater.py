@@ -6,6 +6,7 @@ import traceback
 from typing import TYPE_CHECKING, Any, Callable, Iterable
 
 from app.processors.models_data import compound_models_mapping
+from app.processors.utils import grouped_launch
 
 if TYPE_CHECKING:
     from app.ui.main_ui import MainWindow
@@ -72,6 +73,7 @@ class RestorerUpdater:
             thread.join(CLOSE_TIMEOUT_SECONDS)
 
     def _run(self) -> None:
+        grouped_launch.ignore_recordings()
         while True:
             with self._lock:
                 request = self._request

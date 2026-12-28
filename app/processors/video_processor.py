@@ -2229,7 +2229,7 @@ class VideoProcessor(QObject):
         """Returns True when the user enabled PyNvVideoCodec GPU decoding."""
         control = getattr(self.main_window, "control", None)
         if isinstance(control, Mapping):
-            return bool(control.get("PyNvVideoCodecDecodeToggle", True))
+            return bool(control.get("PyNvVideoCodecDecodeToggle", False))
         return True
 
     def _reopen_video_capture(self, seek_frame: int = 0) -> bool:

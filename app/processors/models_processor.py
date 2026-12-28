@@ -10,7 +10,8 @@ import time
 import traceback
 import weakref
 from collections.abc import Iterable, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
+from functools import partial
 from dataclasses import dataclass
 from typing import Callable, Dict, TYPE_CHECKING, Any, Optional
 from packaging import version
@@ -41,6 +42,7 @@ from torchvision.transforms import v2
 
 from app.processors.utils import faceutil
 from app.processors.utils import gpu_memory
+from app.processors.utils import grouped_launch
 from app.processors.utils import platform_support
 from app.processors.utils import trt_rtx
 from app.processors.utils.trt_rtx_repairs import gpen_fp32
@@ -310,6 +312,7 @@ class ModelsProcessor(QtCore.QObject):
                 Defaults to the best backend this machine actually has.
         """
         super().__init__()
+        grouped_launch.ignore_recordings()  # The thread of the window
         self.main_window = main_window
         self.gpu_id = getattr(main_window, "gpu_id", 0)
         self._nvidia_smi_missing = False
@@ -3542,6 +3545,15 @@ class ModelsProcessor(QtCore.QObject):
                 # Phase 4A: Attach a dedicated per-session CUDA stream + async EP mode
                 # ONLY for actual in-process CUDA/TRT loads (never for _run_build_probe).
                 session_cuda_stream: Any = None
+                # A recorded model needs its memory for itself, and its engine built.
+                is_grouped_load = (
+                    is_tensorrt_load
+                    and canonical_name in grouped_launch.TENSORRT_MODELS
+                    and not model_trt_options.get("trt_dump_ep_context_model", False)
+                    and not model_trt_options.get(
+                        "trt_context_memory_sharing_enable", False
+                    )
+                )
                 session_providers: list[Any] = list(model_providers)
                 if (
                     device_type_snapshot == "cuda"
@@ -3550,7 +3562,11 @@ class ModelsProcessor(QtCore.QObject):
                     and hasattr(session_options, "add_session_config_entry")
                 ):
                     try:
-                        session_cuda_stream = torch.cuda.Stream(device=gpu_id_snapshot)
+                        session_cuda_stream = (
+                            trt_rtx.own_stream(gpu_id_snapshot)
+                            if is_rtx_load or is_grouped_load
+                            else torch.cuda.Stream(device=gpu_id_snapshot)
+                        )
                         stream_handle_str = str(int(session_cuda_stream.cuda_stream))
                         cloned_providers: list[Any] = []
                         for p in model_providers:
@@ -3619,6 +3635,9 @@ class ModelsProcessor(QtCore.QObject):
                                 "session.disable_synchronize_execution_providers", "1"
                             )
 
+                    worker = getattr(self.main_window, "function_worker", None)
+                    gate = getattr(worker, "_ort_inference_gate", None)
+
                     with self._rtx_build_window(canonical_name) as on_stage:
                         return trt_rtx.create_session(
                             canonical_name,
@@ -3631,10 +3650,60 @@ class ModelsProcessor(QtCore.QObject):
                             else str(int(session_cuda_stream.cuda_stream)),
                             precision=target_precision,
                             on_stage=on_stage,
+                            alone=partial(gate, exclusive=True)
+                            if callable(gate)
+                            else nullcontext,
                         )
+
+                def _create_grouped_session(stream: Any) -> Any:
+                    def _open(graph: bool = True) -> Any:
+                        return onnxruntime.InferenceSession(
+                            session_load_path,
+                            sess_options=session_options,
+                            providers=[
+                                (p[0], {**p[1], "trt_cuda_graph_enable": graph})
+                                if isinstance(p, tuple)
+                                and p[0] == "TensorrtExecutionProvider"
+                                else p
+                                for p in session_providers
+                            ],
+                        )
+
+                    worker = getattr(self.main_window, "function_worker", None)
+                    gate = getattr(worker, "_ort_inference_gate", None)
+                    alone = (
+                        partial(gate, exclusive=True) if callable(gate) else nullcontext
+                    )
+                    names = ("batch", "batch_size", "N", "None", "unk__358")
+                    sizes = dict.fromkeys(names, 1)
+                    outputs = None
+                    if canonical_name in grouped_launch.MEASURED_FIRST:
+                        outputs = grouped_launch.output_sizes(
+                            _open(graph=False), gpu_id_snapshot, alone, sizes
+                        )
+                    return grouped_launch.group_launches(
+                        _open(),
+                        gpu_id_snapshot,
+                        int(stream.cuda_stream),
+                        alone,
+                        sizes,
+                        partial(_open, graph=False),
+                        outputs,
+                    )
 
                 def _create_ort_session() -> tuple[Any, Any]:
                     nonlocal session_cuda_stream, session_load_path
+                    if is_grouped_load and session_cuda_stream is not None:
+                        try:
+                            return (
+                                _create_grouped_session(session_cuda_stream),
+                                session_cuda_stream,
+                            )
+                        except Exception as group_err:
+                            print(
+                                f"[WARN] {canonical_name} runs without a CUDA graph: "
+                                f"{group_err}"
+                            )
                     if is_rtx_load:
                         try:
                             return _create_rtx_session(), session_cuda_stream
@@ -3716,6 +3785,7 @@ class ModelsProcessor(QtCore.QObject):
                     load_outcome: Dict[str, Any] = {}
 
                     def _load_session_worker() -> None:
+                        grouped_launch.ignore_recordings()
                         try:
                             inst, stream_obj = _create_ort_session()
                             load_outcome["instance"] = inst
@@ -4236,6 +4306,7 @@ class ModelsProcessor(QtCore.QObject):
                 dfm_outcome: Dict[str, Any] = {}
 
                 def _load_dfm_worker() -> None:
+                    grouped_launch.ignore_recordings()
                     try:
                         dfm_outcome["instance"] = DFMModel(
                             model_path,
@@ -5211,6 +5282,7 @@ class ModelsProcessor(QtCore.QObject):
         def _execute_confirmed_unloads(
             items: list[tuple[str, str, int | None]],
         ) -> None:
+            grouped_launch.ignore_recordings()
             unload_lock = getattr(self, "_deferred_unload_lock", None)
             with unload_lock if unload_lock is not None else ExitStack():
                 for model_name, m_type, expected_sid in items:

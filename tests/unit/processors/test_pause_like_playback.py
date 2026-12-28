@@ -256,6 +256,48 @@ def test_a_frame_playback_did_not_reach_starts_from_nothing(media, frame):
     assert paused._own_tracking == {}  # a tracker of its own, that has seen nothing
 
 
+def test_each_step_of_a_frame_searched_ahead_is_remembered():
+    playback = make_detector()
+    playback.remember_frame("clip.mp4", 7, CONTROL, playback.TRACKING_STATE)
+    playback._smoothed_kps = {1: "frame 6"}  # frame 6 is finished only now
+    playback._next_local_track_id = 9
+    playback.remember_frame("clip.mp4", 7, CONTROL, playback.SMOOTHING_STATE)
+    paused = make_detector()
+    paused.recall_frame(playback, "clip.mp4", 7, CONTROL)
+    assert paused._smoothed_kps == {1: "frame 6"}
+    assert paused._next_local_track_id == -1
+
+
+def test_a_frame_tracked_before_a_reset_leaves_nothing_behind():
+    detector = make_detector()
+
+    def steps(value):
+        yield
+        yield
+        detector._smoothed_kps[1] = value
+        return FOUND
+
+    for reset in (False, True):
+        frame = steps("before")
+        tracked_at = detector.resets
+        next(frame)
+        detector.landmark_step(frame)
+        if reset:
+            detector.reset_state()
+        assert detector.smoothing_step(frame, tracked_at) is FOUND
+        assert detector._smoothed_kps == ({} if reset else {1: "before"})
+
+
+def test_a_frame_with_no_step_to_do_gives_nothing():
+    detector = make_detector()
+    steps = detector.track_step(
+        frame_rgb=np.zeros((8, 8, 3), np.uint8),
+        local_control_for_worker={"VR180ModeEnableToggle": True},
+    )
+    detector.landmark_step(steps)
+    assert detector.smoothing_step(steps) is None
+
+
 def test_only_the_last_frames_are_kept():
     playback = make_detector()
     for number in range(200):
