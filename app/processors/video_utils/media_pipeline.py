@@ -1330,7 +1330,8 @@ class MediaPipeline(QObject):
                 return
             search = None
             if item is not None:
-                control = self.feeder_control
+                with self.state_lock:
+                    control = fast_state_copy(self.feeder_control)
                 swapping = control is not None and (
                     control.get("swap_enabled", True)
                     or control.get("edit_enabled", False)
@@ -1411,12 +1412,16 @@ class MediaPipeline(QObject):
         cached_shape_for_limit: Optional[Tuple[Tuple[int, ...], bool]] = None
         dynamic_buffer_limit: int = self.vp.max_display_buffer_size
 
+        def current_settings() -> Any:
+            control = self.feeder_control
+            return settings_key(control) if isinstance(control, Mapping) else None
+
         prefetcher = DetectionPrefetcher(
-            self.vp.sequential_detector, device_type, gpu_id
+            self.vp.sequential_detector, device_type, gpu_id, current_settings
         )
         frames_ahead: deque[tuple[Any, Any]] = deque()
-        # Tracked frames that wait for their landmarks: (task, steps, future).
-        unfinished: deque[tuple[tuple, Any, Any]] = deque()
+        # Tracked frames that wait for their landmarks: (task, steps, future, resets).
+        unfinished: deque[tuple[tuple, Any, Any, int]] = deque()
         last_settings: Any = None
         search_limit = 0
 
@@ -1453,13 +1458,17 @@ class MediaPipeline(QObject):
         def finish_frames(keep: int) -> None:
             """Smooths and hands over the frames whose landmarks are there; waits for
             them while more than ``keep`` frames are unfinished."""
+            detector = self.vp.sequential_detector
             while unfinished and stop_flag_check():
-                task, steps, landmarks = unfinished[0]
+                task, steps, landmarks, tracked_at = unfinished[0]
                 if len(unfinished) <= keep and not landmarks.done():
                     return
-                landmarks.result()
                 unfinished.popleft()
-                bundle = self.vp.sequential_detector.smoothing_step(steps)
+                landmarks.result()
+                detector.remember_frame(
+                    self.vp.media_path, task[0], task[3], detector.SMOOTHING_STATE
+                )
+                bundle = detector.smoothing_step(steps, tracked_at)
                 hand_over((*task, bundle))
 
         while stop_flag_check():
@@ -1494,6 +1503,7 @@ class MediaPipeline(QObject):
                     and frame_num_to_process != prev_frame_num + 1
                 )
                 if is_non_contiguous:
+                    finish_frames(0)  # they belong to the pictures before the jump
                     self.vp.sequential_detector.reset_state()
                     from app.processors import iris_color
 
@@ -1566,6 +1576,7 @@ class MediaPipeline(QObject):
                             last_mem_check_time = current_time
 
                         if not is_ram_safe or not is_vram_safe:
+                            search_limit = 0  # starts again with one frame
                             time.sleep(0.05)
                             continue
 
@@ -1757,7 +1768,15 @@ class MediaPipeline(QObject):
                         and frame_tensor_gpu is None
                         and settings == ahead.settings == last_settings
                     ):
-                        steps = self.vp.sequential_detector.track_step(
+                        detector = self.vp.sequential_detector
+                        detector.remember_frame(
+                            self.vp.media_path,
+                            frame_num_to_process,
+                            local_control_for_worker,
+                            detector.TRACKING_STATE,
+                        )
+                        tracked_at = detector.resets
+                        steps = detector.track_step(
                             frame_rgb=frame_rgb_cpu,
                             local_control_for_worker=local_control_for_worker,
                             local_params_for_worker=local_params_for_worker,
@@ -1775,6 +1794,7 @@ class MediaPipeline(QObject):
                                 ),
                                 steps,
                                 prefetcher.submit_landmarks(steps),
+                                tracked_at,
                             )
                         )
                         continue
@@ -1782,6 +1802,11 @@ class MediaPipeline(QObject):
                     finish_frames(0)
                     last_settings = settings
                     if callable(run_bundle_fn):
+                        self.vp.sequential_detector.remember_frame(
+                            self.vp.media_path,
+                            frame_num_to_process,
+                            local_control_for_worker,
+                        )
                         detections_bundle = run_bundle_fn(
                             frame_rgb=frame_rgb_cpu,
                             local_control_for_worker=local_control_for_worker,

@@ -151,6 +151,73 @@ def test_sizes_known_at_the_call_choose_the_recording():
     assert [shapes["x"][2] for shapes in asked] == [512, 640]
 
 
+def test_binding_refuses_another_type_or_a_smaller_result():
+    """The copy would read or write outside of the memory of the caller."""
+    binding = _binding({"x": torch.zeros(1, 3), "y": torch.zeros(1, 4)})
+    binding.bind_input("x", "cuda", 0, np.float32, [1, 3], 1234)
+    binding.bind_output("y", "cuda", 0, np.float32, [1, 4], 1234)
+    with pytest.raises(ValueError):
+        binding.bind_input("x", "cuda", 0, np.float16, [1, 3], 1234)
+    with pytest.raises(ValueError):
+        binding.bind_output("y", "cuda", 0, np.float32, [1, 2], 1234)
+    with pytest.raises(ValueError):
+        binding.bind_output("y", "cuda", 0, np.float64, [1, 4], 1234)
+
+
+def test_other_sizes_replace_the_recording_even_for_what_is_already_bound(monkeypatch):
+    """The denoiser with a CFG scale: two sizes at each step."""
+    opened, copies = [], []
+
+    class Session:
+        def __init__(self, kind):
+            self._sess = SimpleNamespace(kind=kind)
+
+        def get_inputs(self):
+            return [_value("x", [1, "n"])]
+
+        def get_outputs(self):
+            return [_value("y", [1, 1])]
+
+    def record(session, gpu_id, given, alone, runs=4, open_plain=None):
+        kind = session._sess.kind
+        return grouped_launch._Recorded(
+            {"x": torch.zeros(given["x"]), "y": torch.zeros(1, 1)},
+            lambda options: copies.append(kind),
+        )
+
+    def open_plain():
+        opened.append(session._sess)  # the recorded one must be gone already
+        if len(opened) == 1:
+            raise RuntimeError("no memory left")
+        return Session("plain")
+
+    def copy(*arguments):
+        return 0
+
+    monkeypatch.setattr(grouped_launch, "_copies", lambda: (copy, copy))
+    monkeypatch.setattr(grouped_launch, "_record", record)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda gpu_id: None)
+    session = Session("recorded")
+    grouped_launch.group_launches(session, 0, 1, open_plain=open_plain)
+
+    def bind(size):
+        binding = session.io_binding()
+        binding.bind_input("x", "cuda", 0, np.float32, [1, size], 1234)
+        binding.bind_output("y", "cuda", 0, np.float32, [1, 1], 1234)
+        return binding
+
+    first = bind(4)
+    session.run_with_iobinding(first)
+    with pytest.raises(RuntimeError, match="no memory left"):
+        bind(1)
+    with pytest.raises(RuntimeError, match="loaded again"):
+        session.run_with_iobinding(first)
+    second = bind(1)  # there is memory again
+    session.run_with_iobinding(first)
+    session.run_with_iobinding(second)
+    assert opened == [None, None] and copies == ["recorded", "plain", "plain"]
+
+
 def test_a_number_can_be_a_list_of_one():
     """VQFR: its fidelity has no dimension in the file, the caller sends [1]."""
     binding = _binding({"ratio": torch.zeros(())})

@@ -502,17 +502,24 @@ def create_session(
     onnx_path = _file_in_precision(model_name, onnx_path, cache_dir, precision, gpu_id)
     on_stage("Building the TensorRT RTX engine...")
 
-    session_options = onnxruntime.SessionOptions()
-    configure(session_options)
-    for size_name, size in FIXED_SIZES.get(model_name, {}).items():
-        session_options.add_free_dimension_override_by_name(size_name, size)
-    session_options.add_provider_for_devices([device], options)
-    session_options.add_provider("CUDAExecutionProvider", cuda)
-    session = onnxruntime.InferenceSession(onnx_path, sess_options=session_options)
-    if EP_NAME not in session.get_providers():
-        raise RuntimeError(f"TensorRT RTX did not take any part of {model_name}.")
+    def open_session() -> Any:
+        session_options = onnxruntime.SessionOptions()
+        configure(session_options)
+        for size_name, size in FIXED_SIZES.get(model_name, {}).items():
+            session_options.add_free_dimension_override_by_name(size_name, size)
+        session_options.add_provider_for_devices([device], options)
+        session_options.add_provider("CUDAExecutionProvider", cuda)
+        session = onnxruntime.InferenceSession(onnx_path, sess_options=session_options)
+        if EP_NAME not in session.get_providers():
+            raise RuntimeError(f"TensorRT RTX did not take any part of {model_name}.")
+        return session
+
     if grouped and stream_handle is not None:
-        return grouped_launch.group_launches(
-            session, gpu_id, int(stream_handle), alone
-        )
-    return _own_output_memory(session, gpu_id)
+        try:
+            return grouped_launch.group_launches(
+                open_session(), gpu_id, int(stream_handle), alone
+            )
+        except Exception as error:
+            print(f"[WARN] {model_name} runs without a CUDA graph: {error}")
+        options["enable_cuda_graph"] = "0"
+    return _own_output_memory(open_session(), gpu_id)

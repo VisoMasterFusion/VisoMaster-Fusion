@@ -9,6 +9,7 @@ writes at the same addresses, and the pictures are copied there and back on the 
 
 import ctypes
 import gc
+import math
 import os
 import threading
 import weakref
@@ -72,7 +73,6 @@ TENSORRT_MODELS: frozenset[str] = frozenset(
         "DeoldifyVideo",
         "DDColorArt",
         "DDcolor",
-        "FaceReaging",
     }
 )
 
@@ -127,6 +127,16 @@ def ignore_recordings() -> None:
     _THREAD.ready = not error
 
 
+def wait_for_card(gpu_id: int) -> None:
+    """``torch.cuda.synchronize``, once no model is being recorded: the driver refuses
+    it then, for all threads. Not for a thread that keeps the other models from running:
+    nothing is recorded meanwhile."""
+    import torch
+
+    with _RECORDING:
+        torch.cuda.synchronize(gpu_id)
+
+
 def own_stream(gpu_id: int) -> Any:
     """A stream that nothing else uses.
 
@@ -171,6 +181,19 @@ class _Recorded:
         self.memory = memory
         self.run = run
 
+    def check(self, name: str, element_type: Any, count: int) -> None:
+        """The copies move as many bytes as here, whatever the caller gives."""
+        import numpy as np
+
+        expected = self.memory[name]
+        kind = str(expected.dtype).removeprefix("torch.")
+        given = kind if element_type is None else np.dtype(element_type).name
+        if given != kind or count != expected.numel():
+            raise ValueError(
+                f"{name}: {expected.numel()} values in {kind} were expected, not "
+                f"{count} in {given}."
+            )
+
 
 class _Binding:
     """What the callers use of ``onnxruntime.IOBinding``; keeps the addresses only.
@@ -187,6 +210,7 @@ class _Binding:
         self.recorded = recorded
         self._choose = choose
         self._shapes: dict[str, tuple[int, ...]] = {}
+        self._types: dict[str, Any] = {}
         self.inputs: dict[str, int] = {}
         self.cpu_inputs: dict[str, Any] = {}
         self.outputs: dict[str, tuple[int, Any]] = {}
@@ -201,6 +225,9 @@ class _Binding:
         buffer_ptr: int,
     ) -> None:
         self._shapes[name] = tuple(shape)
+        self._types[name] = element_type
+        if self.recorded is not None:
+            self.recorded.check(name, element_type, math.prod(shape))
         expected = (
             list(shape)
             if self.recorded is None
@@ -240,6 +267,10 @@ class _Binding:
     ) -> None:
         if self.recorded is None and self._choose is not None:
             self.recorded = self._choose(self._shapes)
+            for given, sizes in self._shapes.items():
+                self.recorded.check(given, self._types[given], math.prod(sizes))
+        if buffer_ptr is not None and self.recorded is not None and shape is not None:
+            self.recorded.check(name, element_type, math.prod(shape))
         own = None
         if buffer_ptr is None:
             import torch
@@ -253,6 +284,7 @@ class _Binding:
         self.inputs.clear()
         self.cpu_inputs.clear()
         self._shapes.clear()
+        self._types.clear()
         if self._choose is not None:
             self.recorded = None
 
@@ -365,6 +397,10 @@ def _record(
     )
 
 
+def _not_loaded(options: Any) -> None:
+    raise RuntimeError("This model could not be loaded again.")
+
+
 def _is_known(shape: Any) -> bool:
     return all(isinstance(size, int) and size > 0 for size in shape)
 
@@ -388,6 +424,8 @@ def group_launches(
     If others come later, the session without graphs replaces it for all sizes, because
     two recordings of a big model would take twice the VRAM.
     """
+    import torch
+
     on_card, to_card = _copies()
     sizes = sizes or {}
     shapes = {
@@ -423,12 +461,22 @@ def group_launches(
                 except Exception as error:
                     print(f"[WARN] No CUDA graph for this model: {error}")
             if not replaced:
-                known.clear()
-                owner()._sess = None  # frees the recorded one first
-                gc.collect()
-                owner()._sess = open_plain()._sess
+                # Nobody runs the recorded one while it is replaced, and what is
+                # already bound to it goes on with the other one.
+                with alone():
+                    torch.cuda.synchronize(gpu_id)
+                    for used in known.values():
+                        used.run = _not_loaded
+                    owner()._sess = None  # frees the recorded one first
+                    gc.collect()
+                    owner()._sess = open_plain()._sess
+                    for sizes_of, used in known.items():
+                        same = dict(zip(shapes, sizes_of))
+                        plain = _record(owner(), gpu_id, same, nullcontext, runs=0)
+                        used.memory, used.run = plain.memory, plain.run
                 replaced = True
-            known[key] = _record(owner(), gpu_id, given, nullcontext, runs=0)
+            if key not in known:
+                known[key] = _record(owner(), gpu_id, given, nullcontext, runs=0)
             return known[key]
 
     def move(target: int, source: int, size: int, copy: Any = on_card) -> None:

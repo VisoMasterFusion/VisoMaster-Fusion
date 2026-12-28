@@ -150,9 +150,99 @@ class SequentialDetector:
         # without ever blocking the GUI thread on GPU inference.
         self._run_lock = threading.RLock()
         self._pending_reset = threading.Event()
+        self._resets = 0
+        # What was known before each of the last frames of playback, see remember_frame
+        self._frame_memory: Dict[Tuple[Any, int], Tuple[Any, Dict[str, Any]]] = {}
+        # The state of the face tracker to start from. None: the tracker of playback.
+        self._own_tracking: Optional[Dict[str, Any]] = None
+
+    # What the last step of run_bundle() carries over from one frame to the next
+    SMOOTHING_STATE = (
+        "_smoothed_kps",
+        "_smoothed_dense_kps",
+        "_smoothed_dense_kps_203",
+        "_dense_kps_203_misses",
+        "_smoothed_track_missed",
+    )
+    # What its first step carries over
+    TRACKING_STATE = (
+        "_last_rotation_key",
+        "_last_smoothing_config",
+        "_temporal_memory",
+        "_track_identity_memory",
+        "_next_local_track_id",
+        "_last_local_track_bboxes",
+    )
+    # Playback searches faces ahead of the frame on screen
+    _FRAME_MEMORY_SIZE = 128
+    # What is carried over cannot be used any more once one of these has changed
+    _MEMORY_SETTINGS = (
+        "FaceTrackingEnableToggle",
+        "ByteTrackTrackThreshSlider",
+        "ByteTrackMatchThreshSlider",
+        "ByteTrackTrackBufferSlider",
+        "RecognitionModelSelection",
+        "GlobalInputResizeToggle",
+        "GlobalInputResizeSizeSelection",
+    )
+
+    def _memory_made_with(self, control: Mapping[str, Any]) -> Tuple[Any, ...]:
+        settings = tuple(control.get(name) for name in self._MEMORY_SETTINGS)
+        return settings, tuple(self.main_window.target_faces)
+
+    def remember_frame(
+        self,
+        media: Any,
+        frame_number: int,
+        control: Mapping[str, Any],
+        names: Tuple[str, ...] = TRACKING_STATE + SMOOTHING_STATE,
+    ) -> None:
+        """Keep what is known before ``run_bundle`` for this frame.
+
+        Playback keeps a hidden face for a few frames thanks to the previous ones.
+        A frame searched again on pause needs the same memory to show the same swap.
+        When several frames are searched at the same time, each step has its ``names``.
+        """
+        memory = self._frame_memory
+        made_with = self._memory_made_with(control)
+        with self._run_lock:
+            if self._pending_reset.is_set():
+                self._pending_reset.clear()
+                self._apply_reset_locked()
+            known = {name: copy.deepcopy(getattr(self, name)) for name in names}
+            before = memory.pop((media, frame_number), None)
+            if names == self.SMOOTHING_STATE:
+                if before is not None and before[0] == made_with:
+                    known = {**before[1], **known}
+            else:
+                worker = self.main_window.function_worker
+                known["_own_tracking"] = worker.copy_face_tracking()
+            memory[(media, frame_number)] = (made_with, known)
+            while len(memory) > self._FRAME_MEMORY_SIZE:
+                del memory[next(iter(memory))]
+
+    def recall_frame(
+        self,
+        playback: "SequentialDetector",
+        media: Any,
+        frame_number: int,
+        control: Mapping[str, Any],
+    ) -> None:
+        """Start from what ``playback`` knew before this frame, if it was there.
+
+        The tracker of playback is not used any more: refreshing the same frame must
+        not change it.
+        """
+        self._own_tracking = {}
+        made_with, known = playback._frame_memory.get((media, frame_number), (None, {}))
+        if made_with != self._memory_made_with(control):
+            return
+        for name, value in known.items():
+            setattr(self, name, copy.deepcopy(value))
 
     def _apply_reset_locked(self) -> None:
         """Clear all temporal smoothing/tracking state. Caller MUST hold ``self._run_lock``."""
+        self._resets += 1
         self.last_detected_faces.clear()
         self._smoothed_kps.clear()
         self._smoothed_dense_kps.clear()
@@ -179,7 +269,9 @@ class SequentialDetector:
         self._last_frame_face_metadata = []
         self._last_frame_head_bboxes = None
 
-        if hasattr(self.main_window, "function_worker") and hasattr(
+        if self._own_tracking is not None:
+            self._own_tracking = {}  # the tracker of playback is left alone
+        elif hasattr(self.main_window, "function_worker") and hasattr(
             self.main_window.function_worker, "reset_face_tracker"
         ):
             self.main_window.function_worker.reset_face_tracker()
@@ -1001,18 +1093,30 @@ class SequentialDetector:
     def track_step(self, **arguments: Any) -> BundleSteps:
         steps = self._bundle_steps(**arguments)
         with self._tracking_turn():
-            next(steps)
+            next(steps, None)
         return steps
 
     @staticmethod
     @torch.no_grad()
     def landmark_step(steps: BundleSteps) -> None:
-        next(steps)
+        next(steps, None)
 
     @torch.no_grad()
-    def smoothing_step(self, steps: BundleSteps) -> Optional[FrameDetections]:
+    def smoothing_step(
+        self, steps: BundleSteps, tracked_at: Optional[int] = None
+    ) -> Optional[FrameDetections]:
+        """``tracked_at``: ``resets`` when the frame was tracked. After a reset, what
+        an older frame gives must not be the start of the next ones."""
         with self._tracking_turn():
-            return self._finish_steps(steps)
+            found = self._finish_steps(steps)
+            if tracked_at is not None and tracked_at != self._resets:
+                for name in self.SMOOTHING_STATE:
+                    getattr(self, name).clear()
+            return found
+
+    @property
+    def resets(self) -> int:
+        return self._resets
 
     def _bundle_steps(
         self,
@@ -1288,6 +1392,8 @@ class SequentialDetector:
         }
         if ahead is not None:
             det_call_kwargs["raw_detections"] = ahead.raw_detections
+        if self._own_tracking is not None:
+            det_call_kwargs["tracking"] = self._own_tracking
         try:
             det_res = self.main_window.function_worker.run_detect(
                 detect_input_tensor, detect_mode, **det_call_kwargs

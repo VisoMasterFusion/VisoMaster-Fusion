@@ -13,6 +13,7 @@ from app.processors.restorer_updater import (
     finish_restorer_update,
     is_restorer_update_pending,
 )
+from app.processors.utils import grouped_launch
 from app.processors.workers.frame_worker import FrameWorker
 from app.helpers.typing_helper import ControlTypes, FacesParametersTypes
 from app.processors.video_utils.recovery_session import exit_on_cuda_error
@@ -335,7 +336,7 @@ class WorkerPoolManager(QObject):
                         stream.synchronize()
                     except Exception as e:
                         exit_on_cuda_error(e)
-                self._run_cuda_cleanup(lambda: torch.cuda.synchronize(gpu_id))
+                self._run_cuda_cleanup(lambda: grouped_launch.wait_for_card(gpu_id))
 
             gc.collect()
             # PROTECTED: Only empty cache if CUDA is already awake.

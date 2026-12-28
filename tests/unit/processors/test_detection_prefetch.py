@@ -69,6 +69,24 @@ def test_the_settings_are_those_of_the_submission(prefetcher):
         search.result(5)
 
 
+def test_a_search_for_a_replaced_model_is_skipped():
+    current = [settings_key({"DetectorModelSelection": "SCRFD"})]
+    prefetcher = DetectionPrefetcher(_Detector(), "cpu", 0, lambda: current[0])
+    old, new = {"DetectorModelSelection": "RetinaFace"}, {
+        "DetectorModelSelection": "SCRFD"
+    }
+    assert prefetcher.submit(FRAME, old).result(5) is None
+    assert prefetcher.submit(FRAME + 4, new).result(5) == 4
+    prefetcher.close()
+
+
+@pytest.mark.parametrize(
+    "name", ["VR180ModeEnableToggle", "ManualRotationEnableToggle"]
+)
+def test_turning_the_picture_during_playback_changes_the_settings(name):
+    assert settings_key({name: False}) != settings_key({name: True})
+
+
 def test_settings_key_follows_the_detector_only():
     control = {"DetectorScoreSlider": 50, "AutoRotationToggle": True}
     assert settings_key(control) == settings_key({**control, "FaceBlurSlider": 3})

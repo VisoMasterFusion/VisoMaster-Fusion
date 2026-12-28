@@ -1,7 +1,8 @@
 from contextlib import contextmanager
+from functools import partial
 import gc
 import time
-from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional, Tuple
 import weakref
 
 import numpy as np
@@ -769,10 +770,15 @@ class FunctionWorker:
         landmark_score: float = 0.5,
         from_points: bool = False,
         rotation_angles: Optional[List[int]] = None,
+        tracking: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
     ) -> Any:
+        """``tracking``: use another tracker, that starts from this state."""
         rotation_angles = rotation_angles or [0]
-        return self.face_detectors.run_detect(
+        run_detect: Callable[..., Any] = self.face_detectors.run_detect
+        if tracking is not None:
+            run_detect = partial(self.face_detectors.run_detect_from, tracking)
+        return run_detect(
             img,
             detect_mode,
             max_num,
@@ -879,6 +885,9 @@ class FunctionWorker:
     def reset_face_tracker(self) -> None:
         """Thread-safe facade to reset the face tracking state."""
         self.face_detectors.reset_tracker()
+
+    def copy_face_tracking(self) -> dict[str, Any]:
+        return self.face_detectors.copy_tracking()
 
     def get_last_track_ids(self) -> list[int | None]:
         """Return per-face ByteTrack IDs aligned with the latest ``run_detect`` call."""

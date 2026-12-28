@@ -8,7 +8,7 @@ in order, in ``SequentialDetector``, which uses the results when they are there.
 
 import contextlib
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -42,6 +42,10 @@ _SETTINGS = (
     "DetectFromPointsToggle",
     "FaceTrackingEnableToggle",
     "RecognitionModelSelection",
+    # Not searched in advance: a marker can turn them on while frames are waiting.
+    "VR180ModeEnableToggle",
+    "ManualRotationEnableToggle",
+    "ManualRotationAngleSlider",
 )
 
 
@@ -60,8 +64,15 @@ class DetectionsAhead:
 
 
 class DetectionPrefetcher:
-    def __init__(self, detector: "SequentialDetector", device_type: str, gpu_id: int):
+    def __init__(
+        self,
+        detector: "SequentialDetector",
+        device_type: str,
+        gpu_id: int,
+        current_settings: Callable[[], tuple[Any, ...] | None] = lambda: None,
+    ):
         self._detector = detector
+        self._current_settings = current_settings
         self._gpu_id = gpu_id
         self._use_cuda = device_type == "cuda" and torch.cuda.is_available()
         self._streams = threading.local()
@@ -98,6 +109,9 @@ class DetectionPrefetcher:
     def _search(
         self, frame_bgr: numpy.ndarray, control: dict
     ) -> DetectionsAhead | None:
+        current = self._current_settings()
+        if current is not None and current != settings_key(control):
+            return None  # it would load the model that was just replaced
         with torch.no_grad(), self._own_stream():
             return self._detector.search_ahead(frame_bgr, control)
 

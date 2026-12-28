@@ -608,6 +608,73 @@ class FrameWorker(threading.Thread):
                 return np.ascontiguousarray(bgr_hwc.cpu().numpy())
         return bgr_hwc.numpy().copy()
 
+    def _detect_like_playback(self, control: dict[str, Any]) -> None:
+        """Find the faces of a stopped video frame with the search used by playback.
+
+        The single-frame search shrinks the frame another way and forgets the previous
+        frames. The landmarks land elsewhere and a hidden face is lost, so the swap
+        changed on pause and no longer showed what a recording contains.
+
+        VR180 has its own search.
+        """
+        vp = self.video_processor
+        searched = (
+            self.main_window.target_faces
+            and (control.get("swap_enabled") or control.get("edit_enabled"))
+        ) or (
+            control.get("ShowAllDetectedFacesBBoxToggle")
+            or control.get("ShowByteTrackBBoxToggle")
+        )
+        if (
+            vp.file_type != "video"
+            or not isinstance(self.frame, np.ndarray)
+            or control.get("VR180ModeEnableToggle")
+            or not searched
+        ):
+            return
+        from app.processors.video_utils.sequential_detector import SequentialDetector
+
+        # Playback searches in VRAM when it decodes there, with another downscale.
+        frame_tensor = None
+        if getattr(vp.media_capture, "is_gpu_backed", False):
+            frame_tensor = (
+                torch.from_numpy(self.frame)
+                .to(self.models_processor.device)
+                .permute(2, 0, 1)
+                .contiguous()
+            )
+        # A detector of its own: refreshing the same frame must not change the state of
+        # playback.
+        detector = SequentialDetector(self.main_window)
+        # The first frame of a recording comes here too: like the next ones, it knows
+        # nothing of what was played before.
+        recording = vp.recording or vp.is_processing_segments
+        detector.recall_frame(
+            vp.sequential_detector,
+            None if recording else vp.media_path,
+            self.frame_number,
+            control,
+        )
+        found = detector.run_bundle(
+            frame_rgb=self.frame if frame_tensor is None else None,
+            local_control_for_worker=control,
+            local_params_for_worker=self.parameters,
+            is_master_edit_active=bool(control.get("edit_enabled")),
+            frame_tensor=frame_tensor,
+            frame_number=self.frame_number,
+        )
+        if found is None:
+            return
+        self.precomputed_bboxes = found.bboxes
+        self.precomputed_kpss_5 = found.kpss_5
+        self.precomputed_kpss = found.kpss
+        self.precomputed_kpss_203 = found.kpss_203
+        self.precomputed_embeddings = found.embeddings
+        self.precomputed_face_metadata = found.face_metadata
+        self.precomputed_head_bboxes = found.head_bboxes
+        self.precomputed_all_bboxes = found.all_detected_bboxes
+        self.precomputed_all_kpss_5 = found.all_detected_kpss_5
+
     def process_and_emit_task(self) -> None:
         """
         Processes self.frame using the configured parameters and emits the result signal.
@@ -703,6 +770,9 @@ class FrameWorker(threading.Thread):
                         and not self.frame.flags["C_CONTIGUOUS"]
                     ):
                         self.frame = np.ascontiguousarray(self.frame)
+
+                    if self.is_single_frame:
+                        self._detect_like_playback(local_control_state)
 
                     # Process Frame: returns CUDA [3, H, W] RGB uint8 when keep_output_on_gpu,
                     # otherwise CPU C-contiguous BGR uint8 numpy array.
