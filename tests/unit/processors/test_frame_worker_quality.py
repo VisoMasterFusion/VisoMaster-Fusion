@@ -631,13 +631,14 @@ def test_dfm_missing_model_dark_uint8_and_itex_prev_face_handling():
     # Dark uint8 DFM output (pixel value 1) must NOT blow out to 255
     dark_u8_celeb = torch.ones((64, 64, 3), dtype=torch.uint8)
     fake_dfm = SimpleNamespace(
-        _cached_dfm_res=512,
+        get_input_res=lambda: (64, 64),
         convert=lambda *_a, **_k: (dark_u8_celeb, None, None),
     )
     params = {
         "PreSwapSharpnessDecimalSlider": 1.0,
         "DFMAmpMorphSlider": 75,
         "DFMRCTColorToggle": False,
+        "DFMMaskToggle": False,
     }
     in_f = torch.full((64, 64, 3), 0.5, dtype=torch.float32)
     swap_dark, _ = pp.get_swapped_and_prev_face(
@@ -655,7 +656,7 @@ def test_dfm_missing_model_dark_uint8_and_itex_prev_face_handling():
 
     # itex == 0 short-circuits without calling convert; itex == 1 preserves prev_face
     dfm_mock = MagicMock()
-    dfm_mock._cached_dfm_res = 512
+    dfm_mock.get_input_res.return_value = (64, 64)
     dfm_mock.convert.return_value = (
         torch.full((64, 64, 3), 200.0, dtype=torch.float32),
         None,

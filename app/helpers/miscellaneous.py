@@ -465,7 +465,7 @@ class DFMModelManager:
             return
 
         for dfm_file in os.listdir(self.models_path):
-            if dfm_file.endswith((".dfm", ".onnx")):
+            if dfm_file.lower().endswith((".dfm", ".onnx")):
                 self.models_data[dfm_file] = os.path.join(self.models_path, dfm_file)
 
     def get_models_data(self) -> dict:

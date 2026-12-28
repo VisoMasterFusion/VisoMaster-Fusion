@@ -3985,6 +3985,8 @@ class ModelsProcessor(QtCore.QObject):
                 existing = self.dfm_models.get(dfm_model)
                 if existing:
                     return existing
+                if dfm_model in getattr(self, "_dfm_not_loaded", ()):
+                    return None  # Already said: do not read the file at each frame
 
                 dfm_events = getattr(self, "_dfm_load_events", None)
                 if dfm_events is None:
@@ -4012,6 +4014,9 @@ class ModelsProcessor(QtCore.QObject):
                     providers_snapshot = copy.deepcopy(self.providers)
                     device_snapshot = self.device
                     gpu_id_snapshot = getattr(self, "gpu_id", 0)
+                    use_rtx = (
+                        getattr(self, "provider_name", None) == trt_rtx.PROVIDER_NAME
+                    )
                     clear_epoch = getattr(self, "_dfm_clear_epoch", 0)
                     unload_epoch = getattr(self, "_dfm_unload_epochs", {}).get(
                         dfm_model, 0
@@ -4120,6 +4125,7 @@ class ModelsProcessor(QtCore.QObject):
                             device_snapshot,
                             gpu_id_snapshot,
                             function_worker=fw,
+                            use_rtx=use_rtx,
                         )
                     except BaseException as dfm_err:
                         dfm_outcome["error"] = dfm_err
@@ -4142,6 +4148,7 @@ class ModelsProcessor(QtCore.QObject):
                     device_snapshot,
                     gpu_id_snapshot,
                     function_worker=fw,
+                    use_rtx=use_rtx,
                 )
 
             with self.model_lock:
@@ -4162,10 +4169,23 @@ class ModelsProcessor(QtCore.QObject):
                 else:
                     self.dfm_models[dfm_model] = new_dfm
                     result = new_dfm
-        except Exception:
+        except Exception as error:
             print(f"[ERROR] Failed to load DFM model {dfm_model}.")
             traceback.print_exc()
             result = None
+            with self.model_lock:
+                self._dfm_not_loaded = {
+                    *getattr(self, "_dfm_not_loaded", ()),
+                    dfm_model,
+                }
+            show = getattr(self.main_window, "display_messagebox_signal", None)
+            if show is not None:
+                show.emit(
+                    "DFM Model Not Loaded",
+                    f"{dfm_model} could not be loaded: the faces are not swapped.\n\n"
+                    f"{str(error)[:500]}\n\nTo try again, use Clear VRAM.",
+                    self.main_window,
+                )
         finally:
             # Release local strong ref before disposal so _dispose_dfm_instances actually destroys it.
             if discard_instances:
@@ -4208,6 +4228,7 @@ class ModelsProcessor(QtCore.QObject):
         """Unloads all DFM models."""
         with self.model_lock:
             self._dfm_clear_epoch = getattr(self, "_dfm_clear_epoch", 0) + 1
+            self._dfm_not_loaded = set()
             model_names_to_unload = list(self.dfm_models.keys())
         for model_name in model_names_to_unload:
             self.unload_dfm_model(model_name)

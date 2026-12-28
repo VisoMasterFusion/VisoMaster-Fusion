@@ -1,34 +1,135 @@
+import os
+import re
+from typing import Any
+
 import torch
 import onnxruntime
 import numpy as np
 
 from app.processors.utils import faceutil
 from app.processors.utils import platform_support
+from app.processors.utils import trt_rtx
+from app.processors.utils.trt_rtx_repairs import mostly_fp16, to_fp32
 
 onnxruntime.set_default_logger_severity(4)
 onnxruntime.log_verbosity_level = -1
 
 
-def _load_model_bytes_with_shape_inference(model_path: str) -> bytes:
-    """Load an ONNX model and run shape inference so TensorRT can partition the graph.
+def _fix_amp_mixing(model: Any) -> bool:
+    """Gives fixed sizes to the mixing step of an AMP model. True if it was changed.
 
-    DFM models exported by MVE PyTorch Trainer (and similar tools) often lack
-    intermediate tensor shape annotations.  TensorRT's execution provider
-    requires those annotations and raises a RuntimeException if they are absent.
-    Running onnx.shape_inference.infer_shapes() fills them in without modifying
-    the original file on disk.
+    The morph value cuts two tensors along their channels and glues the pieces: the
+    size of the pieces changes with the value. TensorRT cannot build an engine for the
+    new sizes, and TensorRT RTX can crash the process. A choice between the same two
+    tensors, channel by channel, gives the same numbers.
+    """
+    from onnx import helper, numpy_helper
+
+    graph = model.graph
+    morph = next((i.name for i in graph.input if "morph_value" in i.name), None)
+    if morph is None:
+        return False
+    made_by = {output: node for node in graph.node for output in node.output}
+    constants = {tensor.name: tensor for tensor in graph.initializer}
+    for node in graph.node:  # PyTorch writes them as nodes
+        if node.op_type == "Constant" and node.attribute[0].name == "value":
+            constants[node.output[0]] = node.attribute[0].t
+    from_morph = {morph}
+    for node in graph.node:
+        if from_morph.intersection(node.input):
+            from_morph.update(node.output)
+
+    def is_cut(name: str) -> bool:
+        node = made_by.get(name)
+        return (
+            node is not None
+            and node.op_type == "Slice"
+            and node.input[0] not in from_morph
+            and bool(from_morph.intersection(node.input[1:]))
+        )
+
+    glued = [
+        node
+        for node in graph.node
+        if node.op_type == "Concat"
+        and len(node.input) == 2
+        and all(map(is_cut, node.input))
+        and any(a.name == "axis" and a.i == 1 for a in node.attribute)
+    ]
+    # Number of channels kept from the first tensor: int(channels * morph value)
+    counts = [
+        (node.output[0], int(numpy_helper.to_array(constants[size])))
+        for node in graph.node
+        if node.op_type == "Cast" and node.input[0] in from_morph
+        for product in [made_by.get(node.input[0])]
+        if product is not None and product.op_type == "Mul"
+        for size in product.input
+        if size in constants and numpy_helper.to_array(constants[size]).size == 1
+    ]
+    if len(glued) != 1 or len(counts) != 1:
+        return False
+    (concat,), ((count, channels),) = glued, counts
+    first, second = (made_by[name].input[0] for name in concat.input)
+    kind = next(a.i for a in made_by[count].attribute if a.name == "to")
+    numbers = np.arange(channels, dtype=helper.tensor_dtype_to_np_dtype(kind))
+    numbers = numbers.reshape(1, channels, 1, 1)
+    graph.initializer.append(numpy_helper.from_array(numbers, "vmf_channels"))
+    position = list(graph.node).index(concat)
+    choice = [
+        helper.make_node("Less", ["vmf_channels", count], ["vmf_first"]),
+        helper.make_node("Where", ["vmf_first", first, second], list(concat.output)),
+    ]
+    graph.node.remove(concat)
+    for node in reversed(choice):
+        graph.node.insert(position, node)
+    # The cuts, and what computed their sizes, are not read any more.
+    while True:
+        used = {name for node in graph.node for name in node.input}
+        used.update(output.name for output in graph.output)
+        unused = [node for node in graph.node if not used.intersection(node.output)]
+        if not unused:
+            return True
+        for node in unused:
+            graph.node.remove(node)
+
+
+def _load_model_file(model_path: str, one_picture: bool) -> tuple[bytes, bool]:
+    """Returns the model made ready for TensorRT, and whether its graph was changed.
+
+    DFM models exported by MVE PyTorch Trainer (and similar tools) often lack the shape
+    of the intermediate tensors, which TensorRT requires. ``one_picture`` also fixes the
+    number of pictures, for TensorRT RTX. The file on disk is not modified.
     """
     try:
         import onnx
-        from onnx import shape_inference as onnx_shape_inference
 
-        model_proto = onnx.load(str(model_path))
-        model_proto = onnx_shape_inference.infer_shapes(model_proto)
-        return model_proto.SerializeToString()
-    except Exception:
-        # If onnx is unavailable or shape inference fails, fall back to the raw file.
+        model = onnx.load(str(model_path))
+        changed = _fix_amp_mixing(model)
+        if changed:
+            del model.graph.value_info[:]  # The old sizes of the mixing step
+        if one_picture:
+            if mostly_fp16(model):  # FP16 gives wrong pictures with these models
+                for value in (*model.graph.input, *model.graph.output):
+                    if value.type.tensor_type.elem_type == onnx.TensorProto.FLOAT16:
+                        value.type.tensor_type.elem_type = onnx.TensorProto.FLOAT
+                model = to_fp32(model)
+            for value in (*model.graph.input, *model.graph.output):
+                size = value.type.tensor_type.shape.dim[:1]
+                if size and size[0].dim_value < 1:
+                    if "morph_value" not in value.name:
+                        size[0].dim_value = 1
+        model = onnx.shape_inference.infer_shapes(model)
+        return model.SerializeToString(), changed
+    except Exception as error:
+        print(f"[WARN] DFM model used as it is, it could not be prepared: {error}")
         with open(str(model_path), "rb") as f:
-            return f.read()
+            return f.read(), False
+
+
+def _size_from_name(model_path: str) -> int:
+    """Resolution of a model whose file does not tell it, such as ``Name 320.dfm``."""
+    sizes = re.findall(r"(?<!\d)(\d{3})(?!\d)", os.path.basename(model_path))
+    return next((int(size) for size in sizes if int(size) % 16 == 0), 256)
 
 
 class DFMModel:
@@ -39,6 +140,7 @@ class DFMModel:
         device="cuda",
         gpu_id=0,
         function_worker=None,
+        use_rtx=False,
     ):
         self._model_path = model_path
         self.providers = providers
@@ -48,14 +150,19 @@ class DFMModel:
         self._function_worker = function_worker
         self.syncvec = torch.empty((1, 1), dtype=torch.float32, device=device)
 
-        # Run ONNX shape inference before session creation so TensorRT can
-        # partition the graph.  Models without shape annotations (e.g. those
-        # exported by MVE PyTorch Trainer) would otherwise raise:
-        #   "TensorRT input: … has no shape specified. Please run shape inference first."
-        model_bytes = _load_model_bytes_with_shape_inference(model_path)
+        model_bytes, changed = _load_model_file(model_path, one_picture=use_rtx)
+        if changed:
+            # Do not take the engine built for the original graph.
+            self.providers = providers = [
+                (p[0], {**p[1], "trt_engine_cache_prefix": f"{prefix}_fixed"})
+                if isinstance(p, (list, tuple))
+                and (prefix := p[1].get("trt_engine_cache_prefix"))
+                else p
+                for p in providers
+            ]
 
-        def _make_session_options(provider_list):
-            sess_opts = onnxruntime.SessionOptions()
+        def _make_session_options(provider_list, sess_opts=None):
+            sess_opts = sess_opts or onnxruntime.SessionOptions()
             sess_opts.log_severity_level = 3
             sess_opts.inter_op_num_threads = 1
             try:
@@ -89,10 +196,38 @@ class DFMModel:
                     pass
             return sess_opts
 
+        sess = None
+        if use_rtx:
+            # With CUDA behind it: the classic TensorRT provider is not used at all.
+            self.providers = providers = [
+                p
+                for p in providers
+                if (p[0] if isinstance(p, (list, tuple)) else p)
+                != "TensorrtExecutionProvider"
+            ]
+            cuda_options = next(
+                (
+                    p[1]
+                    for p in providers
+                    if isinstance(p, (list, tuple)) and p[0] == "CUDAExecutionProvider"
+                ),
+                {"device_id": gpu_id},
+            )
+            try:
+                sess = trt_rtx.create_session(
+                    f"dfm_{os.path.splitext(os.path.basename(model_path))[0]}",
+                    model_bytes,
+                    gpu_id,
+                    lambda options: _make_session_options(providers, options),
+                    cuda_options,
+                )
+            except Exception as e:
+                print(f"[WARN] TensorRT RTX could not load this DFM; using CUDA: {e}")
+
         # D-05: wrap session creation with descriptive error context.
         # If TensorRT still fails (e.g. unsupported ops), retry without it.
         try:
-            sess = self._sess = onnxruntime.InferenceSession(
+            sess = self._sess = sess or onnxruntime.InferenceSession(
                 model_bytes,
                 sess_options=_make_session_options(self.providers),
                 providers=self.providers,
@@ -120,21 +255,33 @@ class DFMModel:
                     raise RuntimeError(f"Failed to load DFM model: {e2}") from e2
             else:
                 raise RuntimeError(f"Failed to load DFM model: {e}") from e
-        inputs = sess.get_inputs()
+        inputs = {name: i for i in sess.get_inputs() for name in [i.name.split(":")[0]]}
+        self._face_input = inputs.pop("in_face", None)
+        self._morph_input = inputs.pop("morph_value", None)
+        if self._face_input is None or inputs:
+            raise ValueError(
+                f"This file is not a DFM model: {os.path.basename(model_path)}"
+            )
+        self._model_type = 1 if self._morph_input is None else 2
 
-        if len(inputs) == 0 or "in_face" not in inputs[0].name:
-            raise ValueError(f"Invalid model {model_path}")
+        height, width = self._face_input.shape[1:3]
+        if not (isinstance(height, int) and isinstance(width, int)):
+            height = width = _size_from_name(model_path)
+        self._input_height, self._input_width = height, width
 
-        self._input_height, self._input_width = inputs[0].shape[1:3]
-        self._model_type = 1
-
-        if len(inputs) == 2:
-            if "morph_value" not in inputs[1].name:
-                raise ValueError(f"Invalid model {model_path}")
-            self._model_type = 2
-
-        elif len(inputs) > 2:
-            raise ValueError(f"Invalid model {model_path}")
+        # Position of the mask of the target face, the new face and its mask
+        names = [output.name.split(":")[0] for output in sess.get_outputs()]
+        wanted = ["out_face_mask", "out_celeb_face", "out_celeb_face_mask"]
+        if "out_face_mask" not in names:
+            wanted[0] = "out_celeb_face_mask"  # Some models only return this one
+        if set(wanted) <= set(names):
+            self._output_order = [names.index(name) for name in wanted]
+        elif len(names) >= 3:
+            self._output_order = [0, 1, 2]
+        else:
+            raise ValueError(
+                f"This file is not a DFM model: {os.path.basename(model_path)}"
+            )
 
         # Mapping function from ONNX Runtime data types to PyTorch dtypes (you may need to adjust based on your actual usage)
         self.onnx_to_torch_dtype = {
@@ -208,29 +355,34 @@ class DFMModel:
         img = img.contiguous()
 
         _, H, W, _ = img.shape
+        face_type = self._face_input.type
+        model_input = img.to(self.onnx_to_torch_dtype[face_type])
 
         io_binding = self._sess.io_binding()
 
         # Bind input image tensor
         io_binding.bind_input(
-            name="in_face:0",
+            name=self._face_input.name,
             device_type=self.device_type,
             device_id=self.binding_device_id,
-            element_type=np.float32,
-            shape=img.shape,
-            buffer_ptr=img.data_ptr(),
+            element_type=self.onnx_to_numpy_dtype[face_type],
+            shape=model_input.shape,
+            buffer_ptr=model_input.data_ptr(),
         )
 
         # Bind morph factor if the model supports it
         if self._model_type == 2:
+            morph_type = self._morph_input.type
             morph_factor_t = torch.tensor(
-                [morph_factor], dtype=torch.float32, device=self.device
+                [morph_factor],
+                dtype=self.onnx_to_torch_dtype[morph_type],
+                device=self.device,
             )
             io_binding.bind_input(
-                name="morph_value:0",
+                name=self._morph_input.name,
                 device_type=self.device_type,
                 device_id=self.binding_device_id,
-                element_type=np.float32,
+                element_type=self.onnx_to_numpy_dtype[morph_type],
                 shape=morph_factor_t.shape,
                 buffer_ptr=morph_factor_t.data_ptr(),
             )
@@ -327,6 +479,8 @@ class DFMModel:
                         binding_outputs[idx] = torch.from_numpy(
                             np.ascontiguousarray(ort_outputs_cpu[idx])
                         ).to(self.device)
+
+        binding_outputs = [binding_outputs[i] for i in self._output_order]
 
         # Process outputs (resize, clip channels, and convert back to original dtype)
         out_face_mask = self.to_dtype(

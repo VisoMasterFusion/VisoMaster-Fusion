@@ -1,7 +1,6 @@
 import math
-import re
 import threading
-from collections import OrderedDict, deque
+from collections import OrderedDict
 from math import ceil
 from typing import TYPE_CHECKING, Any, cast
 
@@ -884,9 +883,7 @@ class PipelineProcessor:
             dfm_model_instance = self.worker.models_processor.load_dfm_model(
                 dfm_model_name
             )
-            # FIX: Attach the filename to the instance so we can robustly extract its resolution later
             if dfm_model_instance is not None:
-                dfm_model_instance._dfm_filename_fallback = dfm_model_name
                 input_face_affined = original_face_512
             else:
                 input_face_affined = None
@@ -1552,69 +1549,22 @@ class PipelineProcessor:
             if itex <= 0:
                 output = input_face_affined * 255.0
             else:
-                # Detect model resolution (Results are cached for performance)
-                if hasattr(dfm_model, "_cached_dfm_res"):
-                    dfm_res = dfm_model._cached_dfm_res
-                else:
-                    dfm_res = 256  # Safe default
-                    queue = deque([dfm_model])
-                    visited = set([id(dfm_model)])
-                    found_res = None
-                    while queue and not found_res:
-                        current = queue.popleft()
-                        if hasattr(current, "get_inputs") and callable(
-                            current.get_inputs
-                        ):
-                            try:
-                                shape = current.get_inputs()[0].shape
-                                for s in shape:
-                                    if isinstance(s, int) and s > 32 and s % 16 == 0:
-                                        found_res = s
-                                        break
-                            except Exception:
-                                pass
-                        if not found_res and hasattr(current, "__dict__"):
-                            for k, v in current.__dict__.items():
-                                if id(v) not in visited and not k.startswith("__"):
-                                    visited.add(id(v))
-                                    queue.append(v)
-                    if found_res:
-                        dfm_res = found_res
-                    elif hasattr(dfm_model, "_dfm_filename_fallback"):
-                        match = re.search(
-                            r"(128|192|224|256|320|384|448|512)",
-                            dfm_model._dfm_filename_fallback,
-                        )
-                        if match:
-                            dfm_res = int(match.group(1))
-                    # Cache it for all future frames
-                    dfm_model._cached_dfm_res = dfm_res
-
-                # Prepare input for DFM
-                if dfm_res != 512:
+                width, height = dfm_model.get_input_res()
+                dfm_input = original_face_512
+                if (height, width) != tuple(original_face_512.shape[-2:]):
                     dfm_input = v2.functional.resize(
                         original_face_512.float(),
-                        [dfm_res, dfm_res],
+                        [height, width],
                         interpolation=v2.InterpolationMode.BILINEAR,
                         antialias=True,
                     ).to(original_face_512.dtype)
-                else:
-                    dfm_input = original_face_512.clone()
 
                 # Execute DFM inference with thread-safety lock (dfm_model.convert syncs its own I/O binding)
                 with self.worker.models_processor.dfm_inference_lock:
-                    out_celeb, _, _ = dfm_model.convert(
+                    out_celeb, celeb_mask, face_mask = dfm_model.convert(
                         dfm_input,
                         parameters["DFMAmpMorphSlider"] / 100,
                         rct=parameters["DFMRCTColorToggle"],
-                    )
-
-                if isinstance(out_celeb, np.ndarray):
-                    out_celeb = torch.from_numpy(out_celeb).to(original_face_512.device)
-
-                if getattr(out_celeb, "ndim", 0) != 3 or out_celeb.shape[2] != 3:
-                    print(
-                        f"[WARN] DFM output shape unexpected: {out_celeb.shape}. Proceeding anyway."
                     )
 
                 # Standardize output scale without forcing a GPU->CPU sync (MEM-11)
@@ -1624,6 +1574,10 @@ class PipelineProcessor:
                 else:
                     out_celeb_float = torch.where(
                         _out_f.max() > 2.0, _out_f / 255.0, _out_f
+                    )
+                if parameters.get("DFMMaskToggle", True):
+                    out_celeb_float = self._cut_with_dfm_masks(
+                        out_celeb_float, celeb_mask, face_mask, input_face_affined
                     )
 
                 # N-H05: Preserve prev_face = input_face_affined for fractional strength (< 100%,
@@ -1639,6 +1593,33 @@ class PipelineProcessor:
         )
         swap = self.worker.t512(output)
         return swap, prev_face
+
+    @staticmethod
+    def _cut_with_dfm_masks(
+        face: torch.Tensor,
+        celeb_mask: torch.Tensor,
+        face_mask: torch.Tensor,
+        original: torch.Tensor,
+    ) -> torch.Tensor:
+        """Keeps of a DFM picture what both masks of the model call a face.
+
+        The model also returns a background, blurred or black, that must not be pasted.
+        All the pictures are HWC, the new face at the size of the model.
+        """
+
+        def chw(image: torch.Tensor) -> torch.Tensor:
+            image = image.float() / (255.0 if image.dtype == torch.uint8 else 1.0)
+            return image.permute(2, 0, 1).unsqueeze(0)
+
+        size = tuple(original.shape[:2])
+        mask = torch.minimum(chw(celeb_mask), chw(face_mask))
+        mask = F.interpolate(mask, size=size, mode="bilinear", align_corners=False)
+        # A little inside the edge of the mask, where the background starts to show.
+        mask = -F.max_pool2d(-mask, 9, 1, 4)
+        mask = v2.functional.gaussian_blur(mask, [17, 17], [4.0, 4.0])
+        face = F.interpolate(chw(face), size=size, mode="bicubic", align_corners=False)
+        cut = torch.lerp(chw(original), face.clamp(0, 1), mask.clamp(0, 1))
+        return cut.squeeze(0).permute(1, 2, 0)
 
     def get_border_mask(self, parameters: dict) -> tuple[torch.Tensor, torch.Tensor]:
         """
