@@ -14,6 +14,7 @@ from collections import Counter
 from collections.abc import Callable, Sequence
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from PySide6 import QtCore, QtWidgets
@@ -276,8 +277,24 @@ def sync_active_face_set(main_window: "MainWindow") -> None:
     if panel is not None:
         target = _current_target(main_window)
         panel.set_active(
-            face_sets.active_face_set(main_window, target) if target else None
+            face_sets.active_face_set(main_window, target, with_embeddings=True)
+            if target
+            else None
         )
+
+
+def release_face_set(main_window: "MainWindow") -> None:
+    """An embedding is chosen instead of the set: release the photos of the set."""
+    _next_request(main_window)  # Drops a load still in progress
+    target = _current_target(main_window)
+    checked = [i for i, face in main_window.input_faces.items() if face.isChecked()]
+    user = target or SimpleNamespace(assigned_input_faces=checked)
+    if face_sets.active_face_set(main_window, user, with_embeddings=True) is None:
+        return
+    for face_id in list(user.assigned_input_faces):
+        main_window.input_faces[face_id].setChecked(False)
+    if target:
+        target.assigned_input_faces = {}
 
 
 # ---------------------------------------------------------------------------
@@ -394,12 +411,18 @@ def toggle_face_set(main_window: "MainWindow", folder: Path | str) -> None:
         sync_active_face_set(main_window)
         return
     target = _current_target(main_window)
-    active = face_sets.active_face_set(main_window, target) if target else None
+    active = (
+        face_sets.active_face_set(main_window, target, with_embeddings=True)
+        if target
+        else None
+    )
     if active is not None and face_sets.path_key(active.path) == face_sets.path_key(
         folder
     ):
         _next_request(main_window)
-        _select_photos(main_window, target, {})
+        # An embedding added to the set with Ctrl+click stays in use.
+        _select_photos(main_window, target, {}, target.assigned_merged_embeddings)
+        sync_active_face_set(main_window)
         return
     load_face_set(main_window, folder)
 
@@ -417,9 +440,13 @@ def _next_request(main_window) -> int:
 def load_face_set(
     main_window: "MainWindow", folder: Path | str, targets: Sequence[Any] | None = None
 ) -> None:
-    """Load a set, then select its photos for the current (or given) target faces."""
+    """Load a set, then select its photos for the current (or given) target faces.
+
+    The given target faces use the set already: they keep the embeddings added to it.
+    """
     if _is_blocked(main_window, "load a Face Set"):
         return
+    keep_embeddings = targets is not None
     if targets is None:
         target = _current_target(main_window)
         targets = [target] if target else []
@@ -438,12 +465,16 @@ def load_face_set(
     run_in_background(
         main_window,
         read,
-        lambda found: _load_photos(main_window, request, *found, before),
+        lambda found: _load_photos(
+            main_window, request, *found, before, keep_embeddings
+        ),
         failed,
     )
 
 
-def _load_photos(main_window, request, face_set, missing, before) -> None:
+def _load_photos(
+    main_window, request, face_set, missing, before, keep_embeddings
+) -> None:
     from app.ui.widgets.actions import list_view_actions
 
     if request != main_window._face_set_request:
@@ -457,7 +488,9 @@ def _load_photos(main_window, request, face_set, missing, before) -> None:
         )
         return
 
-    finish = partial(_finish_loading, main_window, request, face_set, before)
+    finish = partial(
+        _finish_loading, main_window, request, face_set, before, keep_embeddings
+    )
     loaded = face_sets.loaded_photos(main_window, face_set)
     to_load = [
         str(face_set.path / file)
@@ -498,7 +531,7 @@ def _load_photos(main_window, request, face_set, missing, before) -> None:
     main_window._face_set_loader_worker = main_window.input_faces_loader_worker
 
 
-def _finish_loading(main_window, request, face_set, before) -> None:
+def _finish_loading(main_window, request, face_set, before, keep_embeddings) -> None:
     if request != main_window._face_set_request:
         return
     photos = face_sets.loaded_photos(main_window, face_set)
@@ -530,7 +563,8 @@ def _finish_loading(main_window, request, face_set, before) -> None:
             main_window.target_faces.get(target.face_id) is target
             and _assigned_ids(target) == assigned
         ):
-            _select_photos(main_window, target, selected)
+            kept = target.assigned_merged_embeddings if keep_embeddings else {}
+            _select_photos(main_window, target, selected, kept)
     sync_active_face_set(main_window)
 
     skipped = [file for file in face_set.files if file not in photos]
@@ -544,11 +578,13 @@ def _finish_loading(main_window, request, face_set, before) -> None:
         )
 
 
-def _select_photos(main_window, target, faces: dict[str, Any]) -> None:
-    """Make these input faces the whole selection of a target face."""
+def _select_photos(
+    main_window, target, faces: dict[str, Any], embeddings: dict[str, Any]
+) -> None:
+    """Make these input faces and embeddings the whole selection of a target face."""
     if target is _current_target(main_window):
-        _check_cards(main_window, faces)
-    target.assigned_merged_embeddings = {}
+        _check_cards(main_window, faces, embeddings)
+    target.assigned_merged_embeddings = dict(embeddings)
     target.assigned_input_faces = {
         face_id: face.embedding_store for face_id, face in faces.items()
     }
@@ -556,13 +592,16 @@ def _select_photos(main_window, target, faces: dict[str, Any]) -> None:
     common_widget_actions.refresh_frame(main_window)
 
 
-def _check_cards(main_window, faces: dict[str, Any]) -> None:
+def _check_cards(
+    main_window, faces: dict[str, Any], embeddings: dict[str, Any] | None = None
+) -> None:
     from app.ui.widgets.actions import list_view_actions
 
     for face_id, card in main_window.input_faces.items():
         card.setChecked(face_id in faces)
-    for card in list_view_actions.get_all_merged_embeddings(main_window).values():
-        card.setChecked(False)
+    cards = list_view_actions.get_all_merged_embeddings(main_window)
+    for embedding_id, card in cards.items():
+        card.setChecked(embedding_id in (embeddings or {}))
 
 
 # ---------------------------------------------------------------------------
@@ -971,7 +1010,12 @@ def _target_faces_using(main_window, folder: Path | str) -> list[Any]:
     return [
         target
         for target in main_window.target_faces.values()
-        if (active := face_sets.active_face_set(main_window, target)) is not None
+        if (
+            active := face_sets.active_face_set(
+                main_window, target, with_embeddings=True
+            )
+        )
+        is not None
         and face_sets.path_key(active.path) == key
     ]
 

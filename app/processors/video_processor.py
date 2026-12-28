@@ -951,22 +951,6 @@ class VideoProcessor(QObject):
                     "[INFO] Sync: EOF reached with loop enabled. Snapping to frame 0 for playback."
                 )
 
-        # Native audio seeking can land at a preceding indexed/keyframe point,
-        # whereas OpenCV returns the requested frame.  In the optional accurate
-        # sync mode, use that keyframe as the shared preview origin.  Recording
-        # deliberately retains exact requested-frame semantics.
-        self.media_pipeline.live_sound_seek_time = None
-        if (
-            self.main_window.liveSoundButton.isChecked()
-            and self.main_window.control.get("AccurateAudioVideoSyncToggle", False)
-            and not self.recording
-        ):
-            actual_start_frame, self.media_pipeline.live_sound_seek_time = (
-                self.media_pipeline.resolve_live_preview_start(
-                    actual_start_frame, src_fps
-                )
-            )
-
         # N-H30: Apply nearest preceding marker (<= actual_start_frame) AFTER resolving
         # segment/loop/keyframe start snapping and BEFORE reading target_height or
         # snapshotting feeder_parameters/feeder_control.
@@ -1857,6 +1841,7 @@ class VideoProcessor(QObject):
 
         # VP-34: Check if capture is missing/broken while idle. If so, fix it.
         if not was_active:
+            self.stop_live_sound()
             self._cancel_single_frame_preview_state()
             self._clear_single_frame_preview_caches()
             self._stop_recording_ffmpeg_input_stream()

@@ -1162,6 +1162,7 @@ def load_job_workspace(main_window: "MainWindow", job_name: str):
             f"Failed to load job '{job_name}':\n\n{error_msg}",
         )
         return  # Abort loading
+    common_widget_actions.forget_cancelled_builds(main_window)
 
     # --- Show Progress Dialog ---
     steps = [
@@ -2559,6 +2560,7 @@ def start_job_processor(
             except Exception as e:
                 print(f"[WARN] Failed to request queue cancellation: {e}")
         return
+    common_widget_actions.forget_cancelled_builds(main_window)
 
     # Save the current workspace state before starting the batch (spilled to temp JSON to avoid
     # pinning the serialized workspace + embeddings in RAM during long batch runs — MEM-09).

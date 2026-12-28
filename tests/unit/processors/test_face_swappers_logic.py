@@ -123,6 +123,9 @@ def test_dfm_rct_computes_stats_only_on_valid_mask():
 def test_dfm_model_dynamic_output_binding_avoids_1x1_placeholder():
     model = DFMModel.__new__(DFMModel)
     model._model_type = 1
+    model._face_input = SimpleNamespace(name="in_face:0", type="tensor(float)")
+    model._morph_input, model._setting_inputs = None, {}
+    model._output_order = [0, 1, 2]
     model._input_height = 8
     model._input_width = 8
     model.device = "cpu"

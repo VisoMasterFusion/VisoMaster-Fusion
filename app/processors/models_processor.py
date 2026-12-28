@@ -155,6 +155,10 @@ class PrecisionCacheInspection:
     built_opt_level: int | None = None
 
 
+class BuildCancelledError(RuntimeError):
+    """The user cancelled the build of a TensorRT engine."""
+
+
 class ModelsProcessor(QtCore.QObject):
     """
     Central hub for managing AI models (ONNX, TensorRT, PyTorch).
@@ -422,6 +426,8 @@ class ModelsProcessor(QtCore.QObject):
         self._rtx_builds_lock = threading.Lock()
         # Set by the dialog's Cancel button; polled by the probe wait loop.
         self._build_cancel_event = threading.Event()
+        # Models whose build was cancelled: not built again until the user asks.
+        self._cancelled_builds: set[str] = set()
         # In-flight model loads (guards against GUI-thread re-entrancy while
         # processEvents() pumps during modal TensorRT engine builds).
         self._models_loading: set[str] = set()
@@ -773,7 +779,9 @@ class ModelsProcessor(QtCore.QObject):
                     print(f"[INFO] Engine build for {model_name} cancelled by user.")
                     self._terminate_probe(probe_process)
                     self._clean_tensorrt_cache(onnx_path, trt_options)
-                    raise RuntimeError("TensorRT engine build cancelled by user.")
+                    raise BuildCancelledError(
+                        "TensorRT engine build cancelled by user."
+                    )
                 if time.monotonic() > deadline:
                     # Recover if the compiler locks up.
                     print(
@@ -805,7 +813,7 @@ class ModelsProcessor(QtCore.QObject):
             if _is_build_cancelled():
                 print(f"[INFO] Engine build for {model_name} cancelled by user.")
                 self._clean_tensorrt_cache(onnx_path, trt_options)
-                raise RuntimeError("TensorRT engine build cancelled by user.")
+                raise BuildCancelledError("TensorRT engine build cancelled by user.")
             return (
                 probe_process.returncode if probe_process.returncode is not None else 1
             )
@@ -2614,6 +2622,46 @@ class ModelsProcessor(QtCore.QObject):
                         getattr(self, "_force_unload_prev_manual", False)
                     )
 
+    def _is_build_refused(self, model_name: str) -> bool:
+        """The build was cancelled, and the TensorRT manager is not asking for it.
+
+        The other parts of the same model (OSDFace) are of no use without this one.
+        """
+        with self.model_lock:
+            cancelled = set(getattr(self, "_cancelled_builds", ()))
+        if not cancelled:
+            return False
+        if isinstance(getattr(self, "_batch_build_callbacks", None), dict):
+            return False
+        for parts in compound_models_mapping.values():
+            if model_name in parts:
+                cancelled &= set(parts)
+                break
+        else:
+            cancelled &= {model_name}
+        # Only the classic TensorRT provider builds an engine.
+        provider = getattr(self, "provider_name", None)
+        if provider == trt_rtx.PROVIDER_NAME:
+            return bool(cancelled - set(trt_rtx_models))
+        return bool(cancelled) and provider in ("TensorRT", "TensorRT-Engine")
+
+    def _refuse_build(self, model_name: str) -> None:
+        if isinstance(getattr(self, "_batch_build_callbacks", None), dict):
+            return  # Cancelled in the TensorRT manager, not asked by a frame
+        with self.model_lock:
+            if not hasattr(self, "_cancelled_builds"):
+                self._cancelled_builds = set()
+            self._cancelled_builds.add(model_name)
+        print(
+            f"[INFO] {model_name} is not loaded: its build was cancelled. Press Play "
+            "or Record, or turn its option off and on, to build it."
+        )
+
+    def forget_cancelled_builds(self) -> None:
+        """The user chose something, or started a video: the builds may run again."""
+        with self.model_lock:
+            getattr(self, "_cancelled_builds", set()).clear()
+
     def load_model(
         self,
         model_name: str | tuple[str, ...] | list[str],
@@ -2639,6 +2687,8 @@ class ModelsProcessor(QtCore.QObject):
 
         # Decompose compound pipelines into atomic ONNX sessions
         if canonical_name in compound_models_mapping:
+            if any(map(self._is_build_refused, compound_models_mapping[canonical_name])):
+                return None  # Do not load the other parts for nothing
             compound_sessions = {}
             newly_loaded: list[str] = []
             all_successful = True
@@ -2675,6 +2725,8 @@ class ModelsProcessor(QtCore.QObject):
         cached_session = self.models.get(canonical_name)
         if cached_session is not None:
             return cached_session
+        if self._is_build_refused(canonical_name):
+            return None
 
         # Lazy-init concurrency helpers so __new__-constructed test instances work safely.
         def _ensure_load_sync_attrs():
@@ -3041,6 +3093,8 @@ class ModelsProcessor(QtCore.QObject):
                                 else None,
                             )
                             cache_is_valid = True
+                        elif self._is_build_refused(canonical_name):
+                            return None  # Cancelled while this thread was waiting
 
                     if not cache_is_valid:
                         print(
@@ -3315,7 +3369,7 @@ class ModelsProcessor(QtCore.QObject):
 
                             if not probe_successful:
                                 if _is_retry_cancelled():
-                                    raise RuntimeError(
+                                    raise BuildCancelledError(
                                         "TensorRT engine build cancelled by user."
                                     )
                                 # Defensive cleanup in case a timing cache file still exists
@@ -3345,6 +3399,9 @@ class ModelsProcessor(QtCore.QObject):
                                     )
                                 raise RuntimeError(diagnosis)
 
+                        except BuildCancelledError:
+                            self._refuse_build(canonical_name)
+                            return None
                         except Exception:
                             print(
                                 f"[ERROR] Isolated probe failed for {canonical_name}."
@@ -3409,7 +3466,9 @@ class ModelsProcessor(QtCore.QObject):
                         batch_cancel_post is not None and batch_cancel_post.is_set()
                     ):
                         self._clean_tensorrt_cache(onnx_path, model_trt_options)
-                        raise RuntimeError("TensorRT engine build cancelled by user.")
+                        raise BuildCancelledError(
+                            "TensorRT engine build cancelled by user."
+                        )
                     built_ctx_path = str(
                         model_trt_options.get("trt_ep_context_file_path", "")
                     )
@@ -3935,6 +3994,11 @@ class ModelsProcessor(QtCore.QObject):
                             if extracted_emap is not None:
                                 self.emap = extracted_emap
                             self.models[canonical_name] = model_instance
+                            if model_instance is not None:
+                                # Built since, for example in the TensorRT manager
+                                getattr(self, "_cancelled_builds", set()).discard(
+                                    canonical_name
+                                )
                             if is_tensorrt_load:
                                 loaded_precisions = getattr(
                                     self, "_loaded_model_precisions", None
@@ -3988,6 +4052,9 @@ class ModelsProcessor(QtCore.QObject):
 
                 return model_instance
 
+            except BuildCancelledError:
+                self._refuse_build(canonical_name)
+                return None
             except Exception:
                 print(
                     f"[ERROR] Failed to load model {canonical_name} (even after probe)."
@@ -4106,6 +4173,8 @@ class ModelsProcessor(QtCore.QObject):
                 existing = self.dfm_models.get(dfm_model)
                 if existing:
                     return existing
+                if dfm_model in getattr(self, "_dfm_not_loaded", ()):
+                    return None  # Already said: do not read the file at each frame
 
                 dfm_events = getattr(self, "_dfm_load_events", None)
                 if dfm_events is None:
@@ -4133,6 +4202,9 @@ class ModelsProcessor(QtCore.QObject):
                     providers_snapshot = copy.deepcopy(self.providers)
                     device_snapshot = self.device
                     gpu_id_snapshot = getattr(self, "gpu_id", 0)
+                    use_rtx = (
+                        getattr(self, "provider_name", None) == trt_rtx.PROVIDER_NAME
+                    )
                     clear_epoch = getattr(self, "_dfm_clear_epoch", 0)
                     unload_epoch = getattr(self, "_dfm_unload_epochs", {}).get(
                         dfm_model, 0
@@ -4242,6 +4314,7 @@ class ModelsProcessor(QtCore.QObject):
                             device_snapshot,
                             gpu_id_snapshot,
                             function_worker=fw,
+                            use_rtx=use_rtx,
                         )
                     except BaseException as dfm_err:
                         dfm_outcome["error"] = dfm_err
@@ -4264,6 +4337,7 @@ class ModelsProcessor(QtCore.QObject):
                     device_snapshot,
                     gpu_id_snapshot,
                     function_worker=fw,
+                    use_rtx=use_rtx,
                 )
 
             with self.model_lock:
@@ -4284,10 +4358,23 @@ class ModelsProcessor(QtCore.QObject):
                 else:
                     self.dfm_models[dfm_model] = new_dfm
                     result = new_dfm
-        except Exception:
+        except Exception as error:
             print(f"[ERROR] Failed to load DFM model {dfm_model}.")
             traceback.print_exc()
             result = None
+            with self.model_lock:
+                self._dfm_not_loaded = {
+                    *getattr(self, "_dfm_not_loaded", ()),
+                    dfm_model,
+                }
+            show = getattr(self.main_window, "display_messagebox_signal", None)
+            if show is not None:
+                show.emit(
+                    "DFM Model Not Loaded",
+                    f"{dfm_model} could not be loaded: the faces are not swapped.\n\n"
+                    f"{str(error)[:500]}\n\nTo try again, use Clear VRAM.",
+                    self.main_window,
+                )
         finally:
             # Release local strong ref before disposal so _dispose_dfm_instances actually destroys it.
             if discard_instances:
@@ -4316,6 +4403,7 @@ class ModelsProcessor(QtCore.QObject):
             if hasattr(self, "models_pending_build"):
                 self.models_pending_build.clear()
             model_names_to_unload = list(self.models.keys())
+            self.forget_cancelled_builds()  # Clear VRAM, or another provider
         for model_name in model_names_to_unload:
             self.unload_model(model_name)
         if not self.force_unload_in_progress:
@@ -4330,6 +4418,7 @@ class ModelsProcessor(QtCore.QObject):
         """Unloads all DFM models."""
         with self.model_lock:
             self._dfm_clear_epoch = getattr(self, "_dfm_clear_epoch", 0) + 1
+            self._dfm_not_loaded = set()
             model_names_to_unload = list(self.dfm_models.keys())
         for model_name in model_names_to_unload:
             self.unload_dfm_model(model_name)
