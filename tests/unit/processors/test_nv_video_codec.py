@@ -18,6 +18,8 @@ import torch
 
 import app.helpers.miscellaneous as misc_helpers
 from app.helpers.vr_utils import EquirectangularConverter, PerspectiveConverter
+from app.processors.video_processor import VideoProcessor
+from app.processors.video_utils import nv_video_codec
 from app.processors.video_utils.nv_video_codec import (
     HdVideoCapture,
     NvVideoCapture,
@@ -33,6 +35,7 @@ from app.processors.video_utils.nv_video_codec import (
 from app.processors.video_utils.sequential_detector import SequentialDetector
 from app.processors.video_utils.video_encoding import FFmpegEncoder
 from app.processors.workers.frame_worker import FrameWorker
+from app.ui.widgets.actions import control_actions
 
 
 def _requires_pynv():
@@ -1830,7 +1833,10 @@ def test_probe_video_info_ffprobe_reused_without_double_spawn(tmp_path, monkeypa
         ("1280x720", "bt601", "smpte170m", False),
     ],
 )
-def test_opencv_reads_the_right_colors(tmp_path, size, written, tag, corrected):
+def test_opencv_reads_the_right_colors(
+    tmp_path, monkeypatch, size, written, tag, corrected
+):
+    monkeypatch.setattr(nv_video_codec, "_correct_colors", lambda: True)
     path = str(tmp_path / "color.mp4")
     red, green, blue = 200, 60, 90
     command = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i"]
@@ -1866,8 +1872,7 @@ def test_the_media_list_never_runs_ffprobe(tmp_path, monkeypatch, network):
     writer.release()
     monkeypatch.setattr(misc_helpers, "is_network_media_path", lambda _: network)
     probe = MagicMock(return_value=VideoProbeInfo())
-    module = sys.modules[open_video_capture.__module__]
-    monkeypatch.setattr(module, "probe_video_info_ffprobe", probe)
+    monkeypatch.setattr(nv_video_codec, "probe_video_info_ffprobe", probe)
 
     window = MagicMock()
     window.thumbnail_manager.find_existing_thumbnail.return_value = None
@@ -1890,3 +1895,39 @@ def test_hdr_videos_are_not_read_in_bt709(transfer, space):
         color_transfer=transfer,
     )
     assert not has_bt709_colors(info)
+
+
+def test_the_color_option_acts_on_an_open_video(monkeypatch):
+    raw = np.full((4, 4, 3), (90, 60, 200), np.uint8)
+    cap = HdVideoCapture(SimpleNamespace(read=lambda: (True, raw.copy())))
+    for on in (True, False, True):
+        monkeypatch.setattr(nv_video_codec, "_correct_colors", lambda on=on: on)
+        assert np.array_equal(cap.read()[1], raw) is not on
+
+
+@pytest.mark.parametrize(
+    "control, on",
+    [
+        ({}, True),
+        ({"HdVideoColorsToggle": True}, True),
+        ({"HdVideoColorsToggle": False}, False),
+    ],
+)
+def test_the_colors_are_corrected_unless_turned_off(control, on):
+    vp = SimpleNamespace(main_window=SimpleNamespace(control=control))
+    assert VideoProcessor._correct_colors(vp) is on
+
+
+def test_the_color_option_forgets_the_frame_already_read():
+    vp = SimpleNamespace(
+        file_type="video",
+        _cached_raw_frame_bgr=object(),
+        _cached_raw_frame_number=12,
+        _seek_cached_frame=(12, object()),
+    )
+    control_actions.handle_correct_colors_toggle(
+        SimpleNamespace(video_processor=vp), False
+    )
+    assert vp._cached_raw_frame_bgr is None
+    assert vp._cached_raw_frame_number is None
+    assert vp._seek_cached_frame is None

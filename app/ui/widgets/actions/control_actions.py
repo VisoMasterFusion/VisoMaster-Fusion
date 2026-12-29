@@ -330,6 +330,16 @@ def set_video_playback_fps(main_window: "MainWindow", set_video_fps=False):
         )
 
 
+def handle_correct_colors_toggle(main_window: "MainWindow", enabled: bool) -> None:
+    """Forget the frame already read, so the picture shows the other colors at once."""
+    vp = getattr(main_window, "video_processor", None)
+    if vp is None or getattr(vp, "file_type", None) != "video":
+        return
+    vp._cached_raw_frame_bgr = None
+    vp._cached_raw_frame_number = None
+    vp._seek_cached_frame = None
+
+
 def handle_pynv_decode_toggle(main_window: "MainWindow", enabled: bool) -> None:
     """Switch active video decoder between PyNvVideoCodec NVDEC (VRAM) and OpenCV CPU."""
     prefer_gpu = bool(enabled)

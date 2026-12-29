@@ -28,7 +28,7 @@ import shutil
 import subprocess
 import threading
 from time import perf_counter
-from typing import Any, Mapping, Optional, Tuple, Union
+from typing import Any, Callable, Mapping, Optional, Tuple, Union
 
 import cv2
 import numpy as np
@@ -484,6 +484,16 @@ _BT601_TO_BT709_BGR = np.array(
 )
 
 
+# Asked at every frame, so the option also acts while a video plays.
+_correct_colors: Callable[[], bool] = lambda: True
+
+
+def set_correct_colors_source(wanted: Callable[[], bool]) -> None:
+    """Gives the function that tells if Correct SDR Video Colors is on."""
+    global _correct_colors
+    _correct_colors = wanted
+
+
 class HdVideoCapture:
     """OpenCV video reader that returns the right colors for BT.709 videos.
 
@@ -498,7 +508,9 @@ class HdVideoCapture:
 
     def read(self, *args: Any) -> Tuple[bool, Optional[np.ndarray]]:
         ok, frame = self._capture.read(*args)
-        if ok and frame is not None and frame.ndim == 3 and frame.shape[2] == 3:
+        if not ok or frame is None or not _correct_colors():
+            return ok, frame
+        if frame.ndim == 3 and frame.shape[2] == 3:
             frame = cv2.transform(frame, _BT601_TO_BT709_BGR)
         return ok, frame
 
