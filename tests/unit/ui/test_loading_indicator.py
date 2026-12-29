@@ -100,3 +100,38 @@ def test_a_long_text_stays_inside_a_narrow_picture(state):
     state.parent.resize(800, 600)
     state.indicator.refresh()
     assert state.indicator.text() == "Loading GFPGAN-v1.4, GPEN-2048..."
+
+
+def test_the_time_per_step_is_only_shown_when_asked_for(state, monkeypatch):
+    monkeypatch.setattr(
+        loading_indicator.step_times,
+        "read",
+        lambda: (20.0, {"Swap (Inswapper128)": 10.0, "GPEN-1024": 39.96, "Tiny": 0.04}),
+    )
+    shown = loading_indicator.StepTimesIndicator(state.parent)
+    shown._timer.stop()
+    shown.refresh()
+    assert shown.isHidden()
+
+    loading_indicator.step_times.set_enabled(True)
+    shown.refresh()
+    assert not shown.isHidden()
+    text = shown.text()
+    assert "50 ms per frame (20.0 fps), last playback" in text
+    assert text.index("GPEN-1024") < text.index("Swap (Inswapper128)")
+    assert "Tiny" not in text
+
+    monkeypatch.setattr(loading_indicator.step_times, "playing", lambda: True)
+    shown.refresh()
+    assert "50 ms per frame (20.0 fps)" in shown.text()
+    assert "last playback" not in shown.text()
+
+    # On the right, away from the text about the models being loaded.
+    assert shown.x() + shown.width() == state.parent.width() - 6
+    state.parent.resize(1000, 600)
+    shown.refresh()
+    assert shown.x() + shown.width() == 1000 - 6
+
+    shown.stop()
+    assert shown.isHidden()
+    assert not loading_indicator.step_times.enabled

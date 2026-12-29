@@ -226,6 +226,39 @@ def test_expanded_scan_toolbar_centers_and_shrinks_gaps(qapp):
     host.close()
 
 
+def test_the_bench_button_leaves_the_picture_on_pause_alone(qapp, monkeypatch):
+    from app.ui.widgets.actions import video_control_actions as actions
+
+    computed = []
+    monkeypatch.setattr(
+        actions.common_widget_actions, "refresh_frame", lambda _: computed.append(1)
+    )
+    host = QtWidgets.QWidget()
+    host.verticalLayoutMediaControls = QtWidgets.QVBoxLayout(host)
+    host.horizontalLayoutMediaButtons = QtWidgets.QHBoxLayout()
+    host.verticalLayoutMediaControls.addLayout(host.horizontalLayoutMediaButtons)
+    host.videoSeekSlider = QtWidgets.QSlider(host)
+    host.dropped_frames = set()
+    host.video_processor = SimpleNamespace(
+        processing=False, is_processing_segments=False
+    )
+    actions.add_scan_review_controls(host)
+    assert not host.stepTimesButton.isChecked()
+    try:
+        host.stepTimesButton.click()
+        assert actions.step_times.enabled
+        host.stepTimesButton.click()
+        assert not actions.step_times.enabled
+
+        host.video_processor.processing = True
+        host.stepTimesButton.click()
+        assert actions.step_times.enabled
+        assert not computed
+    finally:
+        actions.step_times.set_enabled(False)
+    host.close()
+
+
 def _make_dummy_pixmap(
     w: int = 32, h: int = 32, color: str = "#336699"
 ) -> QtGui.QPixmap:

@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 import torch
 
+from app.processors import step_times
 from app.processors.video_processor import VideoProcessor
 from app.processors.video_utils import vr_detection
 from app.processors.video_utils.issue_scanner import IssueScanner
@@ -667,6 +668,39 @@ def test_scan_issue_frames_filters_scan_state_before_detection():
     }
     assert captured["local_params"] == {"face_1": {"SimilarityThresholdSlider": 77}}
     assert captured["detector_control_override"] == captured["local_control"]
+
+
+def test_scan_issue_frames_is_not_timed_as_playback(monkeypatch):
+    scanner = _make_scanner()
+    times = step_times.step_times
+    wait = MagicMock()
+    monkeypatch.setattr(step_times.platform_support, "blocking_stream_sync", wait)
+    monkeypatch.setattr(times, "enabled", True)
+    frames = []
+
+    def fake_run(**arguments):
+        with times.part("track", step_times.TRACKING):
+            frames.append(arguments["frame_number"])
+        return _empty_scan_detection_result()
+
+    capture_patch, read_patch, seek_patch, release_patch = _scan_patches(scanner)
+    with (
+        capture_patch,
+        read_patch,
+        seek_patch,
+        release_patch,
+        patch.object(scanner.sequential_detector, "run", side_effect=fake_run),
+    ):
+        scanner.scan_issue_frames(
+            scan_ranges=[(0, 0)],
+            base_control={},
+            base_params={},
+            target_faces_snapshot={},
+        )
+
+    assert frames == [0]
+    wait.assert_not_called()
+    assert not times._parts
 
 
 def test_scan_issue_frames_uses_marker_resolved_resize_per_segment():

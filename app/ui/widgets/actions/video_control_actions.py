@@ -21,6 +21,7 @@ from app.helpers.typing_helper import (
     ParametersTypes,
 )
 from app.helpers.miscellaneous import get_video_rotation
+from app.processors.step_times import step_times
 
 if TYPE_CHECKING:
     from app.ui.main_ui import MainWindow
@@ -637,11 +638,27 @@ def add_scan_review_controls(main_window: "MainWindow"):
         lambda checked: set_scan_tools_expanded(main_window, checked)
     )
     main_window.scanToolsToggleButton = toggle_button
+
+    step_times_button = QtWidgets.QPushButton("Bench")
+    step_times_button.setCheckable(True)
+    step_times_button.setFlat(True)
+    step_times_button.setToolTip(
+        "Show over the picture how many milliseconds each step takes per frame\n"
+        "(detection, swap, restorer, masks...), slowest first.\n"
+        "It is an average of the last seconds, while playing or recording: let it\n"
+        "run for about ten seconds, and do not expect exact figures.\n"
+        "On pause nothing is timed: the last figures stay.\n"
+        "It is never in the recorded video."
+    )
+    step_times_button.toggled.connect(lambda on: show_step_times(main_window, on))
+    main_window.stepTimesButton = step_times_button
+
     media_layout = getattr(
         main_window,
         "mediaControlsTransportLayout",
         main_window.horizontalLayoutMediaButtons,
     )
+    media_layout.addWidget(step_times_button)
     media_layout.addWidget(toggle_button)
     if hasattr(main_window, "_sync_media_controls_balance"):
         main_window._sync_media_controls_balance()
@@ -742,6 +759,14 @@ def add_scan_review_controls(main_window: "MainWindow"):
 
 
 # --- Scan / Issue / Drop UI state helpers ---
+def show_step_times(main_window: "MainWindow", shown: bool) -> None:
+    """Turn the time per step on or off, also during a recording."""
+    step_times.set_enabled(shown)
+    indicator = getattr(main_window, "step_times_indicator", None)
+    if indicator is not None:
+        indicator.refresh()
+
+
 def set_scan_tools_expanded(main_window: "MainWindow", expanded: bool):
     """Shows or hides the scan-tools row and updates the toggle label."""
     main_window.scan_tools_expanded = expanded

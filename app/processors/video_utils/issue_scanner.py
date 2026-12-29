@@ -6,6 +6,7 @@ from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple, cast
 
 # Internal project imports
+from app.processors.step_times import TRACKING, step_times
 from app.processors.workers.frame_worker import FrameWorker
 import app.helpers.miscellaneous as misc_helpers
 from app.processors.utils import faceutil
@@ -693,6 +694,7 @@ class IssueScanner:
             target_faces_snapshot[str(target_id)] = entry
         return target_faces_snapshot
 
+    @step_times.part("scan", TRACKING, paused=True)
     @torch.no_grad()
     def scan_issue_frames(
         self,

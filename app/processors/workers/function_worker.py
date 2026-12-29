@@ -25,12 +25,30 @@ from app.processors.face_detailer import FaceDetailer
 from app.processors.face_mattings import FaceMattings
 from app.processors.frame_edits import FrameEdits
 from app.processors.models_data import arcface_mapping_model_dict
+from app.processors.step_times import (
+    model_must_be_alone,
+    model_run,
+    model_starts,
+    timed,
+)
 from app.processors.utils import grouped_launch
 from app.processors.utils import platform_support
 from app.processors.utils import trt_rtx
 
 if TYPE_CHECKING:
     from app.processors.models_processor import ModelsProcessor
+
+
+def _detection_name(
+    _worker: Any, _img: Any, detect_mode: str = "RetinaFace", *_: Any, **__: Any
+) -> str:
+    return f"Face Detection ({detect_mode})"
+
+
+def _restorer_name(
+    _worker: Any, _face: Any, _det_type: str, restorer_type: str, *_: Any, **__: Any
+) -> str:
+    return restorer_type
 
 
 class FunctionWorker:
@@ -332,10 +350,13 @@ class FunctionWorker:
 
         GFPGAN shares nothing with the others once it has a CUDA stream of its own.
         """
-        return run_options is not None or (
-            ort_stream is None and self.mp.models.get("GFPGANv1.4") is session
+        return (
+            run_options is not None
+            or (ort_stream is None and self.mp.models.get("GFPGANv1.4") is session)
+            or (model_must_be_alone() and self.mp.device_type == "cuda")
         )
 
+    @model_run()
     def run_ort_with_iobinding(
         self, session: Any, io_binding: Any, *, sync_outputs: bool = False
     ) -> None:
@@ -398,6 +419,7 @@ class FunctionWorker:
             ):
                 torch.cuda.synchronize(self.mp.gpu_id)
             with session_lock:
+                model_starts(exclusive)
                 if run_options is not None:
                     session.run_with_iobinding(io_binding, run_options)
                 else:
@@ -406,6 +428,7 @@ class FunctionWorker:
                     ort_stream.synchronize()
                 io_binding.synchronize_outputs()
 
+    @model_run()
     def run_ort_with_iobinding_batch(
         self,
         session: Any,
@@ -464,6 +487,7 @@ class FunctionWorker:
             ):
                 torch.cuda.synchronize(self.mp.gpu_id)
             with session_lock:
+                model_starts(exclusive)
                 last_idx = batch_size - 1
                 for idx in range(batch_size):
                     bind_step_fn(idx)
@@ -475,6 +499,7 @@ class FunctionWorker:
                     ort_stream.synchronize()
                 io_binding.synchronize_outputs()
 
+    @model_run()
     def run_ort_session(
         self, session: Any, output_names: Any, feeds: dict[str, Any]
     ) -> Any:
@@ -494,6 +519,7 @@ class FunctionWorker:
             ):
                 torch.cuda.synchronize(self.mp.gpu_id)
             with session_lock:
+                model_starts(exclusive)
                 if run_options is not None:
                     result = session.run(output_names, feeds, run_options)
                 else:
@@ -767,6 +793,7 @@ class FunctionWorker:
 
     # --- Face Detector & Landmark Detector Wrappers ---
 
+    @timed(_detection_name, detection=True)
     def run_detect(
         self,
         img: np.ndarray,
@@ -801,6 +828,7 @@ class FunctionWorker:
             **kwargs,
         )
 
+    @timed("Landmarks", detection=True)
     def run_detect_landmark(
         self,
         img: np.ndarray,
@@ -815,6 +843,7 @@ class FunctionWorker:
             img, bbox, det_kpss, detect_mode, score, from_points, **kwargs
         )
 
+    @timed("Landmarks", detection=True)
     def run_detect_head_bboxes(
         self,
         img: torch.Tensor,
@@ -830,6 +859,7 @@ class FunctionWorker:
             img, score_threshold
         )
 
+    @timed("Landmarks", detection=True)
     def estimate_head_yaw(
         self,
         img: torch.Tensor,
@@ -860,6 +890,7 @@ class FunctionWorker:
         else:
             raise ValueError(f"Face swapper model {face_swapper_model} not found.")
 
+    @timed("Face Recognition", detection=True)
     def run_recognize_direct(
         self,
         img: np.ndarray,
@@ -907,6 +938,7 @@ class FunctionWorker:
 
     # --- Frame Enhancer & Utility Wrappers ---
 
+    @timed("Frame Enhancer")
     def enhance_core(self, img: torch.Tensor, control: dict) -> torch.Tensor:
         """Thread-safe facade for frame enhancement."""
         return self.frame_enhancers.enhance_core(img, control=control)
@@ -999,6 +1031,7 @@ class FunctionWorker:
 
     # --- Face Editor Wrappers ---
 
+    @timed("Expression Restorer")
     def apply_face_expression_restorer(
         self,
         original_face_512: torch.Tensor,
@@ -1017,6 +1050,7 @@ class FunctionWorker:
             target_kps=target_kps,
         )
 
+    @timed("Face Editor")
     def swap_edit_face_core(
         self,
         swap: torch.Tensor,
@@ -1029,6 +1063,7 @@ class FunctionWorker:
             swap, original_face, parameters, control, target_kps=target_kps
         )
 
+    @timed("Face Editor")
     def swap_edit_face_core_makeup(
         self, img: torch.Tensor, kps: np.ndarray, parameters: dict, control: dict
     ) -> torch.Tensor:
@@ -1097,6 +1132,7 @@ class FunctionWorker:
             feature_3d, kp_source, kp_driving, face_editor_type
         )
 
+    @timed("Face Shaping")
     def apply_face_shaping_gpu(
         self, img: torch.Tensor, kps: np.ndarray, parameters: dict
     ) -> torch.Tensor:
@@ -1128,6 +1164,7 @@ class FunctionWorker:
     ) -> torch.Tensor:
         return self.perform_recast.warp_decode(f_s, x_s, x_d_i)
 
+    @timed("Expression Restorer")
     def apply_perform_recast(
         self,
         original_face_512: torch.Tensor,
@@ -1148,14 +1185,17 @@ class FunctionWorker:
 
     # --- Face Mask Wrappers ---
 
+    @timed("Face Parser")
     def get_faceparser_labels(self, img_uint8_3x512x512: torch.Tensor) -> torch.Tensor:
         return self.face_masks._faceparser_labels(img_uint8_3x512x512)
 
+    @timed("Text Masking")
     def run_CLIPs(
         self, img: np.ndarray, CLIPText: str, CLIPAmount: float
     ) -> np.ndarray:
         return self.face_masks.run_CLIPs(img, CLIPText, CLIPAmount)
 
+    @timed("Occlusion Mask")
     def apply_occlusion(
         self,
         img: torch.Tensor | np.ndarray,
@@ -1172,6 +1212,7 @@ class FunctionWorker:
             yaw_deg=yaw_deg,
         )
 
+    @timed("DFL XSeg Mask")
     def apply_dfl_xseg(
         self,
         img: np.ndarray,
@@ -1190,6 +1231,7 @@ class FunctionWorker:
             yaw_deg=yaw_deg,
         )
 
+    @timed("Face Parser")
     def process_masks_and_masks(
         self,
         swap_restorecalc: Any,
@@ -1208,6 +1250,7 @@ class FunctionWorker:
             skip_face_parser_mask=skip_face_parser_mask,
         )
 
+    @timed("Mouth")
     def get_mouth_overlay(
         self, swap: torch.Tensor, original_face_512: torch.Tensor, parameters: dict
     ) -> Optional[Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]]:
@@ -1233,6 +1276,7 @@ class FunctionWorker:
             mode=mode,
         )
 
+    @timed("Differencing")
     def apply_perceptual_diff_onnx(
         self,
         swapped_face_resized: torch.Tensor,
@@ -1259,6 +1303,7 @@ class FunctionWorker:
             flag,
         )
 
+    @timed("Restore Eyes/Mouth")
     def restore_mouth(
         self,
         img_orig: np.ndarray,
@@ -1285,6 +1330,7 @@ class FunctionWorker:
             y_offset,
         )
 
+    @timed("Restore Eyes/Mouth")
     def restore_eyes(
         self,
         img_orig: np.ndarray,
@@ -1430,6 +1476,7 @@ class FunctionWorker:
 
     # --- Face Restorer Wrappers ---
 
+    @timed(_restorer_name)
     def apply_facerestorer(
         self,
         swapped_face_upscaled: torch.Tensor,
@@ -1464,6 +1511,7 @@ class FunctionWorker:
             redetect_attempted=redetect_attempted,
         )
 
+    @timed("Face Re-Aging")
     def apply_reaging(
         self,
         face_chw_uint8: torch.Tensor,
@@ -1472,6 +1520,7 @@ class FunctionWorker:
     ) -> torch.Tensor:
         return self.face_reaging.apply_reaging(face_chw_uint8, source_age, target_age)
 
+    @timed("Face Detailer")
     def apply_face_detailer(
         self,
         img_chw_uint8: torch.Tensor,
@@ -1480,6 +1529,7 @@ class FunctionWorker:
         """Small-face magnify-and-restore post-pass (see FaceDetailer)."""
         return self.face_detailer.apply(img_chw_uint8, control)
 
+    @timed("Hair Matting")
     def apply_hair_matting(
         self,
         swap_mask: torch.Tensor,
