@@ -632,6 +632,7 @@ These options can be combined. For example, preserving source structure can recr
 
 | Setting | Description |
 |---|---|
+| **Correct SDR Video Colors** | Reads SDR videos in HD or 4K with their real colors, in the preview and in the recording. On by default. Turning it off can be slightly faster with 4K videos and few options on. No effect with Hardware GPU Video Decoding, whose colors are already right. |
 | **Set Custom Video Playback FPS** | Enables manual playback FPS control instead of using the file's normal playback speed. |
 | **Video Playback FPS** | Sets the manual playback frame rate when custom FPS is enabled. |
 | **Playback Buffering** | Enables frame buffering to smooth out playback on slower systems. |
