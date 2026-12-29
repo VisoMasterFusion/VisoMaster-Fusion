@@ -993,6 +993,26 @@ def test_nv_video_encoder_prefers_p010_for_hevc_and_falls_back_to_nv12(
     assert tried_formats == ["P010", "NV12"]
 
 
+@pytest.mark.parametrize(
+    "seconds,fps,expected",
+    [
+        (None, 24.0, 240),
+        (10, 60.0, 600),
+        ("bad", 24.0, 240),
+        (99, 24.0, 240),
+        (1, 23.976, 24),
+        (0, 24.0, 24),
+        (3, 24.0, 72),
+        (3, 60.0, 180),
+    ],
+)
+def test_key_frame_gop(seconds, fps, expected):
+    from app.processors.video_utils.nv_video_codec import key_frame_gop
+
+    control = {} if seconds is None else {"KeyFrameIntervalSlider": seconds}
+    assert key_frame_gop(control, fps) == expected
+
+
 def test_nvenc_remux_timeout_minimum_and_large_file_scaling(tmp_path, monkeypatch):
     import os
     from app.processors.video_utils.nv_video_codec import NvVideoEncoder

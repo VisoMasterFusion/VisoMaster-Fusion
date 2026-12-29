@@ -1885,6 +1885,57 @@ def test_cpu_and_videotoolbox_fallback_when_no_cuda(codec, platform, expected_en
     assert captured_args[captured_args.index("-c:v") + 1] == expected_encoder
 
 
+def _key_frame_args(control, *, fps=24.0, fragmented=False, cuda=True):
+    from app.processors.video_utils.video_encoding import FFmpegEncoder
+
+    captured_args: list[str] = []
+
+    def fake_popen(args, **_kwargs):
+        captured_args.extend(args)
+        return MagicMock()
+
+    with (
+        patch("torch.cuda.is_available", return_value=cuda),
+        patch(
+            "app.processors.video_utils.video_encoding.subprocess.Popen",
+            side_effect=fake_popen,
+        ),
+    ):
+        assert FFmpegEncoder().start_process(
+            output_filename="out.mp4",
+            frame_width=640,
+            frame_height=480,
+            fps=fps,
+            control={"PyNvVideoCodecEncodeToggle": False, **control},
+            fragmented=fragmented,
+        )
+    return captured_args
+
+
+@pytest.mark.parametrize("cuda", [True, False])
+@pytest.mark.parametrize(
+    "seconds,fps,expected",
+    [(None, 24.0, "240"), (10, 60.0, "600"), (3, 24.0, "72"), (3, 60.0, "180")],
+)
+def test_key_frame_interval_is_given_to_ffmpeg(seconds, fps, expected, cuda):
+    control = {} if seconds is None else {"KeyFrameIntervalSlider": seconds}
+    args = _key_frame_args(control, fps=fps, cuda=cuda)
+    assert args[args.index("-g") + 1] == expected
+    forced = args[args.index("-force_key_frames") + 1]
+    assert forced == f"expr:gte(t,n_forced*{seconds or 10})"
+    assert ("-forced-idr" in args) is cuda
+    assert args[-1] == "out.mp4"
+
+
+@pytest.mark.parametrize("seconds,expected", [(None, "240"), (10, "240"), (1, "24")])
+def test_key_frame_interval_of_fragmented_recordings(seconds, expected):
+    control = {} if seconds is None else {"KeyFrameIntervalSlider": seconds}
+    args = _key_frame_args(control, fragmented=True)
+    assert args.count("-g") == 1
+    assert args[args.index("-g") + 1] == expected
+    assert "+empty_moov+default_base_moof+frag_keyframe" in args
+
+
 def test_rocm_skips_nvenc_and_odd_dims_pad(monkeypatch, tmp_path):
     import torch
     from app.processors.video_utils.video_encoding import FFmpegEncoder
