@@ -66,10 +66,15 @@ def has_tensorrt_rtx(gpu_id: int = 0) -> bool:
     """True when the optional TensorRT RTX plugin is installed and the GPU can use it.
 
     The plugin needs Ampere or newer (sm_80+), so it leaves out the RTX 20 series.
+    It is loaded only on such a card, to check that it works there.
     """
     from app.processors.utils import trt_rtx
 
-    return trt_rtx.is_installed() and supports_trt_bf16(gpu_id)
+    return (
+        trt_rtx.is_installed()
+        and supports_trt_bf16(gpu_id)
+        and trt_rtx.can_use(gpu_id)
+    )
 
 
 def has_coreml() -> bool:
@@ -104,9 +109,9 @@ def available_execution_providers(gpu_id: int = 0) -> list:
     providers = []
     if has_cuda():
         if has_tensorrt():
-            providers.extend(["TensorRT", "TensorRT-Engine"])
             if has_tensorrt_rtx(gpu_id):
                 providers.append("TensorRT-RTX")
+            providers.extend(["TensorRT", "TensorRT-Engine"])
         providers.append("CUDA")
     if has_coreml() and has_neural_engine():
         providers.append("CoreML")
@@ -116,9 +121,9 @@ def available_execution_providers(gpu_id: int = 0) -> list:
     return providers
 
 
-def default_execution_provider() -> str:
+def default_execution_provider(gpu_id: int = 0) -> str:
     """The provider to select when the user has not chosen one."""
-    return available_execution_providers()[0]
+    return available_execution_providers(gpu_id)[0]
 
 
 def torch_device_for_provider(provider_name: str, gpu_id: int = 0) -> tuple:
@@ -141,14 +146,14 @@ def torch_device_for_provider(provider_name: str, gpu_id: int = 0) -> tuple:
     return "cpu", "cpu"
 
 
-def default_torch_device() -> str:
+def default_torch_device(gpu_id: int = 0) -> str:
     """Torch device matching this machine's default execution provider.
 
     Deliberately derived from the provider rather than from raw hardware
     capability, so torch tensors always live somewhere the active ONNX Runtime
     provider can bind them.
     """
-    return torch_device_for_provider(default_execution_provider())[0]
+    return torch_device_for_provider(default_execution_provider(gpu_id), gpu_id)[0]
 
 
 def supports_fp16(device_type: str) -> bool:

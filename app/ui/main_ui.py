@@ -767,8 +767,12 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self._connect_mask_show_selection_sync()
         self._setup_iris_color_widget_decorations()
         # The layout was made before --gpu-id was known.
-        SETTINGS_LAYOUT_DATA["General"]["ProvidersPrioritySelection"]["options"] = (
-            platform_support.available_execution_providers(self.gpu_id)
+        provider_setting = SETTINGS_LAYOUT_DATA["General"]["ProvidersPrioritySelection"]
+        provider_setting["options"] = platform_support.available_execution_providers(
+            self.gpu_id
+        )
+        provider_setting["default"] = platform_support.default_execution_provider(
+            self.gpu_id
         )
         layout_actions.add_widgets_to_tab_layout(
             self,
@@ -2546,7 +2550,9 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         else:
             # First launch or no workspace: Prompt for execution provider
             options = platform_support.available_execution_providers(self.gpu_id)
-            default_index = options.index(platform_support.default_execution_provider())
+            default_index = options.index(
+                platform_support.default_execution_provider(self.gpu_id)
+            )
 
             prompt = (
                 "No previous workspace found.\n\n"

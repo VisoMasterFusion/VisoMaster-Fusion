@@ -558,7 +558,7 @@ def test_batch_control_restore_deduplicates_denoiser_provider_and_kv_recalc(
     monkeypatch.setattr(
         control_actions.platform_support,
         "default_execution_provider",
-        lambda: "TensorRT-Engine",
+        lambda gpu_id=0: "TensorRT-Engine",
     )
     clear_gpu_mock = MagicMock()
     monkeypatch.setattr(control_actions, "clear_gpu_memory", clear_gpu_mock)
