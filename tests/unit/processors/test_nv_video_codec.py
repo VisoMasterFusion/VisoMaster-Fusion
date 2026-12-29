@@ -1855,6 +1855,29 @@ def test_opencv_reads_the_right_colors(tmp_path, size, written, tag, corrected):
     assert np.abs(frame.mean((0, 1)) - (blue, green, red)).max() < 4
 
 
+@pytest.mark.parametrize("network", [False, True])
+def test_the_media_list_never_runs_ffprobe(tmp_path, monkeypatch, network):
+    from app.ui.widgets.actions import common_actions
+
+    path = str(tmp_path / "video.avi")
+    writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"MJPG"), 25, (1280, 720))
+    for _ in range(4):
+        writer.write(np.full((720, 1280, 3), 128, dtype=np.uint8))
+    writer.release()
+    monkeypatch.setattr(misc_helpers, "is_network_media_path", lambda _: network)
+    probe = MagicMock(return_value=VideoProbeInfo())
+    module = sys.modules[open_video_capture.__module__]
+    monkeypatch.setattr(module, "probe_video_info_ffprobe", probe)
+
+    window = MagicMock()
+    window.thumbnail_manager.find_existing_thumbnail.return_value = None
+    image = common_actions.extract_frame_as_image(
+        window, path, "video", cache_thumbnail=False
+    )
+    assert image is not None
+    probe.assert_not_called()
+
+
 @pytest.mark.parametrize("transfer", ["smpte2084", "arib-std-b67"])
 @pytest.mark.parametrize("space", ["bt2020nc", "unknown", ""])
 def test_hdr_videos_are_not_read_in_bt709(transfer, space):

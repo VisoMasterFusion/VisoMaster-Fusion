@@ -964,7 +964,7 @@ def extract_frame_as_image(
             cap = open_opencv_video_capture(
                 media_file_path,
                 open_timeout_ms=5000 if network_media else None,
-                thumbnail=network_media,
+                thumbnail=True,
             )
             ret = False
             try:

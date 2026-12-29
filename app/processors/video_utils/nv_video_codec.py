@@ -1216,6 +1216,7 @@ def open_opencv_video_capture(
     open_timeout_ms: int | None = None,
     thumbnail: bool = False,
 ) -> Union[cv2.VideoCapture, HdVideoCapture]:
+    """``thumbnail``: the colors are not corrected, as this runs ffprobe on each file."""
     open_timeout = getattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC", None)
     registry = getattr(cv2, "videoio_registry", None)
     if (
@@ -1223,7 +1224,7 @@ def open_opencv_video_capture(
         or open_timeout is None
         or not (registry and registry.hasBackend(cv2.CAP_FFMPEG))
     ):
-        return opencv_capture(media_path)
+        return cv2.VideoCapture(media_path) if thumbnail else opencv_capture(media_path)
 
     params = [open_timeout, open_timeout_ms]
     if thumbnail:
@@ -1231,7 +1232,6 @@ def open_opencv_video_capture(
             params.extend([cv2.CAP_PROP_READ_TIMEOUT_MSEC, open_timeout_ms])
         if hasattr(cv2, "CAP_PROP_N_THREADS"):
             params.extend([cv2.CAP_PROP_N_THREADS, 1])
-    if thumbnail:  # no ffprobe here: it can be slow on a network drive
         return cv2.VideoCapture(media_path, cv2.CAP_FFMPEG, params)
     return opencv_capture(media_path, cv2.CAP_FFMPEG, params)
 
