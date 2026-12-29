@@ -69,6 +69,7 @@ class StepTimes:
         self._models: dict[str, float] = {}  # seconds of each step, alone on the card
         self._models_at: dict[str, float] = {}
         self._models_known: set[str] = set()
+        self._alone: set[str] = set()  # parts with a frame that runs alone right now
         self._turns: dict[str, int] = {}
         self._finished: deque[float] = deque(maxlen=400)
         self._loads = 0
@@ -97,17 +98,20 @@ class StepTimes:
     def part(self, name: str, label: str, *, paused: bool = False) -> Iterator[None]:
         """One of the parts of a frame that run on different threads.
 
-        ``paused``: a picture computed on its own, which is not timed.
+        ``paused``: work done while the video is not playing, which is not timed.
         """
-        if not self.enabled or getattr(_local, "paused", False):
+        if getattr(_local, "paused", False):
             yield
             return
-        if paused:
+        if paused:  # even when off: it can be turned on before the end
             _local.paused = True
             try:
                 yield
             finally:
                 _local.paused = False
+            return
+        if not self.enabled:
+            yield
             return
         if getattr(_local, "sample", None) is not None:
             with step(label):
@@ -116,20 +120,27 @@ class StepTimes:
         with self._lock:
             turn = self._turns.get(name, 0)
             self._turns[name] = turn + 1
-            models_at = self._models_at.get(name)
+            followed = turn % _FOLLOW_ONE_IN == 0
+            alone = False
+            if followed and name not in self._alone:
+                at = self._models_at.get(name)
+                alone = at is None or time.perf_counter() - at > _ALONE_EVERY_SECONDS
+            if alone:
+                self._alone.add(name)
         sample = None
-        if turn % _FOLLOW_ONE_IN == 0:
-            now = time.perf_counter()
-            old = models_at is None or now - models_at > _ALONE_EVERY_SECONDS
-            sample = _Sample(label, self._loads, alone=old)
-            _local.sample = sample
         try:
+            if followed:
+                sample = _Sample(label, self._loads, alone)
+                _local.sample = sample
             yield
             if sample is not None:
                 sample.cut()
                 self._keep(name, sample)
         finally:
             _local.sample = None
+            if alone:
+                with self._lock:
+                    self._alone.discard(name)
 
     def _keep(self, name: str, sample: _Sample) -> None:
         if sample.loads != self._loads:
@@ -201,6 +212,8 @@ class StepTimes:
             cost = known[label] * runs[label] if label in known else seconds / together
             costs[label] = costs.get(label, 0.0) + cost
         total = sum(costs.values())
+        if not total:
+            return 0.0, {}
         return fps, {k: v / total * 1000 / fps for k, v in costs.items()}
 
 

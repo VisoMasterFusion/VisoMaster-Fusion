@@ -247,6 +247,65 @@ def test_on_pause_and_when_off_a_model_never_asks_to_be_alone(clock):
     assert clock.waits == 0
 
 
+def test_two_frames_never_ask_to_be_alone_at_the_same_time(clock):
+    times = StepTimes()
+    times.set_enabled(True)
+
+    def ask():
+        """Whether the next frame followed, on another thread, runs alone."""
+        found = []
+
+        def one():
+            with times.part("swap", OTHER), step("Swap"), model_run():
+                found.append(model_must_be_alone())
+                clock.spend(10)
+
+        for _ in range(module._FOLLOW_ONE_IN):
+            thread = threading.Thread(target=one)
+            thread.start()
+            thread.join()
+        return any(found)
+
+    with times.part("swap", OTHER):
+        with step("Swap"), model_run():
+            assert model_must_be_alone()
+            assert not ask()
+        times.model_loaded()  # this frame says nothing: the next one takes its place
+    assert ask()
+    assert not ask()
+
+
+def test_after_an_error_the_next_frame_can_run_alone(clock):
+    times = StepTimes()
+    times.set_enabled(True)
+    with pytest.raises(ValueError), times.part("swap", OTHER):
+        raise ValueError
+    assert any(swap_and_blend(times, clock) for _ in range(module._FOLLOW_ONE_IN))
+
+
+def test_turned_on_in_the_middle_of_a_scan_it_does_not_time_the_scan(clock):
+    times = StepTimes()
+    with times.part("scan", TRACKING, paused=True):
+        times.set_enabled(True)
+        for _ in range(20):
+            with times.part("track", TRACKING), step("Swap"), model_run():
+                assert not model_must_be_alone()
+    assert clock.waits == 0
+    assert not times._parts
+
+
+def test_steps_that_take_no_time_do_not_stop_the_display(clock):
+    times = StepTimes()
+    times.set_enabled(True)
+
+    for _ in range(20):
+        with times.part("swap", OTHER), step("Swap"), model_run():
+            clock.spend(0 if model_must_be_alone() else 10)
+        clock.spend(1)
+        times.frame_finished()
+    assert times.read() == (0.0, {})
+
+
 def test_without_a_measure_alone_the_shared_time_is_used(clock):
     times = StepTimes()
     times.set_enabled(True)
