@@ -13,6 +13,7 @@ import torch
 import torch.nn.functional as F
 from torchvision.transforms import v2
 
+from app.processors.step_times import phase, timed
 from app.processors.utils import faceutil
 
 if TYPE_CHECKING:
@@ -405,6 +406,7 @@ class PipelineProcessor:
             ).contiguous()
         return self._kernel_lap_sobel
 
+    @timed("Denoiser")
     def _apply_denoiser_pass(
         self,
         image_tensor_cxhxw_uint8: torch.Tensor,
@@ -2265,6 +2267,7 @@ class PipelineProcessor:
             .contiguous()
         )
 
+    @timed("Face Alignment")
     @torch.no_grad()
     def swap_core(
         self,
@@ -2526,6 +2529,7 @@ class PipelineProcessor:
         prev_face: torch.Tensor | None = None
 
         # --- SWAPPING INFERENCE ---
+        phase(f"Swap ({swapper_model})")
         if valid_s_e is not None or (
             swapper_model == "DeepFaceLive (DFM)" and dfm_model_name
         ):
@@ -2821,6 +2825,7 @@ class PipelineProcessor:
         sec_latent = None
 
         # --- DYNAMIC MASKS INITIALIZATION ---
+        phase("Masks and Blending")
         current_swap_h, current_swap_w = swap.shape[1], swap.shape[2]
         yaw_deg, pitch_deg = faceutil.calc_face_yaw_pitch(geom_kps_5)
 
@@ -4055,6 +4060,7 @@ class PipelineProcessor:
             geometry_version = ref_geometry_version
 
         # --- AUTO COLOR (Mask 512) ---
+        phase("AutoColor Transfer")
         # FW-QUAL-12: AutoColorEnableToggle runs here — BEFORE FaceParser mask is applied
         # to the global swap_mask (the EndingColorTransfer runs at the end, AFTER the
         # FaceParser end-pass and the final swap_mask re-calculation, so it operates on a
@@ -4158,6 +4164,7 @@ class PipelineProcessor:
                 )
 
         # --- TRANSFER TEXTURE ---
+        phase("Transfer Texture")
         if parameters.get("TransferTextureEnableToggle", False):
             # 1. Ensure resolutions match target 512x512
             if swap.shape[-1] != 512:
@@ -4341,6 +4348,7 @@ class PipelineProcessor:
             texture_mask_view = (1.0 - mask_final_512).clone()
 
         # --- DIFFERENCING ---
+        phase("Differencing")
         if parameters.get("DifferencingEnableToggle", False):
             if swap.shape[-1] != 512:
                 swap = t512_mask(swap)
@@ -4456,6 +4464,7 @@ class PipelineProcessor:
             geometry_version = ref_geometry_version
 
         # --- COLOR CORRECTIONS ---
+        phase("Color Adjustments")
         if parameters["ColorEnableToggle"]:
             _c_gamma = float(parameters["ColorGammaDecimalSlider"])
             _c_red = float(parameters["ColorRedSlider"])
@@ -4507,6 +4516,7 @@ class PipelineProcessor:
                 swap = swap_adj.clamp(0.0, 255.0).to(swap.dtype).contiguous()
 
         # --- RESTORATION 2 (END) ---
+        phase("Masks and Blending")
         # FW-QUAL-01/02: duplicated ~60-line block extracted to _apply_restorer_with_auto
         if (
             parameters["FaceRestorerEnable2Toggle"]
@@ -4802,6 +4812,7 @@ class PipelineProcessor:
         ):
             from app.processors import iris_color
 
+            phase("Iris Color")
             swap = iris_color.apply(
                 swap,
                 parameters,
@@ -4809,6 +4820,7 @@ class PipelineProcessor:
             )
 
         # Artefacts: Jpeg
+        phase("Masks and Blending")
         if parameters["JPEGCompressionEnableToggle"]:
             jpeg_q = int(parameters["JPEGCompressionAmountSlider"])
             if jpeg_q != 100:
@@ -4959,6 +4971,7 @@ class PipelineProcessor:
                 )
 
         # --- OPTIMIZED LOCALIZED ROI UNTRANSFORM (PASTE BACK) USING KORNIA ---
+        phase("Paste Back")
         # Warps and blends strictly within the tight face bounding box in the target frame,
         # avoiding full-frame float32 allocations (~450 MB per face on 4K) while preserving
         # exact pixel equivalence.

@@ -19,6 +19,7 @@ import numpy as np
 from app.processors.utils import faceutil
 from app.processors.utils import grouped_launch
 from app.processors.utils import platform_support
+from app.processors.step_times import OTHER, step_times
 
 from app.helpers.miscellaneous import (
     ParametersDict,
@@ -771,16 +772,20 @@ class FrameWorker(threading.Thread):
                     ):
                         self.frame = np.ascontiguousarray(self.frame)
 
-                    if self.is_single_frame:
-                        self._detect_like_playback(local_control_state)
+                    with step_times.part("swap", OTHER, paused=self.is_single_frame):
+                        if self.is_single_frame:
+                            self._detect_like_playback(local_control_state)
 
-                    # Process Frame: returns CUDA [3, H, W] RGB uint8 when keep_output_on_gpu,
-                    # otherwise CPU C-contiguous BGR uint8 numpy array.
-                    processed_out = self.process_frame(
-                        local_control_state,
-                        self.stop_event,
-                        keep_output_on_gpu=keep_output_on_gpu,
-                    )
+                        # Process Frame: returns CUDA [3, H, W] RGB uint8 when
+                        # keep_output_on_gpu, otherwise CPU C-contiguous BGR uint8
+                        # numpy array.
+                        processed_out = self.process_frame(
+                            local_control_state,
+                            self.stop_event,
+                            keep_output_on_gpu=keep_output_on_gpu,
+                        )
+                    if not self.is_single_frame:
+                        step_times.frame_finished()
 
                     if isinstance(processed_out, torch.Tensor):
                         self.frame = processed_out

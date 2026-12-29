@@ -40,6 +40,7 @@ import torch
 import onnx
 from torchvision.transforms import v2
 
+from app.processors.step_times import step_times
 from app.processors.utils import faceutil
 from app.processors.utils import gpu_memory
 from app.processors.utils import grouped_launch
@@ -2803,6 +2804,7 @@ class ModelsProcessor(QtCore.QObject):
                     my_event = threading.Event()
                     self._model_load_events[canonical_name] = my_event
                     self._models_loading.add(canonical_name)
+                    step_times.model_loaded()
                     if on_gui_thread:
                         self._gui_loading_models.add(canonical_name)
                     providers_snapshot = list(self.providers)
@@ -4078,6 +4080,7 @@ class ModelsProcessor(QtCore.QObject):
                 self._trt_build_gate.release()
             with self.model_lock:
                 self._models_loading.discard(canonical_name)
+                step_times.model_loaded()
                 if on_gui_thread:
                     self._gui_loading_models.discard(canonical_name)
                 if my_event is not None:

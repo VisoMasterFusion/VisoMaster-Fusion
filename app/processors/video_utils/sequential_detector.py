@@ -25,6 +25,7 @@ from app.helpers.miscellaneous import (
     resolve_detector_input_size,
 )
 from app.helpers.vr_geometry import vr_rotation_matrix_np
+from app.processors.step_times import TRACKING, step_times
 from app.processors.utils import faceutil
 
 # Sentinel reference so unit tests that monkeypatch ``sequential_detector.find_best_target_match``
@@ -928,6 +929,7 @@ class SequentialDetector:
             .contiguous()
         )
 
+    @step_times.part("search", TRACKING)
     def search_ahead(
         self, frame_bgr: numpy.ndarray, control: dict
     ) -> Optional[DetectionsAhead]:
@@ -1002,6 +1004,7 @@ class SequentialDetector:
             return 640
         return 512
 
+    @step_times.part("track", TRACKING)
     @torch.no_grad()
     def run_bundle(
         self,
@@ -1095,6 +1098,7 @@ class SequentialDetector:
     # The three steps of run_bundle, for several frames at the same time. The first and
     # the last use the tracking state: call them frame after frame. The landmarks, in
     # between, can be found on another thread.
+    @step_times.part("track", TRACKING)
     @torch.no_grad()
     def track_step(self, **arguments: Any) -> BundleSteps:
         steps = self._bundle_steps(**arguments)
@@ -1103,10 +1107,12 @@ class SequentialDetector:
         return steps
 
     @staticmethod
+    @step_times.part("landmarks", TRACKING)
     @torch.no_grad()
     def landmark_step(steps: BundleSteps) -> None:
         next(steps, None)
 
+    @step_times.part("smoothing", TRACKING)
     @torch.no_grad()
     def smoothing_step(
         self, steps: BundleSteps, tracked_at: Optional[int] = None

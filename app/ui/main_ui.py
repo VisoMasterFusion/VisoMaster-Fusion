@@ -65,7 +65,7 @@ from app.ui.widgets.event_filters import (
     videoSeekSliderLineEditEventFilter,
 )
 from app.ui.widgets.face_editor_layout_data import FACE_EDITOR_LAYOUT_DATA
-from app.ui.widgets.loading_indicator import LoadingIndicator
+from app.ui.widgets.loading_indicator import LoadingIndicator, StepTimesIndicator
 from app.ui.widgets.settings_layout_data import SETTINGS_LAYOUT_DATA
 from app.ui.widgets.swapper_layout_data import (
     MASK_SHOW_DEFAULT,
@@ -827,6 +827,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         self.vramProgressBar.setFont(font)
         common_widget_actions.update_gpu_memory_progressbar(self)
         self.loading_indicator = LoadingIndicator(self, self.graphicsViewFrame)
+        self.step_times_indicator = StepTimesIndicator(self.graphicsViewFrame)
         # Set face_swap_tab as the default focused tab
         self.tabWidget.setCurrentIndex(0)
         # widget_actions.add_groupbox_and_widgets_from_layout_map(self)
@@ -2369,9 +2370,10 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                 loading_dlg.close()
             except Exception:
                 pass
-        indicator = getattr(self, "loading_indicator", None)
-        if indicator is not None:
-            indicator.stop()
+        for name in ("loading_indicator", "step_times_indicator"):
+            indicator = getattr(self, name, None)
+            if indicator is not None:
+                indicator.stop()
         cancel_restorer_update(self)
         mp = getattr(self, "models_processor", None)
         if mp is not None:
@@ -2678,6 +2680,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             self.theatreModeButton,
         ]
         text_utility_buttons = [
+            getattr(self, "stepTimesButton", None),
             getattr(self, "scanToolsToggleButton", None),
             getattr(self, "screenshotMenuButton", None),
         ]
@@ -2771,10 +2774,11 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
             button.show()
             self.mediaControlsMainLayout.addWidget(button)
 
-        scan_tools_button = getattr(self, "scanToolsToggleButton", None)
-        if scan_tools_button is not None:
-            scan_tools_button.show()
-            self.mediaControlsMainLayout.addWidget(scan_tools_button)
+        for name in ("stepTimesButton", "scanToolsToggleButton"):
+            button = getattr(self, name, None)
+            if button is not None:
+                button.show()
+                self.mediaControlsMainLayout.addWidget(button)
 
         self._media_controls_layout_installed = True
         self._queue_media_controls_balance()

@@ -597,6 +597,16 @@ Dropped frames are excluded from rendered output. Issue scans are not supported 
 
 ---
 
+### 13.2 Time per Step (Bench)
+
+The **Bench** button of the playback bar shows over the picture how many milliseconds each step takes per frame (detection, swap, restorer, masks...), slowest first. Use it to find which option slows the processing down.
+
+- The figures are an average of the last seconds of playback or recording: let the video run for about ten seconds after a change.
+- They are close to the time you would save by turning the step off, not exact to the millisecond.
+- Several passes of the same model, or the same model in both restorers, are added up on one line.
+- On pause nothing is timed: the last figures stay on screen.
+- The text is never part of the recorded video. While it is shown, the processing is about 1% slower.
+
 ## 14. Recording & Output
 
 ### 14.1 Recording Controls
