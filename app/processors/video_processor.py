@@ -2494,9 +2494,8 @@ class VideoProcessor(QObject):
             probe_video_info_ffprobe,
         )
 
-        if self._correct_colors() and has_bt709_colors(
-            probe_video_info_ffprobe(str(self.media_path))
-        ):
+        info = probe_video_info_ffprobe(str(self.media_path))
+        if has_bt709_colors(info) and self._correct_colors():
             # Same colors as the OpenCV reader for the HD videos without a color tag.
             vf_filters.insert(0, "setparams=colorspace=bt709")
         origin = fast_seek_frame if fast_seek_frame is not None else checkpoint_origin
