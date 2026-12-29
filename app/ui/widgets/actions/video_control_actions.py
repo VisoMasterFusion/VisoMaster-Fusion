@@ -2710,6 +2710,7 @@ PROTECTED_MARKER_CONTROL_KEYS = APPLICATION_CONTROL_KEYS | {
     "nStreamSlider",
     "KeepModelsAliveToggle",
     "PyNvVideoCodecDecodeToggle",
+    "HdVideoColorsToggle",
     "ForceFragmentedRecordingToggle",
     "OutputMediaFolder",
     "OutputToTargetLocationToggle",

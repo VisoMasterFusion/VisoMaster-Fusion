@@ -322,6 +322,14 @@ SETTINGS_LAYOUT_DATA: Any = {
             "exec_function": control_actions.handle_pynv_decode_toggle,
             "exec_function_args": [],
         },
+        "HdVideoColorsToggle": {
+            "level": 1,
+            "label": "Correct SDR Video Colors",
+            "default": True,
+            "help": "Read SDR videos in HD or 4K with their real colors. Off, they are read with the colors of SD videos: reds, greens and skin are slightly shifted, in the preview and in the recording. Off can be slightly faster with 4K videos and few options on. No effect on SD videos, HDR videos and images, nor with Hardware GPU Video Decoding, whose colors are already right.",
+            "exec_function": control_actions.handle_correct_colors_toggle,
+            "exec_function_args": [],
+        },
         "VideoPlaybackCustomFpsToggle": {
             "level": 1,
             "label": "Set Custom Video Playback FPS",

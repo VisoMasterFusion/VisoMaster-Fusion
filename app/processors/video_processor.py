@@ -232,6 +232,10 @@ class VideoProcessor(QObject):
         # Note: frames_to_display and webcam_frames_to_display are now managed
         # dynamically via @property decorators routing to self.media_pipeline.
 
+        from app.processors.video_utils.nv_video_codec import set_correct_colors_source
+
+        set_correct_colors_source(self._correct_colors)
+
         # Frame cache
         self._last_requested_frame_num: int | None = None
         self._cached_raw_frame_media_path: str | None = None
@@ -2225,6 +2229,13 @@ class VideoProcessor(QObject):
                 "'HEVC Video Extensions' from the Microsoft Store."
             )
 
+    def _correct_colors(self) -> bool:
+        """Returns True unless the user turned Correct SDR Video Colors off."""
+        control = getattr(self.main_window, "control", None)
+        if isinstance(control, Mapping):
+            return bool(control.get("HdVideoColorsToggle", True))
+        return True
+
     def _prefer_gpu_decode(self) -> bool:
         """Returns True when the user enabled PyNvVideoCodec GPU decoding."""
         control = getattr(self.main_window, "control", None)
@@ -2478,6 +2489,15 @@ class VideoProcessor(QObject):
             f"fps={target_fps:.6f}"
             + (":start_time=0" if fast_seek_frame is not None else "")
         ]
+        from app.processors.video_utils.nv_video_codec import (
+            has_bt709_colors,
+            probe_video_info_ffprobe,
+        )
+
+        info = probe_video_info_ffprobe(str(self.media_path))
+        if has_bt709_colors(info) and self._correct_colors():
+            # Same colors as the OpenCV reader for the HD videos without a color tag.
+            vf_filters.insert(0, "setparams=colorspace=bt709")
         origin = fast_seek_frame if fast_seek_frame is not None else checkpoint_origin
         seek_seconds = (start_frame if origin is None else origin) / target_fps
         if checkpoint_origin:

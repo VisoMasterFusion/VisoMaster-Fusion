@@ -589,7 +589,9 @@ class MediaPipeline(QObject):
         path = getattr(self.vp, "media_path", None)
         if not path:
             return None
-        capture = cv2.VideoCapture(
+        from app.processors.video_utils.nv_video_codec import opencv_capture
+
+        capture = opencv_capture(
             str(path),
             cv2.CAP_FFMPEG,
             [

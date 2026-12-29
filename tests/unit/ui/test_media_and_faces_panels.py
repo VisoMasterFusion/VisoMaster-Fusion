@@ -90,7 +90,7 @@ def test_video_thumbnail_seeks_to_middle_locally_and_limits_network_reads(
     open_capture.assert_called_once_with(
         path,
         open_timeout_ms=5000 if network_media else None,
-        thumbnail=network_media,
+        thumbnail=True,
     )
     assert capture.read.call_count == expected_reads
     assert image.pixelColor(0, 0).red() == values[min(expected_reads, frame_count) - 1]
