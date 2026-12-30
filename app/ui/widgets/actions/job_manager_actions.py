@@ -3081,14 +3081,15 @@ class JobProcessor(QThread):
             if workers is None or not workers.has_live_workers():
                 return
         if os.environ.get("VISOMASTER_WATCHDOG_CHILD") == "1":
-            from app.processors.video_utils.recovery_bridge import finish_batch_item
             from app.processors.video_utils.recovery_session import (
                 RECORDING_TEARDOWN_EXIT_CODE,
             )
 
-            finish_batch_item(job_name)
+            # Teardown did not finish, so leave the journal at its last commit.
+            # The watchdog bounds restarts if the same item makes no progress.
             print(
-                "[ERROR] Recording teardown stalled; restarting before the next job.",
+                f"[ERROR] Recording teardown stalled for '{job_name}'; "
+                "restarting from the saved batch progress.",
                 flush=True,
             )
             os._exit(RECORDING_TEARDOWN_EXIT_CODE)

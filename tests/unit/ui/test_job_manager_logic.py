@@ -1395,11 +1395,30 @@ def test_timeout_marks_error_before_waiting_for_teardown(strategy):
     job.job_failed_signal.emit.assert_called_once_with("example", "no heartbeat")
 
 
-def test_stalled_teardown_persists_failed_item_before_watchdog_restart(monkeypatch):
-    from app.processors.video_utils import recovery_bridge, recovery_session
+def test_stalled_teardown_keeps_current_job_for_watchdog_restart(tmp_path, monkeypatch):
+    from app.processors.video_utils import recovery_session
+    from app.processors.video_utils.job_recovery_queue import JobRecoveryQueue
     from app.ui.widgets.actions.job_manager_actions import JobProcessor
 
-    processor = SimpleNamespace(recovery_state={"strategy": "resume"})
+    jobs_dir = tmp_path / "jobs"
+    jobs_dir.mkdir()
+    for name in ("example", "next"):
+        (jobs_dir / f"{name}.json").write_text("{}", encoding="utf-8")
+    queue = JobRecoveryQueue.create(
+        tmp_path / "recovery",
+        jobs_dir,
+        ["example", "next"],
+        {"path": str(tmp_path / "snapshot.json")},
+    )
+    recording = queue.begin(
+        {
+            "job_name": "example",
+            "strategy": "resume",
+            "output": str(tmp_path / "output.mp4"),
+            "checkpoint_path": str(queue.directory / "checkpoint.json"),
+        }
+    )
+    processor = SimpleNamespace(recovery_state=recording)
     job = SimpleNamespace(
         main_window=SimpleNamespace(video_processor=processor),
         processing_stopped_event=MagicMock(),
@@ -1408,18 +1427,19 @@ def test_stalled_teardown_persists_failed_item_before_watchdog_restart(monkeypat
         job_failed_signal=MagicMock(),
     )
     job.processing_stopped_event.wait.return_value = False
-    persist = MagicMock()
-    monkeypatch.setattr(recovery_bridge, "finish_batch_item", persist)
+    monkeypatch.setenv("VISOMASTER_RECOVERY_DIR", str(queue.directory))
     monkeypatch.setenv("VISOMASTER_WATCHDOG_CHILD", "1")
 
     def exit_now(code):
-        persist.assert_called_once_with("example")
         raise SystemExit(code)
 
     monkeypatch.setattr(recovery_session.os, "_exit", exit_now)
     with pytest.raises(SystemExit) as outcome:
         JobProcessor._stop_failed_recording(job, "example", "no heartbeat")
     assert outcome.value.code == recovery_session.RECORDING_TEARDOWN_EXIT_CODE
+    resumed = JobRecoveryQueue.load(queue.directory)
+    assert resumed.data["completed"] == []
+    assert resumed.data["current_recording"] == recording
 
 
 def test_job_processor_combines_analysis_and_workspace_snapshot(tmp_path, monkeypatch):
