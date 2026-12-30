@@ -16,6 +16,7 @@ import re
 import threading
 import weakref
 from contextlib import AbstractContextManager, nullcontext
+from functools import lru_cache
 from typing import Any, Callable, Mapping
 
 from app.processors.utils import grouped_launch
@@ -194,6 +195,21 @@ def _gpu_device(gpu_id: int) -> Any:
 
     devices = [d for d in onnxruntime.get_ep_devices() if d.ep_name == EP_NAME]
     return _match_device(devices, _cuda_gpus(), gpu_id)
+
+
+@lru_cache(maxsize=None)
+def can_use(gpu_id: int) -> bool:
+    """True when the plugin really loads on this computer and finds the GPU.
+
+    Loads the DLLs of the plugin, once: about 0.3 s.
+    """
+    try:
+        _register()
+        _gpu_device(gpu_id)
+    except Exception as error:
+        print(f"[WARN] TensorRT RTX cannot be used on GPU {gpu_id}: {error}")
+        return False
+    return True
 
 
 def cache_dir_for(model_name: str) -> str:

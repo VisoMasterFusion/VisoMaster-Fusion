@@ -317,8 +317,8 @@ class ModelsProcessor(QtCore.QObject):
         self.main_window = main_window
         self.gpu_id = getattr(main_window, "gpu_id", 0)
         self._nvidia_smi_missing = False
-        device = device or platform_support.default_torch_device()
-        self.provider_name = platform_support.default_execution_provider()
+        device = device or platform_support.default_torch_device(self.gpu_id)
+        self.provider_name = platform_support.default_execution_provider(self.gpu_id)
 
         # NOTE: internal_deep_copied_kv_map / internal_kv_map_source_filename were
         # placeholder attributes for a planned per-session KV-map cache.  They are
@@ -5477,8 +5477,8 @@ class ModelsProcessor(QtCore.QObject):
 
     def _default_providers(self) -> list:
         """ONNX Runtime provider list matching this machine's best provider."""
-        match platform_support.default_execution_provider():
-            case "TensorRT" | "TensorRT-Engine":
+        match platform_support.default_execution_provider(self.gpu_id):
+            case "TensorRT" | "TensorRT-Engine" | "TensorRT-RTX":
                 return [
                     ("TensorrtExecutionProvider", self.trt_ep_options),
                     ("CUDAExecutionProvider", dict(self.cuda_ep_options)),
@@ -5512,7 +5512,8 @@ class ModelsProcessor(QtCore.QObject):
                 ):
                     if trt_rtx.is_installed():
                         raise RuntimeError(
-                            "TensorRT RTX needs an RTX 30 series card or newer: "
+                            "TensorRT RTX needs an RTX 30 series card or newer "
+                            "and a recent driver: "
                             f"GPU {self.gpu_id} cannot use it."
                         )
                     raise RuntimeError(
