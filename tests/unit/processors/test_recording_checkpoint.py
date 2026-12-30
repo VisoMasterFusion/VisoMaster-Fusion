@@ -1279,3 +1279,44 @@ def test_source_audio_probe_uses_stream_metadata_despite_diagnostics(
     result.stdout = '{"streams": [{"codec_type": "audio"}]}'
     with pytest.raises(module.CheckpointError, match="Source video stream is missing"):
         module._source_audio_timing(source)
+
+
+def test_source_input_options_checks_container_header_and_retries_ignore_chapters(
+    checkpoint, tmp_path, monkeypatch
+):
+    from app.processors.video_utils import recording_checkpoint as module
+
+    mp4_file = tmp_path / "real.mp4"
+    mp4_file.write_bytes(b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00")
+    assert module._source_input_options(mp4_file) == ["-ignore_chapters", "1"]
+
+    mpegts_as_mp4 = tmp_path / "ts_named.mp4"
+    mpegts_as_mp4.write_bytes(b"\x47\x40\x00\x10" + b"\x00" * 184)
+    assert module._source_input_options(mpegts_as_mp4) == []
+
+    # Fallback: if FFmpeg rejects -ignore_chapters anyway, finalize retries without it.
+    for index in range(2):
+        part = _part(checkpoint, index)
+        _make_segment(part, 4)
+        checkpoint.commit_segment(part)
+    checkpoint.data["full_video_end"] = 7
+    monkeypatch.setattr(module, "_source_audio_timing", lambda _path: (True, 0.0))
+    monkeypatch.setattr(
+        module, "_source_input_options", lambda _path: ["-ignore_chapters", "1"]
+    )
+    seen_ignore = []
+
+    def mux_reject_ignore_chapters(args, _progress):
+        has_opt = "-ignore_chapters" in args
+        seen_ignore.append(has_opt)
+        if has_opt:
+            return subprocess.CompletedProcess(
+                args, 1, stderr="Option ignore_chapters not found."
+            )
+        return subprocess.CompletedProcess(args, 1, stderr="mock stop after retry")
+
+    monkeypatch.setattr(module, "_run_mux", mux_reject_ignore_chapters)
+    with pytest.raises(CheckpointError, match="mock stop after retry"):
+        checkpoint.finalize(tmp_path / "output.mp4", 5)
+    assert seen_ignore == [True, False]
+

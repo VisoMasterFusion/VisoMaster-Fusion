@@ -6,6 +6,7 @@ All GPU tests are skipped by default; use -m gpu to run them explicitly.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import gc
 import os
 import shutil
 import sys
@@ -293,6 +294,27 @@ def qapp():
     if app is None:
         app = QtWidgets.QApplication([])
     return app
+
+
+@pytest.fixture(autouse=True)
+def _flush_qt_objects_on_main_thread():
+    """Drain Qt events and collect cyclic Qt widgets on the GUI thread after each test.
+
+    Without this, cyclic QListView/QWidget objects with active 0 ms QBasicTimers can
+    linger until Python's cyclic GC runs on a background thread (e.g. QThread worker
+    or tqdm monitor), where QBasicTimer::stop() refuses to unregister cross-thread
+    timers and leaves a dangling pointer in QEventDispatcherWin32::timerDict.
+    """
+    yield
+    if "PySide6.QtWidgets" not in sys.modules:
+        return
+    from PySide6 import QtWidgets
+
+    app = QtWidgets.QApplication.instance()
+    if app is not None:
+        app.processEvents()
+        gc.collect()
+        app.processEvents()
 
 
 class DummySignal:

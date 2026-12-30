@@ -777,6 +777,32 @@ def test_parameter_sliders_value_committed_and_line_edit_4digit_width(qapp):
     assert le.maxLength() >= 5
     assert le.width() >= 44
 
+    # Non-step-aligned max (e.g. Start Timestep slider: min=50, max=999, step=10)
+    # must clamp pos_to_value / handle_slider_moved / setValue to [min, max]
+    # so the 3-char line edit never receives "1000" (truncated to "100").
+    t_slider = widget_components.ParameterSlider(
+        min_value=50,
+        max_value=999,
+        default_value=900,
+        step_size=10,
+        main_window=mw,
+        widget_name="TestStartTimestepSlider",
+        group_layout_data={},
+    )
+    t_le = widget_components.ParameterLineEdit(
+        min_value=50, max_value=999, default_value="900", max_length=3
+    )
+    t_slider.line_edit = t_le
+    assert t_slider.pos_to_value(t_slider.width()) == 999
+    assert t_slider.pos_to_value(0) == 50
+    t_slider.setValue(1000)
+    assert t_slider.value() == 999
+    assert t_le.text() == "999"
+    t_slider.setSliderPosition(999)
+    t_slider.handle_slider_moved()
+    assert t_slider.value() == 999
+    assert t_le.text() == "999"
+
 
 def test_batch_control_update_refresh_flag_and_recursive_visibility(qapp, monkeypatch):
     import threading
@@ -1938,7 +1964,13 @@ def test_reuse_cached_kv_guards_overwritten_donor_and_mismatched_kps5(tmp_path):
     new_copy_path.write_bytes(bytes_new)
 
     base_kps = np.array(
-        [[100.0, 100.0], [200.0, 100.0], [150.0, 150.0], [115.0, 200.0], [185.0, 200.0]],
+        [
+            [100.0, 100.0],
+            [200.0, 100.0],
+            [150.0, 150.0],
+            [115.0, 200.0],
+            [185.0, 200.0],
+        ],
         dtype=np.float32,
     )
     shifted_kps = base_kps + np.array([[25.0, -15.0]], dtype=np.float32)

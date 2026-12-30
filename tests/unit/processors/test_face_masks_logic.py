@@ -966,9 +966,9 @@ def test_mouth_fit_align_ui_controls_registered():
     assert "MouthOriginalLipFeatherSlider" not in section
     assert "MouthOriginalRespectObstaclesToggle" not in section
     assert "MouthOriginalLipBlurDecimalSlider" in section
-    assert section["MouthOriginalLipBlurDecimalSlider"]["default"] == "0.50"
+    assert section["MouthOriginalLipBlurDecimalSlider"]["default"] == "0.70"
     assert "MouthOriginalLipShadowDecimalSlider" in section
-    assert section["MouthOriginalLipShadowDecimalSlider"]["default"] == "0.25"
+    assert section["MouthOriginalLipShadowDecimalSlider"]["default"] == "0.10"
 
 
 def test_clipseg_batch1_visual_forward_broadcasts_across_prompts():

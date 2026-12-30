@@ -1701,11 +1701,17 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         # Define widget names based on the pass_suffix
         single_step_slider_name = f"DenoiserSingleStepTimestepSlider{pass_suffix}"
         ddim_steps_slider_name = f"DenoiserDDIMStepsSlider{pass_suffix}"
+        start_timestep_slider_name = (
+            f"DenoiserFullRestoreStartTimestepSlider{pass_suffix}"
+        )
+        schedule_selection_name = f"DenoiserScheduleSelection{pass_suffix}"
         cfg_scale_slider_name = f"DenoiserCFGScaleDecimalSlider{pass_suffix}"
 
         # Get widget instances from self.parameter_widgets
         single_step_widget = self.parameter_widgets.get(single_step_slider_name)
         ddim_steps_widget = self.parameter_widgets.get(ddim_steps_slider_name)
+        start_timestep_widget = self.parameter_widgets.get(start_timestep_slider_name)
+        schedule_widget = self.parameter_widgets.get(schedule_selection_name)
         cfg_scale_widget = self.parameter_widgets.get(cfg_scale_slider_name)
 
         # Helper to set visibility for a widget and its associated label and reset button
@@ -1722,6 +1728,8 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
         # Set visibility for Full Restore (DDIM / DPM++ 2M) controls
         is_full_restore_mode = current_mode in DENOISER_FULL_RESTORE_MODES
         set_widget_visibility(ddim_steps_widget, is_full_restore_mode)
+        set_widget_visibility(start_timestep_widget, is_full_restore_mode)
+        set_widget_visibility(schedule_widget, is_full_restore_mode)
         set_widget_visibility(cfg_scale_widget, is_full_restore_mode)
 
     def _populate_model_file_selection_widget(
