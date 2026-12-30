@@ -1088,6 +1088,15 @@ class RecordingCheckpoint:
                 # from recent versions.
                 args[args.index("-/filter_complex")] = "-filter_complex_script"
                 result = _run_mux(args, progress)
+            if (
+                result.returncode
+                and "-ignore_chapters" in args
+                and "option ignore_chapters not found" in result.stderr.lower()
+            ):
+                # The source may have an MP4 extension but use a different demuxer.
+                option = args.index("-ignore_chapters")
+                del args[option : option + 2]
+                result = _run_mux(args, progress)
             mux_error = result.stderr.lower()
             if (
                 result.returncode

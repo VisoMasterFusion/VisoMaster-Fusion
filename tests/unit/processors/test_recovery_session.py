@@ -91,6 +91,113 @@ def _window(tmp_path, monkeypatch):
     return window, snapshot
 
 
+def test_media_batch_recovers_image_video_and_remaining_image(tmp_path, monkeypatch):
+    import numpy as np
+    import torch
+
+    from app.ui.widgets.actions import job_manager_actions, video_control_actions
+
+    window, snapshot = _window(tmp_path, monkeypatch)
+    directory = tmp_path / "recovery"
+    monkeypatch.setenv("VISOMASTER_RECOVERY_DIR", str(directory))
+    monkeypatch.setenv("VISOMASTER_WATCHDOG_CHILD", "1")
+    monkeypatch.delenv(recovery_session.MANUAL_RECOVERY_ENV, raising=False)
+    aged_kv = {"layer": {"k": torch.tensor([3.0])}}
+    window.target_faces = {
+        "face": SimpleNamespace(
+            aged_input_embedding={"model": np.asarray([1.0, 2.0], dtype=np.float32)},
+            aged_kv_map=aged_kv,
+        )
+    }
+    window.models_processor = SimpleNamespace(device="cpu")
+    image = tmp_path / "照片.jpg"
+    image.write_bytes(b"image")
+    queue = recovery_bridge.begin_media_batch(
+        window,
+        [
+            (image, "image"),
+            (window.video_processor.media_path, "video"),
+            (image, "image"),
+        ],
+        {"all_faces": False},
+    )
+    assert any(
+        path["path"].endswith(".pt") for path in queue.data["snapshot"]["dependencies"]
+    )
+    exit_process = MagicMock()
+    monkeypatch.setattr(recovery_session.os, "_exit", exit_process)
+    recovery_session.exit_on_cuda_error(RuntimeError("CUDA illegal memory access"))
+    exit_process.assert_called_once_with(recovery_session.CUDA_FATAL_EXIT_CODE)
+
+    target = tmp_path / "image-output.jpg"
+    reservation = queue.begin(
+        {
+            "job_name": "0",
+            "strategy": "restart",
+            "media": str(image),
+            "output": str(target),
+        }
+    )
+    queue = JobRecoveryQueue.load(directory)
+    assert queue.data["current_recording"] == reservation
+    target.write_bytes(b"published image")
+    queue.complete("0", published_frames=None)
+
+    window._recoverable_media_item = queue.data["jobs"][1]
+    video = recovery_bridge.begin_recording(
+        window, job_context=False, batch_processing=True
+    )
+    assert video["job_name"] == "1"
+    assert video["strategy"] == "resume"
+    assert (
+        recovery_bridge.begin_recording(
+            window, job_context=False, batch_processing=True
+        )
+        == video
+    )
+
+    restored_face = SimpleNamespace(aged_input_embedding={}, aged_kv_map=None)
+
+    def replace_faces(*_args, **_kwargs):
+        window.target_faces = {"face": restored_face}
+
+    restore_workspace = MagicMock(side_effect=replace_faces)
+    resume_media = MagicMock()
+    monkeypatch.setattr(
+        job_manager_actions, "_restore_workspace_from_snapshot", restore_workspace
+    )
+    monkeypatch.setattr(video_control_actions, "process_batch_images", resume_media)
+    recovery_bridge.restore_recording(window)
+    restore_workspace.assert_called_once_with(
+        window, snapshot, strict=True, refresh_preview=False
+    )
+    np.testing.assert_array_equal(
+        restored_face.aged_input_embedding["model"], [1.0, 2.0]
+    )
+    assert torch.equal(restored_face.aged_kv_map["layer"]["k"], aged_kv["layer"]["k"])
+    resumed = resume_media.call_args.kwargs["recovery_queue"]
+    assert resumed.data["completed"] == [{"name": "0", "output": str(target)}]
+    assert resumed.data["current_recording"] == video
+    assert resumed.data["jobs"][2]["type"] == "image"
+
+    Path(video["output"]).write_bytes(b"published video")
+    recovery_bridge.end_recording(published_frames=5)
+    final_queue = JobRecoveryQueue.load(directory)
+    last_image = final_queue.begin(
+        {
+            "job_name": "2",
+            "strategy": "restart",
+            "media": str(image),
+            "output": str(target),
+        }
+    )
+    assert last_image["output"] != str(target)
+    Path(last_image["output"]).write_bytes(b"last image")
+    final_queue.complete("2", published_frames=None)
+    final_queue.finish()
+    assert not recovery_session.has_active_recovery(directory)
+
+
 def test_restore_preserves_files_when_checkpoint_path_is_missing(tmp_path, monkeypatch):
     from PySide6.QtWidgets import QMessageBox
 

@@ -545,12 +545,13 @@ def _load_job_embeddings(main_window: "MainWindow", data: dict):
 
 def _verify_required_job_kv(main_window: "MainWindow", data: dict) -> None:
     definitions = data.get("embeddings_data", {})
-    required = {
+    assigned = {
         asset
         for target in data.get("target_faces_data", {}).values()
         for asset in target.get("assigned_merged_embeddings", [])
-        if definitions.get(asset, {}).get("kv_map")
     }
+    assigned.update(data.get("media_batch", {}).get("assigned_merged_embeddings", ()))
+    required = {asset for asset in assigned if definitions.get(asset, {}).get("kv_map")}
     if not required:
         return
     embeddings = list_view_actions.get_all_merged_embeddings(main_window)
@@ -1324,7 +1325,11 @@ def load_job_workspace(main_window: "MainWindow", job_name: str):
 
 
 def _restore_workspace_from_snapshot(
-    main_window: "MainWindow", data: dict, *, strict: bool = False
+    main_window: "MainWindow",
+    data: dict,
+    *,
+    strict: bool = False,
+    refresh_preview: bool = True,
 ):
     """
     Restores the entire UI workspace from a saved snapshot dictionary.
@@ -1496,7 +1501,8 @@ def _restore_workspace_from_snapshot(
         main_window.videoSeekSlider.update()
 
         # Final refresh ensures graphics view is up-to-date
-        _restore_state_and_refresh(main_window, previous_batch_flag)
+        if refresh_preview:
+            _restore_state_and_refresh(main_window, previous_batch_flag)
 
         # --- Re-enable all UI controls after restoring ---
         layout_actions.enable_all_parameters_and_control_widget(main_window)

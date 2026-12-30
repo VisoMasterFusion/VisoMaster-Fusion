@@ -108,9 +108,13 @@ def exit_on_cuda_error(error: Exception) -> None:
     if (
         session
         and session["status"] == "active"
-        and (session.get("kind") != "batch" or session.get("current_recording"))
+        and (
+            session.get("kind") != "batch"
+            or session.get("current_recording")
+            or session.get("queue_type") == "media"
+        )
     ):
-        print(f"[FATAL] Recoverable recording hit a CUDA error: {error}", flush=True)
+        print(f"[FATAL] Recoverable task hit a CUDA error: {error}", flush=True)
         traceback.print_exception(type(error), error, error.__traceback__)
         sys.stdout.flush()
         sys.stderr.flush()
@@ -130,17 +134,23 @@ def _snapshot_dependencies(snapshot: dict):
                 selected_media = media["media_path"]
                 dependencies.add(selected_media)
                 break
+    media_batch = snapshot.get("media_batch", {})
+    dependencies.update(
+        path
+        for face in media_batch.get("aged_faces", {}).values()
+        if (path := face.get("kv_map"))
+    )
     faces = snapshot.get("target_faces_data", {}).values()
     for section, assignment, path_key in (
         ("input_faces_data", "assigned_input_faces", "media_path"),
         ("embeddings_data", "assigned_merged_embeddings", "kv_map"),
     ):
         assets = snapshot.get(section, {})
+        selected = media_batch.get(assignment, ())
+        assigned = {asset for face in faces for asset in face.get(assignment, ())}
+        assigned.update(selected)
         dependencies.update(
-            path
-            for face in faces
-            for asset in face.get(assignment, ())
-            if (path := assets.get(asset, {}).get(path_key))
+            path for asset in assigned if (path := assets.get(asset, {}).get(path_key))
         )
     return dependencies, selected_media
 

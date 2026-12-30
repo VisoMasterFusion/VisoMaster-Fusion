@@ -2144,6 +2144,9 @@ def _prepare_recording_recovery(
         )
         return True
     except Exception as exc:
+        from app.processors.video_utils.recovery_session import exit_on_cuda_error
+
+        exit_on_cuda_error(exc)
         print(f"[ERROR] Could not prepare recording recovery: {exc}")
         traceback.print_exc()
         main_window.buttonMediaRecord.blockSignals(True)
@@ -3072,7 +3075,13 @@ def save_current_frame_to_file(main_window: "MainWindow"):
         )
 
 
-def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
+def process_batch_images(
+    main_window: "MainWindow",
+    process_all_faces: bool,
+    *,
+    recovery_queue=None,
+    recovery_options=None,
+):
     """
     Processes a batch of images and/or videos from the target list.
 
@@ -3085,8 +3094,17 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
     - Images: Applies current UI settings (target faces, inputs) to the image.
     - Videos: Applies current UI settings (markers, inputs, etc.) by running a full 'record' operation.
     """
+    if getattr(main_window, "is_batch_processing", False):
+        return
     if block_if_issue_scan_active(main_window, "batch process media"):
         return
+
+    from app.processors.video_utils.job_recovery_queue import JobRecoveryQueue
+    from app.processors.video_utils.recovery_session import (
+        exit_on_cuda_error,
+        recovery_directory,
+    )
+    from app.ui.widgets.actions import list_view_actions
 
     # 1. Check if output folder is set
     if not main_window.outputFolderLineEdit.text():
@@ -3106,7 +3124,9 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
     num_videos = 0
 
     # Iterate through the TargetVideosList to find items
-    for i in range(main_window.targetVideosList.count()):
+    for i in range(
+        main_window.targetVideosList.count() if recovery_queue is None else 0
+    ):
         item = main_window.targetVideosList.item(i)
         widget = (
             item.cardButton()
@@ -3134,6 +3154,10 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
                 num_videos += 1
 
     # 3. Check if any media files were found
+    if recovery_queue is not None:
+        media_files_to_process = [
+            (item["media"], item["type"]) for item in recovery_queue.data["jobs"]
+        ]
     if not media_files_to_process:
         common_widget_actions.create_and_show_messagebox(
             main_window,
@@ -3150,16 +3174,26 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
             saved_current_parameters = main_window.current_widget_parameters.copy()
 
     # Get the currently selected source faces and embeddings (for both modes)
-    from app.ui.widgets.actions import list_view_actions
-
+    embeddings = list_view_actions.get_all_merged_embeddings(main_window)
     saved_input_faces = [
         face for face in main_window.input_faces.values() if face.isChecked()
     ]
-    saved_embeddings = [
-        embed
-        for embed in list_view_actions.get_all_merged_embeddings(main_window).values()
-        if embed.isChecked()
-    ]
+    saved_embeddings = [embed for embed in embeddings.values() if embed.isChecked()]
+    if recovery_options is not None:
+        saved_input_faces = [
+            main_window.input_faces[face_id]
+            for face_id in recovery_options["assigned_input_faces"]
+        ]
+        saved_embeddings = [
+            embeddings[embedding_id]
+            for embedding_id in recovery_options["assigned_merged_embeddings"]
+        ]
+        parameters = recovery_options["parameters"]
+        saved_current_parameters = (
+            misc_helpers.ParametersDict(parameters, main_window.default_parameters.data)
+            if parameters is not None
+            else None
+        )
 
     # Check if at least one source is selected (for both modes)
     if not saved_input_faces and not saved_embeddings:
@@ -3189,16 +3223,54 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
             "Proceed with batch swap?"
         )
 
-    reply = QtWidgets.QMessageBox.question(
-        main_window,
-        confirm_title,
-        confirm_msg,
-        QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-        QtWidgets.QMessageBox.No,
-    )
+    if recovery_queue is None:
+        reply = QtWidgets.QMessageBox.question(
+            main_window,
+            confirm_title,
+            confirm_msg,
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+            QtWidgets.QMessageBox.No,
+        )
 
-    if reply == QtWidgets.QMessageBox.No:
-        return
+        if reply == QtWidgets.QMessageBox.No:
+            return
+
+        directory = recovery_directory()
+        if directory is not None:
+            from app.processors.video_utils.recovery_bridge import begin_media_batch
+            from app.ui.widgets.actions import job_manager_actions
+
+            try:
+                parameters = (
+                    job_manager_actions.convert_parameters_to_job_type(
+                        main_window, saved_current_parameters, dict
+                    )
+                    if saved_current_parameters is not None
+                    else None
+                )
+                options = {
+                    "all_faces": process_all_faces,
+                    "assigned_input_faces": [
+                        str(key)
+                        for key, face in main_window.input_faces.items()
+                        if face.isChecked()
+                    ],
+                    "assigned_merged_embeddings": [
+                        str(key)
+                        for key, embed in embeddings.items()
+                        if embed.isChecked()
+                    ],
+                    "parameters": parameters,
+                }
+                recovery_queue = begin_media_batch(
+                    main_window, media_files_to_process, options
+                )
+            except Exception as exc:
+                traceback.print_exc()
+                common_widget_actions.create_and_show_messagebox(
+                    main_window, "Batch Recovery Error", str(exc), main_window
+                )
+                return
 
     # 5. Store original state to restore it later
     original_media_path = main_window.video_processor.media_path
@@ -3270,13 +3342,18 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
     progress_dialog.setValue(0)
     progress_dialog.show()
 
-    processed_count = 0
-    failed_count = 0
+    completed = recovery_queue.data["completed"] if recovery_queue else []
+    failed_count = sum(item.get("incomplete") is True for item in completed)
+    processed_count = len(completed) - failed_count
+    batch_error = None
     main_window.is_batch_processing = True
+    if recovery_queue:
+        from app.processors.video_utils.recovery_bridge import finish_batch_item
 
     try:
         # 7. Processing Loop
-        for i, (media_path, file_type) in enumerate(media_files_to_process):
+        for i in range(len(completed), len(media_files_to_process)):
+            media_path, file_type = media_files_to_process[i]
             # Update progress and check for cancellation
             progress_dialog.setValue(i)
             progress_dialog.setLabelText(f"Processing: {os.path.basename(media_path)}")
@@ -3285,6 +3362,12 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
             if progress_dialog.confirmedCanceled():
                 break
 
+            if recovery_queue:
+                main_window._recoverable_media_item = recovery_queue.data["jobs"][i]
+                if file_type == "image" and recovery_queue.finish_prepared_image():
+                    processed_count += 1
+                    continue
+            image_to_publish = None
             try:
                 # --- PROCESSING LOGIC ---
 
@@ -3425,16 +3508,29 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
                     )
 
                     if save_filename:
+                        image_format_name = (
+                            "JPEG" if image_format == "jpegimage" else "PNG"
+                        )
+                        save_options = (
+                            {"quality": 95} if image_format_name == "JPEG" else {}
+                        )
                         # 'frame' is BGR (from processor or fallback read)
                         # PIL needs RGB
                         pil_image = Image.fromarray(
                             frame[..., ::-1]
                         )  # Convert BGR -> RGB for PIL
-                        if main_window.control["ImageFormatToggle"]:
-                            pil_image.save(save_filename, "JPEG", quality=95)
+                        if recovery_queue:
+                            image_to_publish = (
+                                pil_image,
+                                image_format_name,
+                                save_options,
+                                save_filename,
+                            )
                         else:
-                            pil_image.save(save_filename, "PNG")
-                        processed_count += 1
+                            pil_image.save(
+                                save_filename, image_format_name, **save_options
+                            )
+                            processed_count += 1
                     else:
                         raise Exception("Could not generate output filename.")
 
@@ -3490,23 +3586,26 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
                             False,
                         )
                     ):
-                        failed_count += 1
+                        if not recovery_queue:
+                            failed_count += 1
                         print(
                             f"[WARN] Batch: {media_path}: {error or 'Incomplete video'}. Continuing."
                         )
-                    elif not progress_dialog.confirmedCanceled():
+                    elif not progress_dialog.confirmedCanceled() and not recovery_queue:
                         print(f"[INFO] Finished processing video: {media_path}")
                         processed_count += 1
-                    else:
+                    elif progress_dialog.confirmedCanceled():
                         print(
                             f"[WARN] Video processing was cancelled for: {media_path}"
                         )
 
             except Exception as e:
+                exit_on_cuda_error(e)
                 # Log the error for this specific file and continue
                 print(f"[ERROR] Failed to process {media_path}: {e}")
                 traceback.print_exc()
-                failed_count += 1
+                if not recovery_queue:
+                    failed_count += 1
                 # Ensure processing is stopped if an error occurred
                 if (
                     main_window.video_processor.processing
@@ -3514,13 +3613,68 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
                 ):
                     main_window.video_processor.stop_processing()
 
+            if recovery_queue and not progress_dialog.confirmedCanceled():
+                name = main_window._recoverable_media_item["name"]
+                if file_type == "image":
+                    succeeded = image_to_publish is not None
+                    if image_to_publish is not None:
+                        pil_image, format_name, save_options, filename = (
+                            image_to_publish
+                        )
+                        if recovery_queue.data["current_recording"] is None:
+                            recovery_queue.begin(
+                                {
+                                    "job_name": name,
+                                    "strategy": "restart",
+                                    "media": media_path,
+                                    "output": filename,
+                                }
+                            )
+                        staged = recovery_queue.image_stage_path()
+                        try:
+                            with staged.open("wb") as stream:
+                                pil_image.save(stream, format_name, **save_options)
+                                stream.flush()
+                                os.fsync(stream.fileno())
+                        except Exception:
+                            staged.unlink(missing_ok=True)
+                            raise
+                        recovery_queue.publish_image()
+                    else:
+                        recovery_queue.skip_incomplete(name)
+                else:
+                    # The recorder may have already committed this video.
+                    succeeded = finish_batch_item(name)
+                    recovery_queue = JobRecoveryQueue.load(recovery_queue.directory)
+                    if succeeded:
+                        print(f"[INFO] Finished processing video: {media_path}")
+                if succeeded:
+                    processed_count += 1
+                else:
+                    failed_count += 1
+
+        if recovery_queue:
+            JobRecoveryQueue.load(recovery_queue.directory).finish(
+                cancelled=progress_dialog.confirmedCanceled()
+            )
+    except Exception as exc:
+        exit_on_cuda_error(exc)
+        if recovery_queue is None:
+            raise
+        batch_error = exc
+        traceback.print_exc()
     finally:
+        main_window._recoverable_media_item = None
         main_window.is_batch_processing = False
         # 8. Close the progress dialog
         progress_dialog.close_without_confirmation()
 
         # 9. Show completion message
-        if progress_dialog.confirmedCanceled():
+        if batch_error is not None:
+            result_msg = (
+                f"Batch interrupted. Recovery progress was kept.\n\n{batch_error}"
+            )
+        elif progress_dialog.confirmedCanceled():
             result_msg = (
                 f"Batch processing cancelled.\n\n"
                 f"Processed: {processed_count}\n"
@@ -3534,7 +3688,10 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
             )
 
         common_widget_actions.create_and_show_messagebox(
-            main_window, "Batch Complete", result_msg, main_window
+            main_window,
+            "Batch Interrupted" if batch_error is not None else "Batch Complete",
+            result_msg,
+            main_window,
         )
 
         # 10. Restore original state

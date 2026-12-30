@@ -88,6 +88,9 @@ def video_actions_env():
         "app.ui.widgets.actions.layout_actions": _stub(
             "app.ui.widgets.actions.layout_actions"
         ),
+        "app.ui.widgets.actions.list_view_actions": _stub(
+            "app.ui.widgets.actions.list_view_actions"
+        ),
     }
     saved_modules = {
         name: sys.modules.get(name)
@@ -127,6 +130,11 @@ def video_actions_env():
         stubbed_modules["app.helpers"].miscellaneous = stubbed_modules[
             "app.helpers.miscellaneous"
         ]
+        stubbed_modules[
+            "app.ui.widgets.actions.list_view_actions"
+        ].get_all_merged_embeddings = lambda window: getattr(
+            window, "merged_embeddings", {}
+        )
         for module_name, module in stubbed_modules.items():
             parent_name, _, attr_name = module_name.rpartition(".")
             parent_module = sys.modules.get(parent_name)
@@ -1486,6 +1494,75 @@ def test_process_batch_images_all_faces_uses_non_confirming_close(
     )
     assert "Batch processing complete." in message
     assert "Successfully processed: 1" in message
+
+
+def test_resumed_media_batch_skips_committed_video_and_saves_image(
+    monkeypatch,
+    video_actions_env,
+    tmp_path,
+):
+    from app.processors.video_utils.job_recovery_queue import JobRecoveryQueue
+
+    module = video_actions_env.module
+    directory = tmp_path / "recovery"
+    monkeypatch.setenv("VISOMASTER_RECOVERY_DIR", str(directory))
+    video = tmp_path / "first.mp4"
+    image = tmp_path / "second.png"
+    completed_video = tmp_path / "output.mp4"
+    output_image = tmp_path / "output.png"
+    queue = JobRecoveryQueue.create_media(
+        directory,
+        [(video, "video"), (image, "image")],
+        {"path": str(tmp_path / "snapshot.json")},
+    )
+    queue.begin(
+        {
+            "job_name": "0",
+            "strategy": "restart",
+            "media": str(video),
+            "output": str(completed_video),
+        }
+    )
+    completed_video.write_bytes(b"finished video")
+    queue.complete("0", published_frames=2)
+
+    window = _make_batch_main_window()
+    _FakeProgressDialog.instances = []
+    _FakeProgressDialog.confirmed_sequence = [False]
+    monkeypatch.setattr(module.widget_components, "ProgressDialog", _FakeProgressDialog)
+    monkeypatch.setattr(module.numpy, "ndarray", _FakeBatchFrame, raising=False)
+    monkeypatch.setattr(module, "resolve_output_folder", lambda *_args: str(tmp_path))
+    monkeypatch.setattr(
+        module.misc_helpers,
+        "get_output_file_path",
+        lambda *_a, **_kw: str(output_image),
+    )
+    monkeypatch.setattr(module, "record_video", MagicMock())
+    pil_image = SimpleNamespace(
+        save=lambda stream, _format: stream.write(b"finished image")
+    )
+    monkeypatch.setattr(module.Image, "fromarray", lambda _array: pil_image)
+
+    module.process_batch_images(
+        window,
+        process_all_faces=False,
+        recovery_queue=queue,
+        recovery_options={
+            "assigned_input_faces": ["face_1"],
+            "assigned_merged_embeddings": [],
+            "parameters": None,
+        },
+    )
+
+    module.record_video.assert_not_called()
+    module.QtWidgets.QMessageBox.question.assert_not_called()
+    window.video_processor.read_target_image.assert_called_once_with(str(image))
+    assert output_image.read_bytes() == b"finished image"
+    assert JobRecoveryQueue.load(directory).data["status"] == "completed"
+    message = video_actions_env.common_widget_actions.create_and_show_messagebox.call_args.args[
+        2
+    ]
+    assert "Successfully processed: 2" in message
 
 
 @pytest.mark.parametrize("first_frame_ok", [True, False])

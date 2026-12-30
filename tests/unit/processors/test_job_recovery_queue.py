@@ -65,6 +65,43 @@ def test_each_job_has_its_own_strategy_and_preserves_order(queue, tmp_path):
     assert JobRecoveryQueue.load(queue.directory).data["status"] == "completed"
 
 
+def test_image_publication_recovers_after_commit_failure(tmp_path, monkeypatch):
+    image = tmp_path / "input.png"
+    output = tmp_path / "output.png"
+    queue = JobRecoveryQueue.create_media(
+        tmp_path / "recovery",
+        [(image, "image")],
+        {"path": str(tmp_path / "snapshot.json")},
+    )
+    queue.begin(
+        {
+            "job_name": "0",
+            "strategy": "restart",
+            "media": str(image),
+            "output": str(output),
+        }
+    )
+    queue.image_stage_path().write_bytes(b"rendered image")
+
+    def fail_commit(*_args, **_kwargs):
+        raise OSError("Could not write completion record")
+
+    monkeypatch.setattr(queue, "complete", fail_commit)
+    with pytest.raises(OSError, match="completion record"):
+        queue.publish_image()
+    assert output.read_bytes() == b"rendered image"
+
+    resumed = JobRecoveryQueue.load(queue.directory)
+    output.write_bytes(b"another file")
+    with pytest.raises(CheckpointError, match="different contents"):
+        resumed.finish_prepared_image()
+    assert output.read_bytes() == b"another file"
+    output.write_bytes(b"rendered image")
+    assert resumed.finish_prepared_image()
+    assert resumed.data["current_recording"] is None
+    assert resumed.data["completed"] == [{"name": "0", "output": str(output)}]
+
+
 def test_rejects_reordering_and_invalid_output(queue, tmp_path):
     with pytest.raises(CheckpointError, match="queue order"):
         queue.begin(

@@ -1,4 +1,4 @@
-"""Persistent, ordered progress for a Job Manager batch."""
+"""Persistent, ordered progress for job and media batches."""
 
 import os
 from pathlib import Path
@@ -51,6 +51,16 @@ class JobRecoveryQueue:
         self.data = data
 
     @classmethod
+    def create_media(
+        cls, directory: Path, media_files: list[tuple[str, str]], snapshot: dict
+    ) -> "JobRecoveryQueue":
+        entries = [
+            {"name": str(index), "media": str(_resolve_path(path)), "type": kind}
+            for index, (path, kind) in enumerate(media_files)
+        ]
+        return cls._create(directory, entries, snapshot, queue_type="media")
+
+    @classmethod
     def create(
         cls,
         directory: Path,
@@ -81,6 +91,12 @@ class JobRecoveryQueue:
                 raise CheckpointError(f"Job file is missing: {job_file}")
             digest = _file_hash(job_file) if job_hashes is None else job_hashes[name]
             entries.append({"name": name, "sha256": digest})
+        return cls._create(directory, entries, snapshot, jobs_dir=str(jobs_dir))
+
+    @classmethod
+    def _create(cls, directory: Path, entries: list[dict], snapshot: dict, **metadata):
+        if not entries:
+            raise CheckpointError("Cannot create an empty recovery queue")
         existing = load_session(directory)
         if existing and existing["status"] == "active":
             raise CheckpointError(f"Recovery queue already exists: {directory}")
@@ -88,7 +104,7 @@ class JobRecoveryQueue:
             "version": BATCH_VERSION,
             "kind": "batch",
             "status": "active",
-            "jobs_dir": str(jobs_dir),
+            **metadata,
             "snapshot": snapshot,
             "jobs": entries,
             "completed": [],
@@ -115,6 +131,7 @@ class JobRecoveryQueue:
             if len(completed) > len(jobs):
                 raise CheckpointError("Invalid completed job count")
             seen = set()
+            media_queue = data.get("queue_type") == "media"
             for index, job in enumerate(jobs):
                 name = job["name"]
                 if (
@@ -126,13 +143,22 @@ class JobRecoveryQueue:
                 ):
                     raise CheckpointError("Invalid or duplicate job name")
                 seen.add(os.path.normcase(name))
+                if media_queue and (
+                    name != str(index)
+                    or job["type"] not in ("image", "video")
+                    or not Path(job["media"]).is_absolute()
+                ):
+                    raise CheckpointError("Invalid media queue item")
                 result = completed[index] if index < len(completed) else None
                 if result is not None:
                     if result["name"] != name:
                         raise CheckpointError("Finished jobs are not in queue order")
-                    if result.get("incomplete") is not True and (
-                        type(result["frames"]) is not int or result["frames"] <= 0
-                    ):
+                    if result.get("incomplete") is True:
+                        continue
+                    if media_queue and job["type"] == "image":
+                        if not Path(result["output"]).is_absolute():
+                            raise CheckpointError(f"Invalid image output: {name}")
+                    elif type(result["frames"]) is not int or result["frames"] <= 0:
                         raise CheckpointError(
                             f"Invalid completed job frame count: {name}"
                         )
@@ -162,7 +188,7 @@ class JobRecoveryQueue:
         save_session(self.directory, data)
         self.data = data
 
-    def begin(self, recording: dict) -> None:
+    def begin(self, recording: dict) -> dict:
         name, strategy, output = (
             recording["job_name"],
             recording["strategy"],
@@ -176,16 +202,13 @@ class JobRecoveryQueue:
         if strategy not in ("resume", "restart"):
             raise CheckpointError(f"Unknown recovery strategy: {strategy}")
         output = _resolve_path(output)
-        jobs_dir = Path(self.data["jobs_dir"])
+        media_queue = self.data.get("queue_type") == "media"
+        entry = self.data["jobs"][index]
         protected = {
             _resolve_path(self.data["snapshot"]["path"]),
             *(
-                _resolve_path(jobs_dir / f"{job['name']}.json")
-                for job in self.data["jobs"]
-            ),
-            *(
-                _resolve_path(jobs_dir / "completed" / f"{job['name']}.json")
-                for job in self.data["jobs"]
+                _resolve_path(item["path"])
+                for item in self.data["snapshot"].get("dependencies", ())
             ),
             *(
                 Path(item["output"])
@@ -193,17 +216,42 @@ class JobRecoveryQueue:
                 if "output" in item
             ),
         }
+        if media_queue:
+            protected.update(Path(item["media"]) for item in self.data["jobs"])
+            if _resolve_path(recording["media"]) != Path(entry["media"]):
+                raise CheckpointError(
+                    "Media source does not match the active queue item"
+                )
+            if output in protected or output.exists():
+                batch_id = Path(self.data["snapshot"]["path"]).stem
+                batch_id = batch_id.removeprefix("snapshot-")
+                output = output.with_name(
+                    f"{output.stem}_{batch_id}_{name}{output.suffix}"
+                )
+                if output.exists():
+                    raise CheckpointError(f"Media output already exists: {output}")
+        if not media_queue:
+            jobs_dir = Path(self.data["jobs_dir"])
+            for job in self.data["jobs"]:
+                filename = f"{job['name']}.json"
+                protected.update(
+                    (
+                        _resolve_path(jobs_dir / filename),
+                        _resolve_path(jobs_dir / "completed" / filename),
+                    )
+                )
+            if _file_hash(jobs_dir / f"{name}.json") != entry["sha256"]:
+                raise CheckpointError(f"Job file changed: {name}")
         if output in protected or output.is_relative_to(self.directory):
             raise CheckpointError("Job output would overwrite a recovery dependency")
         if output.is_dir():
             raise CheckpointError(f"Job output is a directory: {output}")
         if self.data["current_recording"] is not None:
             raise CheckpointError("A different job is already active")
-        if _file_hash(jobs_dir / f"{name}.json") != self.data["jobs"][index]["sha256"]:
-            raise CheckpointError(f"Job file changed: {name}")
         updated = dict(self.data)
         updated["current_recording"] = {**recording, "output": str(output)}
         self._save(updated)
+        return updated["current_recording"]
 
     def skip_incomplete(self, name: str) -> None:
         current = self.data["current_recording"]
@@ -246,17 +294,60 @@ class JobRecoveryQueue:
             raise CheckpointError(f"Job output is missing: {output}")
         if _file_stamp(output)[2] <= 0:
             raise CheckpointError(f"Job output is empty: {output}")
-        if type(published_frames) is not int or published_frames <= 0:
-            raise CheckpointError(f"Job output has no video frames: {output}")
-        result = {
+        image = (
+            self.data.get("queue_type") == "media"
+            and self.data["jobs"][len(self.data["completed"])]["type"] == "image"
+        )
+        result: dict[str, str | int] = {
             "name": name,
             "output": str(output),
-            "frames": published_frames,
         }
+        if not image:
+            if type(published_frames) is not int or published_frames <= 0:
+                raise CheckpointError(f"Job output has no video frames: {output}")
+            result["frames"] = published_frames
         updated = dict(self.data)
         updated["completed"] = [*self.data["completed"], result]
         updated["current_recording"] = None
         self._save(updated)
+
+    def image_stage_path(self) -> Path:
+        current = self.data["current_recording"]
+        output = Path(current["output"])
+        token = Path(self.data["snapshot"]["path"]).stem
+        return output.with_name(f".{token}-{current['job_name']}.part")
+
+    def publish_image(self) -> None:
+        current = self.data["current_recording"]
+        prepared = {**current, "image_sha256": _file_hash(self.image_stage_path())}
+        self._save({**self.data, "current_recording": prepared})
+        if not self.finish_prepared_image():
+            raise CheckpointError("The prepared image output is missing")
+
+    def finish_prepared_image(self) -> bool:
+        """Complete publication, including a crash after rename and before commit."""
+        current = self.data["current_recording"] or {}
+        digest = current.get("image_sha256")
+        if not digest:
+            return False
+        output = Path(current["output"])
+        staged = self.image_stage_path()
+        if not output.exists():
+            if not staged.exists():
+                return False
+            if _file_hash(staged) != digest:
+                raise CheckpointError(f"Prepared image changed: {staged}")
+            if os.name == "nt":
+                staged.rename(output)
+            else:
+                os.link(staged, output)
+        elif _file_hash(output) != digest:
+            raise CheckpointError(
+                f"Image output already exists with different contents: {output}"
+            )
+        staged.unlink(missing_ok=True)
+        self.complete(current["job_name"], published_frames=None)
+        return True
 
     def finish(self, *, cancelled: bool = False) -> None:
         if self.data["status"] != "active":
