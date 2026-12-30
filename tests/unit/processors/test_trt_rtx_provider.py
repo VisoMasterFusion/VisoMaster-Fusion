@@ -1073,7 +1073,7 @@ def test_gpen_blur_is_rewritten_in_both_forms(grouped_before, grouped_after):
 
 
 def test_a_changed_file_is_reported(tmp_path, capsys):
-    """After "Optimize Models", the rewritten models no longer match their file."""
+    """When a rewritten model file differs from its official hash, warn the user."""
     from app.helpers.integrity_checker import get_file_hash
 
     file = tmp_path / "model.onnx"
@@ -1083,7 +1083,7 @@ def test_a_changed_file_is_reported(tmp_path, capsys):
     assert not ask("GPENBFR1024", "fp16", str(file), official)
     file.write_bytes(b"changed file")
     assert ask("GPENBFR1024", "fp16", str(file), official)
-    assert "Revert to Original Models" in capsys.readouterr().out
+    assert "Check / Update Models" in capsys.readouterr().out
     assert not ask("Inswapper128", "fp16", str(file), official)  # never rewritten
 
 

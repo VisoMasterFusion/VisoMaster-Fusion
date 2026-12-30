@@ -373,8 +373,9 @@ def warn_if_not_official(
 ) -> bool:
     """Says so when a file that gets rewritten here is not the one it was written for.
 
-    The rewrites look for parts of the network by their names. "Optimize Models" of the
-    launcher changes them: the model can then lose its speed, or part of its precision.
+    The rewrites look for parts of the network by their names. A modified or
+    externally simplified model changes them: the model can then lose its speed,
+    or part of its precision.
     """
     if (model_name, precision) not in REPAIRS or not official_hash:
         return False
@@ -387,9 +388,9 @@ def warn_if_not_official(
     if _official_files[key]:
         return False
     print(
-        f"[WARN] {model_name}: this is not the original file (changed by 'Optimize "
-        "Models'?). It can be slower or less exact. In the launcher, use 'Revert to "
-        "Original Models'."
+        f"[WARN] {model_name}: this is not the original model file. It can be "
+        "slower or less exact. Run 'Check / Update Models' in the launcher (or "
+        "'python download_models.py') to restore the official file."
     )
     return True
 
