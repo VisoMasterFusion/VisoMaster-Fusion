@@ -216,15 +216,9 @@ def select_new_faces_for_target_list(
     removed_embeddings: list,
     recognition_model: str,
     function_worker,
+    merge_similarity_threshold: float | None = None,
 ) -> list:
-    """Return only newly discovered faces from a single frame using 1-to-1 matching.
-
-    Distinct faces physically present at the same time in the same frame are
-    never compared against each other, and each pre-existing target face (or
-    removed face embedding) can claim at most one face in this frame. This
-    prevents two similar-looking people in the same shot from suppressing each
-    other when clicking Find Faces.
-    """
+    """Return new faces, optionally keeping one card for similar detections."""
     if not detected_faces:
         return []
 
@@ -239,7 +233,7 @@ def select_new_faces_for_target_list(
 
     unmatched_indices = list(range(len(detected_faces)))
 
-    # 1. Optimal 1-to-1 Hungarian match against pre-existing target faces only
+    # Allow multiple detections to reuse a target when merging similar faces.
     if existing_target_faces:
         detected_embeddings = [face[1] for face in detected_faces]
         assignments = misc_helpers.assign_faces_to_targets(
@@ -249,7 +243,7 @@ def select_new_faces_for_target_list(
             face_parameters,
             default_params,
             recognition_model,
-            only_best_match=True,
+            only_best_match=merge_similarity_threshold is None,
         )
         unmatched_indices = [
             idx
@@ -286,7 +280,17 @@ def select_new_faces_for_target_list(
             if row_i not in suppressed_rows
         ]
 
-    return [detected_faces[idx] for idx in unmatched_indices]
+    new_faces = []
+    for idx in unmatched_indices:
+        face = detected_faces[idx]
+        if merge_similarity_threshold is not None and any(
+            function_worker.findCosineDistance(face[1], kept_face[1])
+            >= merge_similarity_threshold
+            for kept_face in new_faces
+        ):
+            continue
+        new_faces.append(face)
+    return new_faces
 
 
 def find_target_faces(main_window: "MainWindow", clear_removed_faces: bool = False):
@@ -456,6 +460,12 @@ def find_target_faces(main_window: "MainWindow", clear_removed_faces: bool = Fal
                 removed_embeddings = (
                     getattr(main_window, "_removed_target_face_embeddings", []) or []
                 )
+                merge_similarity_threshold = None
+                if control.get("FindFacesMergeSimilarToggle", False):
+                    swap_parameters = getattr(main_window, "current_widget_parameters", {})
+                    merge_similarity_threshold = float(
+                        swap_parameters.get("SimilarityThresholdSlider", 60.0)
+                    )
                 faces_to_add = select_new_faces_for_target_list(
                     faces_list,
                     dict(main_window.target_faces),
@@ -464,9 +474,9 @@ def find_target_faces(main_window: "MainWindow", clear_removed_faces: bool = Fal
                     removed_embeddings,
                     recognition_model,
                     main_window.function_worker,
+                    merge_similarity_threshold=merge_similarity_threshold,
                 )
 
-                # Add only faces not already matched 1-to-1 to an existing or removed face
                 for face in faces_to_add:
                     face_img = face[2].cpu().numpy()
                     face_img = face_img[..., ::-1]  # Swap the channels from RGB to BGR
