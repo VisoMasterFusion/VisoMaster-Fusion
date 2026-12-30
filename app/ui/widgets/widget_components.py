@@ -4750,6 +4750,7 @@ class ParameterSlider(QtWidgets.QSlider, ParametersWidget):
         position = self.sliderPosition()  # Ottieni la posizione attuale dello slider
         # """Handle the slider movement (dragging) and set the correct value."""
         new_value = round(position / self.step_size) * self.step_size
+        new_value = min(max(new_value, self.min_value), self.max_value)
 
         # Set the scaled value without firing line_edit signals mid-drag
         if self.line_edit:
@@ -4788,7 +4789,7 @@ class ParameterSlider(QtWidgets.QSlider, ParametersWidget):
         super().setValue(int(value))
         if self.line_edit:
             self.line_edit.set_value(
-                int(value)
+                self.value()
             )  # Aggiorna immediatamente il valore nel line edit
 
     def wheelEvent(self, event):
@@ -4869,7 +4870,8 @@ class ParameterSlider(QtWidgets.QSlider, ParametersWidget):
             self.minimum(), self.maximum(), x, self.width()
         )
         # Applica lo step size, arrotondando il valore allo step più vicino
-        return round(new_position / self.step_size) * self.step_size
+        snapped = round(new_position / self.step_size) * self.step_size
+        return min(max(snapped, self.min_value), self.max_value)
 
 
 class ParameterDecimalSlider(QtWidgets.QSlider, ParametersWidget):

@@ -645,7 +645,8 @@ def test_enhance_and_align_original_mouth_coverage_gate_lip_cap_and_no_nan():
     assert torch.isfinite(out_mask).all()
     assert float(out_mask.max()) == 0.0
 
-    # Well-aligned inner_orig -> opaque interior, soft contour feather, bounded 3px lip brake
+    # Well-aligned inner_orig -> 100% opaque across entire inner_swap (no swapped-teeth bleed),
+    # single 1px optical lip AA rim, strict 0.0 beyond 1px onto the lip (zero lip thinning)
     out_layer2, out_mask2 = fm._enhance_and_align_original_mouth(
         img_orig,
         img_swap,
@@ -656,15 +657,318 @@ def test_enhance_and_align_original_mouth_coverage_gate_lip_cap_and_no_nan():
     assert out_layer2 is not None and out_mask2 is not None
     assert torch.isfinite(out_layer2).all()
     assert float(out_mask2[260, 256]) == pytest.approx(1.0, abs=1e-4)
-    assert 0.0 < float(out_mask2[240, 256]) < 1.0
-    assert (
-        float(out_mask2[240, 256])
-        > float(out_mask2[239, 256])
-        > float(out_mask2[238, 256])
-        > float(out_mask2[237, 256])
-        > 0.0
+    assert float(out_mask2[240, 256]) == pytest.approx(1.0, abs=1e-4)
+    assert 0.0 < float(out_mask2[239, 256]) < 1.0
+    assert float(out_mask2[238, 256]) == 0.0
+
+
+def test_enhance_and_align_original_mouth_no_teeth_bleed_and_clean_cavity():
+    fm, _, _ = _make_full_face_masks()
+
+    # Thin smile (height 16px, width 120px) where old 31px blur leaked ~35% swapped teeth
+    labels_swap = torch.zeros((512, 512), dtype=torch.long)
+    labels_swap[250:266, 196:316] = 11  # inner mouth
+    labels_swap[234:250, 186:326] = 12  # upper lip
+    labels_swap[266:282, 186:326] = 13  # lower lip
+
+    # Bright white fake swapped teeth (250) inside swap; distinct original teeth + dark corners
+    img_swap = torch.full((3, 512, 512), 250.0, dtype=torch.float32)
+    img_orig = torch.zeros((3, 512, 512), dtype=torch.float32)
+    # Bright red original lips that must NOT bleed into overlay
+    img_orig[0, 234:282, 186:326] = 240.0
+    img_orig[1, 234:282, 186:326] = 10.0
+    img_orig[2, 234:282, 186:326] = 10.0
+    # Original inner mouth: dark corners (30, 18, 18) + warm white teeth in center
+    img_orig[0, 250:266, 196:316] = 30.0
+    img_orig[1, 250:266, 196:316] = 18.0
+    img_orig[2, 250:266, 196:316] = 18.0
+    img_orig[0, 250:262, 220:292] = 200.0
+    img_orig[1, 250:262, 220:292] = 195.0
+    img_orig[2, 250:262, 220:292] = 185.0
+
+    # 1. Full coverage + very low gamma (0.15): NO cavity border ring at the lip perimeter
+    out_layer, out_mask = fm._enhance_and_align_original_mouth(
+        img_orig,
+        img_swap,
+        labels_swap.clone(),
+        labels_swap,
+        {
+            "RestoreTongueToggle": False,
+            "MouthOriginalCavityDarkenDecimalSlider": 0.15,
+            "MouthOriginalLipBlurDecimalSlider": 0.0,
+            "MouthOriginalLipShadowDecimalSlider": 0.0,
+            "MouthParserStretchDecimalSlider": 1.05,
+        },
     )
-    assert float(out_mask2[236, 256]) == 0.0
+    assert out_layer is not None and out_mask is not None
+    inner_mask = labels_swap == 11
+    # Every single pixel inside inner_swap must be 100% opaque (0% swapped-teeth bleed)
+    assert float(out_mask[inner_mask].min()) == pytest.approx(1.0, abs=1e-5)
+    # With LipBlur=0, zero pixels outside inner_swap are modified
+    assert float(out_mask[~inner_mask].max()) == 0.0
+    # Top teeth edge (row 250, col 256) must preserve original teeth color (~200, 195, 185),
+    # not bright-gamma cavity ring or original red lip
+    top_edge_rgb = out_layer[:, 250, 256]
+    assert float(top_edge_rgb[0]) == pytest.approx(200.0, abs=8.0)
+    assert float(top_edge_rgb[1]) == pytest.approx(195.0, abs=8.0)
+    assert float(top_edge_rgb[2]) == pytest.approx(185.0, abs=8.0)
+
+    # 1b. With Lip Edge Blend = 1.0 & Lip Contact Shadow = 0.5:
+    # - Lip thickness preserved (mask == 0 at row 248, 2px onto upper lip)
+    # - Single monotonic optical blend across upper lip (red) -> teeth (no double line)
+    # - Interior teeth sharpness (row 255) remains untouched
+    img_swap_lips = img_swap.clone()
+    img_swap_lips[0, 234:250, 186:326] = 190.0  # red swapped upper lip
+    img_swap_lips[1, 234:250, 186:326] = 60.0
+    img_swap_lips[2, 234:250, 186:326] = 60.0
+    out_int, mask_int = fm._enhance_and_align_original_mouth(
+        img_orig,
+        img_swap_lips,
+        labels_swap.clone(),
+        labels_swap,
+        {
+            "RestoreTongueToggle": False,
+            "MouthOriginalLipBlurDecimalSlider": 1.0,
+            "MouthOriginalLipShadowDecimalSlider": 0.5,
+            "MouthParserStretchDecimalSlider": 1.05,
+        },
+    )
+    assert out_int is not None and mask_int is not None
+    assert float(mask_int[248, 256]) == 0.0  # lip body 2px out is 100% untouched
+    comp = img_swap_lips * (1.0 - mask_int) + out_int * mask_int
+    # Green channel transitions monotonically from swapped red lip (60) -> shadowed teeth -> bright teeth (195)
+    g_vals = [float(comp[1, r, 256]) for r in (248, 249, 250, 251, 255)]
+    assert g_vals[0] == pytest.approx(60.0, abs=1e-3)
+    assert g_vals[0] < g_vals[1] < g_vals[2] < g_vals[3] < g_vals[4]
+    assert g_vals[4] == pytest.approx(195.0, abs=8.0)
+
+    # 2. Genuine gap inside inner_swap (original opening much shorter than swapped opening)
+    labels_orig_tall_gap = labels_swap.clone()
+    labels_orig_tall_gap[258:266, 196:316] = (
+        13  # lower lip starts higher -> 8px inner opening
+    )
+    labels_swap_tall = labels_swap.clone()
+    labels_swap_tall[240:280, 196:316] = 11  # tall 40px swapped opening
+    labels_swap_tall[224:240, 186:326] = 12
+    labels_swap_tall[280:296, 186:326] = 13
+
+    out_gap_layer, out_gap_mask = fm._enhance_and_align_original_mouth(
+        img_orig,
+        img_swap,
+        labels_orig_tall_gap,
+        labels_swap_tall,
+        {
+            "RestoreTongueToggle": False,
+            "MouthOriginalCavityDarkenDecimalSlider": 1.30,
+            "MouthParserStretchDecimalSlider": 1.00,
+        },
+    )
+    assert out_gap_layer is not None and out_gap_mask is not None
+    # Entire swapped cavity must be covered (no raw img_swap=250 peeking through!)
+    assert float(out_gap_mask[labels_swap_tall == 11].min()) == pytest.approx(
+        1.0, abs=1e-5
+    )
+    # Gap pixels near bottom of swapped cavity must stay dark (from orig dark corners,
+    # NOT bright 250 swapped teeth and NOT red 240 original lips)
+    gap_rgb = out_gap_layer[:, 276, 256]
+    assert float(gap_rgb.max()) < 60.0
+
+
+def test_enhance_and_align_original_mouth_statistical_anchor_stability():
+    fm, _, _ = _make_full_face_masks()
+    H, W = 512, 512
+
+    # Original face: fixed upper lip (224..240) and upper teeth band (240..250)
+    labels_orig = torch.zeros((H, W), dtype=torch.long)
+    labels_orig[224:240, 196:316] = 12
+    labels_orig[240:268, 200:312] = 11
+    labels_orig[268:284, 196:316] = 13
+
+    img_orig = torch.full((3, H, W), 24.0, dtype=torch.float32)
+    # Smooth vertical teeth luminance gradient (10/px) so any vertical shift is directly measurable
+    for r in range(240, 260):
+        img_orig[:, r, 210:302] = 100.0 + (r - 240) * 6.0
+    img_swap = torch.full((3, H, W), 250.0, dtype=torch.float32)
+
+    params = {
+        "RestoreTongueToggle": False,
+        "MouthParserStretchDecimalSlider": 1.00,
+        "MouthOriginalLipBlurDecimalSlider": 0.0,
+        "MouthOriginalLipShadowDecimalSlider": 0.0,
+    }
+
+    # 1. Exact alignment on matching labels -> zero shift on teeth rows
+    layer_base, mask_base = fm._enhance_and_align_original_mouth(
+        img_orig, img_swap, labels_orig, labels_orig.clone(), params
+    )
+    assert layer_base is not None and mask_base is not None
+    assert torch.allclose(
+        layer_base[:, 242:258, 215:297], img_orig[:, 242:258, 215:297], atol=1e-3
+    )
+
+    # 2. Boundary jitter damping: 1px FaceParser jitter on the bottom row of upper lip
+    # across the central 60% shifts 2D statistical anchor cy by ~0.53px (vs 1.0px full jump)
+    labels_jitter = labels_orig.clone()
+    labels_jitter[239, 220:292] = 11  # 1px bottom-edge flicker in central columns
+    layer_jitter, _ = fm._enhance_and_align_original_mouth(
+        img_orig, img_swap, labels_orig, labels_jitter, params
+    )
+    assert layer_jitter is not None
+    # With 6.0 intensity/px gradient, < 4.0 proves damped sub-pixel shift (< 0.67px vs 1.0px edge jump)
+    mean_shift_val = float(
+        (layer_jitter[0, 245:255, 225:287] - layer_base[0, 245:255, 225:287])
+        .abs()
+        .mean()
+    )
+    assert mean_shift_val < 4.0
+
+    # 3. Lower-jaw opening: upper lip stays fixed, inner opening widens downward
+    labels_swap_closed = labels_orig.clone()
+    labels_swap_closed[240:284, 196:316] = 0
+    labels_swap_closed[240:256, 200:312] = 11  # 16px opening
+    labels_swap_closed[256:272, 196:316] = 13
+
+    labels_swap_wide = labels_orig.clone()
+    labels_swap_wide[240:284, 196:316] = 0
+    labels_swap_wide[240:284, 200:312] = 11  # 44px opening
+    labels_swap_wide[284:300, 196:316] = 13
+
+    layer_closed, _ = fm._enhance_and_align_original_mouth(
+        img_orig, img_swap, labels_orig, labels_swap_closed, params
+    )
+    layer_wide, _ = fm._enhance_and_align_original_mouth(
+        img_orig, img_swap, labels_orig, labels_swap_wide, params
+    )
+    assert layer_closed is not None and layer_wide is not None
+    # Upper teeth stay rigidly anchored (within < 0.5px) across 28px of jaw movement
+    jaw_diff = float(
+        (layer_wide[0, 242:254, 225:287] - layer_closed[0, 242:254, 225:287])
+        .abs()
+        .mean()
+    )
+    assert jaw_diff < 2.5
+
+
+def test_enhance_and_align_original_mouth_ignores_xseg_and_occluder_carving():
+    from unittest.mock import MagicMock
+
+    fm, _, _ = _make_full_face_masks()
+    H, W = 512, 512
+
+    labels = torch.zeros((H, W), dtype=torch.long)
+    labels[224:240, 196:316] = 12  # upper lip
+    labels[240:280, 200:312] = 11  # open mouth with tongue
+    labels[280:296, 196:316] = 13  # lower lip
+
+    img_orig = torch.full((3, H, W), 25.0, dtype=torch.float32)
+    img_orig[0, 240:280, 200:312] = 190.0
+    img_orig[1, 240:280, 200:312] = 110.0
+    img_orig[2, 240:280, 200:312] = 115.0
+    img_swap = torch.full((3, H, W), 40.0, dtype=torch.float32)
+
+    fm.apply_dfl_xseg = MagicMock(side_effect=AssertionError("XSeg should not run"))
+    fm.apply_occlusion = MagicMock(
+        side_effect=AssertionError("Occluder should not run")
+    )
+
+    out_layer, out_mask = fm._enhance_and_align_original_mouth(
+        img_orig,
+        img_swap,
+        labels.clone(),
+        labels,
+        {
+            "DFLXSegEnableToggle": True,
+            "DFLXSegSizeSlider": 3,
+            "OccluderEnableToggle": True,
+            "MouthOriginalCavityDarkenDecimalSlider": 5.00,
+            "MouthOriginalLipShadowDecimalSlider": 0.0,
+            "MouthOriginalLipBlurDecimalSlider": 0.0,
+            "MouthParserStretchDecimalSlider": 1.00,
+        },
+    )
+    assert out_layer is not None and out_mask is not None
+    # Tongue stays intact with real pink color (190, 110, 115), never carved into dark cavity
+    assert float(out_layer[0, 260, 256]) == pytest.approx(190.0, abs=3.0)
+    assert float(out_layer[1, 260, 256]) == pytest.approx(110.0, abs=3.0)
+
+
+def test_enhance_and_align_original_mouth_restore_tongue_no_cavity_halo():
+    fm, _, _ = _make_full_face_masks()
+    H, W = 512, 512
+
+    # Swapped mouth: normal open mouth y in [240..272]
+    labels_swap = torch.zeros((H, W), dtype=torch.long)
+    labels_swap[224:240, 196:316] = 12  # upper lip
+    labels_swap[240:272, 200:312] = 11  # inner mouth
+    labels_swap[272:288, 196:316] = 13  # lower lip
+
+    # Original mouth: tongue protruding far down over lower lip onto chin (y up to 315)
+    labels_orig = labels_swap.clone()
+    labels_orig[272:315, 232:280] = (
+        11  # outstretched tongue spilling below y_swap_bottom=287
+    )
+
+    # Distinct skin tone (180, 140, 120) on chin, pink tongue (200, 100, 110), dark cavity corner (15)
+    img_orig = torch.zeros((3, H, W), dtype=torch.float32)
+    img_orig[0] = 180.0
+    img_orig[1] = 140.0
+    img_orig[2] = 120.0
+    img_orig[0, 240:315, 232:280] = 200.0
+    img_orig[1, 240:315, 232:280] = 100.0
+    img_orig[2, 240:315, 232:280] = 110.0
+    # Dark inner corners so cavity_rgb is very dark (~15)
+    img_orig[:, 240:272, 200:228] = 15.0
+    img_orig[:, 240:272, 284:312] = 15.0
+
+    img_swap = torch.zeros((3, H, W), dtype=torch.float32)
+    img_swap[0] = 180.0
+    img_swap[1] = 140.0
+    img_swap[2] = 120.0
+
+    params_low = {
+        "RestoreTongueToggle": True,
+        "TongueBlurDecimalSlider": 0.40,
+        "MouthParserStretchDecimalSlider": 1.00,
+        "MouthOriginalCavityDarkenDecimalSlider": 0.10,  # extreme light cavity gamma
+    }
+    params_high = {
+        **params_low,
+        "MouthOriginalCavityDarkenDecimalSlider": 5.00,  # extreme dark cavity gamma
+    }
+
+    layer_low, mask_low = fm._enhance_and_align_original_mouth(
+        img_orig, img_swap, labels_orig, labels_swap, params_low
+    )
+    layer_high, mask_high = fm._enhance_and_align_original_mouth(
+        img_orig, img_swap, labels_orig, labels_swap, params_high
+    )
+    assert layer_low is not None and mask_low is not None
+    assert layer_high is not None and mask_high is not None
+
+    comp_low = img_swap * (1.0 - mask_low) + layer_low * mask_low
+    comp_high = img_swap * (1.0 - mask_high) + layer_high * mask_high
+
+    # In the feathered tongue halo on the chin (y=318, x=256, well outside inner_swap),
+    # mask must be active (0 < alpha < 1) AND cavity gamma must have ZERO effect!
+    assert 0.05 < float(mask_low[318, 256]) < 0.95
+    assert torch.allclose(comp_low[:, 318, 256], comp_high[:, 318, 256], atol=1e-4)
+    # Composite must stay strictly between chin skin (180,140,120) and tongue (200,100,110) — no dark/white halo!
+    assert 175.0 <= float(comp_high[0, 318, 256]) <= 205.0
+    assert 95.0 <= float(comp_high[1, 318, 256]) <= 145.0
+
+
+def test_mouth_fit_align_ui_controls_registered():
+    from app.ui.widgets.swapper_layout_data import SWAPPER_LAYOUT_DATA
+
+    section = SWAPPER_LAYOUT_DATA["Original Face Parsers"]
+    assert "MouthOriginalContourFitToggle" not in section
+    assert "MouthOriginalContourFitStrengthDecimalSlider" not in section
+    assert "MouthOriginalLipFeatherSlider" not in section
+    assert "MouthOriginalRespectObstaclesToggle" not in section
+    assert "MouthOriginalLipBlurDecimalSlider" in section
+    assert section["MouthOriginalLipBlurDecimalSlider"]["default"] == "0.70"
+    assert "MouthOriginalLipShadowDecimalSlider" in section
+    assert section["MouthOriginalLipShadowDecimalSlider"]["default"] == "0.10"
 
 
 def test_clipseg_batch1_visual_forward_broadcasts_across_prompts():

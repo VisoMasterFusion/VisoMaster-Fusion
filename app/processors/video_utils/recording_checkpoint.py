@@ -249,35 +249,87 @@ def _probe_segment(path: Path, *, finalized: bool = False) -> tuple[int, list[di
         raise CheckpointError(f"Cannot validate segment {path}: {exc}") from exc
 
 
+_MOV_CONTAINER_SUFFIXES = frozenset(
+    {".mp4", ".mov", ".m4v", ".m4a", ".3gp", ".3g2", ".mj2"}
+)
+_ISOBMFF_BOX_TYPES = frozenset(
+    {b"ftyp", b"moov", b"mdat", b"free", b"skip", b"wide", b"pnot", b"uuid", b"meta"}
+)
+
+
+def _is_mov_container(path: Path) -> bool:
+    """Return True when the file header begins with an ISO BMFF / QuickTime atom."""
+    try:
+        with path.open("rb") as stream:
+            header = stream.read(8)
+    except OSError:
+        return False
+    return len(header) == 8 and header[4:8] in _ISOBMFF_BOX_TYPES
+
+
 def _source_input_options(path: Path) -> list[str]:
     # Chapters are outside the audio and video streams used by recovery.
-    if path.suffix.lower() in {".mp4", ".mov", ".m4v", ".m4a", ".3gp", ".3g2", ".mj2"}:
+    # Only pass the MOV/MP4 demuxer's -ignore_chapters option when the file
+    # actually begins with an ISO BMFF / QuickTime atom (not e.g. MPEG-TS named .mp4).
+    if path.suffix.lower() in _MOV_CONTAINER_SUFFIXES and _is_mov_container(path):
         return ["-ignore_chapters", "1"]
     return []
 
 
+def _strip_ignore_chapters(args: list[str]) -> list[str] | None:
+    try:
+        idx = args.index("-ignore_chapters")
+    except ValueError:
+        return None
+    end = (
+        idx + 2
+        if idx + 1 < len(args) and not args[idx + 1].startswith("-")
+        else idx + 1
+    )
+    return args[:idx] + args[end:]
+
+
 def _source_audio_timing(path: Path) -> tuple[bool, float]:
     """Check for source audio and read the video origin in FFmpeg input time."""
+    probe_args = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "stream=codec_type,start_time:format=start_time",
+        "-of",
+        "json",
+        *_source_input_options(path),
+        str(path),
+    ]
     try:
-        result = subprocess.run(
-            [
-                "ffprobe",
-                "-v",
-                "error",
-                "-show_entries",
-                "stream=codec_type,start_time:format=start_time",
-                "-of",
-                "json",
-                *_source_input_options(path),
-                str(path),
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=120,
-        )
+        try:
+            result = subprocess.run(
+                probe_args,
+                check=True,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=120,
+            )
+        except subprocess.CalledProcessError as exc:
+            stripped = _strip_ignore_chapters(probe_args)
+            if (
+                stripped is not None
+                and "ignore_chapters" in (exc.stderr or "").lower()
+            ):
+                result = subprocess.run(
+                    stripped,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=120,
+                )
+            else:
+                raise
         data = json.loads(result.stdout)
         streams = data["streams"]
         if not isinstance(streams, list) or any(
@@ -1079,6 +1131,13 @@ class RecordingCheckpoint:
             ]
             mux_started = perf_counter()
             result = _run_mux(args, progress)
+            if (
+                result.returncode
+                and "ignore_chapters" in result.stderr.lower()
+                and (stripped := _strip_ignore_chapters(args)) is not None
+            ):
+                args = stripped
+                result = _run_mux(args, progress)
             if (
                 result.returncode
                 and filter_audio
