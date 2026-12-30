@@ -2548,34 +2548,51 @@ def start_job_processor(
     Helper function to create, connect, and start the JobProcessor thread.
     """
 
-    # Ensure no other processor is running
+    # The Stop Queue button handles cancellation separately.
     if main_window.job_processor and main_window.job_processor.isRunning():
-        reply = QMessageBox.question(
-            main_window,
-            "Queue Running",
-            "A job queue is already processing.\n\n"
-            "Do you want to stop the remaining queue now?",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No,
-        )
-        if reply == QMessageBox.Yes:
+        if jobs_to_process and recovery_state is None:
             try:
-                main_window.job_processor.request_cancel(
-                    "Cancelled by user from job processing button."
-                )
-            except Exception as e:
-                print(f"[WARN] Failed to request queue cancellation: {e}")
+                count = main_window.job_processor.append_jobs(jobs_to_process)
+            except (OSError, RuntimeError) as exc:
+                QMessageBox.warning(main_window, "Could Not Add Jobs", str(exc))
+            else:
+                if count is None:
+                    message = "The queue is preparing or stopping. Try again when it is ready."
+                elif count:
+                    message = f"Added {count} job(s) to the end of the queue."
+                else:
+                    message = "The selected jobs are already in this queue."
+                QMessageBox.information(main_window, "Job Queue", message)
         return
-    common_widget_actions.forget_cancelled_builds(main_window)
-
-    # Save the current workspace state before starting the batch (spilled to temp JSON to avoid
-    # pinning the serialized workspace + embeddings in RAM during long batch runs — MEM-09).
-    print("[INFO] Saving workspace snapshot before starting job processor...")
-    from app.processors.video_utils.recovery_session import recovery_directory
+    from app.processors.video_utils.recovery_session import (
+        has_active_recovery,
+        recovery_directory,
+    )
 
     directory = recovery_directory()
     pending_recovery_snapshot = None
     try:
+        if recovery_state is None:
+            processor = main_window.video_processor
+            recording_active = any(
+                getattr(processor, flag, False)
+                for flag in ("recording", "is_processing_segments", "_finalizing_depth")
+            )
+            # Startup recovery can pump GUI events before the recording flags are set.
+            if recording_active or (
+                directory is not None and has_active_recovery(directory)
+            ):
+                QMessageBox.warning(
+                    main_window,
+                    "Recovery Task Active",
+                    "A recording or recovery task is active. "
+                    "Wait for it to finish before starting a Job queue.",
+                )
+                return
+        common_widget_actions.forget_cancelled_builds(main_window)
+
+        # Spill the workspace snapshot to disk for long batches.
+        print("[INFO] Saving workspace snapshot before starting job processor...")
         if recovery_state is not None:
             main_window.workspace_snapshot_before_batch = recovery_snapshot
             saved_control = (recovery_snapshot or {}).get("control", {})
@@ -2773,6 +2790,9 @@ class JobProcessor(QThread):
         self.job_settings_load_error: str | None = None
         self.pending_recovery_snapshot: dict | None = None
         self.job_file_hashes: dict[str, str] = {}
+        self._accepting_jobs = False
+        self._appended_jobs: list[dict] = []
+        self._appended_index = 0
 
         self.completed_dir.mkdir(parents=True, exist_ok=True)
 
@@ -2868,7 +2888,9 @@ class JobProcessor(QThread):
             except Exception as e:
                 print(f"[WARN] Error while stopping active processing for cancel: {e}")
 
-    def _read_job_file(self, job_name: str) -> dict | None:
+    def _read_job_file(
+        self, job_name: str, *, expected_sha256: str | None = None
+    ) -> dict | None:
         """Reads and parses a job's JSON file."""
         data_filename = self.jobs_dir / f"{job_name}.json"
         if not data_filename.is_file():
@@ -2879,14 +2901,58 @@ class JobProcessor(QThread):
             return None
         try:
             payload = data_filename.read_bytes()
+            digest = hashlib.sha256(payload).hexdigest()
+            if expected_sha256 is not None and digest != expected_sha256:
+                raise ValueError("Job file changed since it was added to the queue.")
             data = json.loads(payload)
             data["job_name_internal"] = job_name  # Add job name for reference
-            self.job_file_hashes[job_name] = hashlib.sha256(payload).hexdigest()
+            self.job_file_hashes[job_name] = digest
             return data
         except Exception as e:
             print(f"[ERROR] Failed to read or parse job file {data_filename}: {e}")
             self.job_failed_signal.emit(job_name, f"Failed to load job file: {e}")
             return None
+
+    @synchronized
+    def append_jobs(self, names: list[str]) -> int | None:
+        from app.processors.video_utils.job_recovery_queue import JobRecoveryQueue
+        from app.processors.video_utils.recovery_session import recovery_directory
+
+        if not self._accepting_jobs or self.cancel_requested_event.is_set():
+            return None
+        directory = recovery_directory()
+        queue = JobRecoveryQueue.load(directory) if directory is not None else None
+        queued = (
+            [entry["name"] for entry in queue.data["jobs"]]
+            if queue is not None
+            else [*self.jobs, *(entry["name"] for entry in self._appended_jobs)]
+        )
+        seen = {os.path.normcase(name) for name in queued}
+        additions = []
+        for name in names:
+            key = os.path.normcase(name)
+            if key not in seen:
+                seen.add(key)
+                additions.append(name)
+        if not additions:
+            return 0
+        entries = JobRecoveryQueue.job_entries(self.jobs_dir, additions)
+        if queue is not None:
+            queue.append_jobs(entries)
+        self._appended_jobs.extend(entries)
+        return len(entries)
+
+    @synchronized
+    def _take_appended_job(self) -> dict | None:
+        if (
+            self.cancel_requested_event.is_set()
+            or self._appended_index == len(self._appended_jobs)
+        ):
+            self._accepting_jobs = False
+            return None
+        entry = self._appended_jobs[self._appended_index]
+        self._appended_index += 1
+        return entry
 
     @staticmethod
     def _embedding_signature(embedding_data: dict[str, Any]) -> str:
@@ -3260,7 +3326,11 @@ class JobProcessor(QThread):
         current = state.get("current_recording") or {}
         if (
             not succeeded
-            and (current.get("status") == "active" or state["completed"])
+            and (
+                current.get("status") == "active"
+                or state["completed"]
+                or any(job.get("appended") for job in state["jobs"])
+            )
             and not self.cancel_requested_event.is_set()
         ):
             print("[INFO] Recovery: interrupted job can be retried on the next launch.")
@@ -3277,6 +3347,7 @@ class JobProcessor(QThread):
             self.job_failed_signal.emit("Batch", str(exc))
         finally:
             try:
+                self._accepting_jobs = False
                 cancelled = self.cancel_requested_event.is_set()
                 if cancelled and not self.cancel_teardown_complete.wait(timeout=180):
                     print(
@@ -3294,6 +3365,73 @@ class JobProcessor(QThread):
                 self.job_failed_signal.emit("Batch Recovery", str(exc))
             self.all_jobs_done_signal.emit()
 
+    def _wait_for_master_assets(self, assets: MasterData) -> bool:
+        self.master_assets_load_error = None
+        self.master_assets_loaded_event.clear()
+        self.load_master_assets_signal.emit(assets)
+        loaded = self.master_assets_loaded_event.wait(
+            timeout=self.MASTER_ASSETS_LOAD_TIMEOUT
+        )
+        if self.cancel_requested_event.is_set():
+            return False
+        error = (
+            self.master_assets_load_error
+            if loaded
+            else "Timeout waiting for master assets to load."
+        )
+        if error:
+            print(f"[ERROR] {error}")
+            self.job_failed_signal.emit("Batch Load", error)
+            return False
+        return True
+
+    def _iter_batch_jobs(self):
+        from app.processors.video_utils.recovery_bridge import finish_batch_item
+
+        yield from self.job_data_list
+
+        while (entry := JobProcessor._take_appended_job(self)) is not None:
+            name = entry["name"]
+            job = self._read_job_file(name, expected_sha256=entry["sha256"])
+            valid, reason = (
+                _validate_job_files_exist(job)
+                if job is not None
+                else (False, "Job file is missing, invalid, or changed.")
+            )
+            if self.cancel_requested_event.is_set():
+                return
+            if not valid or job is None:
+                print(f"[WARN] Skipping appended job '{name}': {reason}")
+                self.skipped_jobs.append(f"{name}: {reason}")
+                if getattr(self, "recovery_state", None) is not None:
+                    finish_batch_item(name)
+                continue
+
+            # Load a separate set of assets after the previous job has stopped.
+            # Saved asset IDs can overlap those in the original batch.
+            required_embeddings = {
+                key
+                for face in job.get("target_faces_data", {}).values()
+                for key in face.get("assigned_merged_embeddings", ())
+            }
+            assets: MasterData = {
+                "target_medias_data": [
+                    media
+                    for media in job["target_medias_data"]
+                    if media["media_id"] == job["selected_media_id"]
+                ],
+                "embeddings_data": {
+                    key: value
+                    for key, value in job.get("embeddings_data", {}).items()
+                    if key in required_embeddings
+                },
+            }
+            if not JobProcessor._wait_for_master_assets(self, assets):
+                if self.cancel_requested_event.is_set():
+                    return
+                raise RuntimeError(f"Could not load assets for appended job '{name}'.")
+            yield job
+
     def _run_batch(self):
         """
         Main thread loop: Performs batch analysis, loads assets, and processes jobs.
@@ -3302,6 +3440,8 @@ class JobProcessor(QThread):
 
         print("[INFO] Entering JobProcessor.run()...")
         self.batch_succeeded = False  # Default to False
+        self._appended_jobs = []
+        self._appended_index = 0
 
         if not self.jobs:
             print("[INFO] No jobs to process. Exiting run().")
@@ -3314,10 +3454,17 @@ class JobProcessor(QThread):
                 job["name"]: job["sha256"] for job in self.recovery_state["jobs"]
             }
             selected = set(self.jobs)
+            self._appended_jobs = [
+                entry
+                for entry in self.recovery_state["jobs"]
+                if entry.get("appended") and entry["name"] in selected
+            ]
+            appended_names = {entry["name"] for entry in self._appended_jobs}
+            original_jobs = [name for name in self.jobs if name not in appended_names]
             self.job_data_list = [
                 job for job in saved["jobs"] if job["job_name_internal"] in selected
             ]
-            if [job["job_name_internal"] for job in self.job_data_list] != self.jobs:
+            if [job["job_name_internal"] for job in self.job_data_list] != original_jobs:
                 raise RuntimeError("Recovered jobs do not match the saved batch order")
             # Older snapshots kept the canonical assets only in the master list.
             assets = saved.get("master_data")
@@ -3358,7 +3505,7 @@ class JobProcessor(QThread):
             master_data = self._analyze_job_batch()
 
         # Check if any valid jobs remain after analysis
-        if not self.job_data_list:
+        if not self.job_data_list and not self._appended_jobs:
             print(
                 "[WARN] No valid jobs found in batch after analysis. Skipping processing."
             )
@@ -3370,35 +3517,14 @@ class JobProcessor(QThread):
         if self.cancel_requested_event.is_set():
             return
 
-        # --- 2. Load all master assets ONCE ---
-        print("[INFO] Emitting load master assets signal...")
-        self.master_assets_load_error = None
-        self.master_assets_loaded_event.clear()  # Use instance event
-        self.load_master_assets_signal.emit(master_data)
-
-        # Wait for the main thread to finish loading all assets
-        if not self.master_assets_loaded_event.wait(
-            timeout=self.MASTER_ASSETS_LOAD_TIMEOUT
-        ):  # Use instance event
-            if self.cancel_requested_event.is_set():
-                print("[INFO] Batch cancelled while waiting for master assets.")
-                return
-            error_msg = "Timeout waiting for master assets to load."
-            print(f"[ERROR] {error_msg}")
-            self.job_failed_signal.emit("Batch Load", error_msg)
+        if self.job_data_list and not JobProcessor._wait_for_master_assets(
+            self, master_data
+        ):
             return
-
-        if self.cancel_requested_event.is_set():
-            print("[INFO] Batch cancelled after master assets load.")
-            return
-        if self.master_assets_load_error:
-            self.job_failed_signal.emit("Batch Load", self.master_assets_load_error)
-            return
-
-        print("[INFO] Master assets loaded event received, load complete.")
+        self._accepting_jobs = True
 
         # --- 3. Process each job with lightweight loading ---
-        for job_data in self.job_data_list:
+        for job_data in JobProcessor._iter_batch_jobs(self):
             if self.cancel_requested_event.is_set():
                 print("[INFO] Batch cancellation detected before starting next job.")
                 break

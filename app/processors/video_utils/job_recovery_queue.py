@@ -74,6 +74,13 @@ class JobRecoveryQueue:
         jobs_dir = _resolve_path(jobs_dir, strict=True)
         if not jobs:
             raise CheckpointError("Cannot create an empty job recovery queue")
+        entries = cls.job_entries(jobs_dir, jobs, job_hashes=job_hashes)
+        return cls._create(directory, entries, snapshot, jobs_dir=str(jobs_dir))
+
+    @staticmethod
+    def job_entries(
+        jobs_dir: Path, jobs: list[str], *, job_hashes: dict[str, str] | None = None
+    ) -> list[dict]:
         entries = []
         seen = set()
         for name in jobs:
@@ -91,7 +98,19 @@ class JobRecoveryQueue:
                 raise CheckpointError(f"Job file is missing: {job_file}")
             digest = _file_hash(job_file) if job_hashes is None else job_hashes[name]
             entries.append({"name": name, "sha256": digest})
-        return cls._create(directory, entries, snapshot, jobs_dir=str(jobs_dir))
+        return entries
+
+    def append_jobs(self, entries: list[dict]) -> None:
+        if self.data["status"] != "active" or self.data.get("queue_type") == "media":
+            raise CheckpointError("Job recovery queue is not active")
+        seen = {os.path.normcase(job["name"]) for job in self.data["jobs"]}
+        for entry in entries:
+            name = os.path.normcase(entry["name"])
+            if name in seen:
+                raise CheckpointError(f"Job already in queue: {entry['name']}")
+            seen.add(name)
+        additions = [{**entry, "appended": True} for entry in entries]
+        self._save({**self.data, "jobs": [*self.data["jobs"], *additions]})
 
     @classmethod
     def _create(cls, directory: Path, entries: list[dict], snapshot: dict, **metadata):
