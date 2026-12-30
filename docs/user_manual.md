@@ -19,7 +19,7 @@
 13. [Video Timeline & Markers](#13-video-timeline--markers)
 14. [Recording & Output](#14-recording--output)
 15. [Settings](#15-settings)
-16. [Model Optimiser](#16-model-optimiser)
+16. [TensorRT Engine Building](#16-tensorrt-engine-building)
 17. [Tips & Best Practices](#17-tips--best-practices)
 18. [Glossary](#18-glossary)
 
@@ -71,8 +71,6 @@ The **Update / Maintenance** menu contains the following actions:
 | **Repair Installation** | Restores all tracked application files to the current HEAD, backing up any local modifications first. |
 | **Check / Update Dependencies** | Reinstalls Python dependencies via UV to match the current `requirements` file. |
 | **Check / Update Models** | Runs the model downloader to fetch any missing or updated model files. |
-| **Optimize Models (onnxsim)** | Runs ONNX simplification and symbolic shape inference on eligible model files for faster inference. Originals are backed up automatically. |
-| **Revert to Original Models** | Deletes any optimized model files and re-downloads the originals from source. |
 | **Update Launcher Script** | Applies any available update to the launcher batch script itself. |
 | **Revert to Previous Version** | Opens a scrollable list of recent commits and lets you hard-reset the installation to a selected version. |
 
@@ -853,13 +851,9 @@ The Settings tab also contains **Experimental settings (very experimental, bette
 
 ---
 
-## 16. Model Optimiser
+## 16. TensorRT Engine Building
 
-VisoMaster Fusion has two separate model optimisation processes:
-
-**ONNX Simplification** (`app/tools/optimize_models.py`) simplifies eligible ONNX model files using onnxsim (constant folding, dead node removal) and symbolic shape inference. It replaces the original `.onnx` files in `model_assets/` with leaner versions, backing up the originals to `model_assets/unopt-backup/`. This produces optimized ONNX files - not TensorRT engines. It can be run via the **Optimize Models (onnxsim)** action in the launcher's maintenance menu, which calls this script directly. The **Revert to Original Models** launcher action deletes the optimized files and re-downloads the originals from source.
-
-**TensorRT Engine Building** is handled by the model processor and ONNX Runtime TensorRT provider. The first time a model is used with a TensorRT-backed provider, the app builds and caches TensorRT engine/context data in `tensorrt-engines/`. This is not triggered by the ONNX Simplifier. A progress dialog is shown during the build and the cache is reused on subsequent runs.
+**TensorRT Engine Building** is handled by the model processor and ONNX Runtime TensorRT provider. The first time a model is used with a TensorRT-backed provider, the app builds and caches TensorRT engine/context data in `tensorrt-engines/`. A progress dialog is shown during the build and the cache is reused on subsequent runs.
 
 > **Note:** TensorRT engines are hardware-specific. An engine built on one GPU will not work on a different GPU model and must be rebuilt. This happens automatically the first time you run with the new hardware.
 

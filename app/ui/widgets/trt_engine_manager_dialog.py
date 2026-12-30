@@ -23,7 +23,6 @@ import html
 import os
 import threading
 import time
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -105,19 +104,6 @@ OPT_LEVEL_CHOICES: tuple[tuple[int, str], ...] = (
 # Custom Qt item data role storing the canonical model_name on child rows.
 ROLE_MODEL_NAME = int(QtCore.Qt.ItemDataRole.UserRole) + 1
 ROLE_CATEGORY_NAME = int(QtCore.Qt.ItemDataRole.UserRole) + 2
-
-
-def _should_skip_download_hash_check() -> bool:
-    """Mirror ``download_models.py`` portable.cfg handling for optimized models."""
-    cfg_path = Path(__file__).resolve().parent.parent.parent.parent / "portable.cfg"
-    if cfg_path.is_file():
-        try:
-            for line in cfg_path.read_text(encoding="utf-8").splitlines():
-                if line.strip().upper() == "USE_OPTIMIZED_MODELS=TRUE":
-                    return True
-        except OSError:
-            pass
-    return False
 
 
 def _format_speed_gain(ratio: float | None) -> str:
@@ -352,7 +338,6 @@ class ModelDownloadWorker(QtCore.QThread):
         self.cancel_event = cancel_event
 
     def run(self) -> None:
-        skip_hash = _should_skip_download_hash_check()
         succeeded: list[str] = []
         failed: list[str] = []
         total = len(self.missing_entries)
@@ -375,7 +360,6 @@ class ModelDownloadWorker(QtCore.QThread):
                     if entry.get("multipart_zip"):
                         ok = download_multipart_zip_model(
                             entry,
-                            skip_hash_check=skip_hash,
                             progress_callback=_progress,
                             cancel_event=self.cancel_event,
                         )
@@ -385,7 +369,6 @@ class ModelDownloadWorker(QtCore.QThread):
                             str(entry["local_path"]),
                             str(entry.get("hash", "")),
                             str(entry["url"]),
-                            skip_hash_check=skip_hash,
                             progress_callback=_progress,
                             cancel_event=self.cancel_event,
                         )

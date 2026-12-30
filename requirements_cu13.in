@@ -13,7 +13,6 @@ nvidia-cublas>=13.2,<13.3
 nvidia-cuda-nvrtc>=13.2,<13.3
 onnx
 onnxruntime-gpu
-onnxsim
 # Keep TensorRT 10.x: prebuilt onnxruntime-gpu 1.32.x links against TensorRT 10 (not 11).
 tensorrt-cu13==10.16.1.11
 tensorrt-cu13-bindings==10.16.1.11

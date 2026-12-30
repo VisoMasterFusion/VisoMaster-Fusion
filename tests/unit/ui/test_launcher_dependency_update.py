@@ -225,36 +225,12 @@ def test_compute_models_sha256_normalizes_absolute_and_relative_paths(
     assert sha_abs == sha_rel
 
 
-def test_optimize_models_exceptions_and_failure_skips_cfg_write(monkeypatch):
-    from app.tools import optimize_models
-    from app.ui.launcher import launcher_window
+def test_optimize_models_feature_removed():
+    from app.ui.launcher import core, launcher_window
 
-    assert "faceparser_resnet34.onnx" in optimize_models.MODEL_EXCEPTIONS
-    assert "faceparser_fp16.onnx" not in optimize_models.MODEL_EXCEPTIONS
-
-    cfg_writes = []
-    monkeypatch.setattr(
-        launcher_window,
-        "with_busy_state",
-        lambda *_a, **_kw: contextlib.nullcontext(),
-    )
-    monkeypatch.setattr(
-        launcher_window.QtWidgets.QMessageBox,
-        "question",
-        lambda *_a, **_kw: launcher_window.QtWidgets.QMessageBox.Yes,
-    )
-    monkeypatch.setattr(
-        launcher_window.QtWidgets.QMessageBox, "critical", lambda *_a, **_kw: None
-    )
-    monkeypatch.setattr(
-        launcher_window,
-        "run_python",
-        lambda _p: subprocess.CompletedProcess(["py"], 1),
-    )
-    monkeypatch.setattr(
-        launcher_window,
-        "write_portable_cfg",
-        lambda d: cfg_writes.append(d),
-    )
-    launcher_window.LauncherWindow.on_optimize_models(object())
-    assert cfg_writes == []
+    assert "OPTIMIZE_PY" not in core.PATHS
+    action_methods = {method for _label, method, _tip in launcher_window.ACTIONS_MAINT}
+    assert "on_optimize_models" not in action_methods
+    assert "on_revert_optimized_models" not in action_methods
+    assert not hasattr(launcher_window.LauncherWindow, "on_optimize_models")
+    assert not hasattr(launcher_window.LauncherWindow, "on_revert_optimized_models")
