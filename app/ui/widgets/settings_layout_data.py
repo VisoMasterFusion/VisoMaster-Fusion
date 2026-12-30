@@ -500,7 +500,7 @@ SETTINGS_LAYOUT_DATA: Any = {
             "default": "p5",
             "parentToggle": "FFMpegOptionsToggle",
             "requiredToggleValue": True,
-            "help": "NVENC preset used by PyNvVideoCodec (and FFmpeg NVENC fallback): P1 = faster / lower quality → P7 = slower / higher quality. Default = P5.",
+            "help": "NVENC preset used by PyNvVideoCodec (and FFmpeg NVENC fallback): P1 = faster / lower quality → P7 = slower / higher quality. Default = P5. On Intel Macs they select the nearest libx264/libx265 preset; Apple Silicon's VideoToolbox encoder ignores them.",
         },
         "FFPresetsHDRSelection": {
             "level": 2,
@@ -1050,7 +1050,11 @@ SETTINGS_LAYOUT_DATA: Any = {
         "WebcamBackendSelection": {
             "level": 2,
             "label": "Webcam Backend",
-            "options": ["Default", "DirectShow", "MSMF", "V4L", "V4L2", "GSTREAMER"],
+            "options": (
+                ["Default", "AVFoundation"]
+                if platform_support.IS_MACOS
+                else ["Default", "DirectShow", "MSMF", "V4L", "V4L2", "GSTREAMER"]
+            ),
             "default": "Default",
             "help": "Choose the backend for accessing webcam input.",
         },
@@ -1087,7 +1091,9 @@ SETTINGS_LAYOUT_DATA: Any = {
         "VirtCamBackendSelection": {
             "level": 1,
             "label": "Virtual Camera Backend",
-            "options": ["obs", "unitycapture"],
+            "options": (
+                ["obs"] if platform_support.IS_MACOS else ["obs", "unitycapture"]
+            ),
             "default": "obs",
             "help": "Choose the backend based on the Virtual Camera you have set up",
             "parentToggle": "SendVirtCamFramesEnableToggle",
@@ -1195,4 +1201,10 @@ CAMERA_BACKENDS = {
     "V4L": cv2.CAP_V4L,
     "V4L2": cv2.CAP_V4L2,
     "GSTREAMER": cv2.CAP_GSTREAMER,
+    "AVFoundation": getattr(cv2, "CAP_AVFOUNDATION", cv2.CAP_ANY),
 }
+if platform_support.IS_MACOS:
+    # A workspace saved on Windows can name a backend that does not exist here.
+    CAMERA_BACKENDS.update(
+        {name: cv2.CAP_ANY for name in CAMERA_BACKENDS if name != "AVFoundation"}
+    )

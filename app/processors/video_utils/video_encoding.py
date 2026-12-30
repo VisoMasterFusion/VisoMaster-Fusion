@@ -10,6 +10,7 @@ from typing import Dict, Any, Optional, Mapping, Tuple, List, Union
 import numpy
 import torch
 
+from app.processors.utils import platform_support
 from app.processors.video_utils.nv_video_codec import (
     NvVideoEncoder,
     bt709_vui_bsf_for_codec,
@@ -17,6 +18,23 @@ from app.processors.video_utils.nv_video_codec import (
     key_frame_gop,
     key_frame_seconds,
 )
+
+# libx264 / libx265 presets of roughly the same speed rank as NVENC's p1 (fastest) .. p7.
+NVENC_TO_X265_PRESET: Dict[str, str] = {
+    "p1": "ultrafast",
+    "p2": "superfast",
+    "p3": "veryfast",
+    "p4": "faster",
+    "p5": "fast",
+    "p6": "medium",
+    "p7": "slow",
+}
+
+
+def videotoolbox_quality(ffquality: int) -> int:
+    """Map the 0-51 CQ/CRF slider (lower=better) to VideoToolbox's 1-100 ``-q:v`` (higher=better)."""
+    return max(1, min(100, round(100 - 1.8 * ffquality)))
+
 
 _FFMPEG_FILTER_CACHE: Dict[str, bool] = {}
 _FFMPEG_FILTER_CACHE_LOCK = threading.Lock()
@@ -549,22 +567,50 @@ class FFmpegEncoder:
             else:
                 if sdr_codec == "h264":
                     if is_macos:
-                        args.extend(
-                            [
-                                "-c:v",
-                                "h264_videotoolbox",
-                                "-pix_fmt",
-                                "yuv420p",
-                                "-colorspace",
-                                "bt709",
-                                "-color_primaries",
-                                "bt709",
-                                "-color_trc",
-                                "bt709",
-                                "-color_range",
-                                "tv",
-                            ]
-                        )
+                        if platform_support.has_videotoolbox_encoder(
+                            "h264_videotoolbox"
+                        ):
+                            args.extend(
+                                [
+                                    "-c:v",
+                                    "h264_videotoolbox",
+                                    "-allow_sw",
+                                    "1",
+                                    "-q:v",
+                                    str(videotoolbox_quality(ffquality)),
+                                    "-pix_fmt",
+                                    "yuv420p",
+                                    "-colorspace",
+                                    "bt709",
+                                    "-color_primaries",
+                                    "bt709",
+                                    "-color_trc",
+                                    "bt709",
+                                    "-color_range",
+                                    "tv",
+                                ]
+                            )
+                        else:
+                            args.extend(
+                                [
+                                    "-c:v",
+                                    "libx264",
+                                    "-preset",
+                                    NVENC_TO_X265_PRESET.get(sdr_preset, "fast"),
+                                    "-crf",
+                                    str(ffquality),
+                                    "-pix_fmt",
+                                    "yuv420p",
+                                    "-colorspace",
+                                    "bt709",
+                                    "-color_primaries",
+                                    "bt709",
+                                    "-color_trc",
+                                    "bt709",
+                                    "-color_range",
+                                    "tv",
+                                ]
+                            )
                     else:
                         args.extend(
                             [
@@ -607,24 +653,62 @@ class FFmpegEncoder:
                     )
                 else:
                     if is_macos:
-                        args.extend(
-                            [
-                                "-c:v",
-                                "hevc_videotoolbox",
-                                "-pix_fmt",
-                                "yuv420p",
-                                "-colorspace",
-                                "bt709",
-                                "-color_primaries",
-                                "bt709",
-                                "-color_trc",
-                                "bt709",
-                                "-color_range",
-                                "tv",
-                                "-tag:v",
-                                "hvc1",
-                            ]
-                        )
+                        if platform_support.has_videotoolbox_encoder(
+                            "hevc_videotoolbox"
+                        ):
+                            args.extend(
+                                [
+                                    "-c:v",
+                                    "hevc_videotoolbox",
+                                    "-allow_sw",
+                                    "1",
+                                    "-q:v",
+                                    str(videotoolbox_quality(ffquality)),
+                                    "-profile:v",
+                                    "main" if native_sdr_settings else "main10",
+                                    "-pix_fmt",
+                                    "yuv420p" if native_sdr_settings else "p010le",
+                                    "-colorspace",
+                                    "bt709",
+                                    "-color_primaries",
+                                    "bt709",
+                                    "-color_trc",
+                                    "bt709",
+                                    "-color_range",
+                                    "tv",
+                                    "-tag:v",
+                                    "hvc1",
+                                ]
+                            )
+                        else:
+                            spatial_aq = int(control.get("FFSpatialAQToggle", 0))
+                            temporal_aq = int(control.get("FFTemporalAQToggle", 0))
+                            args.extend(
+                                [
+                                    "-c:v",
+                                    "libx265",
+                                    "-preset",
+                                    NVENC_TO_X265_PRESET.get(sdr_preset, "fast"),
+                                    "-crf",
+                                    str(ffquality),
+                                    "-x265-params",
+                                    f"log-level=error:aq-mode={spatial_aq}:cutree={temporal_aq}",
+                                    "-profile:v",
+                                    "main" if native_sdr_settings else "main10",
+                                    "-pix_fmt",
+                                    sdr_pixel_format,
+                                    "-colorspace",
+                                    "bt709",
+                                    "-color_primaries",
+                                    "bt709",
+                                    "-color_trc",
+                                    "bt709",
+                                    "-color_range",
+                                    "tv",
+                                    "-tag:v",
+                                    "hvc1",
+                                ]
+                            )
                     else:
                         args.extend(
                             [

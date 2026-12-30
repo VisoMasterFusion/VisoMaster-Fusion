@@ -14,8 +14,10 @@ Provider names are the user-facing strings stored in
 ``ModelsProcessor.update_provider_configuration``.
 """
 
+import functools
 import os
 import platform
+import subprocess
 import sys
 import threading
 import weakref
@@ -119,6 +121,52 @@ def available_execution_providers(gpu_id: int = 0) -> list:
 def default_execution_provider() -> str:
     """The provider to select when the user has not chosen one."""
     return available_execution_providers()[0]
+
+
+def unified_memory_mb() -> tuple[int, int]:
+    """``(used, total)`` system memory in MB, which the GPU shares on a Mac."""
+    try:
+        import psutil
+
+        memory = psutil.virtual_memory()
+        return (memory.total - memory.available) // 2**20, memory.total // 2**20
+    except Exception:
+        return 0, 0
+
+
+@functools.lru_cache(maxsize=1)
+def _ffmpeg_encoders_listing() -> str:
+    """Cached ``ffmpeg -encoders`` output used for macOS VideoToolbox probing."""
+    try:
+        return subprocess.run(
+            ["ffmpeg", "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def has_videotoolbox_encoder(encoder_name: str) -> bool:
+    """True on Apple Silicon Macs whose FFmpeg includes ``encoder_name``.
+
+    VideoToolbox is restricted to Apple Silicon because Intel Macs only support
+    it with a fixed bitrate, not with the ``-q:v`` quality mode the app exposes.
+    """
+    if not (IS_MACOS and has_neural_engine()):
+        return False
+    return encoder_name in _ffmpeg_encoders_listing()
+
+
+def sdr_hevc_encoder() -> str:
+    """FFmpeg HEVC encoder for normal SDR recordings on this machine."""
+    if not IS_MACOS:
+        return "hevc_nvenc" if has_cuda() else "libx265"
+    if has_videotoolbox_encoder("hevc_videotoolbox"):
+        return "hevc_videotoolbox"
+    return "libx265"
 
 
 def torch_device_for_provider(provider_name: str, gpu_id: int = 0) -> tuple:
