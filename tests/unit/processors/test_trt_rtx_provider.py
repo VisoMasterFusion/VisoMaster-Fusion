@@ -318,9 +318,7 @@ def test_outputs_are_never_left_to_the_memory_shared_by_the_sessions(monkeypatch
     )
     binding = session.io_binding()
     binding.bind_output("fixed", "cuda", 0)
-    assert bound == [
-        ("fixed", "cuda", 0, np.float32, (1, 4), buffers[0].data_ptr())
-    ]
+    assert bound == [("fixed", "cuda", 0, np.float32, (1, 4), buffers[0].data_ptr())]
     buffers[0].copy_(torch.tensor([[1.0, 2.0, 3.0, 4.0]]))
     assert binding.copy_outputs_to_cpu()[0].tolist() == [[1.0, 2.0, 3.0, 4.0]]
 
@@ -420,6 +418,7 @@ def test_file_stored_in_half_precision_computes_in_the_asked_precision(
         constants = [n.attribute[0].t for n in graph.node if n.op_type == "Constant"]
         (weight,) = (*graph.initializer, *constants)
         return weight.data_type
+
     onnx.save(helper.make_model(graph), source)
 
     path = trt_rtx._file_in_precision("m", source, str(tmp_path), "fp32")
@@ -485,9 +484,7 @@ def test_gpen_copy_survives_values_beyond_fp16(tmp_path):
     assert weights["w"] == TensorProto.FLOAT16
 
     def run(file):
-        session = onnxruntime.InferenceSession(
-            file, providers=["CPUExecutionProvider"]
-        )
+        session = onnxruntime.InferenceSession(file, providers=["CPUExecutionProvider"])
         picture = np.linspace(-3, 3, 32, dtype=np.float32).reshape(shape)
         return session.run(None, {"x": picture})[0]
 
@@ -512,7 +509,9 @@ def test_gpen_copy_keeps_the_layers_merged_by_the_model_optimizer():
             helper.make_node("LeakyRelu", ["a"], ["b"], name="/generator/style/1/Relu"),
             helper.make_node("Gemm", ["b", "w"], ["c"]),
             helper.make_node("LeakyRelu", ["c"], ["d"], name="/generator/conv1/Relu"),
-            helper.make_node("Mul", ["d", "n"], ["e"], name="/generator/conv1/noise/Mul"),
+            helper.make_node(
+                "Mul", ["d", "n"], ["e"], name="/generator/conv1/noise/Mul"
+            ),
             helper.make_node("Add", ["e", "bias"], ["f"]),
             helper.make_node("Add", ["f", "noise"], ["y"]),  # GFPGAN
         ],
@@ -680,18 +679,18 @@ def test_every_precision_is_fixed_with_the_rtx_provider(tmp_path):
     from app.processors.models_processor import ModelsProcessor
 
     prefs = TrtPrecisionPreferences(str(tmp_path / "preferences.json"))
-    prefs.set_precisions_batch({"Occluder": "fp32", "PerformRecastSpadeGenerator": "fp32"})
+    prefs.set_precisions_batch({"Occluder": "fp32", "FaceParser": "fp32"})
     processor = ModelsProcessor.__new__(ModelsProcessor)
     processor.precision_preferences = prefs
     processor.provider_name = "TensorRT"
     assert processor.get_model_precision("Occluder") == "fp32"
-    assert processor.get_model_precision("PerformRecastSpadeGenerator") == "fp32"
+    assert processor.get_model_precision("FaceParser") == "fp32"
 
     processor.provider_name = trt_rtx.PROVIDER_NAME
     assert processor.get_model_precision("Occluder") == trt_rtx_models["Occluder"]
     # Left on TensorRT: its default precision, not the user's
-    assert "PerformRecastSpadeGenerator" not in trt_rtx_models
-    assert processor.get_model_precision("PerformRecastSpadeGenerator") == "fp16"
+    assert "FaceParser" not in trt_rtx_models
+    assert processor.get_model_precision("FaceParser") == "fp16"
 
 
 def test_build_is_needed_until_the_engine_file_is_written(monkeypatch, tmp_path):
@@ -780,7 +779,13 @@ def test_clearing_the_cache_keeps_the_files_in_use(monkeypatch, tmp_path):
     monkeypatch.setattr(trt_rtx, "CACHE_ROOT", str(root))
     assert trt_rtx.delete_caches() == (0, 0)
     engine = f"{trt_rtx.EP_NAME}_1_0_0"
-    for path in (f"A/{engine}", "A/fp16_1_2.onnx", "A/x.tmp", f"B/{engine}", "B/me.txt"):
+    for path in (
+        f"A/{engine}",
+        "A/fp16_1_2.onnx",
+        "A/x.tmp",
+        f"B/{engine}",
+        "B/me.txt",
+    ):
         (root / path).parent.mkdir(parents=True, exist_ok=True)
         (root / path).touch()
     (root / "top.onnx").touch()
@@ -962,9 +967,7 @@ def test_motion_extractor_does_not_keep_the_weights_twice(tmp_path):
     }
 
     def run(file):
-        session = onnxruntime.InferenceSession(
-            file, providers=["CPUExecutionProvider"]
-        )
+        session = onnxruntime.InferenceSession(file, providers=["CPUExecutionProvider"])
         return session.run(None, {"x": np.ones(size, np.float32)})[0]
 
     np.testing.assert_allclose(run(copy.SerializeToString()), run(source), rtol=1e-5)
@@ -1214,6 +1217,193 @@ def test_tufa_copy_keeps_the_attention_of_the_decoder_in_fp32(tmp_path):
         trt_rtx_repairs.tufa_landmarks(path)
 
 
+def test_performrecast_models_registered_for_trt_rtx_and_repairs():
+    from app.processors.models_data import (
+        tensorrt_rewritten_models,
+        trt_rtx_models,
+    )
+    from app.processors.utils import trt_rtx_repairs
+
+    expected = {
+        "PerformRecastAppearanceFeatureExtractor": "fp16",
+        "PerformRecastMotionExtractor": "fp16",
+        "PerformRecastSpadeGenerator": "fp16",
+        "PerformRecastWarpingModule": "fp16",
+    }
+    for name, precision in expected.items():
+        assert trt_rtx_models[name] == precision
+        assert name in trt_rtx.GROUPED_MODELS
+        assert trt_rtx.FIXED_SIZES[name] == {"batch": 1}
+        assert (name, precision) in trt_rtx_repairs.REPAIRS
+        assert name in tensorrt_rewritten_models
+    assert ("PerformRecastMotionExtractor", "fp32") in trt_rtx_repairs.REPAIRS
+    for tufa_name in ("FaceLandmarkTUFA98", "FaceLandmarkTUFA314"):
+        assert trt_rtx_models[tufa_name] == "fp16"
+        assert tufa_name in trt_rtx.GROUPED_MODELS
+        assert (tufa_name, "fp16") in trt_rtx_repairs.REPAIRS
+
+
+def test_performrecast_repairs_fold_spade_replace_einsum_and_are_idempotent(tmp_path):
+    import numpy as np
+    import onnx
+    import onnxruntime
+    from onnx import TensorProto, helper, numpy_helper
+
+    from app.processors.utils import trt_rtx_repairs
+
+    def _run(model_or_path, feeds):
+        src = (
+            model_or_path
+            if isinstance(model_or_path, str)
+            else model_or_path.SerializeToString()
+        )
+        sess = onnxruntime.InferenceSession(src, providers=["CPUExecutionProvider"])
+        return sess.run(None, feeds)[0]
+
+    # 1. SPADE repair: folds constant spectral norm, fixes dim-2 'batch' -> 512,
+    # drops no-op Resize, deduplicates identical nearest Resizes, and is idempotent.
+    w_orig = np.ones((4, 4, 3, 3), dtype=np.float32) * 0.25
+    sigma = np.array([2.0], dtype=np.float32)
+    sizes_same = np.array([1, 4, 8, 8], dtype=np.int64)
+    sizes_up = np.array([1, 4, 16, 16], dtype=np.int64)
+    spade_graph = helper.make_graph(
+        [
+            helper.make_node("Div", ["w_orig", "sigma"], ["w_norm"]),
+            helper.make_node(
+                "Resize",
+                ["feature", "", "", "sizes_same"],
+                ["seg_noop"],
+                mode="nearest",
+            ),
+            helper.make_node(
+                "Conv", ["seg_noop", "w_norm"], ["conv_out"], pads=[1, 1, 1, 1]
+            ),
+            helper.make_node(
+                "Resize", ["conv_out", "", "", "sizes_up"], ["up_a"], mode="nearest"
+            ),
+            helper.make_node(
+                "Resize", ["conv_out", "", "", "sizes_up"], ["up_b"], mode="nearest"
+            ),
+            helper.make_node("Add", ["up_a", "up_b"], ["out"]),
+        ],
+        "spade_mini",
+        [
+            helper.make_tensor_value_info(
+                "feature", TensorProto.FLOAT, ["batch", 4, 8, 8]
+            )
+        ],
+        [
+            helper.make_tensor_value_info(
+                "out", TensorProto.FLOAT, ["batch", 4, "batch", 16]
+            )
+        ],
+        [
+            numpy_helper.from_array(w_orig, "w_orig"),
+            numpy_helper.from_array(sigma, "sigma"),
+            numpy_helper.from_array(sizes_same, "sizes_same"),
+            numpy_helper.from_array(sizes_up, "sizes_up"),
+        ],
+    )
+    spade_src = str(tmp_path / "spade.onnx")
+    m_spade = helper.make_model(
+        spade_graph, opset_imports=[helper.make_opsetid("", 20)]
+    )
+    onnx.save(m_spade, spade_src)
+
+    spade_fp32 = trt_rtx_repairs.performrecast_spade_fp32(spade_src)
+    spade_fp16 = trt_rtx_repairs.performrecast_spade_fp16(spade_src)
+    onnx.checker.check_model(spade_fp32)
+    onnx.checker.check_model(spade_fp16)
+    assert sum(n.op_type == "Resize" for n in spade_fp32.graph.node) == 1
+    assert sum(n.op_type == "Div" for n in spade_fp32.graph.node) == 0
+    assert [
+        d.dim_value for d in spade_fp32.graph.output[0].type.tensor_type.shape.dim
+    ] == [
+        1,
+        4,
+        16,
+        16,
+    ]
+    x_s = np.random.default_rng(0).random((1, 4, 8, 8), dtype=np.float32)
+    ref_s = _run(spade_src, {"feature": x_s})
+    np.testing.assert_allclose(_run(spade_fp32, {"feature": x_s}), ref_s, atol=1e-5)
+    np.testing.assert_allclose(_run(spade_fp16, {"feature": x_s}), ref_s, atol=1e-2)
+    # Idempotency (running again on clean v2-like graph succeeds identically)
+    spade_v2 = str(tmp_path / "spade_v2.onnx")
+    onnx.save(spade_fp32, spade_v2)
+    spade_again = trt_rtx_repairs.performrecast_spade_fp32(spade_v2)
+    np.testing.assert_allclose(_run(spade_again, {"feature": x_s}), ref_s, atol=1e-5)
+
+    # 2. Appearance repair: replaces Einsum('blc->bcl') with Transpose([0, 2, 1])
+    app_graph = helper.make_graph(
+        [helper.make_node("Einsum", ["x"], ["y"], equation="blc->bcl")],
+        "app_mini",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, ["batch", 6, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, ["batch", 4, 6])],
+    )
+    app_src = str(tmp_path / "app.onnx")
+    onnx.save(
+        helper.make_model(app_graph, opset_imports=[helper.make_opsetid("", 20)]),
+        app_src,
+    )
+    app_fp32 = trt_rtx_repairs.performrecast_appearance_fp32(app_src)
+    app_fp16 = trt_rtx_repairs.performrecast_appearance_fp16(app_src)
+    assert [n.op_type for n in app_fp32.graph.node] == ["Transpose"]
+    x_a = np.random.default_rng(1).random((1, 6, 4), dtype=np.float32)
+    np.testing.assert_allclose(
+        _run(app_fp32, {"x": x_a}), _run(app_src, {"x": x_a}), atol=1e-6
+    )
+    np.testing.assert_allclose(
+        _run(app_fp16, {"x": x_a}), _run(app_src, {"x": x_a}), atol=1e-2
+    )
+
+    # 3. Motion repair: idempotent when model already uses 1x1 Conv2d (onnx-v2)
+    conv_w = np.ones((4, 4, 1, 1), dtype=np.float32) * 0.5
+    m_v2_graph = helper.make_graph(
+        [helper.make_node("Conv", ["x", "w"], ["y"], kernel_shape=[1, 1])],
+        "motion_v2",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4, 4, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4, 4, 4])],
+        [numpy_helper.from_array(conv_w, "w")],
+    )
+    m_v2_src = str(tmp_path / "motion_v2.onnx")
+    onnx.save(
+        helper.make_model(m_v2_graph, opset_imports=[helper.make_opsetid("", 20)]),
+        m_v2_src,
+    )
+    m_v2_rep = trt_rtx_repairs.performrecast_motion_fp32(m_v2_src)
+    onnx.checker.check_model(m_v2_rep)
+    x_m = np.ones((1, 4, 4, 4), dtype=np.float32)
+    np.testing.assert_allclose(
+        _run(m_v2_rep, {"x": x_m}), _run(m_v2_src, {"x": x_m}), atol=1e-6
+    )
+
+    # 4. Warping FP16 repair: keeps Softmax/Exp in FP32 while converting Conv to FP16
+    w_conv = np.ones((2, 2, 3, 3), dtype=np.float32) * 0.1
+    w_graph = helper.make_graph(
+        [
+            helper.make_node("Conv", ["x", "w"], ["h"], pads=[1, 1, 1, 1]),
+            helper.make_node("Softmax", ["h"], ["s"], axis=1),
+            helper.make_node("Exp", ["s"], ["y"]),
+        ],
+        "warp_mini",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, ["batch", 2, 4, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, ["batch", 2, 4, 4])],
+        [numpy_helper.from_array(w_conv, "w")],
+    )
+    w_src = str(tmp_path / "warp.onnx")
+    onnx.save(
+        helper.make_model(w_graph, opset_imports=[helper.make_opsetid("", 20)]), w_src
+    )
+    w_fp16 = trt_rtx_repairs.performrecast_warping_fp16(w_src)
+    onnx.checker.check_model(w_fp16)
+    assert any(i.data_type == TensorProto.FLOAT16 for i in w_fp16.graph.initializer)
+    x_w = np.random.default_rng(2).random((1, 2, 4, 4), dtype=np.float32)
+    np.testing.assert_allclose(
+        _run(w_fp16, {"x": x_w}), _run(w_src, {"x": x_w}), atol=1e-2
+    )
+
+
 @pytest.mark.parametrize("enlarge", [False, True])
 @pytest.mark.parametrize("normalized", [False, True])
 def test_rewritten_gpen_layer_gives_the_same_picture(enlarge, normalized):
@@ -1430,3 +1620,43 @@ def test_plain_cuda_gets_the_rewritten_gpen_only(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(trt_rtx, "_file_in_precision", full_disk)
     assert trt_rtx.file_for_cuda("GPENBFR1024", "gpen.onnx") == "gpen.onnx"
     assert "keeps its original file" in capsys.readouterr().out
+
+
+def test_clean_performrecast_v2_skips_redundant_rewrites(tmp_path):
+    """Clean onnx-v2 PerformRecast files bypass legacy v1 repairs and motion copy."""
+    onnx = pytest.importorskip("onnx")
+    from onnx import TensorProto, helper
+    from app.processors.utils import trt_rtx_repairs
+
+    x = helper.make_tensor_value_info("image", TensorProto.FLOAT, [1, 3, 256, 256])
+    y = helper.make_tensor_value_info("out", TensorProto.FLOAT, [1, 3, 256, 256])
+    vi = helper.make_tensor_value_info("mid", TensorProto.FLOAT, [1, 3, 256, 256])
+    graph = helper.make_graph(
+        [
+            helper.make_node("Identity", ["image"], ["mid"]),
+            helper.make_node("Identity", ["mid"], ["out"]),
+        ],
+        "clean_v2",
+        [x],
+        [y],
+        value_info=[vi],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 20)])
+    model.ir_version = 9
+    v2_path = tmp_path / "motion_extractor.onnx"
+    onnx.save(model, str(v2_path))
+
+    assert trt_rtx_repairs.is_clean_performrecast_v2(model) is True
+    # _file_in_precision should use clean onnx-v2 motion extractor directly (no cache copy)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    chosen = trt_rtx._file_in_precision(
+        "PerformRecastMotionExtractor", str(v2_path), str(cache_dir), "fp32", 0
+    )
+    assert chosen == str(v2_path)
+    assert list(cache_dir.iterdir()) == []
+
+    # A dynamic batch dim disqualifies the model from the v2 fast-path
+    model.graph.input[0].type.tensor_type.shape.dim[0].ClearField("dim_value")
+    model.graph.input[0].type.tensor_type.shape.dim[0].dim_param = "batch"
+    assert trt_rtx_repairs.is_clean_performrecast_v2(model) is False

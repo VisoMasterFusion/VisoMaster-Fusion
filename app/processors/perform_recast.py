@@ -18,8 +18,8 @@ from LivePortrait's ``- 97.5``. The keypoint transform and the two composition
 modes are ported verbatim from the reference ``src/pipeline.py`` /
 ``scripts/onnx_inference.py`` so behaviour matches the upstream model.
 
-W and G have no fp16 kernel (5-D grid_sample / SPADE), so they always run fp32;
-all graph I/O is float32 regardless of internal precision.
+All graph I/O is float32 regardless of internal precision (FP16 / FP32 on
+TensorRT and TensorRT-RTX via ``trt_rtx_repairs``).
 """
 
 from typing import TYPE_CHECKING, Any
@@ -235,6 +235,7 @@ class PerformRecast:
         """Clears cached device tensors held by PerformRecast."""
         with cls._cache_lock:
             cls._headpose_idx_cache.clear()
+            cls._region_basis_cache.clear()
 
     # ------------------------------------------------------------------ #
     # Model-level API (mirrors scripts/onnx_inference.py)
@@ -419,7 +420,7 @@ class PerformRecast:
         """Compute the per-frame source descriptor used during animation.
 
         Returns a dict with the canonical keypoints ``kp`` (1,N,3), expression
-        ``exp`` (1,N,3), rotation ``R`` (1,3,3), ``scale`` (1,1), translation
+        ``exp`` (1,N,3), rotation ``R`` (1,3,3), ``scale`` (1,3), translation
         ``t`` (1,3, tz zeroed) and the transformed source keypoints ``x_s``.
         """
         kp = kp_info["kp"]
@@ -457,6 +458,35 @@ class PerformRecast:
             MOUTH_INDICES + EYE_INDICES + CHEEKS_INDICES + JAW_INDICES + BROWS_INDICES
         )
     )
+
+    # Static per-(device, dtype) basis masks of shape (6, 49, 1) for Advanced mode
+    # so per-frame weighting uses one fused matmul/sum instead of 6 H2D index scatters.
+    _region_basis_cache: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+
+    @classmethod
+    @torch.no_grad()
+    def _get_region_basis(
+        cls, device: torch.device, dtype: torch.dtype
+    ) -> torch.Tensor:
+        key = (device, dtype)
+        with cls._cache_lock:
+            basis = cls._region_basis_cache.get(key)
+            if basis is None:
+                cpu_basis = torch.zeros((6, NUM_KP), dtype=torch.float32)
+                for row, indices in enumerate(
+                    (
+                        cls.PURE_STRUCT_INDICES,
+                        cls.MOUTH_INDICES,
+                        cls.EYE_INDICES,
+                        cls.BROWS_INDICES,
+                        cls.CHEEKS_INDICES,
+                        cls.JAW_INDICES,
+                    )
+                ):
+                    cpu_basis[row, indices] = 1.0
+                basis = cpu_basis.to(device=device, dtype=dtype).contiguous()
+                cls._region_basis_cache[key] = basis
+            return basis
 
     @torch.no_grad()
     def compose_driven_keypoints(
@@ -548,17 +578,22 @@ class PerformRecast:
             global_delta = aligned_exp_d - exp_s
 
             # --- 2. VECTORIZED WEIGHT MAP ---
-            # Create a single weight tensor [1, 49, 1] to fuse all regional math into one CUDA kernel.
-            device = exp_s.device
-            weights = torch.zeros((1, 49, 1), dtype=exp_s.dtype, device=device)
-
-            # Apply UI multipliers
-            weights[:, self.PURE_STRUCT_INDICES, 0] = structural_blend * factor
-            weights[:, self.MOUTH_INDICES, 0] = float(lip_driving_weight) * factor
-            weights[:, self.EYE_INDICES, 0] = float(eye_driving_weight) * factor
-            weights[:, self.BROWS_INDICES, 0] = float(brows_driving_weight) * factor
-            weights[:, self.CHEEKS_INDICES, 0] = float(cheeks_driving_weight) * factor
-            weights[:, self.JAW_INDICES, 0] = float(jaw_driving_weight) * factor
+            # Combine pre-cached (6, 49) basis masks with the 6 UI scalars in one
+            # fused multiply-sum instead of 6 per-frame H2D index scatters.
+            basis = self._get_region_basis(exp_s.device, exp_s.dtype)
+            multipliers = torch.tensor(
+                [
+                    float(structural_blend) * factor,
+                    float(lip_driving_weight) * factor,
+                    float(eye_driving_weight) * factor,
+                    float(brows_driving_weight) * factor,
+                    float(cheeks_driving_weight) * factor,
+                    float(jaw_driving_weight) * factor,
+                ],
+                dtype=exp_s.dtype,
+                device=exp_s.device,
+            )
+            weights = (multipliers @ basis).view(1, NUM_KP, 1)
 
             # Expand weights to 3D [1, 49, 3].
             # X and Y receive the UI weights. Z (Depth) receives exactly 0.0 to safely lock to source.
