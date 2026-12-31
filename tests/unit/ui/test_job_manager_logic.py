@@ -1266,6 +1266,25 @@ def test_recovered_batch_loads_only_assets_needed_by_remaining_jobs(legacy_asset
     assert assets["embeddings_data"] == {expected_embedding: {}}
 
 
+def test_append_retries_skipped_jobs_without_watchdog(tmp_path, monkeypatch):
+    from app.ui.widgets.actions.job_manager_actions import JobProcessor
+
+    monkeypatch.delenv("VISOMASTER_RECOVERY_DIR", raising=False)
+    (tmp_path / "fixed.json").write_text("{}", encoding="utf-8")
+    processor = SimpleNamespace(
+        jobs=["running", "fixed"],
+        job_data_list=[{"job_name_internal": "running"}],
+        _appended_jobs=[],
+        jobs_dir=tmp_path,
+        cancel_requested_event=threading.Event(),
+    )
+    JobProcessor._set_accepting_jobs(processor, True)
+    assert JobProcessor.append_jobs(processor, ["running", "fixed"]) == 1
+    assert JobProcessor.append_jobs(processor, ["fixed"]) == 0
+    JobProcessor._set_accepting_jobs(processor, False)
+    assert JobProcessor.append_jobs(processor, ["later"]) is None
+
+
 def test_running_queue_appends_selected_jobs_to_recovery_tail(tmp_path, monkeypatch):
     from app.processors.video_utils.job_recovery_queue import JobRecoveryQueue
     from app.ui.widgets.actions import job_manager_actions as jma

@@ -2957,7 +2957,10 @@ class JobProcessor(QThread):
         queued = (
             [entry["name"] for entry in queue.data["jobs"]]
             if queue is not None
-            else [*self.jobs, *(entry["name"] for entry in self._appended_jobs)]
+            else [
+                *(job["job_name_internal"] for job in self.job_data_list),
+                *(entry["name"] for entry in self._appended_jobs),
+            ]
         )
         seen = {os.path.normcase(name) for name in queued}
         additions = []
@@ -2973,6 +2976,10 @@ class JobProcessor(QThread):
             queue.append_jobs(entries)
         self._appended_jobs.extend(entries)
         return len(entries)
+
+    @synchronized
+    def _set_accepting_jobs(self, accepting: bool) -> None:
+        self._accepting_jobs = accepting
 
     @synchronized
     def _take_appended_job(self) -> dict | None:
@@ -3378,7 +3385,7 @@ class JobProcessor(QThread):
             self.job_failed_signal.emit("Batch", str(exc))
         finally:
             try:
-                self._accepting_jobs = False
+                JobProcessor._set_accepting_jobs(self, False)
                 cancelled = self.cancel_requested_event.is_set()
                 if cancelled and not self.cancel_teardown_complete.wait(timeout=180):
                     print(
@@ -3547,7 +3554,7 @@ class JobProcessor(QThread):
             self, master_data
         ):
             return
-        self._accepting_jobs = True
+        JobProcessor._set_accepting_jobs(self, True)
 
         # --- 3. Process each job with lightweight loading ---
         for job_data in JobProcessor._iter_batch_jobs(self):
