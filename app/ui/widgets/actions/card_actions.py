@@ -255,8 +255,18 @@ def select_new_faces_for_target_list(
             if assigned_target is None
         ]
 
-    # 2. Optimal 1-to-1 match remaining faces against user-removed embeddings (>= 60.0)
-    if unmatched_indices and removed_embeddings:
+    # A removed target can suppress multiple detections in merge mode.
+    if removed_embeddings and merge_similarity_threshold is not None:
+        unmatched_indices = [
+            idx
+            for idx in unmatched_indices
+            if not any(
+                function_worker.findCosineDistance(removed, detected_faces[idx][1])
+                >= merge_similarity_threshold
+                for removed in removed_embeddings
+            )
+        ]
+    elif unmatched_indices and removed_embeddings:
         num_rem_faces = len(unmatched_indices)
         num_removed = len(removed_embeddings)
         invalid_cost = 1e6
@@ -466,9 +476,11 @@ def find_target_faces(main_window: "MainWindow", clear_removed_faces: bool = Fal
                 )
                 merge_similarity_threshold = None
                 if control.get("FindFacesMergeSimilarToggle", False):
-                    swap_parameters = (
-                        getattr(main_window, "current_widget_parameters", None) or {}
+                    swap_parameters = getattr(
+                        main_window, "current_widget_parameters", None
                     )
+                    if swap_parameters is None:
+                        swap_parameters = {}
                     merge_similarity_threshold = float(
                         swap_parameters.get("SimilarityThresholdSlider", 60.0)
                     )
