@@ -45,6 +45,8 @@ def _keep_macos_awake() -> tuple[bool, str]:
     global _macos_activity
     if os.environ.get("VISOMASTER_ALLOW_POWER_THROTTLING", "0") == "1":
         return False, "VISOMASTER_ALLOW_POWER_THROTTLING=1"
+    if _macos_activity is not None:
+        return True, "App Nap disabled"
     try:
         import ctypes
 
@@ -75,6 +77,8 @@ def _keep_macos_awake() -> tuple[bool, str]:
             reason,
             types=(ctypes.c_uint64, ctypes.c_void_p),
         )
+        if not activity:
+            return False, "NSProcessInfo refused the activity"
         _macos_activity = send(activity, b"retain")  # held until the app exits
         return True, "App Nap disabled"
     except Exception as e:

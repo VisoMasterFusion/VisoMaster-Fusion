@@ -40,7 +40,7 @@ jobs:
 
       - name: macOS and CoreML Tests
         run: |
-          .venv/bin/python -m pytest tests/unit/processors/test_coreml_graph.py tests/unit/processors/test_sdr_encoder.py
+          .venv/bin/python -m pytest tests/unit/processors/test_coreml.py tests/unit/processors/test_coreml_graph.py tests/unit/processors/test_sdr_encoder.py tests/unit/helpers/test_power_throttling.py
           .venv/bin/python -m pytest -s tests/integration/test_app_startup.py
 
       - name: Download core models (manual dispatch only)

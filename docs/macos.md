@@ -6,7 +6,7 @@ instead, which uses the GPU (Metal) and, on Apple Silicon, the Neural Engine.
 | Mac | Default provider | SDR Recording (H.264 / HEVC) |
 | --- | --- | --- |
 | Apple Silicon, macOS 14 or later | CoreML | VideoToolbox (hardware) |
-| Intel | CPU (CoreML selectable) | libx264 / libx265 |
+| Intel, macOS 13 or later | CPU (CoreML selectable) | libx264 / libx265 |
 
 AV1 recording uses `libsvtav1` on CPU, and 10-bit HDR10 recording uses `libx265`.
 

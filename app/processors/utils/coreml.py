@@ -51,7 +51,6 @@ CPU_MODELS = {
 DETECTOR_SIZES = (512, 640)
 
 _model_locks: defaultdict[str, Any] = defaultdict(threading.Lock)
-_weights: dict[str, Any] = {}  # kept for as long as a session may read them
 _sized: "weakref.WeakKeyDictionary[Any, dict[int, Any]]" = weakref.WeakKeyDictionary()
 _sized_lock = threading.Lock()
 
@@ -115,11 +114,15 @@ def open_model(model_name: str, onnx_path: str, options: Any, providers: Any) ->
     assert rewrite is not None
     with _model_locks[model_name]:
         copy = trt_rtx._prepared_copy(onnx_path, folder, "coreml", rewrite)
+    weights = None
     if model_name == "OSDFaceUNet":
-        _weights[model_name] = _use_weights_of(onnx_path, copy, options)
+        weights = _use_weights_of(onnx_path, copy, options)
         for name, size in FIXED_SIZES[model_name].items():
             options.add_free_dimension_override_by_name(name, size)
-    return _create_session(model_name, copy, options, providers)
+    session = _create_session(model_name, copy, options, providers)
+    # The session may read them until it is unloaded: they go away together.
+    session._vm_coreml_weights = weights
+    return session
 
 
 def _use_weights_of(original: str, copy: str, options: Any) -> list[Any]:
@@ -254,5 +257,7 @@ def for_input_size(processor: Any, model_name: str, session: Any, size: Any) -> 
                 )
             except Exception as error:
                 print(f"[WARN] {model_name} keeps its input size: {error}")
-                sizes[height] = session
-        return sizes[height]
+                # Not the session itself: it would keep itself in memory for ever.
+                sizes[height] = None
+        sized = sizes[height]
+        return session if sized is None else sized

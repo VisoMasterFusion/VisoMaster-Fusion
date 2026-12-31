@@ -69,6 +69,8 @@ def _run_app() -> int:
             print(f"[INFO] {reason} for VisoMaster.")
         else:
             print("[INFO] Windows power throttling disabled for VisoMaster.")
+    elif sys.platform == "darwin":
+        print(f"[INFO] App Nap unchanged: {reason}")
     elif reason != "not Windows":
         print(f"[INFO] Windows power throttling unchanged: {reason}")
 
