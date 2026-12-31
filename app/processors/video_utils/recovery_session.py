@@ -28,7 +28,22 @@ _lock = threading.RLock()
 CUDA_FATAL_EXIT_CODE = 86
 RECOVERY_DEFERRED_EXIT_CODE = 87
 RECORDING_TEARDOWN_EXIT_CODE = 88
+MEDIA_RETRY_EXIT_CODE = 89
 MANUAL_RECOVERY_ENV = "VISOMASTER_MANUAL_RECOVERY"
+
+
+# Media batches select the source from the queue. Jobs also pin the UI selection.
+RECORDING_SETTINGS = (
+    "selected_target_face_id",
+    "target_faces_data",
+    "control",
+    "markers",
+    "job_marker_pairs",
+    "dropped_frames",
+    "swap_faces_enabled",
+    "edit_faces_enabled",
+)
+JOB_RECORDING_SETTINGS = ("selected_media_id", *RECORDING_SETTINGS)
 
 
 def synchronized(function):
@@ -121,18 +136,23 @@ def exit_on_cuda_error(error: Exception) -> None:
         os._exit(CUDA_FATAL_EXIT_CODE)
 
 
-def _snapshot_dependencies(snapshot: dict):
+def _snapshot_dependencies(snapshot: dict, *, media_batch_source: str | None = None):
     dependencies: set[str] = set()
     selected_media = None
     if "batch" in snapshot:
         return dependencies, selected_media
 
     selected_media_id = snapshot.get("selected_media_id")
-    if selected_media_id is not None:
+    # Media batches open queue entries directly. The UI selection is optional.
+    if selected_media_id is not None and "media_batch" not in snapshot:
         for media in snapshot.get("target_medias_data", []):
             if media.get("media_id") == selected_media_id:
-                selected_media = media["media_path"]
-                dependencies.add(selected_media)
+                path = media["media_path"]
+                if media_batch_source is None or _resolve_path(path) == Path(
+                    media_batch_source
+                ):
+                    selected_media = path
+                    dependencies.add(selected_media)
                 break
     media_batch = snapshot.get("media_batch", {})
     dependencies.update(
@@ -186,7 +206,9 @@ def save_snapshot(directory: Path, snapshot: dict) -> dict:
         raise CheckpointError(f"Cannot save recovery snapshot: {exc}") from exc
 
 
-def load_snapshot(directory: Path | None, reference: dict) -> dict:
+def load_snapshot(
+    directory: Path | None, reference: dict, *, media_batch_source: str | None = None
+) -> dict:
     if directory is None:
         raise CheckpointError("Recovery directory is not configured")
     directory = Path(directory).resolve(strict=True)
@@ -205,7 +227,9 @@ def load_snapshot(directory: Path | None, reference: dict) -> dict:
             raise CheckpointError("Recovery snapshot is invalid")
         if "batch" in data:
             return data
-        dependencies, _ = _snapshot_dependencies(data)
+        dependencies, _ = _snapshot_dependencies(
+            data, media_batch_source=media_batch_source
+        )
         saved_paths = {
             item["saved_path"]: item
             for item in reference["dependencies"]

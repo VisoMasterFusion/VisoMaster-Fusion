@@ -235,6 +235,10 @@ def select_new_faces_for_target_list(
 
     # Allow multiple detections to reuse a target when merging similar faces.
     if existing_target_faces:
+        if merge_similarity_threshold is not None:
+            # Use the live slider for both existing cards and new detections.
+            default_params["SimilarityThresholdSlider"] = merge_similarity_threshold
+            face_parameters = {}
         detected_embeddings = [face[1] for face in detected_faces]
         assignments = misc_helpers.assign_faces_to_targets(
             detected_embeddings,
@@ -280,7 +284,7 @@ def select_new_faces_for_target_list(
             if row_i not in suppressed_rows
         ]
 
-    new_faces = []
+    new_faces: list = []
     for idx in unmatched_indices:
         face = detected_faces[idx]
         if merge_similarity_threshold is not None and any(
@@ -462,7 +466,9 @@ def find_target_faces(main_window: "MainWindow", clear_removed_faces: bool = Fal
                 )
                 merge_similarity_threshold = None
                 if control.get("FindFacesMergeSimilarToggle", False):
-                    swap_parameters = getattr(main_window, "current_widget_parameters", {})
+                    swap_parameters = (
+                        getattr(main_window, "current_widget_parameters", None) or {}
+                    )
                     merge_similarity_threshold = float(
                         swap_parameters.get("SimilarityThresholdSlider", 60.0)
                     )

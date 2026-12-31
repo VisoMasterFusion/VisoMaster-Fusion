@@ -315,10 +315,7 @@ def _source_audio_timing(path: Path) -> tuple[bool, float]:
             )
         except subprocess.CalledProcessError as exc:
             stripped = _strip_ignore_chapters(probe_args)
-            if (
-                stripped is not None
-                and "ignore_chapters" in (exc.stderr or "").lower()
-            ):
+            if stripped is not None and "ignore_chapters" in (exc.stderr or "").lower():
                 result = subprocess.run(
                     stripped,
                     check=True,
@@ -1130,31 +1127,24 @@ class RecordingCheckpoint:
                 str(temporary),
             ]
             mux_started = perf_counter()
+            # Older FFmpeg builds can reject these options in either order.
+            # Each retry consumes one option, so neither can be retried twice.
             result = _run_mux(args, progress)
-            if (
-                result.returncode
-                and "ignore_chapters" in result.stderr.lower()
-                and (stripped := _strip_ignore_chapters(args)) is not None
-            ):
-                args = stripped
-                result = _run_mux(args, progress)
-            if (
-                result.returncode
-                and filter_audio
-                and "unrecognized option" in result.stderr.lower()
-            ):
-                # "-/filter_complex" needs FFmpeg 7.0; its predecessor is gone
-                # from recent versions.
-                args[args.index("-/filter_complex")] = "-filter_complex_script"
-                result = _run_mux(args, progress)
-            if (
-                result.returncode
-                and "-ignore_chapters" in args
-                and "option ignore_chapters not found" in result.stderr.lower()
-            ):
-                # The source may have an MP4 extension but use a different demuxer.
-                option = args.index("-ignore_chapters")
-                del args[option : option + 2]
+            while result.returncode:
+                error = result.stderr.lower()
+                if (
+                    "ignore_chapters" in error
+                    and (stripped := _strip_ignore_chapters(args)) is not None
+                ):
+                    args = stripped
+                elif (
+                    filter_audio
+                    and "-/filter_complex" in args
+                    and "unrecognized option" in error
+                ):
+                    args[args.index("-/filter_complex")] = "-filter_complex_script"
+                else:
+                    break
                 result = _run_mux(args, progress)
             mux_error = result.stderr.lower()
             if (

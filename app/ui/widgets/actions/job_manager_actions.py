@@ -1395,23 +1395,38 @@ def _restore_workspace_from_snapshot(
         _load_job_target_faces_and_params(main_window, data)
 
         progress_dialog.update_progress(6, total_steps, steps[5])
-        # Note: is_batch_load=False here ensures swap faces button logic runs if needed during restore
+        media_restore = strict and "media_batch" in data
+        saved_face_id = data.get("selected_target_face_id")
+        if media_restore and not refresh_preview:
+            # Display the correct face once, before loading markers. Widget signals
+            # must not write the current parameters back into a frame-zero marker.
+            main_window.selected_target_face_id = saved_face_id
         _load_job_controls_and_state(
-            main_window, data, is_batch_load=False, preserve_auto_swap=strict
+            main_window,
+            data,
+            is_batch_load=not refresh_preview,
+            preserve_auto_swap=strict,
         )
 
         progress_dialog.update_progress(7, total_steps, steps[6])
         _load_job_markers(main_window, data)
 
-        # Calculate assigned_input_embedding here for KV injection
+        # Rebuild K/V, but preserve the exact merged vectors loaded from the
+        # media snapshot. Re-merging JSON arrays can change dtype and rounding.
         for face_id, target_face_button in main_window.target_faces.items():
+            saved_vectors = (
+                target_face_button.assigned_input_embedding if media_restore else None
+            )
             _recalc_target_face_kv_sync(target_face_button)
+            if saved_vectors:
+                target_face_button.assigned_input_embedding = saved_vectors
 
         if strict:
             _verify_job_face_assignments(main_window, data)
             selected = data.get("selected_media_id")
             if (
                 selected
+                and not media_restore
                 and getattr(main_window.selected_video_button, "media_id", None)
                 != selected
             ):
@@ -1427,10 +1442,8 @@ def _restore_workspace_from_snapshot(
 
         progress_dialog.update_progress(8, total_steps, steps[7])
 
-        # After restoring, check if any target faces were restored
-        if main_window.target_faces:
-            # Restore previously selected target face when available.
-            saved_face_id = data.get("selected_target_face_id")
+        # A media batch may have target cards but no active selection.
+        if main_window.target_faces and not (media_restore and saved_face_id is None):
             first_face_id = (
                 saved_face_id
                 if saved_face_id in main_window.target_faces
@@ -1476,10 +1489,10 @@ def _restore_workspace_from_snapshot(
             print(
                 f"[INFO] Setting parameter widgets for restored face_id: {first_face_id}"
             )
-            # Now call the update function with the specific face_id
-            common_widget_actions.set_widgets_values_using_face_id_parameters(
-                main_window, face_id=first_face_id
-            )
+            if not media_restore or refresh_preview:
+                common_widget_actions.set_widgets_values_using_face_id_parameters(
+                    main_window, face_id=first_face_id
+                )
             # Store these parameters as the 'current' ones used by UI
             main_window.current_widget_parameters = main_window.parameters[
                 first_face_id
@@ -1492,7 +1505,7 @@ def _restore_workspace_from_snapshot(
                 main_window.default_parameters.copy()
             )
             print(
-                "[ERROR] No target faces restored in snapshot, parameter widgets retain default values."
+                "[INFO] No target face selected in snapshot, using default parameters."
             )
 
         face_set_actions.sync_active_face_set(main_window)
@@ -2114,6 +2127,7 @@ def load_job_settings(main_window: "MainWindow", job_data: dict):
         )
         if resuming_current_job and active_recording is not None:
             from app.processors.video_utils.recovery_session import (
+                JOB_RECORDING_SETTINGS,
                 load_snapshot,
                 recovery_directory,
             )
@@ -2123,18 +2137,8 @@ def load_job_settings(main_window: "MainWindow", job_data: dict):
                 active_recording["snapshot"],
                 recorded,
             )
-            effective_keys = (
-                "control",
-                "selected_media_id",
-                "selected_target_face_id",
-                "target_faces_data",
-                "markers",
-                "job_marker_pairs",
-                "dropped_frames",
-                "swap_faces_enabled",
-                "edit_faces_enabled",
-                "face_sets",
-            )
+            # Face sets are needed to rebuild the UI, not for recording validation.
+            effective_keys = (*JOB_RECORDING_SETTINGS, "face_sets")
             job_data = {
                 **job_data,
                 **{key: recorded[key] for key in effective_keys if key in recorded},
@@ -2570,27 +2574,31 @@ def start_job_processor(
     )
 
     directory = recovery_directory()
+    if recovery_state is None:
+        # Startup recovery can pump GUI events before the recording flags are set.
+        try:
+            busy = video_control_actions.media_processing_active(main_window) or (
+                directory is not None and has_active_recovery(directory)
+            )
+        except (OSError, RuntimeError) as exc:
+            QMessageBox.critical(
+                main_window,
+                "Job Recovery Error",
+                f"Could not check recovery state:\n{exc}",
+            )
+            return
+        if busy:
+            QMessageBox.warning(
+                main_window,
+                "Recovery Task Active",
+                "A recording, media batch or recovery task is active. "
+                "Wait for it to finish before starting a Job queue.",
+            )
+            return
+
+    common_widget_actions.forget_cancelled_builds(main_window)
     pending_recovery_snapshot = None
     try:
-        if recovery_state is None:
-            processor = main_window.video_processor
-            recording_active = any(
-                getattr(processor, flag, False)
-                for flag in ("recording", "is_processing_segments", "_finalizing_depth")
-            )
-            # Startup recovery can pump GUI events before the recording flags are set.
-            if recording_active or (
-                directory is not None and has_active_recovery(directory)
-            ):
-                QMessageBox.warning(
-                    main_window,
-                    "Recovery Task Active",
-                    "A recording or recovery task is active. "
-                    "Wait for it to finish before starting a Job queue.",
-                )
-                return
-        common_widget_actions.forget_cancelled_builds(main_window)
-
         # Spill the workspace snapshot to disk for long batches.
         print("[INFO] Saving workspace snapshot before starting job processor...")
         if recovery_state is not None:
@@ -2715,6 +2723,30 @@ def _stop_processing_on_main_thread(
         if processor is not None and not getattr(vp, "_finalizing_depth", 0):
             # Startup timeouts can leave nothing active to emit processing_stopped.
             processor.processing_stopped_event.set()
+
+
+def _appended_job_assets(job: dict) -> MasterData:
+    """Load each appended job separately because saved asset IDs may overlap."""
+    valid, reason = _validate_job_files_exist(job)
+    if not valid:
+        raise ValueError(reason)
+    required_embeddings = {
+        key
+        for face in job.get("target_faces_data", {}).values()
+        for key in face.get("assigned_merged_embeddings", ())
+    }
+    return {
+        "target_medias_data": [
+            media
+            for media in job["target_medias_data"]
+            if media.get("media_id") == job["selected_media_id"]
+        ],
+        "embeddings_data": {
+            key: value
+            for key, value in job.get("embeddings_data", {}).items()
+            if key in required_embeddings
+        },
+    }
 
 
 class RecordingTeardownTimeout(RuntimeError):
@@ -2944,9 +2976,8 @@ class JobProcessor(QThread):
 
     @synchronized
     def _take_appended_job(self) -> dict | None:
-        if (
-            self.cancel_requested_event.is_set()
-            or self._appended_index == len(self._appended_jobs)
+        if self.cancel_requested_event.is_set() or self._appended_index == len(
+            self._appended_jobs
         ):
             self._accepting_jobs = False
             return None
@@ -3365,7 +3396,8 @@ class JobProcessor(QThread):
                 self.job_failed_signal.emit("Batch Recovery", str(exc))
             self.all_jobs_done_signal.emit()
 
-    def _wait_for_master_assets(self, assets: MasterData) -> bool:
+    def _wait_for_master_assets(self, assets: MasterData) -> bool | None:
+        """Return False on a completed load error, None on timeout or cancellation."""
         self.master_assets_load_error = None
         self.master_assets_loaded_event.clear()
         self.load_master_assets_signal.emit(assets)
@@ -3373,7 +3405,7 @@ class JobProcessor(QThread):
             timeout=self.MASTER_ASSETS_LOAD_TIMEOUT
         )
         if self.cancel_requested_event.is_set():
-            return False
+            return None
         error = (
             self.master_assets_load_error
             if loaded
@@ -3382,7 +3414,7 @@ class JobProcessor(QThread):
         if error:
             print(f"[ERROR] {error}")
             self.job_failed_signal.emit("Batch Load", error)
-            return False
+            return False if loaded else None
         return True
 
     def _iter_batch_jobs(self):
@@ -3393,44 +3425,36 @@ class JobProcessor(QThread):
         while (entry := JobProcessor._take_appended_job(self)) is not None:
             name = entry["name"]
             job = self._read_job_file(name, expected_sha256=entry["sha256"])
-            valid, reason = (
-                _validate_job_files_exist(job)
-                if job is not None
-                else (False, "Job file is missing, invalid, or changed.")
-            )
-            if self.cancel_requested_event.is_set():
-                return
-            if not valid or job is None:
-                print(f"[WARN] Skipping appended job '{name}': {reason}")
-                self.skipped_jobs.append(f"{name}: {reason}")
-                if getattr(self, "recovery_state", None) is not None:
-                    finish_batch_item(name)
-                continue
-
-            # Load a separate set of assets after the previous job has stopped.
-            # Saved asset IDs can overlap those in the original batch.
-            required_embeddings = {
-                key
-                for face in job.get("target_faces_data", {}).values()
-                for key in face.get("assigned_merged_embeddings", ())
-            }
-            assets: MasterData = {
-                "target_medias_data": [
-                    media
-                    for media in job["target_medias_data"]
-                    if media["media_id"] == job["selected_media_id"]
-                ],
-                "embeddings_data": {
-                    key: value
-                    for key, value in job.get("embeddings_data", {}).items()
-                    if key in required_embeddings
-                },
-            }
-            if not JobProcessor._wait_for_master_assets(self, assets):
+            try:
+                if job is None:
+                    raise ValueError("Job file is missing, invalid, or changed.")
+                assets = _appended_job_assets(job)
+            except (AttributeError, KeyError, TypeError, ValueError) as exc:
+                reason = str(exc)
+            else:
                 if self.cancel_requested_event.is_set():
                     return
-                raise RuntimeError(f"Could not load assets for appended job '{name}'.")
-            yield job
+                loaded = JobProcessor._wait_for_master_assets(self, assets)
+                if loaded:
+                    yield job
+                    continue
+                if self.cancel_requested_event.is_set():
+                    return
+                if loaded is None:
+                    # The GUI can still be loading this job. Do not start another one.
+                    raise RuntimeError(f"Timed out loading appended job '{name}'.")
+                reason = self.master_assets_load_error or "Could not load job assets."
+
+            if self.cancel_requested_event.is_set():
+                return
+            state = getattr(self, "recovery_state", None)
+            current = (state or {}).get("current_recording") or {}
+            if current.get("job_name") == name:
+                raise RuntimeError(f"Could not resume appended job '{name}': {reason}")
+            print(f"[WARN] Skipping appended job '{name}': {reason}")
+            self.skipped_jobs.append(f"{name}: {reason}")
+            if state is not None:
+                finish_batch_item(name)
 
     def _run_batch(self):
         """
@@ -3464,7 +3488,9 @@ class JobProcessor(QThread):
             self.job_data_list = [
                 job for job in saved["jobs"] if job["job_name_internal"] in selected
             ]
-            if [job["job_name_internal"] for job in self.job_data_list] != original_jobs:
+            if [
+                job["job_name_internal"] for job in self.job_data_list
+            ] != original_jobs:
                 raise RuntimeError("Recovered jobs do not match the saved batch order")
             # Older snapshots kept the canonical assets only in the master list.
             assets = saved.get("master_data")

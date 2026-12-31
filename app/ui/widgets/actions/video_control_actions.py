@@ -1,4 +1,4 @@
-from typing import Any, TYPE_CHECKING, cast
+from typing import Any, TYPE_CHECKING, TypedDict, cast
 
 import copy
 from functools import partial
@@ -2137,6 +2137,7 @@ def _prepare_recording_recovery(
     main_window: "MainWindow", job_context: bool, batch_processing: bool
 ) -> bool:
     from app.processors.video_utils.recovery_bridge import begin_recording
+    from app.processors.video_utils.recording_checkpoint import CheckpointError
 
     try:
         main_window.video_processor.recovery_state = begin_recording(
@@ -2160,6 +2161,10 @@ def _prepare_recording_recovery(
         if job_context:
             main_window.job_manager_initiated_record = False
             main_window.video_processor.processing_stopped_signal.emit()
+        elif isinstance(exc, CheckpointError) and getattr(
+            main_window, "_recoverable_media_item", None
+        ):
+            raise
         return False
 
 
@@ -2730,6 +2735,7 @@ APPLICATION_CONTROL_KEYS = frozenset(
 )
 
 PROTECTED_MARKER_CONTROL_KEYS = APPLICATION_CONTROL_KEYS | {
+    "FindFacesMergeSimilarToggle",
     "TrackMarkersToggle",
     "AutoSwapToggle",
     "ProvidersPrioritySelection",
@@ -3075,6 +3081,22 @@ def save_current_frame_to_file(main_window: "MainWindow"):
         )
 
 
+class _BatchImageOptions(TypedDict, total=False):
+    quality: int
+
+
+def media_processing_active(main_window: "MainWindow") -> bool:
+    """Guard both queue entry points, including before a journal is created."""
+    processor = main_window.video_processor
+    depth = getattr(processor, "_finalizing_depth", 0)
+    return (
+        getattr(main_window, "is_batch_processing", False) is True
+        or getattr(processor, "recording", False) is True
+        or getattr(processor, "is_processing_segments", False) is True
+        or (isinstance(depth, int) and depth > 0)
+    )
+
+
 def process_batch_images(
     main_window: "MainWindow",
     process_all_faces: bool,
@@ -3094,13 +3116,21 @@ def process_batch_images(
     - Images: Applies current UI settings (target faces, inputs) to the image.
     - Videos: Applies current UI settings (markers, inputs, etc.) by running a full 'record' operation.
     """
-    if getattr(main_window, "is_batch_processing", False):
+    job_processor = getattr(main_window, "job_processor", None)
+    if media_processing_active(main_window) or (
+        job_processor is not None and job_processor.isRunning()
+    ):
         return
     if block_if_issue_scan_active(main_window, "batch process media"):
         return
 
     from app.processors.video_utils.job_recovery_queue import JobRecoveryQueue
+    from app.processors.video_utils.recording_checkpoint import (
+        CheckpointError,
+        RecoveryDependencyUnavailable,
+    )
     from app.processors.video_utils.recovery_session import (
+        MEDIA_RETRY_EXIT_CODE,
         exit_on_cuda_error,
         recovery_directory,
     )
@@ -3346,6 +3376,7 @@ def process_batch_images(
     failed_count = sum(item.get("incomplete") is True for item in completed)
     processed_count = len(completed) - failed_count
     batch_error = None
+    loading_resumed_video = False
     main_window.is_batch_processing = True
     if recovery_queue:
         from app.processors.video_utils.recovery_bridge import finish_batch_item
@@ -3400,6 +3431,12 @@ def process_batch_images(
                         main_window.videoSeekSlider.blockSignals(prev_blocked)
 
                 elif file_type == "video":
+                    # Only an existing recording needs a retry on input failure.
+                    # A bad new video must not block the rest of the batch.
+                    loading_resumed_video = (
+                        recovery_queue is not None
+                        and recovery_queue.data["current_recording"] is not None
+                    )
                     # Get rotation for batch processing
                     rotation_angle = get_video_rotation(media_path)
                     main_window.video_processor.media_rotation = rotation_angle
@@ -3423,6 +3460,10 @@ def process_batch_images(
 
                     main_window.video_processor.media_capture = media_capture
                     max_frames = int(media_capture.get(cv2.CAP_PROP_FRAME_COUNT)) - 1
+                    if loading_resumed_video and max_frames <= 0:
+                        raise RuntimeError(
+                            f"Cannot determine video length: {media_path}"
+                        )
                     main_window.video_processor.max_frame_number = max_frames
                     main_window.video_processor.fps = media_capture.get(
                         cv2.CAP_PROP_FPS
@@ -3441,6 +3482,7 @@ def process_batch_images(
                             f"Could not read first frame from: {media_path}"
                         )
                     misc_helpers.seek_frame(media_capture, 0)
+                    loading_resumed_video = False
 
                 if frame_bgr is None:
                     raise RuntimeError(f"Could not read image: {media_path}")
@@ -3456,12 +3498,20 @@ def process_batch_images(
                         card_actions.clear_target_faces(
                             main_window, refresh_frame=False
                         )
+                        if saved_current_parameters is not None:
+                            main_window.current_widget_parameters = (
+                                saved_current_parameters.copy()
+                            )
                         card_actions.find_target_faces(main_window)
                         for target_face in main_window.target_faces.values():
                             if saved_current_parameters:
                                 main_window.parameters[target_face.face_id] = (
                                     saved_current_parameters.copy()
                                 )
+                            # Find Faces may have copied checked UI sources onto
+                            # the new card. Use only the batch's saved selection.
+                            target_face.assigned_input_faces.clear()
+                            target_face.assigned_merged_embeddings.clear()
                             for input_face in saved_input_faces:
                                 target_face.assigned_input_faces[input_face.face_id] = (
                                     input_face.embedding_store
@@ -3472,29 +3522,16 @@ def process_batch_images(
                                 ] = embed.embedding_store
                             target_face.calculate_assigned_input_embedding()
 
-                        main_window.video_processor.process_current_frame(
-                            synchronous=True
-                        )
-
-                    else:
-                        # --- "CURRENT CONFIG" LOGIC (Image) ---
-                        main_window.video_processor.process_current_frame(
-                            synchronous=True
-                        )
-
-                    # --- Get and save the processed image ---
-                    frame = main_window.video_processor.current_frame
+                    # Single-frame workers can fail without emitting a result.
+                    # Never commit a raw preview or the previous frame as output.
+                    processor = main_window.video_processor
+                    processor.current_frame = None
+                    processor.process_current_frame(
+                        synchronous=True, suppress_raw_preview=True
+                    )
+                    frame = processor.current_frame
                     if not isinstance(frame, numpy.ndarray) or frame.size == 0:
-                        frame_bgr_fallback = frame_bgr
-                        if frame_bgr_fallback is not None:
-                            print(
-                                f"[WARN] Processing returned an empty frame for {media_path}. Saving original image instead."
-                            )
-                            frame = frame_bgr_fallback  # Use BGR
-                        else:
-                            raise Exception(
-                                "Processing returned an invalid frame and original could not be read."
-                            )
+                        raise RuntimeError("Image processing produced no frame")
 
                     image_format = "image"
                     if main_window.control["ImageFormatToggle"]:
@@ -3511,11 +3548,10 @@ def process_batch_images(
                         image_format_name = (
                             "JPEG" if image_format == "jpegimage" else "PNG"
                         )
-                        save_options = (
+                        save_options: _BatchImageOptions = (
                             {"quality": 95} if image_format_name == "JPEG" else {}
                         )
-                        # 'frame' is BGR (from processor or fallback read)
-                        # PIL needs RGB
+                        # The processor emits BGR and Pillow expects RGB.
                         pil_image = Image.fromarray(
                             frame[..., ::-1]
                         )  # Convert BGR -> RGB for PIL
@@ -3600,7 +3636,24 @@ def process_batch_images(
                         )
 
             except Exception as e:
+                if loading_resumed_video:
+                    # Leave the journal untouched. The outer handler checks for
+                    # fatal CUDA errors before scheduling a watchdog restart.
+                    raise
                 exit_on_cuda_error(e)
+                # A failed resume check must not be committed as a skipped video.
+                if (
+                    recovery_queue
+                    and file_type == "video"
+                    and (
+                        isinstance(e, RecoveryDependencyUnavailable)
+                        or (
+                            isinstance(e, CheckpointError)
+                            and recovery_queue.data["current_recording"]
+                        )
+                    )
+                ):
+                    raise
                 # Log the error for this specific file and continue
                 print(f"[ERROR] Failed to process {media_path}: {e}")
                 traceback.print_exc()
@@ -3636,11 +3689,19 @@ def process_batch_images(
                                 pil_image.save(stream, format_name, **save_options)
                                 stream.flush()
                                 os.fsync(stream.fileno())
-                        except Exception:
-                            staged.unlink(missing_ok=True)
-                            raise
-                        recovery_queue.publish_image()
-                    else:
+                        except Exception as exc:
+                            exit_on_cuda_error(exc)
+                            print(f"[ERROR] Failed to save {media_path}: {exc}")
+                            traceback.print_exc()
+                            try:
+                                staged.unlink(missing_ok=True)
+                            except OSError as cleanup_error:
+                                print(f"[WARN] Cannot remove {staged}: {cleanup_error}")
+                            succeeded = False
+                        else:
+                            # Publication and journal errors must keep the item active.
+                            recovery_queue.publish_image()
+                    if not succeeded:
                         recovery_queue.skip_incomplete(name)
                 else:
                     # The recorder may have already committed this video.
@@ -3687,12 +3748,21 @@ def process_batch_images(
                 f"Failed to process: {failed_count}"
             )
 
-        common_widget_actions.create_and_show_messagebox(
-            main_window,
-            "Batch Interrupted" if batch_error is not None else "Batch Complete",
-            result_msg,
-            main_window,
+        restart_for_retry = (
+            loading_resumed_video and os.environ.get("VISOMASTER_WATCHDOG_CHILD") == "1"
         )
+        if restart_for_retry:
+            print(
+                f"[WARN] Restarting to retry the active video: {batch_error}",
+                flush=True,
+            )
+        else:
+            common_widget_actions.create_and_show_messagebox(
+                main_window,
+                "Batch Interrupted" if batch_error is not None else "Batch Complete",
+                result_msg,
+                main_window,
+            )
 
         # 10. Restore original state
 
@@ -3768,9 +3838,14 @@ def process_batch_images(
             # Otherwise, restore the original target faces
             main_window.target_faces = original_target_faces
 
-        # Release the last media capture from the batch
+        # A broken decoder must not turn a retry into a cancelled recovery.
         if main_window.video_processor.media_capture:
-            misc_helpers.release_capture(main_window.video_processor.media_capture)
+            try:
+                misc_helpers.release_capture(main_window.video_processor.media_capture)
+            except Exception as exc:
+                if not loading_resumed_video:
+                    raise
+                print(f"[WARN] Failed to release the video capture: {exc}", flush=True)
 
         main_window.video_processor.media_path = original_media_path
         main_window.video_processor.file_type = original_file_type
@@ -3781,8 +3856,12 @@ def process_batch_images(
         # Do not restore the old capture object
         main_window.video_processor.media_capture = None  # original_media_capture
 
-        # Restore the view to its original state
-        if main_window.video_processor.media_path:
+        # Never reopen the failed source for a preview while exiting.
+        if restart_for_retry:
+            QtWidgets.QApplication.exit(MEDIA_RETRY_EXIT_CODE)
+        elif main_window.video_processor.media_path and not (
+            loading_resumed_video and original_media_path == media_path
+        ):
             # Reload and re-process the frame that was active before the batch
             if main_window.video_processor.file_type == "video":
                 # --- Re-open the original video capture ---
