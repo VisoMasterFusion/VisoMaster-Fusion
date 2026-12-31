@@ -932,9 +932,17 @@ class FaceDetectors:
         }
         args.update(kwargs)
 
+        effective_input_size = input_size
         if detect_mode in ["RetinaFace", "SCRFD"]:
+            if getattr(self.models_processor, "provider_name", None) == "CoreML":
+                # Graphs prepared for CoreML accept one static size only; callers
+                # like DetectorInputSizeSelection=640 or the VR face editor may
+                # ask for a different size.
+                height, width = ort_session.get_inputs()[0].shape[2:4]
+                if isinstance(height, int) and isinstance(width, int):
+                    effective_input_size = (width, height)
             args["input_size"] = (
-                input_size  # Reverted back because some faces are not detected with the auto-resolved size.
+                effective_input_size  # Reverted back because some faces are not detected with the auto-resolved size.
             )
 
         # Run the detector — returns (det, kpss_5, kpss, det_scores)
@@ -954,7 +962,9 @@ class FaceDetectors:
             if (
                 large_face_pad_fallback
                 and len(det) == 0
-                and self._should_retry_with_padding(img, detect_mode, input_size)
+                and self._should_retry_with_padding(
+                    img, detect_mode, effective_input_size
+                )
             ):
                 padded_img, pad_x, pad_y = self._pad_image_for_detection(
                     img, self.LARGE_FACE_PAD_FRAC

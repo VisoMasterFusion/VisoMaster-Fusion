@@ -43,6 +43,7 @@ source_videos/
 startup_parameters*.json
 tensorrt-engines/
 tensorrt-rtx-cache/
+coreml-cache/
 test_frames*/
 test_videos*/
 presets/

@@ -184,6 +184,7 @@ class DFMModel:
         gpu_id=0,
         function_worker=None,
         use_rtx=False,
+        coreml_prepare=None,
     ):
         self._model_path = model_path
         self.providers = providers
@@ -208,6 +209,13 @@ class DFMModel:
         if fp16_apart and use_rtx:
             use_rtx = False  # They stay in FP16, wrong with TensorRT RTX
             print("[WARN] This DFM keeps FP16 weights in other files; using CUDA.")
+
+        session_source: str | bytes = model_bytes
+        if coreml_prepare is not None and not weights_folder and not changed:
+            prepared_path, coreml_providers = coreml_prepare(str(model_path))
+            self.providers = providers = coreml_providers
+            if prepared_path != str(model_path):
+                session_source = prepared_path
 
         def _make_session_options(provider_list, sess_opts=None):
             sess_opts = sess_opts or onnxruntime.SessionOptions()
@@ -278,10 +286,14 @@ class DFMModel:
                 print(f"[WARN] TensorRT RTX could not load this DFM; using CUDA: {e}")
 
         # D-05: wrap session creation with descriptive error context.
-        # If TensorRT still fails (e.g. unsupported ops), retry without it.
+        # If TensorRT or CoreML still fails (e.g. unsupported ops), retry without it.
+        has_coreml_provider = any(
+            (p[0] if isinstance(p, (list, tuple)) else p) == "CoreMLExecutionProvider"
+            for p in (self.providers or ())
+        )
         try:
             sess = self._sess = sess or onnxruntime.InferenceSession(
-                model_bytes,
+                session_source,
                 sess_options=_make_session_options(self.providers),
                 providers=self.providers,
             )
@@ -306,6 +318,36 @@ class DFMModel:
                     )
                 except Exception as e2:
                     raise RuntimeError(f"Failed to load DFM model: {e2}") from e2
+            elif has_coreml_provider:
+                # Retry with ORT_ENABLE_BASIC on CoreML, then fall back to CPU.
+                print(
+                    f"[WARN] DFM model CoreML load failed ({e}); retrying with fallback..."
+                )
+                basic_opts = _make_session_options(self.providers)
+                basic_opts.graph_optimization_level = (
+                    onnxruntime.GraphOptimizationLevel.ORT_ENABLE_BASIC
+                )
+                try:
+                    sess = self._sess = onnxruntime.InferenceSession(
+                        session_source,
+                        sess_options=basic_opts,
+                        providers=self.providers,
+                    )
+                except Exception:
+                    cpu_providers = ["CPUExecutionProvider"]
+                    cpu_opts = _make_session_options(cpu_providers)
+                    cpu_opts.graph_optimization_level = (
+                        onnxruntime.GraphOptimizationLevel.ORT_ENABLE_BASIC
+                    )
+                    try:
+                        sess = self._sess = onnxruntime.InferenceSession(
+                            model_bytes,
+                            sess_options=cpu_opts,
+                            providers=cpu_providers,
+                        )
+                        self.providers = cpu_providers
+                    except Exception as e2:
+                        raise RuntimeError(f"Failed to load DFM model: {e2}") from e2
             else:
                 raise RuntimeError(f"Failed to load DFM model: {e}") from e
         inputs = {name: i for i in sess.get_inputs() for name in [i.name.split(":")[0]]}

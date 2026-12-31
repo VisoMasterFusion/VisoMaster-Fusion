@@ -414,12 +414,15 @@ class TargetMediaLoaderWorker(qtc.QThread):
             )
 
     def load_webcams(self):
+        from app.processors.utils import platform_support
         from app.ui.widgets.settings_layout_data import CAMERA_BACKENDS
 
         self.placeholder_update.emit(self.main_window.targetVideosList, True)
-        camera_backend = CAMERA_BACKENDS[
-            self.control_snapshot.get("WebcamBackendSelection", "DirectShow")
-        ]
+        default_backend = "Default" if platform_support.IS_MACOS else "DirectShow"
+        camera_backend = CAMERA_BACKENDS.get(
+            self.control_snapshot.get("WebcamBackendSelection", default_backend),
+            CAMERA_BACKENDS["Default"],
+        )
         max_no = int(self.control_snapshot.get("WebcamMaxNoSelection", 1))
 
         for i in range(max_no):
