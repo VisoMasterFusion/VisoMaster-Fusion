@@ -1533,7 +1533,7 @@ def test_process_batch_images_all_faces_uses_non_confirming_close(
 
 
 @pytest.mark.parametrize("jpeg", [False, True])
-@pytest.mark.parametrize("fail_first", [None, "encode", "render"])
+@pytest.mark.parametrize("fail_first", [None, "encode", "render", "publish"])
 def test_resumed_media_batch_skips_committed_video_and_saves_image(
     jpeg,
     fail_first,
@@ -1541,6 +1541,7 @@ def test_resumed_media_batch_skips_committed_video_and_saves_image(
     video_actions_env,
     tmp_path,
 ):
+    from app.processors.video_utils import recovery_session
     from app.processors.video_utils.job_recovery_queue import JobRecoveryQueue
 
     module = video_actions_env.module
@@ -1580,6 +1581,13 @@ def test_resumed_media_batch_skips_committed_video_and_saves_image(
     )
     monkeypatch.setattr(module, "record_video", MagicMock())
 
+    if fail_first == "publish":
+        exit_app = MagicMock()
+        monkeypatch.setattr(module.QtWidgets.QApplication, "exit", exit_app)
+        monkeypatch.setattr(
+            queue, "publish_image", MagicMock(side_effect=OSError("offline"))
+        )
+
     if fail_first == "render":
         render = window.video_processor.process_current_frame.side_effect
 
@@ -1617,6 +1625,14 @@ def test_resumed_media_batch_skips_committed_video_and_saves_image(
     module.record_video.assert_not_called()
     module.QtWidgets.QMessageBox.question.assert_not_called()
     window.video_processor.read_target_image.assert_called_with(str(image))
+    if fail_first == "publish":
+        exit_app.assert_called_once_with(recovery_session.RECOVERY_DEFERRED_EXIT_CODE)
+        journal = JobRecoveryQueue.load(directory).data
+        assert journal["status"] == "active"
+        assert len(journal["completed"]) == 1
+        assert journal["current_recording"]["job_name"] == "1"
+        assert not window.is_batch_processing
+        return
     if fail_first:
         assert JobRecoveryQueue.load(directory).data["completed"][1]["incomplete"]
         assert not list(tmp_path.glob("*.part"))
@@ -1721,7 +1737,7 @@ def test_media_batch_retries_read_errors_only_for_active_video(
 def test_media_batch_does_not_skip_a_video_after_failed_resume_validation(
     monkeypatch, video_actions_env, tmp_path
 ):
-    from app.processors.video_utils import recovery_bridge
+    from app.processors.video_utils import recovery_bridge, recovery_session
     from app.processors.video_utils.job_recovery_queue import JobRecoveryQueue
     from app.processors.video_utils.recording_checkpoint import CheckpointError
 
@@ -1755,7 +1771,19 @@ def test_media_batch_does_not_skip_a_video_after_failed_resume_validation(
     begin = MagicMock(side_effect=CheckpointError("Recovery job settings changed"))
     monkeypatch.setattr(recovery_bridge, "begin_recording", begin)
 
-    module.process_batch_images(window, False, recovery_queue=queue)
+    exit_app = MagicMock()
+    monkeypatch.setattr(module.QtWidgets.QApplication, "exit", exit_app)
+    module.process_batch_images(
+        window,
+        False,
+        recovery_queue=queue,
+        recovery_options={
+            "assigned_input_faces": ["face_1"],
+            "assigned_merged_embeddings": [],
+            "parameters": None,
+        },
+    )
+    exit_app.assert_called_once_with(recovery_session.RECOVERY_DEFERRED_EXIT_CODE)
 
     begin.assert_called_once()
     journal = JobRecoveryQueue.load(directory).data
@@ -1881,6 +1909,7 @@ def test_process_batch_images_cancelled_video_is_not_counted_completed(
     )
 
     def _stop_processing(*_args, **_kwargs):
+        assert main_window.video_processor._finalizing_depth == 0
         main_window.video_processor.processing = False
 
     main_window.video_processor.stop_processing = MagicMock(
@@ -1946,14 +1975,16 @@ def test_process_batch_images_cancelled_video_is_not_counted_completed(
     )
 
     def _record_video(mw, _checked):
+        mw.video_processor._finalizing_depth = 1
         mw.video_processor.processing = True
         mw.video_processor.is_processing_segments = False
 
     monkeypatch.setattr(video_actions_env.module, "record_video", _record_video)
-    monkeypatch.setattr(
-        video_actions_env.module.QtCore.QThread, "msleep", lambda *_args: None
-    )
 
+    def finish_mux(*_args):
+        main_window.video_processor._finalizing_depth = 0
+
+    monkeypatch.setattr(video_actions_env.module.QtCore.QThread, "msleep", finish_mux)
     video_actions_env.process_batch_images(main_window, process_all_faces=False)
 
     main_window.video_processor.stop_processing.assert_called_once()

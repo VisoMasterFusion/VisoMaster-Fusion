@@ -4,6 +4,7 @@ import copy
 from functools import partial
 import os
 from pathlib import Path
+import time
 import traceback
 
 from PySide6.QtCore import QPoint
@@ -3116,14 +3117,6 @@ def process_batch_images(
     - Images: Applies current UI settings (target faces, inputs) to the image.
     - Videos: Applies current UI settings (markers, inputs, etc.) by running a full 'record' operation.
     """
-    job_processor = getattr(main_window, "job_processor", None)
-    if media_processing_active(main_window) or (
-        job_processor is not None and job_processor.isRunning()
-    ):
-        return
-    if block_if_issue_scan_active(main_window, "batch process media"):
-        return
-
     from app.processors.video_utils.job_recovery_queue import JobRecoveryQueue
     from app.processors.video_utils.recording_checkpoint import (
         CheckpointError,
@@ -3131,13 +3124,28 @@ def process_batch_images(
     )
     from app.processors.video_utils.recovery_session import (
         MEDIA_RETRY_EXIT_CODE,
+        RECOVERY_DEFERRED_EXIT_CODE,
         exit_on_cuda_error,
         recovery_directory,
     )
     from app.ui.widgets.actions import list_view_actions
 
+    job_processor = getattr(main_window, "job_processor", None)
+    if media_processing_active(main_window) or (
+        job_processor is not None and job_processor.isRunning()
+    ):
+        if recovery_options is not None:
+            raise RecoveryDependencyUnavailable("Media processor is busy")
+        return
+    if block_if_issue_scan_active(main_window, "batch process media"):
+        if recovery_options is not None:
+            raise RecoveryDependencyUnavailable("Issue scan is active")
+        return
+
     # 1. Check if output folder is set
     if not main_window.outputFolderLineEdit.text():
+        if recovery_options is not None:
+            raise CheckpointError("Missing batch output folder")
         common_widget_actions.create_and_show_messagebox(
             main_window,
             "No Output Folder Selected",
@@ -3189,6 +3197,8 @@ def process_batch_images(
             (item["media"], item["type"]) for item in recovery_queue.data["jobs"]
         ]
     if not media_files_to_process:
+        if recovery_options is not None:
+            raise CheckpointError("Empty recovery queue")
         common_widget_actions.create_and_show_messagebox(
             main_window,
             "No Media Found",
@@ -3210,6 +3220,13 @@ def process_batch_images(
     ]
     saved_embeddings = [embed for embed in embeddings.values() if embed.isChecked()]
     if recovery_options is not None:
+        for key, assets in (
+            ("assigned_input_faces", main_window.input_faces),
+            ("assigned_merged_embeddings", embeddings),
+        ):
+            missing = [item for item in recovery_options[key] if item not in assets]
+            if missing:
+                raise CheckpointError(f"Missing batch {key}: {missing}")
         saved_input_faces = [
             main_window.input_faces[face_id]
             for face_id in recovery_options["assigned_input_faces"]
@@ -3227,6 +3244,8 @@ def process_batch_images(
 
     # Check if at least one source is selected (for both modes)
     if not saved_input_faces and not saved_embeddings:
+        if recovery_options is not None:
+            raise CheckpointError("No saved batch face assignments")
         common_widget_actions.create_and_show_messagebox(
             main_window,
             "No Input Faces",
@@ -3375,8 +3394,9 @@ def process_batch_images(
     completed = recovery_queue.data["completed"] if recovery_queue else []
     failed_count = sum(item.get("incomplete") is True for item in completed)
     processed_count = len(completed) - failed_count
-    batch_error = None
+    batch_error: Exception | None = None
     loading_resumed_video = False
+    cancel_timed_out = False
     main_window.is_batch_processing = True
     if recovery_queue:
         from app.processors.video_utils.recovery_bridge import finish_batch_item
@@ -3587,26 +3607,31 @@ def process_batch_images(
                     # 2. Trigger the recording. This will start the async process.
                     record_video(main_window, True)
 
-                    # 3. Wait for the processing to finish.
-                    # This loop now checks for cancellation
+                    # Cancellation can be queued while the muxer owns the capture.
+                    processor = main_window.video_processor
+                    cancel_deadline = None
+                    stop_requested = False
                     while (
-                        main_window.video_processor.processing
-                        or main_window.video_processor.is_processing_segments
+                        processor.processing
+                        or processor.is_processing_segments
+                        or getattr(processor, "_finalizing_depth", 0)
                     ):
-                        QtWidgets.QApplication.processEvents()  # Process UI events (like cancel button)
-
-                        # Check for cancellation *inside* the video wait loop
+                        QtWidgets.QApplication.processEvents()
                         if progress_dialog.confirmedCanceled():
-                            print(
-                                f"[WARN] Cancel detected during video processing: {media_path}. Aborting..."
-                            )
-                            # Call the 'abort' function
-                            main_window.video_processor.stop_processing()
-                            # 'stop_processing' sets .processing to False,
-                            # so the loop will exit.
-                            break
-
-                        QtCore.QThread.msleep(1)  # 1ms sleep
+                            if cancel_deadline is None:
+                                cancel_deadline = time.monotonic() + 180
+                            elif time.monotonic() >= cancel_deadline:
+                                cancel_timed_out = True
+                                batch_error = TimeoutError("Video teardown timed out")
+                                break
+                            if not stop_requested and not getattr(
+                                processor, "_finalizing_depth", 0
+                            ):
+                                stop_requested = True
+                                processor.stop_processing()
+                        QtCore.QThread.msleep(1)
+                    if cancel_timed_out:
+                        break
 
                     # 4. At this point, record_video has completed (or been aborted)
                     # We must check *again* if the loop was exited due to cancellation
@@ -3714,7 +3739,7 @@ def process_batch_images(
                 else:
                     failed_count += 1
 
-        if recovery_queue:
+        if recovery_queue and not cancel_timed_out:
             JobRecoveryQueue.load(recovery_queue.directory).finish(
                 cancelled=progress_dialog.confirmedCanceled()
             )
@@ -3726,15 +3751,13 @@ def process_batch_images(
         traceback.print_exc()
     finally:
         main_window._recoverable_media_item = None
-        main_window.is_batch_processing = False
         # 8. Close the progress dialog
         progress_dialog.close_without_confirmation()
 
         # 9. Show completion message
         if batch_error is not None:
-            result_msg = (
-                f"Batch interrupted. Recovery progress was kept.\n\n{batch_error}"
-            )
+            kept = " Recovery progress was kept." if recovery_queue else ""
+            result_msg = f"Batch interrupted.{kept}\n\n{batch_error}"
         elif progress_dialog.confirmedCanceled():
             result_msg = (
                 f"Batch processing cancelled.\n\n"
@@ -3751,172 +3774,208 @@ def process_batch_images(
         restart_for_retry = (
             loading_resumed_video and os.environ.get("VISOMASTER_WATCHDOG_CHILD") == "1"
         )
-        if restart_for_retry:
-            print(
-                f"[WARN] Restarting to retry the active video: {batch_error}",
-                flush=True,
+        defer_recovery = (
+            batch_error is not None
+            and recovery_queue is not None
+            and not restart_for_retry
+            and (
+                recovery_options is not None
+                or os.environ.get("VISOMASTER_WATCHDOG_CHILD") == "1"
             )
-        else:
+        )
+        if restart_for_retry or defer_recovery:
+            print(f"[WARN] {result_msg}", flush=True)
+
+        def restore_original_state() -> None:
+            # Clear faces from the last processed image IF we were in 'all faces' mode,
+            # then rebuild any pre-existing target faces from the pre-batch snapshot (M-24).
+            if process_all_faces:
+                card_actions.clear_target_faces(main_window, refresh_frame=False)
+                for (
+                    fid,
+                    cropped_copy,
+                    emb_store_copy,
+                    assigned_inputs,
+                    assigned_embeds,
+                    params_copy,
+                    aged_emb_copy,
+                    aged_kv_copy,
+                ) in original_target_face_snapshots:
+                    try:
+                        pixmap = (
+                            common_widget_actions.get_pixmap_from_frame(
+                                main_window, cropped_copy
+                            )
+                            if cropped_copy is not None
+                            else QtGui.QPixmap()
+                        )
+                        list_view_actions.add_media_thumbnail_to_target_faces_list(
+                            main_window, cropped_copy, emb_store_copy, pixmap, fid
+                        )
+                        restored_tf = main_window.target_faces.get(fid)
+                        if params_copy is not None:
+                            main_window.parameters[fid] = params_copy
+                        if restored_tf is not None:
+                            restored_tf.assigned_input_faces = dict(assigned_inputs)
+                            restored_tf.assigned_merged_embeddings = dict(
+                                assigned_embeds
+                            )
+                            restored_tf.calculate_assigned_input_embedding()
+                            if aged_emb_copy:
+                                restored_tf.aged_input_embedding = dict(aged_emb_copy)
+                            if aged_kv_copy is not None:
+                                restored_tf.aged_kv_map = aged_kv_copy
+                    except Exception as restore_exc:
+                        print(
+                            f"[WARN] Failed to restore target face '{fid}' after batch: {restore_exc}"
+                        )
+                if (
+                    original_selected_target_face_id is not None
+                    and original_selected_target_face_id in main_window.target_faces
+                ):
+                    main_window.selected_target_face_id = (
+                        original_selected_target_face_id
+                    )
+                    restored_btn = main_window.target_faces[
+                        original_selected_target_face_id
+                    ]
+                    main_window.cur_selected_target_face_button = restored_btn
+                    face_set_actions.sync_active_face_set(main_window)
+                    if hasattr(restored_btn, "setChecked"):
+                        prev_blk = restored_btn.blockSignals(True)
+                        try:
+                            restored_btn.setChecked(True)
+                        finally:
+                            restored_btn.blockSignals(prev_blk)
+                    if original_selected_target_face_id in main_window.parameters:
+                        main_window.current_widget_parameters = main_window.parameters[
+                            original_selected_target_face_id
+                        ].copy()
+                    common_widget_actions.set_widgets_values_using_face_id_parameters(
+                        main_window, original_selected_target_face_id
+                    )
+                elif saved_current_parameters is not None:
+                    main_window.current_widget_parameters = (
+                        saved_current_parameters.copy()
+                    )
+                    common_widget_actions.set_widgets_values_using_face_id_parameters(
+                        main_window, None
+                    )
+            else:
+                # Otherwise, restore the original target faces
+                main_window.target_faces = original_target_faces
+
+            # A broken decoder must not turn a retry into a cancelled recovery.
+            if main_window.video_processor.media_capture:
+                try:
+                    misc_helpers.release_capture(
+                        main_window.video_processor.media_capture
+                    )
+                except Exception as exc:
+                    if not loading_resumed_video and not defer_recovery:
+                        raise
+                    print(
+                        f"[WARN] Failed to release the video capture: {exc}", flush=True
+                    )
+
+            main_window.video_processor.media_path = original_media_path
+            main_window.video_processor.file_type = original_file_type
+            main_window.video_processor.current_frame_number = original_frame_num
+            main_window.video_processor.fps = original_fps
+            main_window.video_processor.media_rotation = original_media_rotation
+
+            # Do not restore the old capture object
+            main_window.video_processor.media_capture = None  # original_media_capture
+
+            # Never reopen the failed source for a preview while exiting.
+            if restart_for_retry:
+                QtWidgets.QApplication.exit(MEDIA_RETRY_EXIT_CODE)
+            elif defer_recovery:
+                QtWidgets.QApplication.exit(RECOVERY_DEFERRED_EXIT_CODE)
+            elif main_window.video_processor.media_path and not (
+                loading_resumed_video
+                and os.path.normcase(os.path.normpath(original_media_path))
+                == os.path.normcase(os.path.normpath(media_path))
+            ):
+                # Reload and re-process the frame that was active before the batch
+                if main_window.video_processor.file_type == "video":
+                    # --- Re-open the original video capture ---
+                    print(
+                        f"[INFO] Restoring original video capture: {original_media_path}"
+                    )
+                    new_capture = misc_helpers.open_video_capture(
+                        original_media_path,
+                        prefer_gpu=bool(
+                            main_window.control.get("PyNvVideoCodecDecodeToggle", False)
+                        ),
+                        gpu_id=getattr(
+                            getattr(main_window, "models_processor", None),
+                            "gpu_id",
+                            None,
+                        ),
+                    )
+                    # Explicitly enable OpenCV's auto-rotation ---
+                    if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
+                        new_capture.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
+                    if new_capture and new_capture.isOpened():
+                        main_window.video_processor.media_capture = new_capture
+                        # Set the slider max back to the original video's max
+                        original_max_frames = (
+                            int(new_capture.get(cv2.CAP_PROP_FRAME_COUNT)) - 1
+                        )
+                        main_window.videoSeekSlider.blockSignals(True)
+                        main_window.videoSeekSlider.setMaximum(original_max_frames)
+                        main_window.videoSeekSlider.setValue(original_frame_num)
+                        main_window.videoSeekSlider.blockSignals(False)
+                        main_window.video_processor.max_frame_number = (
+                            original_max_frames
+                        )
+                    else:
+                        print(
+                            f"[ERROR] Failed to re-open original media capture: {original_media_path}"
+                        )
+
+                    main_window.video_processor.process_current_frame(synchronous=True)
+
+                elif main_window.video_processor.file_type == "image":
+                    # Correctly restore the slider for the image
+                    main_window.videoSeekSlider.blockSignals(True)
+                    main_window.videoSeekSlider.setMaximum(0)
+                    main_window.videoSeekSlider.setValue(0)
+                    main_window.videoSeekSlider.blockSignals(False)
+                    main_window.video_processor.max_frame_number = 0
+                    main_window.video_processor.process_current_frame(synchronous=True)
+            else:
+                # If no media was loaded, clear the scene
+                main_window.scene.clear()
+                # Manually update graphics view to show nothing
+                graphics_view_actions.update_graphics_view(
+                    main_window, QtGui.QPixmap(), 0
+                )
+                # Reset the slider
+                main_window.videoSeekSlider.blockSignals(True)
+                main_window.videoSeekSlider.setMaximum(0)
+                main_window.videoSeekSlider.setValue(0)
+                main_window.videoSeekSlider.blockSignals(False)
+                main_window.video_processor.max_frame_number = 0
+
+        try:
+            if cancel_timed_out:
+                # The recorder still owns the capture and its journal.
+                if defer_recovery:
+                    QtWidgets.QApplication.exit(RECOVERY_DEFERRED_EXIT_CODE)
+            else:
+                restore_original_state()
+        finally:
+            main_window.is_batch_processing = False
+
+        if not restart_for_retry and not defer_recovery:
             common_widget_actions.create_and_show_messagebox(
                 main_window,
                 "Batch Interrupted" if batch_error is not None else "Batch Complete",
                 result_msg,
                 main_window,
             )
-
-        # 10. Restore original state
-
-        # Clear faces from the last processed image IF we were in 'all faces' mode,
-        # then rebuild any pre-existing target faces from the pre-batch snapshot (M-24).
-        if process_all_faces:
-            card_actions.clear_target_faces(main_window, refresh_frame=False)
-            for (
-                fid,
-                cropped_copy,
-                emb_store_copy,
-                assigned_inputs,
-                assigned_embeds,
-                params_copy,
-                aged_emb_copy,
-                aged_kv_copy,
-            ) in original_target_face_snapshots:
-                try:
-                    pixmap = (
-                        common_widget_actions.get_pixmap_from_frame(
-                            main_window, cropped_copy
-                        )
-                        if cropped_copy is not None
-                        else QtGui.QPixmap()
-                    )
-                    list_view_actions.add_media_thumbnail_to_target_faces_list(
-                        main_window, cropped_copy, emb_store_copy, pixmap, fid
-                    )
-                    restored_tf = main_window.target_faces.get(fid)
-                    if params_copy is not None:
-                        main_window.parameters[fid] = params_copy
-                    if restored_tf is not None:
-                        restored_tf.assigned_input_faces = dict(assigned_inputs)
-                        restored_tf.assigned_merged_embeddings = dict(assigned_embeds)
-                        restored_tf.calculate_assigned_input_embedding()
-                        if aged_emb_copy:
-                            restored_tf.aged_input_embedding = dict(aged_emb_copy)
-                        if aged_kv_copy is not None:
-                            restored_tf.aged_kv_map = aged_kv_copy
-                except Exception as restore_exc:
-                    print(
-                        f"[WARN] Failed to restore target face '{fid}' after batch: {restore_exc}"
-                    )
-            if (
-                original_selected_target_face_id is not None
-                and original_selected_target_face_id in main_window.target_faces
-            ):
-                main_window.selected_target_face_id = original_selected_target_face_id
-                restored_btn = main_window.target_faces[
-                    original_selected_target_face_id
-                ]
-                main_window.cur_selected_target_face_button = restored_btn
-                face_set_actions.sync_active_face_set(main_window)
-                if hasattr(restored_btn, "setChecked"):
-                    prev_blk = restored_btn.blockSignals(True)
-                    try:
-                        restored_btn.setChecked(True)
-                    finally:
-                        restored_btn.blockSignals(prev_blk)
-                if original_selected_target_face_id in main_window.parameters:
-                    main_window.current_widget_parameters = main_window.parameters[
-                        original_selected_target_face_id
-                    ].copy()
-                common_widget_actions.set_widgets_values_using_face_id_parameters(
-                    main_window, original_selected_target_face_id
-                )
-            elif saved_current_parameters is not None:
-                main_window.current_widget_parameters = saved_current_parameters.copy()
-                common_widget_actions.set_widgets_values_using_face_id_parameters(
-                    main_window, None
-                )
-        else:
-            # Otherwise, restore the original target faces
-            main_window.target_faces = original_target_faces
-
-        # A broken decoder must not turn a retry into a cancelled recovery.
-        if main_window.video_processor.media_capture:
-            try:
-                misc_helpers.release_capture(main_window.video_processor.media_capture)
-            except Exception as exc:
-                if not loading_resumed_video:
-                    raise
-                print(f"[WARN] Failed to release the video capture: {exc}", flush=True)
-
-        main_window.video_processor.media_path = original_media_path
-        main_window.video_processor.file_type = original_file_type
-        main_window.video_processor.current_frame_number = original_frame_num
-        main_window.video_processor.fps = original_fps
-        main_window.video_processor.media_rotation = original_media_rotation
-
-        # Do not restore the old capture object
-        main_window.video_processor.media_capture = None  # original_media_capture
-
-        # Never reopen the failed source for a preview while exiting.
-        if restart_for_retry:
-            QtWidgets.QApplication.exit(MEDIA_RETRY_EXIT_CODE)
-        elif main_window.video_processor.media_path and not (
-            loading_resumed_video and original_media_path == media_path
-        ):
-            # Reload and re-process the frame that was active before the batch
-            if main_window.video_processor.file_type == "video":
-                # --- Re-open the original video capture ---
-                print(f"[INFO] Restoring original video capture: {original_media_path}")
-                new_capture = misc_helpers.open_video_capture(
-                    original_media_path,
-                    prefer_gpu=bool(
-                        main_window.control.get("PyNvVideoCodecDecodeToggle", False)
-                    ),
-                    gpu_id=getattr(
-                        getattr(main_window, "models_processor", None),
-                        "gpu_id",
-                        None,
-                    ),
-                )
-                # Explicitly enable OpenCV's auto-rotation ---
-                if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
-                    new_capture.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
-                if new_capture and new_capture.isOpened():
-                    main_window.video_processor.media_capture = new_capture
-                    # Set the slider max back to the original video's max
-                    original_max_frames = (
-                        int(new_capture.get(cv2.CAP_PROP_FRAME_COUNT)) - 1
-                    )
-                    main_window.videoSeekSlider.blockSignals(True)
-                    main_window.videoSeekSlider.setMaximum(original_max_frames)
-                    main_window.videoSeekSlider.setValue(original_frame_num)
-                    main_window.videoSeekSlider.blockSignals(False)
-                    main_window.video_processor.max_frame_number = original_max_frames
-                else:
-                    print(
-                        f"[ERROR] Failed to re-open original media capture: {original_media_path}"
-                    )
-
-                main_window.video_processor.process_current_frame(synchronous=True)
-
-            elif main_window.video_processor.file_type == "image":
-                # Correctly restore the slider for the image
-                main_window.videoSeekSlider.blockSignals(True)
-                main_window.videoSeekSlider.setMaximum(0)
-                main_window.videoSeekSlider.setValue(0)
-                main_window.videoSeekSlider.blockSignals(False)
-                main_window.video_processor.max_frame_number = 0
-                main_window.video_processor.process_current_frame(synchronous=True)
-        else:
-            # If no media was loaded, clear the scene
-            main_window.scene.clear()
-            # Manually update graphics view to show nothing
-            graphics_view_actions.update_graphics_view(main_window, QtGui.QPixmap(), 0)
-            # Reset the slider
-            main_window.videoSeekSlider.blockSignals(True)
-            main_window.videoSeekSlider.setMaximum(0)
-            main_window.videoSeekSlider.setValue(0)
-            main_window.videoSeekSlider.blockSignals(False)
-            main_window.video_processor.max_frame_number = 0
 
 
 def toggle_live_sound(main_window: "MainWindow", toggle_value: bool):

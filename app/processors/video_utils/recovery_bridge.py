@@ -84,7 +84,11 @@ def _verify_target_faces(
     for face_id, expected in saved.items():
         actual = restored[face_id]
         changes = _changed_keys(actual, expected)
-        if "parameters" in changes and isinstance(actual.get("parameters"), dict):
+        if (
+            "parameters" in changes
+            and isinstance(actual.get("parameters"), dict)
+            and isinstance(expected.get("parameters", {}), dict)
+        ):
             # Keep all saved keys so removal or a change to an existing value
             # cannot be hidden by sanitizing both sides against the new schema.
             parameters = {
@@ -261,7 +265,10 @@ def _restore_media_batch(main_window, snapshot: dict) -> None:
         import torch
 
         for face_id, saved in aged_faces.items():
-            face = main_window.target_faces[face_id]
+            face = main_window.target_faces.get(face_id)
+            if face is None:
+                print(f"[WARN] Recovery: skipping obsolete aged face {face_id}.")
+                continue
             face.aged_input_embedding = {
                 model: np.asarray(value, dtype=np.float32)
                 for model, value in saved["embeddings"].items()

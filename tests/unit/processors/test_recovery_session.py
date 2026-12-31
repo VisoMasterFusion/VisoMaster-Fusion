@@ -148,6 +148,8 @@ def test_media_video_restores_live_settings_without_original_selection(
     )
     monkeypatch.setattr(video_control_actions, "process_batch_images", MagicMock())
     base = recovery_session.load_snapshot(directory, queue.data["snapshot"])
+    # A removed target may still have an aged embedding in the batch snapshot.
+    base["media_batch"]["aged_faces"] = {"obsolete": {"embeddings": {}}}
     recovery_bridge._restore_media_batch(window, base)
     effective = restored.call_args.args[1]
     assert effective["control"] == live["control"]
@@ -787,6 +789,15 @@ def test_resume_checks_recording_controls_and_reports_changed_keys(
     snapshot["control"]["OutputFpsCapEnableToggle"] = False
     with pytest.raises(CheckpointError, match=r"control \(OutputFpsCapEnableToggle\)"):
         recovery_bridge.begin_recording(window, job_context=True, batch_processing=True)
+
+
+def test_resume_rejects_malformed_saved_parameters():
+    with pytest.raises(CheckpointError, match="parameters"):
+        recovery_bridge._verify_target_faces(
+            SimpleNamespace(),
+            {"face": {"parameters": {}}},
+            {"face": {"parameters": None}},
+        )
 
 
 def test_resume_allows_new_face_defaults_but_rejects_changed_settings(
