@@ -881,3 +881,19 @@ def test_calc_face_yaw_pitch_continuous_across_vertical_basis_boundary():
     assert yaw_above > 85.0
     assert yaw_below > 85.0
     assert abs(yaw_above - yaw_below) < 5.0
+
+
+@pytest.mark.parametrize("size", [(2, 2), (64, 48), (720, 1280)])
+def test_affine_grid_gives_the_positions_of_pytorch(size):
+    theta = np.array([[0.93, 0.21, 0.013], [-0.19, 0.88, -0.27]])
+    height, width = size
+    grid = faceutil._affine_grid(
+        theta, height, width, torch.device("cpu"), torch.float32
+    )
+    expected = torch.nn.functional.affine_grid(
+        torch.from_numpy(theta.astype(np.float32))[None],
+        [1, 3, height, width],
+        align_corners=True,
+    )
+    assert grid.shape == expected.shape
+    assert (grid - expected).abs().max() < 1e-6

@@ -225,6 +225,18 @@ def clear_faceutil_caches() -> None:
         _sep_gaussian_1d_cache.clear()
 
 
+def _affine_grid(
+    theta: np.ndarray, height: int, width: int, device: torch.device, dtype: torch.dtype
+) -> torch.Tensor:
+    """``F.affine_grid(theta, ..., align_corners=True)`` for one matrix, without the matrix
+    product over every pixel: each coordinate is a value of its column plus one of its row.
+    """
+    (a, b, tx), (c, d, ty) = theta.tolist()
+    x = torch.linspace(-1.0, 1.0, width, device=device, dtype=dtype)
+    y = torch.linspace(-1.0, 1.0, height, device=device, dtype=dtype).unsqueeze(1)
+    return torch.stack((x * a + (y * b + tx), x * c + (y * d + ty)), dim=-1)[None]
+
+
 @torch.no_grad()
 def warp_affine_fast(
     src: torch.Tensor,
@@ -234,7 +246,7 @@ def warp_affine_fast(
     padding_mode: str = "zeros",
     align_corners: bool = True,
 ) -> torch.Tensor:
-    """Fast GPU affine warp via closed-form CPU float64 theta + F.affine_grid/grid_sample.
+    """Fast GPU affine warp via closed-form CPU float64 theta + F.grid_sample.
 
     Mathematically matches ``kornia.geometry.transform.warp_affine(..., align_corners=True)``
     while avoiding Kornia's ~12 GPU micro-kernels and GPU ``torch.inverse`` per call.
@@ -320,15 +332,10 @@ def warp_affine_fast(
             ],
             dtype=np.float64,
         )
-        theta_np = (N_src @ M_inv_3x3 @ N_dst_inv)[:2, :].astype(np.float32)
-        theta = (
-            torch.from_numpy(theta_np)
-            .unsqueeze(0)
-            .to(device=src.device, dtype=src.dtype)
-        )
+        theta = (N_src @ M_inv_3x3 @ N_dst_inv)[:2, :]
+        grid = _affine_grid(theta, dst_h, dst_w, src.device, src.dtype)
         if B > 1:
-            theta = theta.expand(B, -1, -1)
-        grid = F.affine_grid(theta, (B, C, dst_h, dst_w), align_corners=True)
+            grid = grid.expand(B, -1, -1, -1)
         out = F.grid_sample(
             src, grid, mode=mode, padding_mode=padding_mode, align_corners=True
         )
