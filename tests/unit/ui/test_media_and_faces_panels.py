@@ -1434,12 +1434,110 @@ def test_input_faces_loader_ignores_landmark_refinement_and_bytetrack(qapp, tmp_
     qapp.processEvents()
 
     assert len(detect_calls) == 1
+    assert detect_calls[0]["detect_mode"] == "RetinaFace"
     assert detect_calls[0]["use_landmark_detection"] is False
     assert detect_calls[0]["bypass_bytetrack"] is True
     assert len(recognize_calls) == 1
     assert np.allclose(recognize_calls[0]["kps"], raw_kps_5)
     assert len(emitted) == 1
     assert np.allclose(emitted[0][2]["kps_5"], raw_kps_5)
+
+
+@pytest.mark.parametrize(
+    "selected_detector",
+    [
+        "RetinaFace",
+        "SCRFD",
+        "Yolov8",
+        "Yunet",
+        "Yolov11 VR180",
+        "Yolov12 VR180",
+    ],
+)
+def test_input_faces_loader_always_uses_retinaface_with_auto_rotation(
+    qapp, tmp_path, selected_detector
+):
+    """Input face loading always uses RetinaFace (never bbox-only VR180 or drifted
+    video detectors) and passes 90/180/270-deg rotation angles when AutoRotationToggle is on."""
+    import cv2
+    import torch
+    from app.ui.widgets import ui_workers, widget_components as wc
+
+    img_path = tmp_path / f"rotated_{selected_detector.replace(' ', '_')}.png"
+    sample_bgr = np.full((80, 64, 3), 128, dtype=np.uint8)
+    assert cv2.imwrite(str(img_path), sample_bgr)
+
+    detect_calls: list[dict] = []
+    raw_kps_5 = np.array(
+        [[20.0, 22.0], [44.0, 22.0], [32.0, 34.0], [24.0, 46.0], [40.0, 46.0]],
+        dtype=np.float32,
+    )
+
+    def _fake_run_detect(_img, detect_mode, **kwargs):
+        detect_calls.append({"detect_mode": detect_mode, **kwargs})
+        return (
+            np.array([[10, 10, 54, 54]], dtype=np.float32),
+            np.array([raw_kps_5]),
+            np.array([raw_kps_5]),
+        )
+
+    def _fake_run_recognize_direct(_img, _face_kps, _similarity_type, _model_name):
+        return (
+            np.ones(512, dtype=np.float32),
+            torch.zeros((112, 112, 3), dtype=torch.uint8),
+        )
+
+    mw = SimpleNamespace(
+        control={
+            "DetectorModelSelection": selected_detector,
+            "DetectorInputSizeSelection": "640",
+            "DetectorScoreSlider": 50,
+            "AutoRotationToggle": True,
+            "RecognitionModelSelection": "Inswapper128ArcFace",
+        },
+        models_processor=SimpleNamespace(device="cpu"),
+        inputFacesList=QtWidgets.QListWidget(),
+        function_worker=SimpleNamespace(
+            run_detect=_fake_run_detect,
+            run_recognize_direct=_fake_run_recognize_direct,
+        ),
+    )
+
+    worker = ui_workers.InputFacesLoaderWorker(
+        main_window=mw,
+        folder_name=False,
+        files_list=[str(img_path)],
+        face_ids=["face_rot"],
+    )
+    worker.run()
+    qapp.processEvents()
+
+    assert len(detect_calls) == 1
+    assert detect_calls[0]["detect_mode"] == "RetinaFace"
+    assert detect_calls[0]["input_size"] == (640, 640)
+    assert detect_calls[0]["rotation_angles"] == [0, 90, 180, 270]
+    assert detect_calls[0]["use_landmark_detection"] is False
+    assert detect_calls[0]["bypass_bytetrack"] is True
+
+    # Lazy input-face alignment fallbacks (FFHQ crop & ensure_embedding) also use RetinaFace
+    detect_calls.clear()
+    btn = wc.InputFaceCardButton.__new__(wc.InputFaceCardButton)
+    btn.main_window = mw
+    btn.face_id = "face_rot"
+    btn.media_path = str(img_path)
+    btn.cropped_face = np.full((112, 112, 3), 128, dtype=np.uint8)
+    btn.embedding_store = {}
+    wc.prepare_input_face_pil_512_ffhq(btn, mw)
+    assert len(detect_calls) == 1
+    assert detect_calls[0]["detect_mode"] == "RetinaFace"
+    assert detect_calls[0]["rotation_angles"] == [0, 90, 180, 270]
+
+    detect_calls.clear()
+    btn.embedding_store = {}
+    btn.ensure_embedding("Inswapper128ArcFace")
+    assert len(detect_calls) == 1
+    assert detect_calls[0]["detect_mode"] == "RetinaFace"
+    assert detect_calls[0]["rotation_angles"] == [0, 90, 180, 270]
 
 
 def test_find_target_faces_uses_vr_detection_when_vr_mode_enabled(qapp):

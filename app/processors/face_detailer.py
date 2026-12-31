@@ -35,7 +35,10 @@ import torch
 import torch.nn.functional as nnF
 import torchvision.transforms.v2.functional as F
 
-from app.helpers.miscellaneous import resolve_detector_input_size
+from app.helpers.miscellaneous import (
+    resolve_detector_input_size,
+    resolve_kps5_detector_mode,
+)
 from app.processors.models_data import FFHQ_KPS
 
 if TYPE_CHECKING:
@@ -117,9 +120,10 @@ class FaceDetailer:
         fidelity = float(control.get("FaceDetailerFidelityDecimalSlider", 0.9))
         detect_score = float(control.get("FaceDetailerDetectScoreSlider", 50)) / 100.0
         color_match = bool(control.get("FaceDetailerColorMatchToggle", True))
-        # Reuse the selected detector; switching models would evict the pipeline's
-        # resident detector. Keep detection state local to this frame snapshot.
-        detect_mode = str(control.get("DetectorModelSelection", "RetinaFace"))
+        # Reuse native 5-point detectors to avoid evicting the pipeline's resident
+        # detector; fall back to co-resident RetinaFace for bbox-only VR180 detectors
+        # because Reference alignment requires real 5-point landmarks.
+        detect_mode = resolve_kps5_detector_mode(control) or "RetinaFace"
         osdface_timestep = int(control.get("FaceDetailerOSDFaceTimestepSlider", 399))
         osdface_latent = float(
             control.get("FaceDetailerOSDFaceLatentStrengthDecimalSlider", 1.0)

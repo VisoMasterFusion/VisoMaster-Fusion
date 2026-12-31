@@ -624,6 +624,14 @@ def is_detected_face_eligible_for_matching(
 
 BBOX_ONLY_DETECTOR_MODES: frozenset[str] = frozenset({"Yolov11 VR180", "Yolov12 VR180"})
 
+# Input/source face loading (workspace load, folder import, Face Sets, Job Manager,
+# lazy input-face alignment, re-aging, and iris reference alignment) runs once per
+# source photo rather than per video frame. Always using RetinaFace guarantees
+# accurate 5-point ArcFace/FFHQ alignment, 90/180/270-deg auto-rotation, and the
+# close-up padding fallback regardless of which video detector is selected
+# (SCRFD, Yolov8, Yunet, Yolov11 VR180, or Yolov12 VR180).
+INPUT_FACE_DETECTOR_MODE: str = "RetinaFace"
+
 
 def resolve_kps5_detector_mode(
     control: Mapping[str, Any] | None,
