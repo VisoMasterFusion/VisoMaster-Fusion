@@ -43,8 +43,19 @@ replaces unsupported operators with exact equivalents. Most models used in a swa
 then execute as a single CoreML partition. Weights and numerics do not change,
 apart from normal rounding in half-precision models. `CodeFormer` is widened to
 single precision (FP32) because CoreML refuses to compile it in half precision.
-External-data models larger than 2 GB (such as `OSDFaceUNet`) skip graph rewriting
-and load as-is.
+
+A few models need more than that, and `app/processors/utils/coreml.py` gives them
+their own copy: `GPENBFR` (weights that depend on the face), the LivePortrait and
+PerformRecast warping and appearance models (3D convolutions and 3D sampling),
+`Deoldify`, and `OSDFaceUNet` (weights kept in a separate file).
+
+The Neural Engine only computes in half precision. `GPENBFR`, `InStyleSwapper256`,
+`AlphaFace`, `FaceReaging` and the frame upscalers run there, where they are 1.5 to 5
+times faster than on the GPU of an M4. Each was compared with the CPU on eight real
+faces: the pictures differ by less than 0.4/255 on average. The largest difference on a
+pixel is 4/255 for the face models, `RealEsrganx2Plus` and `RealEsrx4v3`, and 6 to
+16/255 for the other upscalers. The other models stay on the GPU, because they were
+slower on the Neural Engine or gave a different picture.
 
 Rewritten and compiled models are cached in `coreml-cache/`. The first load of a
 model is therefore slower and subsequent loads are fast. The folder can be deleted
@@ -78,8 +89,25 @@ measured on an Apple M4 Pro:
 | RestoreFormer++ | 1531 ms | 113 ms |
 | RealESRGAN x2 (512 px tile) | 6658 ms | 146 ms |
 
-The app runs most models on the GPU (`CPUAndGPU`) and frame upscalers with the
-Neural Engine (`COMPUTE_UNITS` in `coreml_graph.py`). To force one setting for
+On a Mac mini M4 (10 GPU cores), for the models that have their own copy or run on the
+Neural Engine:
+
+| Model | CPU | CoreML |
+| --- | --- | --- |
+| GPEN 512 | 758 ms | 41 ms |
+| GPEN 1024 | 1130 ms | 64 ms |
+| GPEN 2048 | 1700 ms | 193 ms |
+| InStyleSwapper256 A | 2542 ms | 141 ms |
+| AlphaFace | 2618 ms | 117 ms |
+| FaceReaging | 834 ms | 32 ms |
+| LivePortrait warping | 2720 ms | 400 ms |
+| PerformRecast warping | 2218 ms | 584 ms |
+| DeoldifyStable | 1370 ms | 205 ms |
+| OSDFaceUNet | 1954 ms | 309 ms |
+| RealESRGAN x4v3 | 1454 ms | 88 ms |
+
+The app runs most models on the GPU (`CPUAndGPU`) and some on the Neural Engine
+(`COMPUTE_UNITS` in `coreml_graph.py`, `_units` in `coreml.py`). To force one setting for
 every model instead:
 
 ```bash
@@ -106,9 +134,11 @@ is the single place that controls this.
   webcam appears, enable it under **System Settings > Privacy & Security >
   Camera**, then restart the terminal.
 - **Virtual camera:** Requires OBS with its virtual camera installed.
-- **Detector Input Size:** On CoreML, `RetinaFace` and `SCRFD` use their static
-  512 px prepared graph regardless of the `Detector Input Size` (512 / 640)
-  setting or VR Face Editor crop size.
+- **Detector Input Size:** On CoreML, `RetinaFace` and `SCRFD` have one prepared graph
+  for each `Detector Input Size` (512 / 640). Other sizes, such as the VR Face Editor
+  crop, use the 512 px one.
+- **Background:** The app asks macOS not to slow it down when its window is hidden
+  (App Nap). Set `VISOMASTER_ALLOW_POWER_THROTTLING=1` to keep the default.
 - **SDR presets & quality:** `p1`–`p7` are NVIDIA presets. On Intel Macs using
   `libx264` / `libx265`, they select the nearest software preset; Apple Silicon's
   VideoToolbox hardware encoder ignores presets and AQ toggles, and maps the

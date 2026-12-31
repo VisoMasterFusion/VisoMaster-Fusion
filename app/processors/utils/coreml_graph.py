@@ -28,8 +28,11 @@ import onnx
 import onnxruntime
 from onnx import TensorProto, helper, numpy_helper, shape_inference
 
+from app.processors.utils import platform_support
+from app.processors.utils.coreml_rewrites import different_names
+
 # Bump whenever the rewrite changes, so stale cached graphs are rebuilt.
-REWRITE_VERSION = 5
+REWRITE_VERSION = 6
 
 # Height/width the app feeds to models that leave them symbolic. Batch size is
 # always 1 and needs no entry.
@@ -47,12 +50,23 @@ STATIC_SPATIAL_SIZE = {
     "BSRGANx4": 512,
     "UltraSharpx4": 512,
     "UltraMixx4": 512,
+    # render_factor in FrameEnhancers.enhance_core.
+    "DDColorArt": 384,
+    "DDcolor": 384,
+    # 512 px faces, and their latent image.
+    "RefLDMVAEEncoder": 512,
+    "RefLDMVAEDecoder": 64,
 }
 
 # Half-precision models to run in single precision. CodeFormer does not compile in
 # half precision. The swappers are faster in half precision on a real GPU (M4 Pro:
 # 36 against 43 ms), though not on the virtual one of the CI runner.
 SINGLE_PRECISION = frozenset(("CodeFormer",))
+
+# Single-precision models to run in half precision, the only one the Neural Engine
+# computes in. Compared on real faces with the CPU: the other models tried this way
+# were slower, or gave a different picture (DeoldifyStable, GhostFacev3, GFPGANv1.4).
+HALF_PRECISION = frozenset(("AlphaFace", "FaceReaging", "RealEsrx4v3"))
 
 # Hardware CoreML may use, measured on an M4 Pro with app.tools.benchmark_macos.
 # The GPU alone is best for nearly every model. Given the choice, CoreML puts part
@@ -62,6 +76,16 @@ DEFAULT_COMPUTE_UNITS = "CPUAndGPU"
 COMPUTE_UNITS = {
     # 146 ms on the Neural Engine, 200 ms with ALL, 310 ms on the GPU.
     "RealEsrganx2Plus": "CPUAndNeuralEngine",
+    # On an M4, Neural Engine against GPU: 141 / 277 ms, 117 / 393 ms, 32 / 128 ms and
+    # 88 / 150 ms.
+    "InStyleSwapper256 Version A": "CPUAndNeuralEngine",
+    "InStyleSwapper256 Version B": "CPUAndNeuralEngine",
+    "InStyleSwapper256 Version C": "CPUAndNeuralEngine",
+    "AlphaFace": "CPUAndNeuralEngine",
+    "FaceReaging": "CPUAndNeuralEngine",
+    "RealEsrx4v3": "CPUAndNeuralEngine",
+    # The GPU of an M4 refuses it ("Error in building plan").
+    "MODNet": "CPUAndNeuralEngine",
     # Same kind of network, not measured: leave the choice to CoreML.
     "RealEsrganx4Plus": "ALL",
     "BSRGANx2": "ALL",
@@ -86,9 +110,12 @@ _EXACT_OPS = frozenset(
 
 def compute_units(model_name: str) -> str:
     """CoreML's MLComputeUnits for a model. VISOMASTER_COREML_UNITS overrides all."""
-    return os.environ.get("VISOMASTER_COREML_UNITS") or COMPUTE_UNITS.get(
-        model_name, DEFAULT_COMPUTE_UNITS
-    )
+    chosen = os.environ.get("VISOMASTER_COREML_UNITS")
+    if chosen:
+        return chosen
+    if not platform_support.has_neural_engine():
+        return DEFAULT_COMPUTE_UNITS  # an Intel Mac would run these on its CPU
+    return COMPUTE_UNITS.get(model_name, DEFAULT_COMPUTE_UNITS)
 
 
 def pin_input_shapes(model: onnx.ModelProto, spatial_size: int | None) -> bool:
@@ -161,6 +188,7 @@ class _Graph:
         for node in self.graph.node:
             self._taken.update(node.output)
         self._counter = 0
+        self.products = {n.output[0] for n in self.graph.node if n.op_type == "MatMul"}
 
     def constant(self, name: str) -> np.ndarray | None:
         init = self._initializers.get(name)
@@ -498,6 +526,53 @@ def _replace_split(node: onnx.NodeProto, g: _Graph) -> list[onnx.NodeProto] | No
     return nodes
 
 
+def _subtract_bias(g: _Graph, product: str, bias: str, output: str) -> onnx.NodeProto:
+    """``product + bias``. ONNX Runtime would turn an Add back into a Gemm."""
+    value = g.constant(bias)
+    assert value is not None
+    return helper.make_node("Sub", [product, g.add_constant(-value, output)], [output])
+
+
+def _replace_gemm(node: onnx.NodeProto, g: _Graph) -> list[onnx.NodeProto] | None:
+    """The provider writes the weights of a Gemm as text, those of a MatMul as a file.
+
+    The text takes CoreML up to half a minute to read (TUFA, CodeFormer).
+    """
+    attrs = _attributes(node)
+    weight = g.constant(node.input[1])
+    bias = node.input[2] if len(node.input) > 2 else ""
+    if (
+        weight is None
+        or attrs.get("transA", 0)
+        or attrs.get("alpha", 1.0) != 1.0
+        or attrs.get("beta", 1.0) != 1.0
+        or (bias and g.constant(bias) is None)
+    ):
+        return None
+    output = node.output[0]
+    weight = weight.T if attrs.get("transB", 0) else weight
+    product = g.unique(output) if bias else output
+    matrix = g.add_constant(weight, output)
+    nodes = [helper.make_node("MatMul", [node.input[0], matrix], [product])]
+    if bias:
+        nodes.append(_subtract_bias(g, product, bias, output))
+    return nodes
+
+
+def _replace_add(node: onnx.NodeProto, g: _Graph) -> list[onnx.NodeProto] | None:
+    """Keeps ONNX Runtime from joining a MatMul and its bias as a Gemm."""
+    for product, bias in (node.input, reversed(node.input)):
+        value = g.constant(bias)
+        if (
+            product in g.products
+            and value is not None
+            and value.ndim == 1
+            and value.dtype.kind == "f"
+        ):
+            return [_subtract_bias(g, product, bias, node.output[0])]
+    return None
+
+
 def _make_pads_explicit(node: onnx.NodeProto, g: _Graph) -> list[onnx.NodeProto]:
     """Spell out the default of no padding.
 
@@ -531,6 +606,8 @@ _REPLACEMENTS: dict[
     "Gather": _replace_gather,
     "ReduceL2": _replace_reduce_l2,
     "Split": _replace_split,
+    "Gemm": _replace_gemm,
+    "Add": _replace_add,
     "Conv": _make_pads_explicit,
     # Uneven pads stay on the CPU. Cropping with Slice instead puts all of XSeg on
     # CoreML, but took 367 ms rather than 213 ms on the macOS runner.
@@ -602,6 +679,15 @@ def widen_to_fp32(model: onnx.ModelProto) -> onnx.ModelProto:
     return model
 
 
+def narrow_to_fp16(model: onnx.ModelProto) -> onnx.ModelProto:
+    """The same model computed in half precision, with the same inputs and outputs."""
+    from onnxruntime.transformers.float16 import convert_float_to_float16
+
+    return convert_float_to_float16(
+        model, keep_io_types=True, op_block_list=["Range", "CumSum"]
+    )
+
+
 def optimize_for_coreml(
     model: onnx.ModelProto, spatial_size: int | None = None
 ) -> onnx.ModelProto:
@@ -615,6 +701,7 @@ def optimize_for_coreml(
     model = _resolve_shapes(model)
     _replace_unsupported_ops(model)
     _drop_unused_initializers(model)
+    different_names(model.graph)
     # Shapes of replaced tensors are gone; ONNX Runtime infers them on load.
     return shape_inference.infer_shapes(model)
 
@@ -628,7 +715,7 @@ def _signature(model_name: str, source: Path) -> str:
     key = (
         f"{model_name}|{source.name}|{stat.st_size}|{stat.st_mtime_ns}|"
         f"{STATIC_SPATIAL_SIZE.get(model_name)}|{model_name in SINGLE_PRECISION}|"
-        f"{REWRITE_VERSION}"
+        f"{model_name in HALF_PRECISION}|{REWRITE_VERSION}"
     )
     return hashlib.sha256(key.encode()).hexdigest()[:24]
 
@@ -671,6 +758,8 @@ def prepare_model(model_name: str, onnx_path: str, cache_dir: str) -> str:
         )
         if model_name in SINGLE_PRECISION:
             model = widen_to_fp32(model)
+        elif model_name in HALF_PRECISION and platform_support.has_neural_engine():
+            model = narrow_to_fp16(model)
         # Names the compiled model in ModelCacheDirectory. Without it ONNX Runtime
         # hashes the path, and would reuse a compiled model after a file changed.
         entry = model.metadata_props.add()

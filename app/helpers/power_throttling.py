@@ -23,6 +23,11 @@ _EXECUTION_SPEED = 0x1
 _IGNORE_TIMER_RESOLUTION = 0x4  # Windows 11 only: Windows 10 refuses the whole call
 _ERROR_INVALID_PARAMETER = 87
 
+# NSActivityOptions of macOS
+_NS_ACTIVITY_USER_INITIATED = 0x00FFFFFF
+_NS_ACTIVITY_LATENCY_CRITICAL = 0xFF00000000
+_macos_activity = None
+
 
 def _disable(apply: Callable[[int], int]) -> tuple[bool, str]:
     error = apply(_EXECUTION_SPEED | _IGNORE_TIMER_RESOLUTION)
@@ -35,12 +40,55 @@ def _disable(apply: Callable[[int], int]) -> tuple[bool, str]:
     return False, f"SetProcessInformation failed (error {error})"
 
 
+def _keep_macos_awake() -> tuple[bool, str]:
+    """Opt out of App Nap, which slows the app down when its window is not visible."""
+    global _macos_activity
+    if os.environ.get("VISOMASTER_ALLOW_POWER_THROTTLING", "0") == "1":
+        return False, "VISOMASTER_ALLOW_POWER_THROTTLING=1"
+    try:
+        import ctypes
+
+        ctypes.CDLL("/System/Library/Frameworks/Foundation.framework/Foundation")
+        objc = ctypes.CDLL("/usr/lib/libobjc.dylib")
+        for lookup in (objc.objc_getClass, objc.sel_registerName):
+            lookup.restype = ctypes.c_void_p
+            lookup.argtypes = [ctypes.c_char_p]
+
+        def send(target, selector, *args, types=()):
+            prototype = ctypes.CFUNCTYPE(
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, *types
+            )
+            function = ctypes.cast(objc.objc_msgSend, prototype)
+            return function(target, objc.sel_registerName(selector), *args)
+
+        reason = send(
+            objc.objc_getClass(b"NSString"),
+            b"stringWithUTF8String:",
+            b"Video processing",
+            types=(ctypes.c_char_p,),
+        )
+        info = send(objc.objc_getClass(b"NSProcessInfo"), b"processInfo")
+        activity = send(
+            info,
+            b"beginActivityWithOptions:reason:",
+            _NS_ACTIVITY_USER_INITIATED | _NS_ACTIVITY_LATENCY_CRITICAL,
+            reason,
+            types=(ctypes.c_uint64, ctypes.c_void_p),
+        )
+        _macos_activity = send(activity, b"retain")  # held until the app exits
+        return True, "App Nap disabled"
+    except Exception as e:
+        return False, repr(e)
+
+
 def disable_power_throttling() -> tuple[bool, str]:
     """Exempt the current process from EcoQoS and timer-resolution throttling.
 
-    Returns ``(applied, reason)``. Never raises: a failure only leaves the
-    Windows default in place.
+    On macOS, opts out of App Nap instead. Returns ``(applied, reason)``. Never
+    raises: a failure only leaves the default of the system in place.
     """
+    if sys.platform == "darwin":
+        return _keep_macos_awake()
     if sys.platform != "win32":
         return False, "not Windows"
     if os.environ.get("VISOMASTER_ALLOW_POWER_THROTTLING", "0") == "1":

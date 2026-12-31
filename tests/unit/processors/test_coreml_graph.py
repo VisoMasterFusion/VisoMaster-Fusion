@@ -128,6 +128,54 @@ def test_reduce_l2(opset):
     _check(model, {"x": _image(2, 3, 4)}, "ReduceL2")
 
 
+@pytest.mark.parametrize("trans_b", [0, 1])
+@pytest.mark.parametrize("bias", [True, False])
+def test_gemm(trans_b, bias):
+    weight = _image(5, 4) if trans_b else _image(4, 5)
+    model = _model(
+        [helper.make_node("Gemm", ["x", "w", *["b"] * bias], ["y"], transB=trans_b)],
+        {"x": [2, 4]},
+        {"w": weight, **({"b": _image(5)} if bias else {})},
+    )
+    _check(model, {"x": _image(2, 4)}, "Gemm")
+
+
+def test_bias_of_a_product_is_not_joined_to_it():
+    model = _model(
+        [
+            helper.make_node("MatMul", ["x", "w"], ["p"]),
+            helper.make_node("Add", ["b", "p"], ["y"]),
+        ],
+        {"x": [2, 3, 4]},
+        {"w": _image(4, 5), "b": _image(5)},
+    )
+    _check(model, {"x": _image(2, 3, 4)}, "Add")
+
+
+def test_values_that_coreml_would_call_the_same_are_renamed():
+    """RestoreFormerPlusPlus stopped working at the second launch because of them."""
+    model = _model(
+        [
+            helper.make_node("Relu", ["x"], ["/a/b"]),
+            helper.make_node("Neg", ["/a/b"], ["_a_b"]),
+            helper.make_node("Add", ["/a/b", "_a_b"], ["y"]),
+        ],
+        {"x": [1, 4]},
+    )
+    rewritten = _check(model, {"x": _image(1, 4)}, "Gemm")
+    names = [o.replace("/", "_") for n in rewritten.graph.node for o in n.output]
+    assert len(set(names)) == len(names)
+
+
+def test_gemm_with_a_scale_is_kept():
+    model = _model(
+        [helper.make_node("Gemm", ["x", "w"], ["y"], alpha=2.0)],
+        {"x": [2, 4]},
+        {"w": _image(4, 5)},
+    )
+    assert "Gemm" in _ops(optimize_for_coreml(model))
+
+
 def test_dynamic_shape_arithmetic_is_folded_away():
     """The exporter pattern that made CoreML reject the detectors."""
     model = _model(
@@ -197,6 +245,9 @@ def test_prepare_model_widens_listed_models(tmp_path):
 
 def test_compute_units(monkeypatch):
     monkeypatch.delenv("VISOMASTER_COREML_UNITS", raising=False)
+    monkeypatch.setattr(
+        coreml_graph.platform_support, "has_neural_engine", lambda: True
+    )
     assert coreml_graph.compute_units("Inswapper128") == "CPUAndGPU"
     assert coreml_graph.compute_units("RealEsrganx2Plus") == "CPUAndNeuralEngine"
     monkeypatch.setenv("VISOMASTER_COREML_UNITS", "ALL")

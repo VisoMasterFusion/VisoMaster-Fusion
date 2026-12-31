@@ -41,6 +41,7 @@ import onnx
 from torchvision.transforms import v2
 
 from app.processors.step_times import step_times
+from app.processors.utils import coreml
 from app.processors.utils import coreml_graph
 from app.processors.utils import faceutil
 from app.processors.utils import gpu_memory
@@ -4190,6 +4191,16 @@ class ModelsProcessor(QtCore.QObject):
         model unusable, so retry with basic optimization and finally fall back
         to the original graph on CPUExecutionProvider.
         """
+        if coreml.handles(model_name):
+            try:
+                options = onnxruntime.SessionOptions()
+                options.log_severity_level = 3
+                self._configure_session_options(options, self.providers)
+                return coreml.open_model(
+                    model_name, source_path, options, self.providers
+                )
+            except Exception as err:
+                print(f"[WARN] {model_name} has no CoreML copy of its own ({err}).")
         prepared_path, coreml_providers = self.prepare_coreml_model(
             model_name, source_path
         )
@@ -4208,9 +4219,15 @@ class ModelsProcessor(QtCore.QObject):
                     onnxruntime.GraphOptimizationLevel.ORT_ENABLE_BASIC
                 )
             try:
-                return onnxruntime.InferenceSession(
+                session = onnxruntime.InferenceSession(
                     path, sess_options=opts, providers=attempt_providers
                 )
+                if path != source_path:
+                    signature = os.path.basename(path).split(".")[-2]
+                    coreml.share_weights(
+                        os.path.join(COREML_CACHE_DIR, "compiled", signature)
+                    )
+                return session
             except Exception as err:
                 if index == len(attempts) - 1:
                     raise

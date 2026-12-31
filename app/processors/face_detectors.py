@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from app.processors.workers.function_worker import FunctionWorker
 
 from app.processors.external.yolox.tracker.basetrack import BaseTrack
-from app.processors.utils import faceutil, platform_support
+from app.processors.utils import coreml, faceutil, platform_support
 
 try:
     from app.processors.external.yolox.tracker.byte_tracker import BYTETracker
@@ -935,9 +935,12 @@ class FaceDetectors:
         effective_input_size = input_size
         if detect_mode in ["RetinaFace", "SCRFD"]:
             if getattr(self.models_processor, "provider_name", None) == "CoreML":
-                # Graphs prepared for CoreML accept one static size only; callers
-                # like DetectorInputSizeSelection=640 or the VR face editor may
-                # ask for a different size.
+                # Graphs prepared for CoreML accept one static size only: there is
+                # one for each DetectorInputSizeSelection, but the VR face editor
+                # may ask for a different size.
+                args["ort_session"] = ort_session = coreml.for_input_size(
+                    self.models_processor, model_name, ort_session, input_size
+                )
                 height, width = ort_session.get_inputs()[0].shape[2:4]
                 if isinstance(height, int) and isinstance(width, int):
                     effective_input_size = (width, height)
