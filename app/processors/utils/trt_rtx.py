@@ -21,7 +21,12 @@ from typing import Any, Callable, Mapping
 
 from app.processors.utils import grouped_launch
 from app.processors.utils.grouped_launch import own_stream as own_stream
-from app.processors.utils.trt_rtx_repairs import REPAIRS, mostly_fp16, to_fp32
+from app.processors.utils.trt_rtx_repairs import (
+    REPAIRS,
+    is_clean_performrecast_v2,
+    mostly_fp16,
+    to_fp32,
+)
 
 EP_NAME = "NvTensorRTRTXExecutionProvider"
 PROVIDER_NAME = "TensorRT-RTX"
@@ -335,6 +340,15 @@ def _file_in_precision(
 
     repair = REPAIRS.get((model_name, precision))
     if repair is not None:
+        if (
+            model_name == "PerformRecastMotionExtractor"
+            and precision == "fp32"
+            and is_clean_performrecast_v2(
+                onnx.load(onnx_path, load_external_data=False)
+            )
+        ):
+            _remove_copies(cache_dir, f"{precision}_repaired")
+            return onnx_path
         return _prepared_copy(
             onnx_path,
             cache_dir,

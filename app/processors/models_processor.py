@@ -48,6 +48,7 @@ from app.processors.utils import platform_support
 from app.processors.utils import trt_rtx
 from app.processors.utils.trt_rtx_repairs import (
     gpen_fp32,
+    is_clean_performrecast_v2,
     performrecast_appearance_fp32,
     performrecast_motion_fp32,
     performrecast_spade_fp32,
@@ -853,6 +854,14 @@ class ModelsProcessor(QtCore.QObject):
             return onnx_path
         if not onnx_path.lower().endswith(".onnx"):
             return onnx_path
+        if model_name.startswith("PerformRecast"):
+            try:
+                if is_clean_performrecast_v2(
+                    onnx.load(onnx_path, load_external_data=False)
+                ):
+                    return onnx_path
+            except Exception:
+                pass
 
         sidecar_path = onnx_path[: -len(".onnx")] + ".trtshape.onnx"
         rewritten = model_name in tensorrt_rewritten_models

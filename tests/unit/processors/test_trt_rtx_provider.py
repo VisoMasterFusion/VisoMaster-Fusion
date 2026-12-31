@@ -1371,3 +1371,43 @@ def test_plain_cuda_gets_the_rewritten_gpen_only(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(trt_rtx, "_file_in_precision", full_disk)
     assert trt_rtx.file_for_cuda("GPENBFR1024", "gpen.onnx") == "gpen.onnx"
     assert "keeps its original file" in capsys.readouterr().out
+
+
+def test_clean_performrecast_v2_skips_redundant_rewrites(tmp_path):
+    """Clean onnx-v2 PerformRecast files bypass legacy v1 repairs and motion copy."""
+    onnx = pytest.importorskip("onnx")
+    from onnx import TensorProto, helper
+    from app.processors.utils import trt_rtx_repairs
+
+    x = helper.make_tensor_value_info("image", TensorProto.FLOAT, [1, 3, 256, 256])
+    y = helper.make_tensor_value_info("out", TensorProto.FLOAT, [1, 3, 256, 256])
+    vi = helper.make_tensor_value_info("mid", TensorProto.FLOAT, [1, 3, 256, 256])
+    graph = helper.make_graph(
+        [
+            helper.make_node("Identity", ["image"], ["mid"]),
+            helper.make_node("Identity", ["mid"], ["out"]),
+        ],
+        "clean_v2",
+        [x],
+        [y],
+        value_info=[vi],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 20)])
+    model.ir_version = 9
+    v2_path = tmp_path / "motion_extractor.onnx"
+    onnx.save(model, str(v2_path))
+
+    assert trt_rtx_repairs.is_clean_performrecast_v2(model) is True
+    # _file_in_precision should use clean onnx-v2 motion extractor directly (no cache copy)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    chosen = trt_rtx._file_in_precision(
+        "PerformRecastMotionExtractor", str(v2_path), str(cache_dir), "fp32", 0
+    )
+    assert chosen == str(v2_path)
+    assert list(cache_dir.iterdir()) == []
+
+    # A dynamic batch dim disqualifies the model from the v2 fast-path
+    model.graph.input[0].type.tensor_type.shape.dim[0].ClearField("dim_value")
+    model.graph.input[0].type.tensor_type.shape.dim[0].dim_param = "batch"
+    assert trt_rtx_repairs.is_clean_performrecast_v2(model) is False
