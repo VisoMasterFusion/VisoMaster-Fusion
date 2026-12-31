@@ -1087,6 +1087,133 @@ def test_unexpected_recast_file_keeps_its_original_form(monkeypatch, tmp_path, c
     assert all(kept[i.name] == tuple(i.dims) for i in source.graph.initializer)
 
 
+def _tensor_types(model):
+    """Precision of what each node gives."""
+    import onnx
+
+    model = onnx.shape_inference.infer_shapes(model)
+    values = [*model.graph.value_info, *model.graph.output]
+    types = {value.name: value.type.tensor_type.elem_type for value in values}
+    return {node.name: types[node.output[0]] for node in model.graph.node}
+
+
+def _save_model(path, nodes, inputs, outputs, weights):
+    import onnx
+    from onnx import TensorProto, helper, numpy_helper
+
+    graph = helper.make_graph(
+        nodes,
+        "g",
+        *(
+            [
+                helper.make_tensor_value_info(name, TensorProto.FLOAT, shape)
+                for name, shape in values.items()
+            ]
+            for values in (inputs, outputs)
+        ),
+        [numpy_helper.from_array(value, name) for name, value in weights.items()],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    model.ir_version = 8
+    onnx.save(model, path)
+
+
+def _results(model, inputs):
+    import onnxruntime
+
+    session = onnxruntime.InferenceSession(
+        model if isinstance(model, str) else model.SerializeToString(),
+        providers=["CPUExecutionProvider"],
+    )
+    return session.run(None, inputs)
+
+
+def test_recast_motion_copy_keeps_its_normalisation_in_fp32(tmp_path):
+    import numpy as np
+    from onnx import TensorProto, helper
+
+    from app.processors.utils import trt_rtx_repairs
+
+    path = str(tmp_path / "motion.onnx")
+    random = np.random.default_rng(4)
+    _save_model(
+        path,
+        [
+            helper.make_node("Conv", ["x", "filter"], ["wide"], "conv"),
+            helper.make_node("ReduceL2", ["wide"], ["size"], "size", axes=[2, 3]),
+            helper.make_node("Div", ["wide", "size"], ["unit"], "unit"),
+            helper.make_node("Flatten", ["unit"], ["flat"], "flat"),
+            helper.make_node("Gemm", ["flat", "weights"], ["exp"], "gemm"),
+        ],
+        {"x": [1, 3, 32, 32]},
+        {"exp": [1, 5]},
+        {
+            "filter": random.normal(size=(4, 3, 1, 1)).astype(np.float32),
+            "weights": random.normal(size=(4 * 32 * 32, 5)).astype(np.float32),
+        },
+    )
+    copy = trt_rtx_repairs.recast_motion(path)
+    types = _tensor_types(copy)
+    assert {types["conv"], types["gemm"]} == {TensorProto.FLOAT16}
+    assert {types["size"], types["unit"]} == {TensorProto.FLOAT}
+
+    # The sum of the squares is far beyond the largest FP16 number.
+    inputs = {"x": 40 * random.normal(size=(1, 3, 32, 32)).astype(np.float32)}
+    (expected,), (result,) = _results(path, inputs), _results(copy, inputs)
+    np.testing.assert_allclose(result, expected, atol=5e-3 * np.abs(expected).max())
+
+
+def test_tufa_copy_keeps_the_attention_of_the_decoder_in_fp32(tmp_path):
+    import numpy as np
+    from onnx import TensorProto, helper
+
+    from app.processors.utils import trt_rtx_repairs
+
+    def attention(part, source, result):
+        name = f"/{part}/attn"
+        return [
+            helper.make_node(
+                "MatMul", [source, f"{part}_q"], [f"{name}_a"], f"{name}/before"
+            ),
+            helper.make_node("Softmax", [f"{name}_a"], [f"{name}_b"], f"{name}/share"),
+            helper.make_node(
+                "MatMul", [f"{name}_b", f"{part}_v"], [result], f"{name}/after"
+            ),
+        ]
+
+    path = str(tmp_path / "tufa.onnx")
+    random = np.random.default_rng(5)
+    parts = ("Encoder", "Decoder")
+
+    def save(first, second):
+        _save_model(
+            path,
+            [*attention(first, "image", "middle"), *attention(second, "middle", "y")],
+            {"image": [1, 6, 8]},
+            {"y": [1, 6, 8]},
+            {
+                f"{part}_{kind}": random.normal(size=(8, 8)).astype(np.float32)
+                for part in {first, second}
+                for kind in "qv"
+            },
+        )
+
+    save(*parts)
+    copy = trt_rtx_repairs.tufa_landmarks(path)
+    types = _tensor_types(copy)
+    for part, expected in zip(parts, (TensorProto.FLOAT16, TensorProto.FLOAT)):
+        for step in ("before", "share", "after"):
+            assert types[f"/{part}/attn/{step}"] == expected, (part, step)
+    inputs = {"image": random.normal(size=(1, 6, 8)).astype(np.float32)}
+    np.testing.assert_allclose(
+        _results(copy, inputs)[0], _results(path, inputs)[0], atol=1e-2
+    )
+
+    save("Encoder", "Other")
+    with pytest.raises(RuntimeError, match="Unexpected TUFA file"):
+        trt_rtx_repairs.tufa_landmarks(path)
+
+
 @pytest.mark.parametrize("enlarge", [False, True])
 @pytest.mark.parametrize("normalized", [False, True])
 def test_rewritten_gpen_layer_gives_the_same_picture(enlarge, normalized):

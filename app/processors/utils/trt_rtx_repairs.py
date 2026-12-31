@@ -737,6 +737,56 @@ def recast_warping(path: str, gpu_id: int = 0) -> Any:
     )
 
 
+def recast_motion(path: str, _gpu_id: int = 0) -> Any:
+    """FP16 copy of the PerformRecast motion extractor.
+
+    Its response normalisation overflows in FP16, and TensorRT RTX gives wrong values
+    when everything is in FP32: only the layers with weights go to FP16.
+    """
+    import onnx
+    from onnxruntime.transformers.float16 import convert_float_to_float16
+
+    model = onnx.load(path)
+    others = {node.op_type for node in model.graph.node}
+    others -= {"Conv", "MatMul", "Gemm", "Constant"}
+    model = convert_float_to_float16(
+        model, keep_io_types=True, op_block_list=sorted(others)
+    )
+    _remove_fp16_round_trips(model.graph)
+    return model
+
+
+def tufa_landmarks(path: str, _gpu_id: int = 0) -> Any:
+    """FP16 copy of the TUFA landmark models.
+
+    TensorRT RTX gives wrong values for the attention of their decoder in FP16 (CUDA
+    does not): the products before and after its softmax stay in FP32 with it.
+    """
+    import onnx
+    from onnxruntime.transformers.float16 import convert_float_to_float16
+
+    model = onnx.load(path)
+    graph = model.graph
+    producers, users = _producers(graph), _users(graph)
+    attention = [
+        n for n in graph.node if n.op_type == "Softmax" and "/Decoder/" in n.name
+    ]
+    if not attention:
+        raise RuntimeError("Unexpected TUFA file: no attention in the decoder.")
+    kept = set()
+    for softmax in attention:
+        before = producers[softmax.input[0]]
+        kept |= {n.name for n in (before, softmax, *users[softmax.output[0]])}
+    model = convert_float_to_float16(
+        model,
+        keep_io_types=True,
+        op_block_list=_FP32_OPS,
+        node_block_list=sorted(kept),
+    )
+    _remove_fp16_round_trips(model.graph)
+    return model
+
+
 # (model, precision the copy computes in) -> function that makes the copy, from the path
 # of the model and the CUDA GPU to use. After a change, see trt_rtx.COPY_VERSIONS.
 REPAIRS: dict[tuple[str, str], Callable[[str, int], Any]] = {
@@ -747,7 +797,10 @@ REPAIRS: dict[tuple[str, str], Callable[[str, int], Any]] = {
     ("GPENBFR512", "fp16"): gpen_fp16,
     ("GPENBFR1024", "fp16"): gpen_fp16,
     ("GPENBFR2048", "fp16"): gpen_fp16,
+    ("FaceLandmarkTUFA98", "fp16"): tufa_landmarks,
+    ("FaceLandmarkTUFA314", "fp16"): tufa_landmarks,
     ("LivePortraitMotionExtractor", "fp32"): motion_extractor,
+    ("PerformRecastMotionExtractor", "fp16"): recast_motion,
     ("PerformRecastWarpingModule", "fp16"): recast_warping,
     ("VQFRv2", "fp16"): vqfr,
 }
