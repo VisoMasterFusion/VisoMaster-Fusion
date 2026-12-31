@@ -639,6 +639,104 @@ def motion_extractor(path: str, _gpu_id: int = 0) -> Any:
     return model
 
 
+def _round_channels(graph: Any, side: int = 64) -> None:
+    """Fills the largest convolutions of the PerformRecast warping up to round sizes.
+
+    The card runs 282 or 50 channels much more slowly than 288 or 64. The channels added
+    here hold zeros, with weights of zero: the real ones are computed as before.
+    ``side`` is the height and the width of the volumes.
+    """
+    import numpy as np
+    from onnx import helper, numpy_helper
+
+    weights = {i.name: i for i in graph.initializer}
+    producers = _producers(graph)
+    convolutions = {
+        tuple(weights[n.input[1]].dims): n
+        for n in graph.node
+        if n.op_type == "Conv" and n.input[1] in weights and len(n.input) == 3
+    }
+    first = convolutions[64, 250, 3, 3, 3]
+    last = convolutions[282, 282, 3, 3, 3]
+    mask = convolutions[50, 282, 7, 7, 7]
+    occlusion = convolutions[1, 282 * 16, 7, 7]
+    join = producers[last.input[0]]  # 32 channels, then the 250 that ``first`` reads
+    activation = producers[mask.input[0]]
+    flat = producers[occlusion.input[0]]  # the 16 slices of each channel in a row
+    if (
+        (join.op_type, activation.op_type, flat.op_type)
+        != ("Concat", "Relu", "Reshape")
+        or join.input[1] != first.input[0]
+        or activation.input[0] != last.output[0]
+        or flat.input[0] != mask.input[0]
+        or {n.name for n in _users(graph)[last.output[0]]} != {activation.name}
+        or {n.name for n in _users(graph)[mask.input[0]]} != {mask.name, flat.name}
+        or mask.output[0] in {output.name for output in graph.output}
+    ):
+        raise RuntimeError("the warping file is not the expected one")
+
+    def constant(name: str, value: Any) -> str:
+        graph.initializer.append(numpy_helper.from_array(np.asarray(value), name))
+        return name
+
+    def widen(node: Any, outputs: int, inputs: int) -> None:
+        for index, position in enumerate(node.input[1:3], 1):
+            value = numpy_helper.to_array(weights[position])
+            shape = [outputs, inputs, *value.shape[2:]][: value.ndim]
+            wider = np.zeros(shape, value.dtype)
+            wider[tuple(slice(size) for size in value.shape)] = value
+            node.input[index] = constant(f"{node.name}_wider_{index}", wider)
+
+    widen(first, 64, 256)
+    widen(last, 288, 288)
+    widen(mask, 64, 288)
+    widen(occlusion, 1, 288 * 16)
+    flat.input[1] = constant("wider_flat_shape", np.int64([1, 288 * 16, side, side]))
+    zeros = constant("empty_channels", np.zeros((1, 6, 16, side, side), np.float32))
+    graph.node.append(
+        helper.make_node(
+            "Concat", [first.input[0], zeros], ["wider_input"], "wider_input", axis=1
+        )
+    )
+    first.input[0] = join.input[1] = "wider_input"
+    result, mask.output[0] = mask.output[0], "wider_mask"
+    cut = [
+        constant(f"mask_{name}", np.int64([value]))
+        for name, value in (("from", 0), ("to", 50), ("axis", 1))
+    ]
+    graph.node.append(
+        helper.make_node("Slice", ["wider_mask", *cut], [result], "real_mask")
+    )
+    used = {name for node in graph.node for name in node.input}
+    for index in reversed(range(len(graph.initializer))):
+        if graph.initializer[index].name not in used:
+            del graph.initializer[index]
+    del graph.value_info[:]
+    _sort_nodes(graph)
+
+
+def recast_warping(path: str, gpu_id: int = 0) -> Any:
+    """FP16 copy of the PerformRecast warping, for one face: about a quarter faster.
+
+    The positions that do not depend on the picture are computed once, in FP32.
+    """
+    import onnx
+    from onnxruntime.transformers.float16 import convert_float_to_float16
+
+    try:
+        model = onnx.load(path)
+        for value in (*model.graph.input, *model.graph.output):
+            value.type.tensor_type.shape.dim[0].dim_value = 1
+        model = _fold_constants(model, gpu_id)
+        _round_channels(model.graph)
+    except (RuntimeError, KeyError, ValueError, IndexError) as error:
+        print(f"[WARN] PerformRecast keeps its original form: {error}")
+        model = onnx.load(path)
+    return convert_float_to_float16(
+        model, keep_io_types=True, op_block_list=[*_FP32_OPS, "CumSum"]
+    )
+
+
 # (model, precision the copy computes in) -> function that makes the copy, from the path
 # of the model and the CUDA GPU to use. After a change, see trt_rtx.COPY_VERSIONS.
 REPAIRS: dict[tuple[str, str], Callable[[str, int], Any]] = {
@@ -650,5 +748,6 @@ REPAIRS: dict[tuple[str, str], Callable[[str, int], Any]] = {
     ("GPENBFR1024", "fp16"): gpen_fp16,
     ("GPENBFR2048", "fp16"): gpen_fp16,
     ("LivePortraitMotionExtractor", "fp32"): motion_extractor,
+    ("PerformRecastWarpingModule", "fp16"): recast_warping,
     ("VQFRv2", "fp16"): vqfr,
 }
