@@ -161,7 +161,7 @@ class MouthActionDetector:
             default_provider = "CPU"
 
         if (
-            default_provider in {"TensorRT", "TensorRT-Engine"}
+            default_provider in {"TensorRT", "TensorRT-Engine", "TensorRT-RTX"}
             and "TensorrtExecutionProvider" in available
         ):
             return ["TensorrtExecutionProvider", *_fallbacks()]

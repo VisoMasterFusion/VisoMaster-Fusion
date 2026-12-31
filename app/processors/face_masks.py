@@ -330,6 +330,77 @@ class FaceMasks:
 
         return overlay, final_mask
 
+    @staticmethod
+    def _estimate_cavity_color(
+        img_orig: torch.Tensor, inner_orig: torch.Tensor
+    ) -> torch.Tensor:
+        """Estimate the natural dark oral-cavity RGB from the darkest interior pixels of inner_orig."""
+        pix = img_orig.float().clamp(0.0, 255.0)[:, inner_orig]  # [3, N]
+        if pix.shape[1] == 0:
+            return torch.full(
+                (3, 1, 1), 24.0, dtype=torch.float32, device=img_orig.device
+            )
+        lum = 0.299 * pix[0] + 0.587 * pix[1] + 0.114 * pix[2]
+        k = max(1, int(pix.shape[1] * 0.25))
+        dark_idx = torch.topk(lum, k=k, largest=False).indices
+        cavity_rgb = pix[:, dark_idx].mean(dim=1)
+        # If inner_orig is almost entirely bright teeth, damp luminance toward a natural
+        # oral shadow ceiling while preserving natural hue ratios.
+        cav_lum = 0.299 * cavity_rgb[0] + 0.587 * cavity_rgb[1] + 0.114 * cavity_rgb[2]
+        if cav_lum > 85.0:
+            cavity_rgb = cavity_rgb * (85.0 / cav_lum)
+        return cavity_rgb.view(3, 1, 1)
+
+    @staticmethod
+    def _extrapolate_masked_image(
+        img_3hw: torch.Tensor,
+        valid_mask_hw: torch.Tensor,
+        fallback_rgb_311: torch.Tensor,
+        iterations: int = 6,
+    ) -> torch.Tensor:
+        """
+        Extends valid pixels strictly inside ``valid_mask_hw`` outward without modifying
+        interior pixels or pulling in outside lip/skin pixels during bilinear warping.
+        """
+        _, H, W = img_3hw.shape
+        device = img_3hw.device
+        out = fallback_rgb_311.expand(3, H, W).clone()
+
+        y_idx, x_idx = torch.where(valid_mask_hw)
+        if y_idx.numel() == 0:
+            return out
+
+        pad = iterations * 2 + 4
+        y_lo, y_hi, x_lo, x_hi = torch.stack(
+            [y_idx.min(), y_idx.max(), x_idx.min(), x_idx.max()]
+        ).tolist()
+        y0 = max(0, int(y_lo) - pad)
+        y1 = min(H, int(y_hi) + pad + 1)
+        x0 = max(0, int(x_lo) - pad)
+        x1 = min(W, int(x_hi) + pad + 1)
+
+        m_crop = valid_mask_hw[y0:y1, x0:x1].float().unsqueeze(0).unsqueeze(0)
+        c_crop = (
+            img_3hw[:, y0:y1, x0:x1].float().clamp(0.0, 255.0).unsqueeze(0) * m_crop
+        )
+
+        k5_m = torch.ones((1, 1, 5, 5), dtype=torch.float32, device=device)
+        k5_c = torch.ones((3, 1, 5, 5), dtype=torch.float32, device=device)
+
+        for _ in range(iterations):
+            num = F.conv2d(c_crop, k5_c, padding=2, groups=3)
+            den = F.conv2d(m_crop, k5_m, padding=2)
+            has_fill = (den > 1e-4).float()
+            filled = num / den.clamp_min(1e-6)
+            unfilled = m_crop < 0.5
+            c_crop = torch.where(unfilled, filled * has_fill, c_crop)
+            m_crop = torch.maximum(m_crop, has_fill)
+
+        fb_crop = fallback_rgb_311.unsqueeze(0)
+        c_crop = torch.where(m_crop > 0.5, c_crop, fb_crop)
+        out[:, y0:y1, x0:x1] = c_crop.squeeze(0)
+        return out
+
     @torch.no_grad()
     def _enhance_and_align_original_mouth(
         self,
@@ -340,12 +411,21 @@ class FaceMasks:
         parameters: dict,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         """
-        Creates an aligned mouth overlay from the original image to the swap image.
-        Strictly limited to the INNER mouth (class 11) to avoid overriding swapped lips.
+        Creates a rigidly aligned mouth overlay from the original image to the swap image.
+        Uses the temporally stable statistical mouth/upper-lip anchor (2D area moments,
+        rigid isotropic scale, angle=0) paired with clean edge-extended warping,
+        uncontaminated oral-cavity fallback, 100% opaque inner-mouth masking, natural
+        upper-lip contact shadow, localized optical lip-seam blending, and exact
+        Porter-Duff tongue compositing.
         """
-        # Cleared original mouth from obstacle
-        clear_mask = self._get_obstacle_mask(img_orig, parameters)
-        inner_orig = (labels_orig == 11) & clear_mask
+        device = img_orig.device
+        H_orig, W_orig = labels_orig.shape
+        H, W = labels_swap.shape
+
+        # Do NOT carve inner_orig with Occluder/XSeg here: the main pipeline's Occluder/XSeg
+        # already masks foreground obstacles in the final composite, whereas carving inner_orig
+        # turns tongues/open mouths into shifted dark cavity holes and runs a redundant inference pass.
+        inner_orig = labels_orig == 11
         inner_swap = labels_swap == 11
 
         # We strictly require the inner mouth.
@@ -353,9 +433,7 @@ class FaceMasks:
         if inner_orig.sum() == 0 or inner_swap.sum() == 0:
             return None, None
 
-        mouth_orig = (
-            (labels_orig == 11) | (labels_orig == 12) | (labels_orig == 13)
-        ) & clear_mask
+        mouth_orig = (labels_orig == 11) | (labels_orig == 12) | (labels_orig == 13)
         mouth_swap = (labels_swap == 11) | (labels_swap == 12) | (labels_swap == 13)
 
         if img_orig.shape[-2:] != labels_orig.shape[-2:]:
@@ -366,6 +444,10 @@ class FaceMasks:
             img_swap = v2.functional.resize(
                 img_swap, list(labels_swap.shape[-2:]), antialias=True
             )
+
+        upper_swap = labels_swap == 12
+        lips_swap = (labels_swap == 12) | (labels_swap == 13)
+
         enhanced_img_orig = img_orig.clone()
 
         # --- Thresholded Edge-Aware Unsharp Masking (USM) ---
@@ -402,7 +484,9 @@ class FaceMasks:
             )
             enhanced_img_orig[:, ymin:ymax, xmin:xmax] = sharpened_mouth
 
-        # --- Alignment Logic (Statistical Anchoring) ---
+        # --- Alignment Logic (Proven 2D Statistical Anchoring) ---
+        # Averages over the entire 2D pixel areas of mouth (11|12|13) and upper lip (12)
+        # so 1-2px FaceParser boundary jitter under video motion does not shift the teeth.
         y_o_full, x_o_full = torch.where(mouth_orig)
         y_s_full, x_s_full = torch.where(mouth_swap)
 
@@ -423,139 +507,231 @@ class FaceMasks:
         ):
             return None, None
 
-        mouthzoom = parameters.get("MouthParserStretchDecimalSlider", 1.05)
-        scale_factor = (std_x_s / std_x_o) * mouthzoom
+        mouthzoom = float(parameters.get("MouthParserStretchDecimalSlider", 1.05))
+        scale = ((std_x_s / std_x_o) * mouthzoom).clamp(0.25, 4.0)
 
-        # 2. X-AXIS CENTROID
+        # 2. X-AXIS CENTROID (full mouth area)
         cx_o = x_o_full.float().mean()
         cx_s = x_s_full.float().mean()
 
-        # 3. Y-AXIS ANCHORING (Statistical Boundary of the upper lip)
-        # FW-PERF-FIX: Pure GPU control flow (CUDA Sync Avoidance)
-        # Replaced CPU-side 'len()' checks with pure boolean tensor logic.
-
-        # --- Original Mouth Anchoring ---
+        # 3. Y-AXIS ANCHORING (Statistical boundary of upper lip, pure GPU control flow)
         mask_o_upper = labels_orig == 12
         has_o_upper = mask_o_upper.any()
-
-        # Fallback to the entire original mouth if no upper lip is detected
         target_mask_o = mask_o_upper | (mouth_orig & ~has_o_upper)
         y_o_target, _ = torch.where(target_mask_o)
-
         mean_yo = y_o_target.float().mean()
-        std_yo = y_o_target.float().std()
-        std_yo = torch.nan_to_num(std_yo, nan=0.0)
+        std_yo = torch.nan_to_num(y_o_target.float().std(), nan=0.0)
         cy_o = mean_yo + 1.5 * std_yo
 
-        # --- Swapped Mouth Anchoring ---
         mask_s_upper = labels_swap == 12
         has_s_upper = mask_s_upper.any()
-
-        # Fallback to the entire swapped mouth if no upper lip is detected
         target_mask_s = mask_s_upper | (mouth_swap & ~has_s_upper)
         y_s_target, _ = torch.where(target_mask_s)
-
         mean_ys = y_s_target.float().mean()
-        std_ys = y_s_target.float().std()
-        std_ys = torch.nan_to_num(std_ys, nan=0.0)
+        std_ys = torch.nan_to_num(y_s_target.float().std(), nan=0.0)
         cy_s = mean_ys + 1.5 * std_ys
 
-        translate_x = cx_s - cx_o
-        translate_y = cy_s - cy_o
+        inv_scale = 1.0 / scale.clamp_min(1e-4)
 
-        tx_val, ty_val, sf_val, cxo_val, cyo_val = torch.stack(
-            [translate_x, translate_y, scale_factor, cx_o, cy_o]
-        ).tolist()
-        affine_kwargs = {
-            "angle": 0.0,
-            "translate": [tx_val, ty_val],
-            "scale": sf_val,
-            "shear": [0.0, 0.0],
-            "center": [cxo_val, cyo_val],
-        }
+        y_base = torch.arange(H, device=device, dtype=torch.float32).view(H, 1)
+        x_base = torch.arange(W, device=device, dtype=torch.float32).view(1, W)
 
-        overlay = v2.functional.affine(
-            enhanced_img_orig,
-            interpolation=v2.InterpolationMode.BILINEAR,
-            **affine_kwargs,
+        xo_aff = cx_o + (x_base - cx_s) * inv_scale
+        yo_aff = cy_o + (y_base - cy_s) * inv_scale
+        u_grid = (2.0 * (xo_aff + 0.5) / float(W_orig)) - 1.0
+        v_grid = (2.0 * (yo_aff + 0.5) / float(H_orig)) - 1.0
+        grid_aff = torch.stack(
+            [u_grid.expand(H, W), v_grid.expand(H, W)], dim=-1
+        ).unsqueeze(0)
+
+        # --- Pre-warp clean edge extension (prevents original lip bleed into teeth/cavity) ---
+        cavity_rgb = self._estimate_cavity_color(enhanced_img_orig, inner_orig)
+        eroded_inner = self._dilate_binary(inner_orig.float(), -1, mode="conv") > 0.5
+        extrap_seed = (
+            eroded_inner if eroded_inner.sum() >= 0.5 * inner_orig.sum() else inner_orig
+        )
+        extended_orig = self._extrapolate_masked_image(
+            enhanced_img_orig, extrap_seed, cavity_rgb, iterations=6
         )
 
-        # Inner mask alignment
-        inner_orig_transformed = v2.functional.affine(
-            inner_orig.unsqueeze(0).float(),
-            interpolation=v2.InterpolationMode.NEAREST,
-            **affine_kwargs,
+        # Single rigid isotropic warp of edge-extended original mouth & its validity mask
+        overlay = F.grid_sample(
+            extended_orig.unsqueeze(0),
+            grid_aff,
+            mode="bilinear",
+            padding_mode="border",
+            align_corners=False,
         ).squeeze(0)
 
-        # 1. Isolate the real content we want to keep (Original teeth/tongue)
-        content_mask = torch.minimum(inner_swap.float(), inner_orig_transformed)
-
-        content_mask_blurred = v2.functional.gaussian_blur(
-            content_mask.unsqueeze(0), kernel_size=5, sigma=1.0
-        ).squeeze(0)
-
-        w_s = (x_s_full.max() - x_s_full.min()).float()
-
-        # 2. Destroy the fake teeth with blur (Controlled by UI Slider)
-        cavity_blur_pct = parameters.get("MouthOriginalCavityBlurSlider", 15) / 100.0
-        # Calculate dynamic kernel size based on mouth width and user slider
-        blur_kernel = int(w_s.item() * cavity_blur_pct) | 1
-        # Clamp to prevent PyTorch crash (min 3) and extreme VRAM usage (max 121)
-        blur_kernel = max(3, min(121, blur_kernel))
-
-        blurred_swap = v2.functional.gaussian_blur(
-            img_swap.clone().float(), kernel_size=blur_kernel, sigma=blur_kernel / 3.0
+        inner_orig_warped = (
+            F.grid_sample(
+                inner_orig.float().unsqueeze(0).unsqueeze(0),
+                grid_aff,
+                mode="bilinear",
+                padding_mode="zeros",
+                align_corners=False,
+            )
+            .squeeze(0)
+            .squeeze(0)
+            .clamp(0.0, 1.0)
         )
 
-        # DARKENING: Non-linear Gamma Correction (Controlled by UI Slider)
-        cavity_gamma = parameters.get("MouthOriginalCavityDarkenDecimalSlider", 1.30)
-        blurred_swap_norm = (blurred_swap / 255.0).clamp_(0.0, 1.0)
-        dark_cavity = torch.pow(blurred_swap_norm, cavity_gamma) * 255.0
+        # --- Clean Oral-Cavity Background (Zero Swapped-Teeth Contamination) ---
+        w_s = (x_s_full.max() - x_s_full.min()).float().clamp_min(1.0)
+        cavity_blur_pct = (
+            max(0.0, float(parameters.get("MouthOriginalCavityBlurSlider", 15))) / 100.0
+        )
 
-        # --- Original Cavity Blending ---
-        # Allow the user to inject the aligned original mouth back into the cavity void
-        # 0.0 = Pure artificial darkness | 1.0 = Pure original aligned background
-        cavity_blend = parameters.get("MouthOriginalCavityBlendingDecimalSlider", 0.0)
+        # Clamp any bright teeth out of the spatial cavity base, then smooth cleanly
+        cavity_field = torch.minimum(overlay, cavity_rgb * 1.35 + 8.0)
+        if cavity_blur_pct > 0.0:
+            blur_kernel = max(3, min(121, int(w_s.item() * cavity_blur_pct) | 1))
+            cavity_field = v2.functional.gaussian_blur(
+                cavity_field, kernel_size=blur_kernel, sigma=blur_kernel / 3.0
+            )
+            # Blend smoothly toward pure cavity_rgb as blur amount rises
+            smooth_mix = min(0.75, cavity_blur_pct * 1.5)
+            cavity_field = cavity_field * (1.0 - smooth_mix) + cavity_rgb * smooth_mix
+
+        cavity_gamma = max(
+            0.05, float(parameters.get("MouthOriginalCavityDarkenDecimalSlider", 1.30))
+        )
+        dark_cavity = (
+            torch.pow((cavity_field / 255.0).clamp(0.0, 1.0), cavity_gamma) * 255.0
+        )
+
+        # Original Cavity Blending: blends between dark cavity shadow and clean edge-extended
+        # original inner mouth (never pasting original lips).
+        cavity_blend = max(
+            0.0,
+            min(
+                1.0,
+                float(parameters.get("MouthOriginalCavityBlendingDecimalSlider", 0.0)),
+            ),
+        )
         cavity_background = dark_cavity * (1.0 - cavity_blend) + overlay * cavity_blend
 
-        # 3. Composite the overlay
-        cavity_layer = overlay * content_mask_blurred + cavity_background * (
-            1.0 - content_mask_blurred
+        # Transition alpha built strictly from inner_orig_warped (NOT clipped to inner_swap)
+        # so NO cavity ring appears around the lip boundary where original mouth covers swap.
+        # Keeps 100% crisp original content inside inner_orig_warped and softly feathers outward
+        # only into genuine interior gaps.
+        trans_k = (
+            max(3, min(15, int(w_s.item() * min(cavity_blur_pct, 0.10)) | 1))
+            if cavity_blur_pct > 0.0
+            else 3
+        )
+        orig_blurred = v2.functional.gaussian_blur(
+            inner_orig_warped.unsqueeze(0),
+            kernel_size=trans_k,
+            sigma=max(0.8, trans_k / 3.0),
+        ).squeeze(0)
+        # Scale blurred edge by 2x so the step boundary (0.5) stays continuous (1.0 -> 0.0)
+        orig_content_alpha = torch.maximum(
+            inner_orig_warped, (orig_blurred * 2.0).clamp(0.0, 1.0)
+        ).clamp(0.0, 1.0)
+
+        cavity_layer = overlay * orig_content_alpha + cavity_background * (
+            1.0 - orig_content_alpha
         )
 
-        # 4. WIDEN THE MASK to catch persistent edge pixels
-        overlay_mask = self._dilate_binary(content_mask, 3, mode="conv")
-        dynamic_kernel = max(5, min(31, int(w_s.item() * 0.15) | 1))
-        blurred_mask = v2.functional.gaussian_blur(
-            overlay_mask.unsqueeze(0),
-            kernel_size=dynamic_kernel,
-            sigma=dynamic_kernel / 3.0,
-        ).squeeze(0)
+        # --- Natural Lip Contact Shadow (Ambient Occlusion strictly inside inner_swap) ---
+        # Places the original teeth physically behind the overhanging swapped upper lip
+        # without ever touching or thinning the swapped lips themselves.
+        lip_shadow = max(
+            0.0,
+            min(
+                1.0,
+                float(parameters.get("MouthOriginalLipShadowDecimalSlider", 0.25)),
+            ),
+        )
+        inner_f = inner_swap.float()
+        if lip_shadow > 0.0:
+            upper_prox = v2.functional.gaussian_blur(
+                upper_swap.float().unsqueeze(0), kernel_size=9, sigma=2.0
+            ).squeeze(0)
+            upper_ao = (upper_prox * 2.0).clamp(0.0, 1.0)
 
-        # Restrict strictly to inner_swap to prevent bleeding onto the swapped lips
-        # 1. Allow a maximum physical expansion of exactly 2 pixels onto the lips
-        allowed_bleed_region = self._dilate_binary(content_mask, 2, mode="conv")
+            lower_prox = v2.functional.gaussian_blur(
+                (labels_swap == 13).float().unsqueeze(0), kernel_size=7, sigma=1.5
+            ).squeeze(0)
+            lower_ao = (lower_prox * 2.0).clamp(0.0, 1.0)
 
-        # 2. Blur this strict boundary slightly so it acts as a smooth braking gradient
-        soft_limit = v2.functional.gaussian_blur(
-            allowed_bleed_region.unsqueeze(0), kernel_size=3, sigma=2.0
-        ).squeeze(0)
+            ao_field = (upper_ao + 0.30 * lower_ao).clamp(0.0, 1.0) * inner_f
+            shadow_gain = 1.0 - (lip_shadow * 0.65) * ao_field
+            cavity_layer = cavity_layer * shadow_gain.unsqueeze(0)
 
-        # 3. Force the absolute inner mouth to remain strictly untouched (100% opaque)
-        soft_limit = torch.maximum(soft_limit, content_mask)
+        # --- Coverage Gate & Seamless Optical Lip-Junction Integration ---
+        # Never expand extruded bright teeth outward onto the swapped lips (which thins
+        # the lips and creates a double border line). Instead:
+        # 1. Keep inner_swap 100% opaque (0% swapped-teeth bleed).
+        # 2. Form the swapped-teeth-free composite and apply a light optical lens blur
+        #    ONLY along a tight boundary ribbon (2px inward + 1px inner lip AA rim) so
+        #    the swapped lip color blends seamlessly into the shadowed mouth edge while
+        #    leaving 100% of the lip body and interior teeth sharpness untouched.
+        content_overlap = torch.minimum(inner_f, (inner_orig_warped > 0.5).float())
+        if content_overlap.sum() == 0:
+            final_mask = torch.zeros((H, W), dtype=torch.float32, device=device)
+        else:
+            lip_blur = max(
+                0.0,
+                min(
+                    1.0,
+                    float(parameters.get("MouthOriginalLipBlurDecimalSlider", 0.50)),
+                ),
+            )
+            if lip_blur <= 0.0:
+                final_mask = inner_f
+            else:
+                img_swap_f = img_swap.float().clamp(0.0, 255.0)
+                clean_comp = img_swap_f * (1.0 - inner_f) + cavity_layer * inner_f
 
-        # 4. Multiply the final mask by this soft limit to gently but rapidly fade out any excess blur
-        final_mask = (blurred_mask * soft_limit).clamp(0.0, 1.0)
+                blur_sigma = 0.70 + 0.90 * lip_blur
+                soft_comp = v2.functional.gaussian_blur(
+                    clean_comp, kernel_size=5, sigma=blur_sigma
+                )
 
-        # PHASE 2: ALIGNED TONGUE OVERRIDE
+                # Tight 2px inward ribbon (protects interior teeth sharpness)
+                eroded_2 = self._dilate_binary(inner_f, -2, mode="conv")
+                inner_ribbon = (inner_f - eroded_2).clamp(0.0, 1.0)
+
+                # Single 1px inner lip AA rim (never thins lip body beyond 1px)
+                dilated_1 = self._dilate_binary(inner_f, 1, mode="conv")
+                outer_rim_1px = (dilated_1 - inner_f).clamp(
+                    0.0, 1.0
+                ) * lips_swap.float()
+
+                # Inside inner_swap: blend clean_comp -> soft_comp on the 2px inner ribbon
+                inner_mix = (lip_blur * inner_ribbon).unsqueeze(0)
+                integrated_inner = (
+                    cavity_layer * (1.0 - inner_mix) + soft_comp * inner_mix
+                )
+
+                # On the 1px outer lip rim: supply soft_comp with alpha = lip_blur so
+                # caller's `swap * (1 - mask) + overlay * mask` yields a single smooth
+                # symmetric optical transition with zero double line and zero lip thinning.
+                cavity_layer = torch.where(
+                    outer_rim_1px.unsqueeze(0) > 0.5, soft_comp, integrated_inner
+                )
+                final_mask = torch.maximum(inner_f, lip_blur * outer_rim_1px).clamp(
+                    0.0, 1.0
+                )
+
+        # PHASE 2: ALIGNED TONGUE OVERRIDE (uses rigid affine transform outside inner_swap)
         tongue_alpha = None
+        tongue_overlay = None
         if parameters.get("RestoreTongueToggle", False):
             candidate_orig = ((labels_orig == 11) | (labels_orig == 13)).float()
-            candidate_orig_transformed = v2.functional.affine(
-                candidate_orig.unsqueeze(0),
-                interpolation=v2.InterpolationMode.NEAREST,
-                **affine_kwargs,
-            ).squeeze(0)
+            candidate_orig_transformed = (
+                F.grid_sample(
+                    candidate_orig.unsqueeze(0).unsqueeze(0),
+                    grid_aff,
+                    mode="nearest",
+                    padding_mode="zeros",
+                    align_corners=False,
+                )
+                .squeeze(0)
+                .squeeze(0)
+            )
 
             y_inner_s, _ = torch.where(inner_swap)
             cavity_s_h = (
@@ -604,11 +780,7 @@ class FaceMasks:
                     )  # "Deep Override": So deep it physically must be a tongue, ignoring width limits
 
                     if is_deep and (is_localized or is_massive):
-                        # Adapts dynamically to x_spill. If the tongue is narrow, the shield is narrow.
-                        # If the tongue is massive, the shield opens wide automatically.
-                        padding = int(
-                            mouth_s_w * 0.10
-                        )  # 10% padding for smooth blending
+                        padding = int(mouth_s_w * 0.10)
                         xs_lo, xs_hi = torch.stack(
                             [x_spill.min(), x_spill.max()]
                         ).tolist()
@@ -649,7 +821,6 @@ class FaceMasks:
                             / 255.0
                         )
 
-                        # Blur blending
                         blend_val = parameters.get("TongueBlurDecimalSlider", 0.35)
                         if blend_val > 1.0:
                             blend_val = blend_val / 100.0
@@ -662,10 +833,30 @@ class FaceMasks:
                             sigma=blur_k / 3.0,
                         ).squeeze(0)
 
-        # Composite the final overlay
-        if tongue_alpha is not None:
-            overlay = overlay * tongue_alpha + cavity_layer * (1.0 - tongue_alpha)
-            final_mask = torch.maximum(final_mask, tongue_alpha)
+                        tongue_overlay = F.grid_sample(
+                            enhanced_img_orig.float().unsqueeze(0),
+                            grid_aff,
+                            mode="bilinear",
+                            padding_mode="border",
+                            align_corners=False,
+                        ).squeeze(0)
+
+        # Composite the final overlay using exact Porter-Duff "tongue OVER mouth"
+        # so cavity_layer (weighted by mouth_mask) NEVER leaks into the blurred
+        # tongue feather on the chin outside the inner mouth opening.
+        if tongue_alpha is not None and tongue_overlay is not None:
+            mouth_mask = final_mask
+            tongue_a = tongue_alpha.clamp(0.0, 1.0)
+            combined_mask = (tongue_a + mouth_mask * (1.0 - tongue_a)).clamp(0.0, 1.0)
+            num = tongue_overlay * tongue_a.unsqueeze(0) + cavity_layer * (
+                mouth_mask * (1.0 - tongue_a)
+            ).unsqueeze(0)
+            overlay = torch.where(
+                combined_mask.unsqueeze(0) > 1e-6,
+                num / combined_mask.unsqueeze(0).clamp_min(1e-6),
+                cavity_layer,
+            )
+            final_mask = combined_mask
         else:
             overlay = cavity_layer
 
@@ -697,65 +888,6 @@ class FaceMasks:
             return self._enhance_and_align_swapped_mouth(
                 swap_img, labels_swap, parameters
             )
-
-    @torch.no_grad()
-    def _get_obstacle_mask(
-        self, img_512: torch.Tensor, parameters: dict
-    ) -> torch.Tensor:
-        """
-        Executes the Occluder and/or XSeg models on the original image to identify obstacles (e.g., hands, microphones).
-        Returns a boolean mask (512x512) where True = Clear area (face), False = Obstacle.
-        """
-        device = img_512.device
-
-        need_occluder = parameters.get("OccluderEnableToggle", False)
-        need_xseg = parameters.get("DFLXSegEnableToggle", False)
-
-        # Early exit: If no occlusion models are enabled, allocate and return a full clear mask.
-        # This saves VRAM allocation and prevents unnecessary tensor creation when unused.
-        if not need_occluder and not need_xseg:
-            return torch.ones((512, 512), dtype=torch.bool, device=device)
-
-        # Downscale once to 256x256 since all occlusion models operate at this resolution.
-        img_256 = v2.functional.resize(img_512, [256, 256], antialias=True)
-
-        # We will combine masks at 256x256 first.
-        # Doing boolean math at 256x256 processes 4x fewer pixels than at 512x512.
-        combined_mask_256 = None
-
-        if need_occluder:
-            # apply_occlusion returns 1 for Face, 0 for Obstacle. We keep areas > 0.5.
-            # No yaw_deg here: this mask only gates inner-mouth restoration, not the
-            # blend mask, so a collapsed model cannot make the swap disappear. Omitting
-            # it leaves the profile bypass off and this path's behaviour unchanged.
-            occ_mask = self.apply_occlusion(img_256, amount=1, parameters=parameters)
-            combined_mask_256 = (occ_mask > 0.5).squeeze(0)
-
-        if need_xseg:
-            # apply_dfl_xseg INVERTS its mask internally (outpred = 1.0 - outpred).
-            # It returns 1 for Obstacle/Background and 0 for Face. We keep areas < 0.5.
-            # Pass mouth=0 so the secondary mouth XSeg pass is skipped here.
-            xseg_mask, _, _, _ = self.apply_dfl_xseg(
-                img_256, amount=1, mouth=0, parameters=parameters
-            )
-            xseg_bool_mask = (xseg_mask < 0.5).squeeze(0)
-
-            # Combine with occluder mask if it exists, otherwise initialize it
-            if combined_mask_256 is None:
-                combined_mask_256 = xseg_bool_mask
-            else:
-                combined_mask_256 = combined_mask_256 & xseg_bool_mask
-        assert combined_mask_256 is not None
-        # Upscale the final combined boolean mask back to 512x512 in one single operation.
-        # NEAREST interpolation is essential here to maintain boolean values (True/False).
-        # We unsqueeze(0) to satisfy torchvision v2 requirements (expects C, H, W) and squeeze(0) after.
-        final_mask_512 = v2.functional.resize(
-            combined_mask_256.unsqueeze(0),
-            [512, 512],
-            interpolation=v2.InterpolationMode.NEAREST,
-        ).squeeze(0)
-
-        return final_mask_512
 
     # --- Main Mask Processing Pipeline ---
 

@@ -57,7 +57,7 @@ The first launch downloads the portable runtime, dependencies, FFmpeg, and model
 
 ### 🛠️ Launcher & Maintenance
 
-- Portable launcher with update, repair, dependency check, model check, model optimization, model restore, launcher self-update, and version rollback tools.
+- Portable launcher with update, repair, dependency check, model check, launcher self-update, and version rollback tools.
 - Providers include CUDA, TensorRT, TensorRT-Engine, and CPU, with TensorRT as the default.
 - Built-in themes include True-Dark, OLED-Black, Windows11-Dark, Dark, Dark-Blue, Light, Solarized, Dracula, Nord, Gruvbox, and Monokai.
 

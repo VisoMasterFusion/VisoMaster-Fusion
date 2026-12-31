@@ -23,11 +23,15 @@ def _make_parameter_widget():
 def test_single_step_denoiser_mode_collapses_ddim_row_wrappers():
     single_step_widget = _make_parameter_widget()
     ddim_steps_widget = _make_parameter_widget()
+    start_t_widget = _make_parameter_widget()
+    schedule_widget = _make_parameter_widget()
     cfg_scale_widget = _make_parameter_widget()
     main_window = SimpleNamespace(
         parameter_widgets={
             "DenoiserSingleStepTimestepSliderBefore": single_step_widget,
             "DenoiserDDIMStepsSliderBefore": ddim_steps_widget,
+            "DenoiserFullRestoreStartTimestepSliderBefore": start_t_widget,
+            "DenoiserScheduleSelectionBefore": schedule_widget,
             "DenoiserCFGScaleDecimalSliderBefore": cfg_scale_widget,
         }
     )
@@ -38,17 +42,23 @@ def test_single_step_denoiser_mode_collapses_ddim_row_wrappers():
 
     single_step_widget.row_widget.setVisible.assert_called_once_with(True)
     ddim_steps_widget.row_widget.setVisible.assert_called_once_with(False)
+    start_t_widget.row_widget.setVisible.assert_called_once_with(False)
+    schedule_widget.row_widget.setVisible.assert_called_once_with(False)
     cfg_scale_widget.row_widget.setVisible.assert_called_once_with(False)
 
 
 def test_full_restore_denoiser_mode_collapses_single_step_row_wrapper():
     single_step_widget = _make_parameter_widget()
     ddim_steps_widget = _make_parameter_widget()
+    start_t_widget = _make_parameter_widget()
+    schedule_widget = _make_parameter_widget()
     cfg_scale_widget = _make_parameter_widget()
     main_window = SimpleNamespace(
         parameter_widgets={
             "DenoiserSingleStepTimestepSliderAfter": single_step_widget,
             "DenoiserDDIMStepsSliderAfter": ddim_steps_widget,
+            "DenoiserFullRestoreStartTimestepSliderAfter": start_t_widget,
+            "DenoiserScheduleSelectionAfter": schedule_widget,
             "DenoiserCFGScaleDecimalSliderAfter": cfg_scale_widget,
         }
     )
@@ -59,17 +69,23 @@ def test_full_restore_denoiser_mode_collapses_single_step_row_wrapper():
 
     single_step_widget.row_widget.setVisible.assert_called_once_with(False)
     ddim_steps_widget.row_widget.setVisible.assert_called_once_with(True)
+    start_t_widget.row_widget.setVisible.assert_called_once_with(True)
+    schedule_widget.row_widget.setVisible.assert_called_once_with(True)
     cfg_scale_widget.row_widget.setVisible.assert_called_once_with(True)
 
 
 def test_full_restore_dpm2m_mode_shows_steps_and_cfg_and_hides_single_step():
     single_step_widget = _make_parameter_widget()
     ddim_steps_widget = _make_parameter_widget()
+    start_t_widget = _make_parameter_widget()
+    schedule_widget = _make_parameter_widget()
     cfg_scale_widget = _make_parameter_widget()
     main_window = SimpleNamespace(
         parameter_widgets={
             "DenoiserSingleStepTimestepSliderAfterFirst": single_step_widget,
             "DenoiserDDIMStepsSliderAfterFirst": ddim_steps_widget,
+            "DenoiserFullRestoreStartTimestepSliderAfterFirst": start_t_widget,
+            "DenoiserScheduleSelectionAfterFirst": schedule_widget,
             "DenoiserCFGScaleDecimalSliderAfterFirst": cfg_scale_widget,
         }
     )
@@ -80,4 +96,6 @@ def test_full_restore_dpm2m_mode_shows_steps_and_cfg_and_hides_single_step():
 
     single_step_widget.row_widget.setVisible.assert_called_once_with(False)
     ddim_steps_widget.row_widget.setVisible.assert_called_once_with(True)
+    start_t_widget.row_widget.setVisible.assert_called_once_with(True)
+    schedule_widget.row_widget.setVisible.assert_called_once_with(True)
     cfg_scale_widget.row_widget.setVisible.assert_called_once_with(True)

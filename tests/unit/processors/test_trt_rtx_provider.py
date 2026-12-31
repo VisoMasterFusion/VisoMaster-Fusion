@@ -15,22 +15,58 @@ def nvidia_machine(monkeypatch):
     monkeypatch.setattr(platform_support, "has_tensorrt", lambda: True)
     monkeypatch.setattr(platform_support, "has_coreml", lambda: False)
     monkeypatch.setattr(platform_support, "supports_trt_bf16", lambda gpu_id=0: True)
+    monkeypatch.setattr(trt_rtx, "can_use", lambda gpu_id: True)
 
 
-def test_offered_after_tensorrt_only_when_installed(monkeypatch, nvidia_machine):
+def test_default_only_when_installed(monkeypatch, nvidia_machine):
     monkeypatch.setattr(trt_rtx, "is_installed", lambda: True)
     offered = platform_support.available_execution_providers()
-    assert offered[:3] == ["TensorRT", "TensorRT-Engine", "TensorRT-RTX"]
-    assert platform_support.default_execution_provider() == "TensorRT"
+    assert offered[:3] == ["TensorRT-RTX", "TensorRT", "TensorRT-Engine"]
+    assert platform_support.default_execution_provider() == "TensorRT-RTX"
+    assert platform_support.default_torch_device() == "cuda:0"
 
     monkeypatch.setattr(trt_rtx, "is_installed", lambda: False)
     assert "TensorRT-RTX" not in platform_support.available_execution_providers()
+    assert platform_support.default_execution_provider() == "TensorRT"
 
 
 def test_not_offered_on_the_rtx_20_series(monkeypatch, nvidia_machine):
     monkeypatch.setattr(trt_rtx, "is_installed", lambda: True)
     monkeypatch.setattr(platform_support, "supports_trt_bf16", lambda gpu_id=0: False)
     assert "TensorRT-RTX" not in platform_support.available_execution_providers()
+    assert platform_support.default_execution_provider() == "TensorRT"
+
+
+def test_plugin_is_not_loaded_on_the_rtx_20_series(monkeypatch, nvidia_machine):
+    loaded = []
+    monkeypatch.setattr(trt_rtx, "is_installed", lambda: True)
+    monkeypatch.setattr(trt_rtx, "can_use", loaded.append)
+    monkeypatch.setattr(platform_support, "supports_trt_bf16", lambda gpu_id=0: False)
+    platform_support.available_execution_providers()
+    assert not loaded
+
+
+@pytest.mark.parametrize("broken", ["_register", "_gpu_device"])
+def test_not_offered_when_the_plugin_does_not_work(monkeypatch, capsys, broken):
+    def fail(*args):
+        raise RuntimeError("driver too old")
+
+    monkeypatch.setattr(platform_support, "has_cuda", lambda: True)
+    monkeypatch.setattr(platform_support, "has_tensorrt", lambda: True)
+    monkeypatch.setattr(platform_support, "has_coreml", lambda: False)
+    monkeypatch.setattr(platform_support, "supports_trt_bf16", lambda gpu_id=0: True)
+    monkeypatch.setattr(trt_rtx, "is_installed", lambda: True)
+    monkeypatch.setattr(trt_rtx, "_register", lambda: None)
+    monkeypatch.setattr(trt_rtx, "_gpu_device", lambda gpu_id: object())
+    monkeypatch.setattr(trt_rtx, broken, fail)
+    trt_rtx.can_use.cache_clear()
+    try:
+        for _ in range(2):
+            offered = platform_support.available_execution_providers()
+            assert offered == ["TensorRT", "TensorRT-Engine", "CUDA", "CPU"]
+    finally:
+        trt_rtx.can_use.cache_clear()
+    assert capsys.readouterr().out.count("driver too old") == 1  # Said once
 
 
 def test_offered_for_the_gpu_that_visomaster_uses(monkeypatch, nvidia_machine):
@@ -40,6 +76,46 @@ def test_offered_for_the_gpu_that_visomaster_uses(monkeypatch, nvidia_machine):
     )
     assert "TensorRT-RTX" not in platform_support.available_execution_providers(0)
     assert "TensorRT-RTX" in platform_support.available_execution_providers(1)
+    assert platform_support.default_execution_provider(0) == "TensorRT"
+    assert platform_support.default_execution_provider(1) == "TensorRT-RTX"
+    assert platform_support.default_torch_device(1) == "cuda:1"
+
+
+@pytest.mark.parametrize("gpu_id, used", [(0, "TensorRT"), (1, "TensorRT-RTX")])
+def test_unknown_saved_provider_becomes_the_default_of_the_gpu(
+    monkeypatch, nvidia_machine, gpu_id, used
+):
+    from unittest.mock import MagicMock
+
+    from app.ui.widgets.actions import control_actions
+
+    monkeypatch.setattr(trt_rtx, "is_installed", lambda: True)
+    monkeypatch.setattr(platform_support, "supports_trt_bf16", lambda gpu=0: gpu == 1)
+    monkeypatch.setattr(control_actions, "clear_gpu_memory", lambda window: None)
+    monkeypatch.setattr(control_actions, "cancel_restorer_update", lambda window: None)
+    window = MagicMock(gpu_id=gpu_id, control={"ProvidersPrioritySelection": "CoreML"})
+    window._batch_update_in_progress = False
+    control_actions.change_execution_provider(window)
+    window.function_worker.switch_providers_priority.assert_called_once_with(used)
+    assert window.control["ProvidersPrioritySelection"] == used
+
+
+def test_models_processor_starts_with_the_tensorrt_providers(
+    monkeypatch, nvidia_machine
+):
+    from app.processors.models_processor import ModelsProcessor
+
+    monkeypatch.setattr(trt_rtx, "is_installed", lambda: True)
+    processor = SimpleNamespace(gpu_id=0, trt_ep_options={}, cuda_ep_options={})
+    names = [
+        provider[0] if isinstance(provider, tuple) else provider
+        for provider in ModelsProcessor._default_providers(processor)
+    ]
+    assert names == [
+        "TensorrtExecutionProvider",
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider",
+    ]
 
 
 def test_not_installed_when_onnxruntime_cannot_load_plugins(monkeypatch):
@@ -1073,7 +1149,7 @@ def test_gpen_blur_is_rewritten_in_both_forms(grouped_before, grouped_after):
 
 
 def test_a_changed_file_is_reported(tmp_path, capsys):
-    """After "Optimize Models", the rewritten models no longer match their file."""
+    """When a rewritten model file differs from its official hash, warn the user."""
     from app.helpers.integrity_checker import get_file_hash
 
     file = tmp_path / "model.onnx"
@@ -1083,7 +1159,7 @@ def test_a_changed_file_is_reported(tmp_path, capsys):
     assert not ask("GPENBFR1024", "fp16", str(file), official)
     file.write_bytes(b"changed file")
     assert ask("GPENBFR1024", "fp16", str(file), official)
-    assert "Revert to Original Models" in capsys.readouterr().out
+    assert "Check / Update Models" in capsys.readouterr().out
     assert not ask("Inswapper128", "fp16", str(file), official)  # never rewritten
 
 

@@ -179,8 +179,7 @@ class FunctionWorker:
         provider_name = self.mp.provider_name
         generation = self._ort_shrink_generation
         if (
-            provider_name
-            not in {"CUDA", "TensorRT", "TensorRT-Engine", "TensorRT-RTX"}
+            provider_name not in {"CUDA", "TensorRT", "TensorRT-Engine", "TensorRT-RTX"}
             or generation == 0
         ):
             return None
@@ -1385,6 +1384,8 @@ class FunctionWorker:
         limited_cfg_enabled: bool = False,
         cfg_interval_end: float = 0.6,
         blend_dst: Optional[np.ndarray] = None,
+        denoiser_full_restore_t_start: int = 900,
+        denoiser_schedule: str = "Default",
     ) -> torch.Tensor:
         return self.face_denoiser.apply_denoiser_unet(
             image_cxhxw_uint8=image_cxhxw_uint8,
@@ -1404,6 +1405,8 @@ class FunctionWorker:
             limited_cfg_enabled=limited_cfg_enabled,
             cfg_interval_end=cfg_interval_end,
             blend_dst=blend_dst,
+            denoiser_full_restore_t_start=denoiser_full_restore_t_start,
+            denoiser_schedule=denoiser_schedule,
         )
 
     def run_vae_encoder(

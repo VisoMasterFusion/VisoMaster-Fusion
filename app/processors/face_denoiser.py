@@ -23,6 +23,15 @@ from app.processors.utils.ref_ldm_kv_embedding import KVExtractor
 KV_ALIGNMENT_KEY = "kv_alignment"
 KV_ALIGNMENT_VERSION = "ffhq_512_v2"
 
+DENOISER_SCHEDULE_OPTIONS: tuple[str, ...] = (
+    "Default",
+    "Uniform",
+    "Trailing",
+    "Log-SNR",
+    "Karras",
+    "Quad",
+)
+
 
 class FaceDenoiser:
     """
@@ -191,6 +200,96 @@ class FaceDenoiser:
         sub_lambdas = lambdas[lo : hi + 1]
         raw = [lo + int(np.argmin(np.abs(sub_lambdas - l_val))) for l_val in lam_grid]
         steps = np.unique(np.asarray(raw, dtype=np.int64))
+        steps.sort()
+        return steps
+
+    @staticmethod
+    def make_schedule_timesteps(
+        schedule: str,
+        num_steps: int,
+        alphas_cumprod: np.ndarray,
+        *,
+        t_start: int = 900,
+        t_end: int = 1,
+        use_dpm2m: bool = False,
+        verbose: bool = False,
+    ) -> np.ndarray:
+        """Build strictly ascending DDPM timestep indices for Full Restore sampling.
+
+        Supported schedules:
+        - ``"Default"``: ``"Log-SNR"`` for DPM++ 2M, ``"Uniform"`` for DDIM.
+        - ``"Uniform"``: linear spacing across the active timestep range.
+        - ``"Trailing"``: top-anchored backward stride (Diffusers trailing / SGM-Uniform).
+        - ``"Log-SNR"``: uniform spacing in log-SNR (lambda).
+        - ``"Karras"``: EDM sigma-power spacing (rho=7) emphasizing low-noise detail.
+        - ``"Quad"``: quadratic spacing concentrating steps toward low noise.
+        """
+        sched = str(schedule or "Default").strip()
+        if sched not in DENOISER_SCHEDULE_OPTIONS:
+            sched = "Default"
+        if sched == "Default":
+            sched = "Log-SNR" if use_dpm2m else "Uniform"
+
+        num_ddpm = len(alphas_cumprod)
+        hi = max(0, min(int(t_start), num_ddpm - 1))
+        lo = max(0, min(int(t_end), hi))
+        n = max(1, min(int(num_steps), hi - lo + 1))
+        if n == 1:
+            return np.array([hi], dtype=np.int64)
+
+        if sched == "Log-SNR":
+            return FaceDenoiser.make_dpm_timesteps(
+                num_steps=n,
+                alphas_cumprod=alphas_cumprod,
+                t_start=hi,
+                t_end=lo,
+            )
+
+        if sched == "Uniform":
+            if not use_dpm2m and hi == 900:
+                return FaceDenoiser.make_ddim_timesteps(
+                    ddim_discr_method="uniform",
+                    num_ddim_timesteps=int(num_steps),
+                    num_ddpm_timesteps=num_ddpm,
+                    verbose=verbose,
+                )
+            steps = np.unique(np.round(np.linspace(lo, hi, n)).astype(np.int64))
+            steps.sort()
+            return steps
+
+        if sched == "Trailing":
+            step_ratio = (hi + 1) / float(n)
+            raw = np.round(hi - np.arange(n, dtype=np.float64) * step_ratio).astype(
+                np.int64
+            )
+            raw = np.clip(raw, lo, hi)
+            steps = np.unique(raw)
+            steps.sort()
+            return steps
+
+        if sched == "Karras":
+            ac = np.clip(alphas_cumprod, 1e-8, 1.0 - 1e-8)
+            sigmas = np.sqrt((1.0 - ac) / ac)
+            rho = 7.0
+            inv_rho = 1.0 / rho
+            s_min = float(sigmas[lo])
+            s_max = float(sigmas[hi])
+            ramp = np.linspace(0.0, 1.0, n, dtype=np.float64)
+            sigma_grid = (
+                s_min**inv_rho + ramp * (s_max**inv_rho - s_min**inv_rho)
+            ) ** rho
+            sub_sigmas = sigmas[lo : hi + 1]
+            raw = [
+                lo + int(np.argmin(np.abs(sub_sigmas - s_val))) for s_val in sigma_grid
+            ]
+            steps = np.unique(np.asarray(raw, dtype=np.int64))
+            steps.sort()
+            return steps
+
+        # "Quad": quadratic spacing anchored to [lo, hi]
+        ramp = np.linspace(0.0, 1.0, n, dtype=np.float64) ** 2
+        raw = np.round(lo + (hi - lo) * ramp).astype(np.int64)
+        steps = np.unique(raw)
         steps.sort()
         return steps
 
@@ -432,6 +531,8 @@ class FaceDenoiser:
         limited_cfg_enabled: bool = False,
         cfg_interval_end: float = 0.6,
         blend_dst: Optional[np.ndarray] = None,
+        denoiser_full_restore_t_start: int = 900,
+        denoiser_schedule: str = "Default",
     ) -> torch.Tensor:
         """
         Runs the Diffusion-based Denoiser/Restorer (ReF-LDM).
@@ -719,10 +820,18 @@ class FaceDenoiser:
         elif denoiser_mode in FULL_RESTORE_MODES:
             use_dpm2m: bool = denoiser_mode == "Full Restore (DPM++ 2M)"
             num_ddpm_timesteps: int = self.alphas_cumprod_np.shape[0]
+            effective_t_start: int = max(
+                1, min(int(denoiser_full_restore_t_start), num_ddpm_timesteps - 1)
+            )
+            effective_schedule: str = str(denoiser_schedule or "Default").strip()
+            if effective_schedule not in DENOISER_SCHEDULE_OPTIONS:
+                effective_schedule = "Default"
             ddim_cache_key = (
                 "dpm2m" if use_dpm2m else "ddim",
+                effective_schedule,
                 int(denoiser_ddim_steps),
                 0.0 if use_dpm2m else round(float(denoiser_ddim_eta), 6),
+                effective_t_start,
                 str(self.models_processor.device),
             )
             cached_schedule = None
@@ -800,9 +909,13 @@ class FaceDenoiser:
                     ddim_dir_coeffs_view = faceutil._cache_wait_and_record(dir_coeffs_e)
                     timesteps_gpu = faceutil._cache_wait_and_record(ts_gpu_e)
             elif use_dpm2m:
-                _dpm_asc_np: np.ndarray = self.make_dpm_timesteps(
+                _dpm_asc_np: np.ndarray = self.make_schedule_timesteps(
+                    schedule=effective_schedule,
                     num_steps=denoiser_ddim_steps,
                     alphas_cumprod=self.alphas_cumprod_np,
+                    t_start=effective_t_start,
+                    use_dpm2m=True,
+                    verbose=DEBUG_DENOISER,
                 )
                 time_range_ddpm_indices = np.flip(_dpm_asc_np).copy()
                 n_steps = len(time_range_ddpm_indices)
@@ -888,12 +1001,25 @@ class FaceDenoiser:
                             self._ddim_schedule_cache.popitem(last=False)
                         self._ddim_schedule_cache[ddim_cache_key] = dpm_entry
             else:
-                _ddim_raw_ddpm_timesteps_np: np.ndarray = self.make_ddim_timesteps(
-                    ddim_discr_method="uniform",
-                    num_ddim_timesteps=denoiser_ddim_steps,
-                    num_ddpm_timesteps=num_ddpm_timesteps,
-                    verbose=DEBUG_DENOISER,
-                )
+                if (
+                    effective_schedule in ("Default", "Uniform")
+                    and effective_t_start == 900
+                ):
+                    _ddim_raw_ddpm_timesteps_np: np.ndarray = self.make_ddim_timesteps(
+                        ddim_discr_method="uniform",
+                        num_ddim_timesteps=max(1, int(denoiser_ddim_steps)),
+                        num_ddpm_timesteps=num_ddpm_timesteps,
+                        verbose=DEBUG_DENOISER,
+                    )
+                else:
+                    _ddim_raw_ddpm_timesteps_np = self.make_schedule_timesteps(
+                        schedule=effective_schedule,
+                        num_steps=denoiser_ddim_steps,
+                        alphas_cumprod=self.alphas_cumprod_np,
+                        t_start=effective_t_start,
+                        use_dpm2m=False,
+                        verbose=DEBUG_DENOISER,
+                    )
                 _ddim_sigmas_np, _ddim_alphas_np, _ddim_alphas_prev_np = (
                     self.make_ddim_sampling_parameters(
                         alphacums=self.alphas_cumprod_np,
@@ -981,11 +1107,20 @@ class FaceDenoiser:
                 generator=rng,
             )
 
-            if COARSE_GRAIN_LAMBDA > 0.0:
+            if effective_t_start < 900:
                 init_step_idx: int = int(time_range_ddpm_indices[0])
                 init_alpha_val: float = float(self.alphas_cumprod_np[init_step_idx])
                 init_sqrt_a: float = math.sqrt(init_alpha_val)
-                init_sqrt_one_minus_a: float = math.sqrt(1.0 - init_alpha_val)
+                init_sqrt_one_minus_a: float = math.sqrt(max(0.0, 1.0 - init_alpha_val))
+                current_latent_xt_scaled = (
+                    lq_latent_x0_scaled_for_unet * init_sqrt_a
+                    + noise_init * init_sqrt_one_minus_a
+                )
+            elif COARSE_GRAIN_LAMBDA > 0.0:
+                init_step_idx = int(time_range_ddpm_indices[0])
+                init_alpha_val = float(self.alphas_cumprod_np[init_step_idx])
+                init_sqrt_a = math.sqrt(init_alpha_val)
+                init_sqrt_one_minus_a = math.sqrt(1.0 - init_alpha_val)
                 sdedit_init: torch.Tensor = (
                     lq_latent_x0_scaled_for_unet * init_sqrt_a
                     + noise_init * init_sqrt_one_minus_a

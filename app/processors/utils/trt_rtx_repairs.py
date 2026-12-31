@@ -188,9 +188,9 @@ def _fp32_nodes(graph: Any) -> list[str]:
     They are the style network, and each weight normalisation (from the squares to
     the product that applies the norm). The noise layers fit, but TensorRT RTX gives
     them wrong values in FP16: a plain background changes colour in a square around
-    the face. GPEN names them; GFPGAN adds a stored one-channel picture. The
-    launcher's "Optimize Models" merges the layers of the style network into Gemm
-    nodes without a name: these get one here.
+    the face. GPEN names them; GFPGAN adds a stored one-channel picture. Externally
+    simplified models can merge the layers of the style network into Gemm nodes
+    without a name: these get one here.
     """
     for index, node in enumerate(graph.node):
         node.name = node.name or f"unnamed_{index}"

@@ -431,6 +431,12 @@ class PipelineProcessor:
             f"DenoiserModeSelection{pass_suffix}", "Single Step (Fast)"
         )
         ddim_steps_val = int(control.get(f"DenoiserDDIMStepsSlider{pass_suffix}", 20))
+        full_restore_t_start_val = int(
+            control.get(f"DenoiserFullRestoreStartTimestepSlider{pass_suffix}", 900)
+        )
+        denoiser_schedule_val = str(
+            control.get(f"DenoiserScheduleSelection{pass_suffix}", "Default")
+        )
         cfg_scale_val = float(
             control.get(f"DenoiserCFGScaleDecimalSlider{pass_suffix}", 1.0)
         )
@@ -482,24 +488,52 @@ class PipelineProcessor:
                     effective_blend_dst = cand_dst
                     break
 
-        denoised_image = self.worker.function_worker.apply_denoiser_unet(
-            image_tensor_cxhxw_uint8,
-            reference_kv_map=kv_map,
-            use_reference_exclusive_path=use_exclusive_path,
-            denoiser_mode=denoiser_mode_val,
-            base_seed=denoiser_seed_from_slider_val,
-            denoiser_single_step_t=single_step_t_val,
-            denoiser_ddim_steps=ddim_steps_val,
-            denoiser_cfg_scale=cfg_scale_val,
-            latent_sharpening_strength=sharpen_val,
-            enable_color_correction=enable_color,
-            color_mask=color_mask,
-            coarse_grain_reduction=coarse_grain_reduction_val,
-            micro_grain_strength=micro_grain_val,
-            limited_cfg_enabled=limited_cfg_enabled_val,
-            cfg_interval_end=cfg_interval_end_val,
-            blend_dst=effective_blend_dst,
-        )
+        try:
+            denoised_image = self.worker.function_worker.apply_denoiser_unet(
+                image_tensor_cxhxw_uint8,
+                reference_kv_map=kv_map,
+                use_reference_exclusive_path=use_exclusive_path,
+                denoiser_mode=denoiser_mode_val,
+                base_seed=denoiser_seed_from_slider_val,
+                denoiser_single_step_t=single_step_t_val,
+                denoiser_ddim_steps=ddim_steps_val,
+                denoiser_cfg_scale=cfg_scale_val,
+                latent_sharpening_strength=sharpen_val,
+                enable_color_correction=enable_color,
+                color_mask=color_mask,
+                coarse_grain_reduction=coarse_grain_reduction_val,
+                micro_grain_strength=micro_grain_val,
+                limited_cfg_enabled=limited_cfg_enabled_val,
+                cfg_interval_end=cfg_interval_end_val,
+                blend_dst=effective_blend_dst,
+                denoiser_full_restore_t_start=full_restore_t_start_val,
+                denoiser_schedule=denoiser_schedule_val,
+            )
+        except TypeError as exc:
+            err_msg = str(exc)
+            if (
+                "denoiser_full_restore_t_start" not in err_msg
+                and "denoiser_schedule" not in err_msg
+            ):
+                raise
+            denoised_image = self.worker.function_worker.apply_denoiser_unet(
+                image_tensor_cxhxw_uint8,
+                reference_kv_map=kv_map,
+                use_reference_exclusive_path=use_exclusive_path,
+                denoiser_mode=denoiser_mode_val,
+                base_seed=denoiser_seed_from_slider_val,
+                denoiser_single_step_t=single_step_t_val,
+                denoiser_ddim_steps=ddim_steps_val,
+                denoiser_cfg_scale=cfg_scale_val,
+                latent_sharpening_strength=sharpen_val,
+                enable_color_correction=enable_color,
+                color_mask=color_mask,
+                coarse_grain_reduction=coarse_grain_reduction_val,
+                micro_grain_strength=micro_grain_val,
+                limited_cfg_enabled=limited_cfg_enabled_val,
+                cfg_interval_end=cfg_interval_end_val,
+                blend_dst=effective_blend_dst,
+            )
 
         denoised_image = torch.clamp(denoised_image, 0, 255)
 
