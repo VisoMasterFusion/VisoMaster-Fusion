@@ -1186,3 +1186,41 @@ def test_plain_cuda_gets_the_rewritten_gpen_only(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(trt_rtx, "_file_in_precision", full_disk)
     assert trt_rtx.file_for_cuda("GPENBFR1024", "gpen.onnx") == "gpen.onnx"
     assert "keeps its original file" in capsys.readouterr().out
+
+
+def test_rtx_profile_options_translates_and_filters_static_inputs(tmp_path):
+    """Static v0.0.3 spatial inputs are stripped; dynamic K/V profiles map to nv_profile_*."""
+    onnx = pytest.importorskip("onnx")
+    from onnx import TensorProto, helper
+
+    x = helper.make_tensor_value_info(
+        "x_noisy_plus_lq_latent", TensorProto.FLOAT, [1, 16, 64, 64]
+    )
+    k = helper.make_tensor_value_info(
+        "input_blocks_4_1_attention_k_ext", TensorProto.FLOAT, [1, 10, 32, "kv_len_32"]
+    )
+    y = helper.make_tensor_value_info("unet_output", TensorProto.FLOAT, [1, 8, 64, 64])
+    graph = helper.make_graph(
+        [helper.make_node("Identity", ["x_noisy_plus_lq_latent"], ["unet_output"])],
+        "unet_profile_test",
+        [x, k],
+        [y],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 20)])
+    model.ir_version = 9
+    path = tmp_path / "unet.onnx"
+    onnx.save(model, str(path))
+
+    translated = trt_rtx._rtx_profile_options(
+        str(path),
+        {
+            "trt_profile_min_shapes": "x_noisy_plus_lq_latent:1x16x64x64,input_blocks_4_1_attention_k_ext:1x10x32x1",
+            "trt_profile_opt_shapes": "x_noisy_plus_lq_latent:1x16x64x64,input_blocks_4_1_attention_k_ext:1x10x32x1024",
+            "trt_profile_max_shapes": "x_noisy_plus_lq_latent:1x16x64x64,input_blocks_4_1_attention_k_ext:1x10x32x16384",
+        },
+    )
+    assert translated == {
+        "nv_profile_min_shapes": "input_blocks_4_1_attention_k_ext:1x10x32x1",
+        "nv_profile_opt_shapes": "input_blocks_4_1_attention_k_ext:1x10x32x1024",
+        "nv_profile_max_shapes": "input_blocks_4_1_attention_k_ext:1x10x32x16384",
+    }

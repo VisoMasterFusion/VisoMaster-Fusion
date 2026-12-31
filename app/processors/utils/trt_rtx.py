@@ -48,6 +48,7 @@ GROUPED_MODELS = frozenset(
         "OSDFaceVAEEncoder",
         "RefLDMVAEEncoder",
         "RefLDMVAEDecoder",
+        "RefLDM_UNET_EXTERNAL_KV",
         "FaceLandmark68",
         "FaceLandmark106",
         "FaceLandmark203",
@@ -484,6 +485,61 @@ def _own_output_memory(session: Any, gpu_id: int) -> Any:
     return session
 
 
+def _rtx_profile_options(
+    onnx_path: str | bytes,
+    profile_options: Mapping[str, str] | None,
+) -> dict[str, str]:
+    """Translate ``trt_profile_*`` / ``nv_profile_*`` maps for TensorRT-RTX.
+
+    Filters shape entries to inputs that actually carry at least one dynamic
+    dimension in ``onnx_path`` so static inputs (e.g. ``x_noisy_plus_lq_latent``
+    in ReF-LDM v0.0.3) never trigger TRT-RTX profile constraint mismatches.
+    """
+    if not profile_options:
+        return {}
+    key_map = {
+        "trt_profile_min_shapes": "nv_profile_min_shapes",
+        "trt_profile_opt_shapes": "nv_profile_opt_shapes",
+        "trt_profile_max_shapes": "nv_profile_max_shapes",
+        "nv_profile_min_shapes": "nv_profile_min_shapes",
+        "nv_profile_opt_shapes": "nv_profile_opt_shapes",
+        "nv_profile_max_shapes": "nv_profile_max_shapes",
+    }
+    dynamic_inputs: set[str] | None = None
+    if isinstance(onnx_path, str) and os.path.isfile(onnx_path):
+        try:
+            import onnx
+
+            graph = onnx.load(onnx_path, load_external_data=False).graph
+            dynamic_inputs = {
+                inp.name
+                for inp in graph.input
+                if any(
+                    not d.HasField("dim_value") or d.dim_value <= 0
+                    for d in inp.type.tensor_type.shape.dim
+                )
+            }
+        except Exception:
+            dynamic_inputs = None
+
+    translated: dict[str, str] = {}
+    for src_key, spec_str in profile_options.items():
+        dst_key = key_map.get(src_key)
+        if not dst_key or not spec_str:
+            continue
+        if dynamic_inputs is None:
+            translated[dst_key] = spec_str
+            continue
+        kept = [
+            entry
+            for entry in spec_str.split(",")
+            if ":" in entry and entry.split(":", 1)[0].strip() in dynamic_inputs
+        ]
+        if kept:
+            translated[dst_key] = ",".join(kept)
+    return translated
+
+
 def create_session(
     model_name: str,
     onnx_path: str | bytes,
@@ -494,6 +550,7 @@ def create_session(
     precision: str = "fp32",
     on_stage: Callable[[str], None] = lambda stage: None,
     alone: Callable[[], AbstractContextManager[Any]] = nullcontext,
+    profile_options: Mapping[str, str] | None = None,
 ) -> Any:
     """Opens a session on TensorRT RTX, with CUDA for the nodes it cannot run.
 
@@ -502,6 +559,7 @@ def create_session(
     ``precision`` is the one the model computes in: fp16 or fp32.
     ``on_stage`` receives a short text at each step, for a progress window.
     ``alone`` keeps the other models from running while this one is recorded.
+    ``profile_options`` supplies optional dynamic-shape min/opt/max profiles.
     Raises when the plugin or the model cannot be used; callers fall back to CUDA.
     """
     import onnxruntime
@@ -532,14 +590,18 @@ def create_session(
         onnx_path = _file_in_precision(
             model_name, onnx_path, cache_dir, precision, gpu_id
         )
+    options.update(_rtx_profile_options(onnx_path, profile_options))
     on_stage("Building the TensorRT RTX engine...")
 
-    def open_session() -> Any:
+    def open_session(with_graph: bool | None = None) -> Any:
+        ep_options = dict(options)
+        if with_graph is not None:
+            ep_options["enable_cuda_graph"] = "1" if with_graph else "0"
         session_options = onnxruntime.SessionOptions()
         configure(session_options)
         for size_name, size in FIXED_SIZES.get(model_name, {}).items():
             session_options.add_free_dimension_override_by_name(size_name, size)
-        session_options.add_provider_for_devices([device], options)
+        session_options.add_provider_for_devices([device], ep_options)
         session_options.add_provider("CUDAExecutionProvider", cuda)
         session = onnxruntime.InferenceSession(onnx_path, sess_options=session_options)
         if EP_NAME not in session.get_providers():
@@ -549,9 +611,13 @@ def create_session(
     if grouped and stream_handle is not None:
         try:
             return grouped_launch.group_launches(
-                open_session(), gpu_id, int(stream_handle), alone
+                open_session(with_graph=True),
+                gpu_id,
+                int(stream_handle),
+                alone,
+                open_plain=lambda: open_session(with_graph=False),
             )
         except Exception as error:
             print(f"[WARN] {model_name} runs without a CUDA graph: {error}")
         options["enable_cuda_graph"] = "0"
-    return _own_output_memory(open_session(), gpu_id)
+    return _own_output_memory(open_session(with_graph=False), gpu_id)

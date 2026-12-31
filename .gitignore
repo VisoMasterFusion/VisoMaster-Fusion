@@ -34,6 +34,7 @@ model_assets/liveportrait_onnx/*.trt
 !model_assets/mouth_action_detector/model.onnx
 model_assets/osdface/*.data
 model_assets/osdface/*.zip*
+model_assets/ref-ldm_embedding/*.pt
 model_assets/reference_kv_data/
 model_assets/torch_compile_cache
 output/
