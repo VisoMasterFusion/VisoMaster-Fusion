@@ -274,6 +274,56 @@ class TestComposeDrivenKeypoints:
             compose(MODE_REPLACEMENT, 0.0), compose(MODE_REPLACEMENT, 1.0), atol=1e-6
         )
 
+    def test_advanced_vectorized_weights_match_index_reference_and_clear_cache(self):
+        recast = _make_recast()
+        info = recast.build_source_info(_torch_motion(19))
+        exp_s = info["exp"]
+        exp_d = _torch_motion(211)["exp"]
+
+        params = dict(
+            factor=0.85,
+            eye_driving_weight=0.9,
+            lip_driving_weight=0.75,
+            brows_driving_weight=0.6,
+            cheeks_driving_weight=0.25,
+            jaw_driving_weight=0.15,
+            structural_blend=0.35,
+        )
+        got = recast.compose_driven_keypoints(info, exp_d, mode=MODE_ADVANCED, **params)
+
+        # Reference per-index calculation
+        s_c = exp_s[:, PerformRecast.PURE_STRUCT_INDICES, :].mean(dim=1, keepdim=True)
+        d_c = exp_d[:, PerformRecast.PURE_STRUCT_INDICES, :].mean(dim=1, keepdim=True)
+        delta = (exp_d + (s_c - d_c)) - exp_s
+        w = torch.zeros((1, NUM_KP, 1), dtype=exp_s.dtype)
+        w[:, PerformRecast.PURE_STRUCT_INDICES, 0] = (
+            params["structural_blend"] * params["factor"]
+        )
+        w[:, PerformRecast.MOUTH_INDICES, 0] = (
+            params["lip_driving_weight"] * params["factor"]
+        )
+        w[:, PerformRecast.EYE_INDICES, 0] = (
+            params["eye_driving_weight"] * params["factor"]
+        )
+        w[:, PerformRecast.BROWS_INDICES, 0] = (
+            params["brows_driving_weight"] * params["factor"]
+        )
+        w[:, PerformRecast.CHEEKS_INDICES, 0] = (
+            params["cheeks_driving_weight"] * params["factor"]
+        )
+        w[:, PerformRecast.JAW_INDICES, 0] = (
+            params["jaw_driving_weight"] * params["factor"]
+        )
+        w3 = torch.cat([w, w, torch.zeros_like(w)], dim=-1)
+        kp_e = info["kp"] + (exp_s + delta * w3)
+        expected = (kp_e @ info["R"].mT) * info["scale"].unsqueeze(1) + info[
+            "t"
+        ].unsqueeze(1)
+        assert torch.allclose(got, expected, atol=1e-6)
+        assert len(PerformRecast._region_basis_cache) > 0
+        PerformRecast.clear_caches()
+        assert len(PerformRecast._region_basis_cache) == 0
+
     def test_replacement_default_weights_match_legacy_constants(self):
         """Default weights (0.7 eyes / 0.8 lips) reproduce the original
         hardcoded 0.3/0.7 and 0.2/0.8 blend exactly."""

@@ -46,7 +46,13 @@ from app.processors.utils import gpu_memory
 from app.processors.utils import grouped_launch
 from app.processors.utils import platform_support
 from app.processors.utils import trt_rtx
-from app.processors.utils.trt_rtx_repairs import gpen_fp32
+from app.processors.utils.trt_rtx_repairs import (
+    gpen_fp32,
+    performrecast_appearance_fp32,
+    performrecast_motion_fp32,
+    performrecast_spade_fp32,
+    performrecast_warping_fp32,
+)
 
 from PySide6 import QtCore
 
@@ -855,7 +861,13 @@ class ModelsProcessor(QtCore.QObject):
             if os.path.exists(sidecar_path) and (
                 os.path.getmtime(sidecar_path) >= os.path.getmtime(onnx_path)
             ):
-                return sidecar_path
+                # PerformRecastWarpingModule previously wrote a plain shape-inferred
+                # sidecar without constant/grid folding; regenerate once if unstamped.
+                if (
+                    model_name != "PerformRecastWarpingModule"
+                    or read_ctx_metadata(sidecar_path).get("vmf_rewritten") == "1"
+                ):
+                    return sidecar_path
 
             print(f"[INFO] Preparing TensorRT-ready ONNX ({step}) for {model_name}...")
             # This shape-inference pass can take a noticeable amount of time for
@@ -883,7 +895,19 @@ class ModelsProcessor(QtCore.QObject):
                 )
 
                 if rewritten:
-                    model = gpen_fp32(onnx_path)
+                    if model_name == "PerformRecastSpadeGenerator":
+                        model = performrecast_spade_fp32(onnx_path)
+                    elif model_name == "PerformRecastAppearanceFeatureExtractor":
+                        model = performrecast_appearance_fp32(onnx_path)
+                    elif model_name == "PerformRecastMotionExtractor":
+                        model = performrecast_motion_fp32(onnx_path)
+                    elif model_name == "PerformRecastWarpingModule":
+                        model = performrecast_warping_fp32(onnx_path)
+                    else:
+                        model = gpen_fp32(onnx_path)
+                    prop = model.metadata_props.add()
+                    prop.key = "vmf_rewritten"
+                    prop.value = "1"
                 else:
                     model = onnx.load(onnx_path)
                     # Pin the dynamic 'batch' axis to 1 so symbolic dims (e.g.
@@ -1213,9 +1237,7 @@ class ModelsProcessor(QtCore.QObject):
         With the TensorRT-RTX provider every precision is fixed: the one its
         models were compared at, and the default one for those left on TensorRT.
         """
-        is_rtx_provider = (
-            getattr(self, "provider_name", None) == trt_rtx.PROVIDER_NAME
-        )
+        is_rtx_provider = getattr(self, "provider_name", None) == trt_rtx.PROVIDER_NAME
         if is_rtx_provider and model_name in trt_rtx_models:
             return trt_rtx_models[model_name]
 
@@ -1228,9 +1250,7 @@ class ModelsProcessor(QtCore.QObject):
             else True
         )
         prefs = (
-            None
-            if is_rtx_provider
-            else getattr(self, "precision_preferences", None)
+            None if is_rtx_provider else getattr(self, "precision_preferences", None)
         )
         explicit_override = None
         if prefs is not None and hasattr(prefs, "get_model_precision"):
@@ -2688,7 +2708,9 @@ class ModelsProcessor(QtCore.QObject):
 
         # Decompose compound pipelines into atomic ONNX sessions
         if canonical_name in compound_models_mapping:
-            if any(map(self._is_build_refused, compound_models_mapping[canonical_name])):
+            if any(
+                map(self._is_build_refused, compound_models_mapping[canonical_name])
+            ):
                 return None  # Do not load the other parts for nothing
             compound_sessions = {}
             newly_loaded: list[str] = []

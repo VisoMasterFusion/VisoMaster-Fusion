@@ -537,6 +537,9 @@ trt_rtx_models: dict[str, str] = {
     "XSeg": "fp32",
     "MODNet": "fp16",
     "LivePortraitMotionExtractor": "fp32",
+    "PerformRecastAppearanceFeatureExtractor": "fp16",
+    "PerformRecastMotionExtractor": "fp32",
+    "PerformRecastSpadeGenerator": "fp16",
     "PerformRecastWarpingModule": "fp16",
     "RefLDMVAEEncoder": "fp16",
     "RefLDMVAEDecoder": "fp16",
@@ -624,16 +627,19 @@ trt_context_memory_sharing_models = [
 # chains PyTorch generates are what defeat plain inference here, so the symbolic
 # pass is required.
 #
-# GPEN gets the same kind of sidecar, but rewritten (see ``gpen_fp32``): its engine
-# runs 15 to 20 % faster and gives the same pictures.
+# GPEN and PerformRecast get the same kind of sidecar, rewritten to a faster
+# static-weight / static-shape form (see ``gpen_fp32`` and ``performrecast_*_fp32``).
 tensorrt_rewritten_models = [
     "GPENBFR256",
     "GPENBFR512",
     "GPENBFR1024",
     "GPENBFR2048",
+    "PerformRecastAppearanceFeatureExtractor",
+    "PerformRecastMotionExtractor",
+    "PerformRecastSpadeGenerator",
+    "PerformRecastWarpingModule",
 ]
 tensorrt_shape_infer_models = [
-    "PerformRecastWarpingModule",
     "AlphaFace",
     *tensorrt_rewritten_models,
 ]

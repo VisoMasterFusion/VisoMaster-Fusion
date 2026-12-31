@@ -55,6 +55,9 @@ GROUPED_MODELS = frozenset(
         "YoloFace8n",
         "YoloFace12nVR180",
         "LivePortraitMotionExtractor",
+        "PerformRecastAppearanceFeatureExtractor",
+        "PerformRecastMotionExtractor",
+        "PerformRecastSpadeGenerator",
         "PerformRecastWarpingModule",
         "XSeg",
         "Occluder",
@@ -68,7 +71,7 @@ SERIALIZE_LIMIT = 1_900_000_000  # bytes of weights; protobuf stops at 2 GB
 
 # Raise the number of a kind when the code that makes it changes its result: the copies
 # on users' disks are then made again. Version 1 has no mark in the file name.
-COPY_VERSIONS = {"fp16": 1, "fp16_repaired": 4, "fp32": 1, "fp32_repaired": 1}
+COPY_VERSIONS = {"fp16": 1, "fp16_repaired": 5, "fp32": 1, "fp32_repaired": 2}
 
 # Sizes that are variable in the file but constant in VisoMaster (512 px faces).
 # TensorRT RTX refuses these graphs, or crashes, while they are left variable.
@@ -92,6 +95,9 @@ FIXED_SIZES: dict[str, dict[str, int]] = {
     "OSDFaceVAEDecoder": {"batch": 1},
     "MODNet": {"batch_size": 1, "height": 512, "width": 512},
     "combo_relu3_3_relu3_1": {"batch_size": 1},
+    "PerformRecastAppearanceFeatureExtractor": {"batch": 1},
+    "PerformRecastMotionExtractor": {"batch": 1},
+    "PerformRecastSpadeGenerator": {"batch": 1},
     "PerformRecastWarpingModule": {"batch": 1},
     "RefLDMVAEEncoder": {"batch_size": 1, "height": 512, "width": 512},
     "RefLDMVAEDecoder": {"batch_size": 1, "latent_height": 64, "latent_width": 64},
@@ -338,10 +344,9 @@ def _file_in_precision(
     if precision == "fp16":
         # A converted copy is about half the size of the model: nothing to check then.
         copy = _copy_path(onnx_path, cache_dir, "fp16")
-        converted = (
-            os.path.isfile(copy)
-            and os.path.getsize(copy) < 0.9 * os.path.getsize(onnx_path)
-        )
+        converted = os.path.isfile(copy) and os.path.getsize(
+            copy
+        ) < 0.9 * os.path.getsize(onnx_path)
         if not converted and mostly_fp16(
             onnx.load(onnx_path, load_external_data=False)
         ):
