@@ -903,25 +903,53 @@ class FaceRestorers:
             with cache_lock:
                 zero_cache.clear()
 
-    def _get_ref_ldm_input_names(self, ort_session: Any) -> frozenset[str]:
-        """Caches all input names of a RefLDM UNet session for v0.0.1 / v0.0.3 compatibility."""
+    def _get_ref_ldm_session_inputs(
+        self, ort_session: Any
+    ) -> Tuple[frozenset[str], Dict[str, Tuple[int, ...]]]:
+        """Inspects ``ort_session.get_inputs()`` once and caches both input names and K/V specs."""
         cache_lock = getattr(self, "_ref_ldm_cache_lock", None)
         name_cache = getattr(self, "_ref_ldm_input_name_cache", None)
-        if cache_lock is not None and name_cache is not None:
+        spec_cache = getattr(self, "_ref_ldm_kv_spec_cache", None)
+        if cache_lock is not None and name_cache is not None and spec_cache is not None:
             try:
                 with cache_lock:
-                    cached = name_cache.get(ort_session)
-                if cached is not None:
-                    return cached
+                    cached_names = name_cache.get(ort_session)
+                    cached_specs = spec_cache.get(ort_session)
+                if cached_names is not None and cached_specs is not None:
+                    return cached_names, cached_specs
             except TypeError:
                 pass
-        names = frozenset(inp.name for inp in ort_session.get_inputs())
-        if cache_lock is not None and name_cache is not None:
+
+        onnx_model_inputs = ort_session.get_inputs()
+        names = frozenset(inp.name for inp in onnx_model_inputs)
+        specs: Dict[str, Tuple[int, ...]] = {}
+        for inp in onnx_model_inputs:
+            if not (inp.name.endswith("_k_ext") or inp.name.endswith("_v_ext")):
+                continue
+            resolved: list[int] = []
+            for idx, dim in enumerate(inp.shape):
+                if isinstance(dim, int) and dim > 0:
+                    resolved.append(dim)
+                elif idx == 3:
+                    resolved.append(self._ref_ldm_single_source_tokens(inp.name))
+                else:
+                    resolved.append(1)
+            specs[inp.name] = tuple(resolved)
+
+        if cache_lock is not None:
             try:
                 with cache_lock:
-                    name_cache[ort_session] = names
+                    if name_cache is not None:
+                        name_cache[ort_session] = names
+                    if spec_cache is not None:
+                        spec_cache[ort_session] = specs
             except TypeError:
                 pass
+        return names, specs
+
+    def _get_ref_ldm_input_names(self, ort_session: Any) -> frozenset[str]:
+        """Caches all input names of a RefLDM UNet session for v0.0.1 / v0.0.3 compatibility."""
+        names, _ = self._get_ref_ldm_session_inputs(ort_session)
         return names
 
     @staticmethod
@@ -965,37 +993,7 @@ class FaceRestorers:
 
     def _get_ref_ldm_kv_specs(self, ort_session: Any) -> Dict[str, Tuple[int, ...]]:
         """Caches RefLDM UNet external K/V input name -> 1-source default shape mapping per ORT session."""
-        cache_lock = getattr(self, "_ref_ldm_cache_lock", None)
-        spec_cache = getattr(self, "_ref_ldm_kv_spec_cache", None)
-        if cache_lock is not None and spec_cache is not None:
-            try:
-                with cache_lock:
-                    cached = spec_cache.get(ort_session)
-                if cached is not None:
-                    return cached
-            except TypeError:
-                pass
-
-        onnx_model_inputs = ort_session.get_inputs()
-        specs: Dict[str, Tuple[int, ...]] = {}
-        for inp in onnx_model_inputs:
-            if not (inp.name.endswith("_k_ext") or inp.name.endswith("_v_ext")):
-                continue
-            resolved: list[int] = []
-            for idx, dim in enumerate(inp.shape):
-                if isinstance(dim, int) and dim > 0:
-                    resolved.append(dim)
-                elif idx == 3:
-                    resolved.append(self._ref_ldm_single_source_tokens(inp.name))
-                else:
-                    resolved.append(1)
-            specs[inp.name] = tuple(resolved)
-        if cache_lock is not None and spec_cache is not None:
-            try:
-                with cache_lock:
-                    spec_cache[ort_session] = specs
-            except TypeError:
-                pass
+        _, specs = self._get_ref_ldm_session_inputs(ort_session)
         return specs
 
     def prepare_ref_ldm_kv_tensors(
