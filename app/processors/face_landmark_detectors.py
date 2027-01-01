@@ -1928,8 +1928,9 @@ class FaceLandmarkDetectors:
     # Reference standard deviation (in 448x448 crop pixels) mapping GLR's
     # per-landmark pixel variance into a [0, 1] per-point certainty signal via
     # ``1 / (1 + var / sigma_ref^2)``. Returned in the scores slot for per-point
-    # inspection, and excluded from the mean-score threshold filter in
-    # run_detect_landmark / FaceDetectors.should_replace_kps5 (same as orformer98).
+    # inspection, and excluded from the slider's mean-score filter in
+    # run_detect_landmark (same as orformer98). FaceDetectors.should_replace_kps5
+    # only applies its own low fixed floor to their mean.
     GLR_CONFIDENCE_SIGMA_REF_PX = 12.0
 
     def detect_face_landmark_glr729(
@@ -1988,3 +1989,39 @@ class FaceLandmarkDetectors:
             pred, scores, use_mean_eyes=use_mean_eyes
         )
         return landmark_5, pred, scores
+
+    def detect_face_landmark_glr729_aligned(
+        self, rgb_512: torch.Tensor
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """Run ``FaceLandmarkGLRSmall`` on an aligned ``[3, 512, 512]`` RGB face (0-255).
+
+        Returns ``(points, sigmas)`` in 512x512 pixels, shapes ``(729, 2)`` and
+        ``(729,)``, or ``None`` if the model gives nothing usable. ``sigmas`` is the
+        model's own doubt on each point.
+        """
+        expected_device = self._normalize_device(self.models_processor.device)
+        face = rgb_512.to(device=expected_device, dtype=torch.float32).unsqueeze(0)
+        # Whole pixel values, as in a real picture: on unrounded values the model is
+        # too sure of itself and its doubt no longer tells a closed eye from an open one.
+        face = (
+            torch.nn.functional.interpolate(face, size=(448, 448), mode="bilinear")
+            .round_()
+            .clamp_(0.0, 255.0)
+            .div_(255.0)
+            .contiguous()
+        )
+        net_outs = self._run_onnx_binding(
+            "FaceLandmarkGLRSmall",
+            {"image": face},
+            ["landmarks_pixel", "landmarks_variances"],
+        )
+        if not net_outs or len(net_outs) < 2:
+            return None
+        points = np.asarray(net_outs[0], dtype=np.float32).reshape((-1, 2))
+        variances = np.asarray(net_outs[1], dtype=np.float32).reshape(-1)
+        if points.shape[0] != 729 or variances.shape[0] != 729:
+            return None
+        if not np.isfinite(points).all():
+            return None
+        scale = 512.0 / 448.0
+        return points * scale, np.sqrt(np.maximum(variances, 0.0)) * scale

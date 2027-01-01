@@ -618,6 +618,8 @@ class FaceDetectors:
 
         return det, kpss_final, score_values
 
+    GLR729_MIN_MEAN_SCORE = 0.30
+
     @staticmethod
     def should_replace_kps5(
         landmark_detect_mode: str,
@@ -639,9 +641,14 @@ class FaceDetectors:
         """
         effective_scores = (
             None
-            if landmark_detect_mode in ("478", "orformer98", "hrffa", "glr729")
+            if landmark_detect_mode in ("478", "orformer98", "hrffa")
             else landmark_scores
         )
+        if landmark_detect_mode == "glr729":
+            # Fixed floor instead of the slider: side views and hidden faces stay well
+            # above it. Below, GLR has lost the face (small, heavily compressed videos)
+            # and the detector's own points are better.
+            min_landmark_score = FaceDetectors.GLR729_MIN_MEAN_SCORE
         if refined_kps5 is not None:
             return faceutil.validate_refined_kps5(
                 refined_kps5,

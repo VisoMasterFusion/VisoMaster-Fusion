@@ -60,6 +60,41 @@ EYES = (
     ),
 )
 
+# Google GNM landmarks (729 points) of the same two eyes: iris outline, eyelid opening.
+GLR_EYES = (
+    (
+        (647, 648, 649, 650, 651, 652, 653, 654),
+        (547, 546, 545, 544, 543, 542, 541, 554, 555, 556, 557),
+        (547, 572, 548, 549, 550, 551, 552, 553, 557),
+    ),
+    (
+        (291, 292, 293, 294, 295, 296, 297, 298),
+        (186, 185, 184, 183, 170, 171, 172, 173, 174, 175, 176),
+        (186, 182, 181, 180, 179, 178, 177, 201, 176),
+    ),
+)
+# The GNM iris outline sits slightly inside the visible iris edge.
+GLR_IRIS_SCALE = 1.11
+# GNM's own doubt on the iris, relative to the eye width: the color fades out between
+# these two values. It rises when the eye closes or is hidden.
+GLR_DOUBT_FADE = (0.035, 0.05)
+
+
+@dataclass(frozen=True, slots=True)
+class _OpeningLimits:
+    """How far an eye must be open to be colored (all ratios of the eyelid opening)."""
+
+    min_px: float
+    min_width: float
+    min_iris: float
+    iris_fade: tuple[float, float]
+    width_fade: tuple[float, float]
+
+
+_OPENING_478 = _OpeningLimits(2.7, 0.105, 0.48, (0.48, 0.95), (0.105, 0.20))
+# GNM follows the eyelids and tells when an eye closes: narrow eyes stay colored.
+_OPENING_GLR = _OpeningLimits(2.0, 0.06, 0.28, (0.28, 0.62), (0.06, 0.14))
+
 LUMA_WEIGHTS = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
 
 PALETTE: dict[str, tuple[int, int, int]] = {
@@ -92,6 +127,7 @@ DEFAULTS: dict[str, Any] = {
     "IrisColorSizeSlider": 98,
     "IrisColorPreviewToggle": False,
     "IrisColorAutoFitToggle": True,
+    "IrisColorGNMToggle": False,
     "IrisColorAutoToneToggle": True,
     "IrisColorLightingMatchSlider": 80,
 }
@@ -403,7 +439,16 @@ def build_layout_section() -> dict[str, dict[str, Any]]:
             (
                 "Automatically refines iris position, diameter, pupil size, and eyelid/sclera boundaries "
                 "directly on the 512x512 eye pixels anchored to 478 neural iris landmarks. "
-                "Turn off to use raw 478-landmark geometry."
+                "Turn off to use raw landmark geometry."
+            ),
+        ),
+        "IrisColorGNMToggle": child(
+            "IrisColorGNMToggle",
+            "GNM Eye Tracking",
+            (
+                "Finds the eyes with Google's GNM landmarks instead of the 478 landmarks. "
+                "The color stays on the iris better when the head or the eyes are turned, "
+                "and fades out by itself when the eye closes or is hidden."
             ),
         ),
         "IrisColorAutoToneToggle": child(
@@ -570,7 +615,10 @@ def _bilinear_sample(img: np.ndarray, xs: np.ndarray, ys: np.ndarray) -> np.ndar
 
 
 def _validate_eye_geometry(
-    points: np.ndarray, index: int, ids: tuple[int, ...]
+    points: np.ndarray,
+    index: int,
+    ids: tuple[int, ...],
+    opening: _OpeningLimits = _OPENING_478,
 ) -> (
     tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float, float, float] | None
 ):
@@ -605,7 +653,9 @@ def _validate_eye_geometry(
     normal = (lid[8] - lid[0]) / width
     normal = np.array([-normal[1], normal[0]], dtype=np.float32)
     aperture = abs(float((lid[[13, 12, 11]] - lid[[3, 4, 5]]).mean(0) @ normal))
-    if aperture < max(2.7, width * 0.105, ry * 0.48):
+    if aperture < max(
+        opening.min_px, width * opening.min_width, ry * opening.min_iris
+    ):
         return None
     if (
         cv2.pointPolygonTest(lid.astype(np.float32), tuple(map(float, center)), True)
@@ -613,8 +663,8 @@ def _validate_eye_geometry(
     ):
         return None
 
-    visible = float(_ramp(0.48, 0.95, aperture / ry))
-    visible *= float(_ramp(0.105, 0.20, aperture / width))
+    visible = float(_ramp(*opening.iris_fade, aperture / ry))
+    visible *= float(_ramp(*opening.width_fade, aperture / width))
     if visible < 0.025:
         return None
 
@@ -809,9 +859,10 @@ def _analyze_single_eye(
     frame_number: int | None = None,
     roi_offset: tuple[int, int] = (0, 0),
     compute_quality: bool = True,
+    opening: _OpeningLimits = _OPENING_478,
 ) -> EyeRegion | None:
     """Build a refined 512x512 ``EyeRegion`` using 478 neural iris landmarks plus pixel refinement."""
-    geom = _validate_eye_geometry(points, index, ids)
+    geom = _validate_eye_geometry(points, index, ids, opening)
     if geom is None:
         return None
     lid, center, axis, rx_0, ry_0, width, _aperture, visible = geom
@@ -1285,6 +1336,7 @@ def analyze_eyes(
     frame_number: int | None = None,
     roi_offset: tuple[int, int] = (0, 0),
     compute_quality: bool = True,
+    opening: _OpeningLimits = _OPENING_478,
 ) -> list[EyeRegion]:
     """Analyze visible eyes on a 512x512 RGB image using 478 neural landmarks and optional pixel refinement."""
     if points is None:
@@ -1305,6 +1357,7 @@ def analyze_eyes(
             frame_number=frame_number,
             roi_offset=roi_offset,
             compute_quality=compute_quality,
+            opening=opening,
         )
         if region is not None:
             results.append(region)
@@ -2885,6 +2938,81 @@ def prepare_parameters(
         return prepared if prepared is not None else params
 
 
+def _even_points(line: np.ndarray, count: int) -> np.ndarray:
+    """Return ``count`` points evenly spread along a line of points, ends included."""
+    steps = np.linalg.norm(np.diff(line, axis=0), axis=1)
+    done = np.concatenate(([0.0], np.cumsum(steps)))
+    wanted = np.linspace(0.0, done[-1], count)
+    return np.stack([np.interp(wanted, done, line[:, k]) for k in (0, 1)], axis=1)
+
+
+def glr_to_478(points: np.ndarray) -> np.ndarray:
+    """Write the eyes of the 729 GNM points in the 478-point layout used by this module.
+
+    Only the eyelid openings and the irises are filled; every other point stays at zero.
+    """
+    src = np.asarray(points, dtype=np.float32)
+    out = np.zeros((478, 2), dtype=np.float32)
+    for (index, ids), (iris_ids, upper_ids, lower_ids) in zip(
+        EYES, GLR_EYES, strict=True
+    ):
+        upper, lower = src[list(upper_ids)], src[list(lower_ids)]
+        width = float(np.linalg.norm(upper[-1] - upper[0]))
+        if not width >= 1.0:
+            out[[index, *ids]] = np.nan
+            continue
+        along = (upper[-1] - upper[0]) / width
+        down = np.array([-along[1], along[0]], dtype=np.float32)
+        # Upper lid from corner to corner, then the lower lid back to the start.
+        out[list(ids)] = np.concatenate((_even_points(upper, 9), lower[7:0:-1]))
+
+        iris = src[list(iris_ids)]
+        center = iris.mean(0)
+        spread = iris - center
+        rx = math.sqrt(2.0 * float(((spread @ along) ** 2).mean())) * GLR_IRIS_SCALE
+        ry = math.sqrt(2.0 * float(((spread @ down) ** 2).mean())) * GLR_IRIS_SCALE
+        out[index] = center
+        out[index + 1 : index + 5] = (
+            center + rx * along,
+            center - ry * down,
+            center - rx * along,
+            center + ry * down,
+        )
+    return out
+
+
+def _glr_eye_weights(points_478: np.ndarray, sigmas: np.ndarray) -> list[float]:
+    """Return how far each eye can be trusted (1 = color it, 0 = closed or hidden)."""
+    weights = []
+    for (_index, ids), (iris_ids, *_lids) in zip(EYES, GLR_EYES, strict=True):
+        width = float(np.linalg.norm(points_478[ids[0]] - points_478[ids[8]]))
+        doubt = float(np.mean(sigmas[list(iris_ids)])) / max(width, 1e-3)
+        trusted = math.isfinite(doubt)
+        weights.append(1.0 - float(_ramp(*GLR_DOUBT_FADE, doubt)) if trusted else 0.0)
+    return weights
+
+
+def _detect_glr_eyes(
+    worker: Any, rgb: torch.Tensor
+) -> tuple[np.ndarray, list[float]] | None:
+    """Find the eyes of the swap crop with GNM: 478-layout points and trust per eye."""
+    fw = _get_function_worker(worker)
+    fld = getattr(fw, "face_landmark_detectors", None)
+    if fld is None:
+        return None
+    result = fld.detect_face_landmark_glr729_aligned(rgb)
+    if result is None:
+        return None
+    points = glr_to_478(result[0])
+    weights = _glr_eye_weights(points, result[1])
+    for (index, ids), weight in zip(EYES, weights, strict=True):
+        if weight <= 0.0:
+            # Not a number = this eye is skipped before any pixel work.
+            points[list(ids)] = np.nan
+            points[index : index + 5] = np.nan
+    return points, weights
+
+
 @torch.no_grad()
 def apply(
     rgb: torch.Tensor,
@@ -2919,8 +3047,17 @@ def apply(
         # Reuse validated 478-pt crop landmarks when explicitly provided by a caller;
         # otherwise downsample 512x512 -> 256x256 on the swap's device for GPU
         # FaceLandmark478 aligned inference.
-        points = _is_valid_478_points(kps_478_crop)
-        used_precomputed_478 = points is not None
+        opening = _OPENING_478
+        eye_weights: list[float] | None = None
+        points = None
+        if params.get("IrisColorGNMToggle", DEFAULTS["IrisColorGNMToggle"]):
+            found = _detect_glr_eyes(worker, rgb)
+            if found is not None:
+                points, eye_weights = found
+                opening = _OPENING_GLR
+        if points is None:
+            points = _is_valid_478_points(kps_478_crop)
+        used_precomputed_478 = points is not None and eye_weights is None
         if points is None:
             points = _detect_crop_points()
         if points is None:
@@ -2959,7 +3096,7 @@ def apply(
         if auto_fit:
             bounds: list[tuple[int, int, int, int]] = []
             for ix, ids in EYES:
-                geom = _validate_eye_geometry(points, ix, ids)
+                geom = _validate_eye_geometry(points, ix, ids, opening)
                 if geom is not None:
                     lid, center, _axis, rx_0, ry_0, _w, _ap, _vis = geom
                     bx0, by0, bx1, by1 = _eye_roi_bounds(lid, center, rx_0, ry_0)
@@ -3006,6 +3143,7 @@ def apply(
                 frame_number=frame_num,
                 roi_offset=(ux0, uy0),
                 compute_quality=False,
+                opening=opening,
             )
             if not eye_regions and used_precomputed_478:
                 points = _detect_crop_points()
@@ -3057,6 +3195,7 @@ def apply(
                 scale=scale,
                 auto_fit=False,
                 compute_quality=False,
+                opening=opening,
             )
             if not eye_regions and used_precomputed_478:
                 points = _detect_crop_points()
@@ -3072,6 +3211,9 @@ def apply(
 
         if not eye_regions:
             return rgb
+        if eye_weights is not None:
+            for region in eye_regions:
+                region.alpha = region.alpha * eye_weights[region.eye_index]
 
         iris_profile = (
             params.get("_iris_profile")
@@ -3095,6 +3237,6 @@ def apply(
     except Exception as exc:  # noqa: BLE001
         _log_once(
             "model-error",
-            f"Correction skipped ({type(exc).__name__}: {str(exc)[:150]}). Check FaceLandmark478.",
+            f"Correction skipped ({type(exc).__name__}: {str(exc)[:150]}). Check the eye landmark model.",
         )
         return rgb

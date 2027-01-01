@@ -5312,6 +5312,12 @@ class ModelsProcessor(QtCore.QObject):
                         m.get("IrisColorEnableToggle", False)
                     ):
                         return True
+                elif model_name == "FaceLandmarkGLRSmall":
+                    if (lm_enabled and lm_sel == "glr729") or (
+                        _is_truthy(m.get("IrisColorEnableToggle", False))
+                        and _is_truthy(m.get("IrisColorGNMToggle", False))
+                    ):
+                        return True
                 else:
                     if lm_enabled and landmark_model_mapping.get(lm_sel) == model_name:
                         return True
