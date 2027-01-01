@@ -795,6 +795,7 @@ SETTINGS_LAYOUT_DATA: Any = {
                 "tufa314",
                 "orformer98",
                 "hrffa",
+                "glr729",
             ],
             "default": "203",
             "parentToggle": "LandmarkDetectToggle",
@@ -816,10 +817,14 @@ SETTINGS_LAYOUT_DATA: Any = {
                 "collapse. It runs a DEIMv2-Wholebody49 head detection pass first, so it "
                 "costs one extra inference per frame; if that model is missing it falls "
                 "back to a head box estimated from the face box and gets less "
-                "accurate.\n\n"
-                "All four use their own upright square crop and ignore "
-                "'Detect From Points'. hrffa additionally ignores the 'Landmark Detect "
-                "Score' slider - it reports no per-point confidence."
+                "accurate.\n"
+                "glr729 - Google GNM Landmark Regressor Small (v4.0, ViT Edge XXS), "
+                "729 dense facial and intraoral points at 448x448 with contour "
+                "connection lines. Strong on side profiles, occlusions, and fine "
+                "eye/lip contours. ~0.65 ms/face on TensorRT-RTX (32 MB).\n\n"
+                "All five use their own upright square crop and ignore "
+                "'Detect From Points'. hrffa, orformer98, and glr729 additionally "
+                "ignore the 'Landmark Detect Score' slider."
             ),
             "exec_function": control_actions.handle_landmark_model_selection_change,
             "exec_function_args": ["LandmarkDetectModelSelection"],
@@ -909,7 +914,7 @@ SETTINGS_LAYOUT_DATA: Any = {
             "default": False,
             "parentToggle": "LandmarkDetectToggle",
             "requiredToggleValue": True,
-            "help": "Anchor eye alignment to the rigid inner/outer eye corners with anatomical upward compensation instead of pupils/irises, preventing swap shift during blinks or gaze changes across any head tilt or rotation (supported on 98/106/203/314/478 models; 68/3d68/HRFFA always use calibrated eye corners).",
+            "help": "Anchor eye alignment to the rigid inner/outer eye corners with anatomical upward compensation instead of pupils/irises, preventing swap shift during blinks or gaze changes across any head tilt or rotation (supported on 98/106/203/314/478/729 models; 68/3d68/HRFFA always use calibrated eye corners).",
             "exec_function": control_actions.handle_detector_setting_change,
             "exec_function_args": ["LandmarkMeanEyesToggle"],
         },

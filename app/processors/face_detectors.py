@@ -639,7 +639,7 @@ class FaceDetectors:
         """
         effective_scores = (
             None
-            if landmark_detect_mode in ("478", "orformer98", "hrffa")
+            if landmark_detect_mode in ("478", "orformer98", "hrffa", "glr729")
             else landmark_scores
         )
         if refined_kps5 is not None:

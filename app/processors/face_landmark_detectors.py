@@ -526,6 +526,10 @@ class FaceLandmarkDetectors:
                 "model_name": "FaceLandmarkHRFFA",
                 "function": self.detect_face_landmark_hrffa,
             },
+            "glr729": {
+                "model_name": "FaceLandmarkGLRSmall",
+                "function": self.detect_face_landmark_glr729,
+            },
         }
 
     @torch.no_grad()
@@ -685,7 +689,13 @@ class FaceLandmarkDetectors:
             # per-point visibility derived from ORFormer's internal codebook blend
             # weight, which hovers near 0.5 even on a clean, fully visible face. Passing
             # it through the threshold would reject good faces at any slider above ~50.
-            if has_scores and detect_mode not in ["478", "orformer98"]:
+            # 'glr729' is excluded for the same reason: its scores come from per-point
+            # isotropic variance across 729 dense landmarks (including ears, intraoral
+            # teeth/tongue, and the occluded far side of the face), so on strong
+            # profiles, occlusions, or un-uprighted VR crops the 729-point mean drops
+            # well below LandmarkDetectScoreSlider and causes VR/standard skips even
+            # when the visible landmarks are usable (matching tufa98/tufa314/hrffa/203).
+            if has_scores and detect_mode not in ["478", "orformer98", "glr729"]:
                 # If the model supports scoring (e.g., 5, 68, 98), we apply the threshold filter.
                 if np.mean(scores) >= score:
                     return kpss_5, kpss, scores
@@ -1372,37 +1382,38 @@ class FaceLandmarkDetectors:
         det_kpss: np.ndarray | None,
         crop_scale: float,
         fallback_roll_deg: float | None = None,
+        target_size: int = 256,
     ) -> tuple[torch.Tensor | None, np.ndarray | None]:
         """
-        Crop for TUFA / ORFormer: an upright square of side ``crop_scale * max(w, h)``
-        centred on the bbox centre, resized to 256.
+        Crop for TUFA / ORFormer / GLR: an upright square of side ``crop_scale * max(w, h)``
+        centred on the bbox centre, resized to ``target_size`` (256 for TUFA/ORFormer,
+        448 for GLR-Small).
 
-        Both models were trained on exactly this shape of crop (TUFA:
+        These models were trained on axis-aligned square face crops (TUFA:
         ``utils/Detector.py:crop_img``, 1.15x the detector box; ORFormer:
         ``Dataloader/heatmapDataset.py`` + ``cfg.WFLW.FRACTION``, 1.20x the landmark
-        box). Neither has ever seen a 5-point similarity warp onto a frontal ArcFace
-        template, so the ``from_points`` path is deliberately not used for them — the
-        caller's flag is ignored rather than silently producing an out-of-distribution
-        crop. See onnx-export-notes.md §4.
+        box; GLR: ``expansion_factor = 0.2``, 1.20x the detector box). None has seen
+        a 5-point similarity warp onto a frontal ArcFace template, so the
+        ``from_points`` path is deliberately not used for them — the caller's flag is
+        ignored rather than silently producing an out-of-distribution crop.
 
         Roll correction from the eye keypoints (or vertical eye->mouth fallback on
         rolled profiles) IS kept (``_prepare_crop`` does this for the bbox path):
-        both models trained with +-15 deg rotation augmentation, so uprighting keeps
-        the face inside that range, whereas a heavily rolled face would be far
-        outside it.
+        uprighting keeps heavily rolled faces well within each model's training roll
+        distribution.
         """
         aimg, _M, IM = self._prepare_crop(
             img,
             bbox,
             det_kpss,
             from_points=False,
-            target_size=256,
+            target_size=target_size,
             scale=crop_scale,
             fallback_roll_deg=fallback_roll_deg,
         )
         if aimg is None:
             return None, None
-        # Both graphs fold ImageNet normalisation internally and expect RGB in [0, 1].
+        # All three graphs fold ImageNet normalisation internally and expect RGB in [0, 1].
         aimg = torch.div(aimg.to(dtype=torch.float32), 255.0).unsqueeze(0).contiguous()
         return aimg, IM
 
@@ -1913,3 +1924,67 @@ class FaceLandmarkDetectors:
             pred, visibility, use_mean_eyes=use_mean_eyes
         )
         return landmark_5, pred, visibility
+
+    # Reference standard deviation (in 448x448 crop pixels) mapping GLR's
+    # per-landmark pixel variance into a [0, 1] per-point certainty signal via
+    # ``1 / (1 + var / sigma_ref^2)``. Returned in the scores slot for per-point
+    # inspection, and excluded from the mean-score threshold filter in
+    # run_detect_landmark / FaceDetectors.should_replace_kps5 (same as orformer98).
+    GLR_CONFIDENCE_SIGMA_REF_PX = 12.0
+
+    def detect_face_landmark_glr729(
+        self,
+        img,
+        bbox,
+        det_kpss,
+        from_points=False,
+        **kwargs,
+    ):
+        """
+        Google GNM Landmark Regressor Small (GLR v4.0, ViT Edge XXS), 729 dense
+        facial + intraoral landmarks on a 448x448 upright square face crop.
+
+        Uses ``crop_scale=1.20`` matching upstream GLR's ``expansion_factor=0.2``.
+        Output ``landmarks_pixel`` is already in 448-crop pixel coordinates, and
+        ``landmarks_variances`` (px^2) is converted into a ``[0, 1]`` per-point
+        certainty vector (excluded from ``LandmarkDetectScoreSlider`` gating so
+        profile/occluded/VR crops pass through like TUFA/ORFormer/HRFFA/203).
+        """
+        use_mean_eyes = kwargs.get("use_mean_eyes", False)
+        aimg, IM = self._prepare_upright_square_crop(
+            img,
+            bbox,
+            det_kpss,
+            1.20,
+            fallback_roll_deg=kwargs.get("fallback_roll_deg"),
+            target_size=448,
+        )
+        if aimg is None:
+            return [], [], []
+
+        net_outs = self._run_onnx_binding(
+            "FaceLandmarkGLRSmall",
+            {"image": aimg},
+            ["landmarks_pixel", "landmarks_variances"],
+        )
+        if not net_outs or len(net_outs) < 2:
+            return [], [], []
+
+        pred = np.asarray(net_outs[0], dtype=np.float32).reshape((-1, 2))
+        variances = np.asarray(net_outs[1], dtype=np.float32).reshape((-1,))
+        if (
+            pred.shape[0] != 729
+            or variances.shape[0] != 729
+            or not np.isfinite(pred).all()
+        ):
+            return [], [], []
+
+        safe_var = np.where(np.isfinite(variances), np.maximum(variances, 0.0), 1e6)
+        sigma_ref_sq = self.GLR_CONFIDENCE_SIGMA_REF_PX**2
+        scores = (1.0 / (1.0 + safe_var / sigma_ref_sq)).astype(np.float32)
+
+        pred = faceutil.trans_points2d(pred, IM)
+        landmark_5, _ = faceutil.convert_face_landmark_729_to_5(
+            pred, scores, use_mean_eyes=use_mean_eyes
+        )
+        return landmark_5, pred, scores
