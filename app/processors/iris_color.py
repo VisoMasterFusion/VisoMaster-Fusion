@@ -62,8 +62,16 @@ EYES = (
 
 # Google GNM landmarks (729 points) of the same two eyes: iris outline, eyelid opening.
 GLR_EYES = (
-    (tuple(range(647, 655)), tuple(range(541, 559))),
-    (tuple(range(291, 299)), tuple(range(170, 188))),
+    (
+        (647, 648, 649, 650, 651, 652, 653, 654),
+        (547, 546, 545, 544, 543, 542, 541, 554, 555, 556, 557),
+        (547, 572, 548, 549, 550, 551, 552, 553, 557),
+    ),
+    (
+        (291, 292, 293, 294, 295, 296, 297, 298),
+        (186, 185, 184, 183, 170, 171, 172, 173, 174, 175, 176),
+        (186, 182, 181, 180, 179, 178, 177, 201, 176),
+    ),
 )
 # The GNM iris outline sits slightly inside the visible iris edge.
 GLR_IRIS_SCALE = 1.11
@@ -431,7 +439,7 @@ def build_layout_section() -> dict[str, dict[str, Any]]:
             (
                 "Automatically refines iris position, diameter, pupil size, and eyelid/sclera boundaries "
                 "directly on the 512x512 eye pixels anchored to 478 neural iris landmarks. "
-                "Turn off to use raw 478-landmark geometry."
+                "Turn off to use raw landmark geometry."
             ),
         ),
         "IrisColorGNMToggle": child(
@@ -2930,7 +2938,14 @@ def prepare_parameters(
         return prepared if prepared is not None else params
 
 
-@torch.no_grad()
+def _even_points(line: np.ndarray, count: int) -> np.ndarray:
+    """Return ``count`` points evenly spread along a line of points, ends included."""
+    steps = np.linalg.norm(np.diff(line, axis=0), axis=1)
+    done = np.concatenate(([0.0], np.cumsum(steps)))
+    wanted = np.linspace(0.0, done[-1], count)
+    return np.stack([np.interp(wanted, done, line[:, k]) for k in (0, 1)], axis=1)
+
+
 def glr_to_478(points: np.ndarray) -> np.ndarray:
     """Write the eyes of the 729 GNM points in the 478-point layout used by this module.
 
@@ -2938,33 +2953,18 @@ def glr_to_478(points: np.ndarray) -> np.ndarray:
     """
     src = np.asarray(points, dtype=np.float32)
     out = np.zeros((478, 2), dtype=np.float32)
-    steps = np.linspace(0.0, 1.0, 9, dtype=np.float32)
-    for (index, ids), (iris_ids, lid_ids) in zip(EYES, GLR_EYES, strict=True):
-        lid = src[list(lid_ids)]
-        # The two corners are the points the furthest apart, however tilted the eye is.
-        gaps = np.linalg.norm(lid[:, None] - lid[None], axis=2)
-        ends = divmod(int(gaps.argmax()), len(lid))
-        left, right = sorted(ends, key=lambda i: float(lid[i, 0]))
-        corner = lid[left]
-        width = float(np.linalg.norm(lid[right] - corner))
-        if width < 1.0:
+    for (index, ids), (iris_ids, upper_ids, lower_ids) in zip(
+        EYES, GLR_EYES, strict=True
+    ):
+        upper, lower = src[list(upper_ids)], src[list(lower_ids)]
+        width = float(np.linalg.norm(upper[-1] - upper[0]))
+        if not width >= 1.0:
             out[[index, *ids]] = np.nan
             continue
-        along = (lid[right] - corner) / width
+        along = (upper[-1] - upper[0]) / width
         down = np.array([-along[1], along[0]], dtype=np.float32)
-        x, y = (lid - corner) @ along, (lid - corner) @ down
-        order = np.argsort(x)
-        corners = (order == left) | (order == right)
-        edges = []
-        for side in (y[order] <= 0.0, y[order] >= 0.0):
-            keep = order[side | corners]
-            edges.append(
-                corner
-                + np.outer(steps * width, along)
-                + np.outer(np.interp(steps * width, x[keep], y[keep]), down)
-            )
         # Upper lid from corner to corner, then the lower lid back to the start.
-        out[list(ids)] = np.concatenate((edges[0], edges[1][7:0:-1]))
+        out[list(ids)] = np.concatenate((_even_points(upper, 9), lower[7:0:-1]))
 
         iris = src[list(iris_ids)]
         center = iris.mean(0)
@@ -2984,7 +2984,7 @@ def glr_to_478(points: np.ndarray) -> np.ndarray:
 def _glr_eye_weights(points_478: np.ndarray, sigmas: np.ndarray) -> list[float]:
     """Return how far each eye can be trusted (1 = color it, 0 = closed or hidden)."""
     weights = []
-    for (_index, ids), (iris_ids, _lid_ids) in zip(EYES, GLR_EYES, strict=True):
+    for (_index, ids), (iris_ids, *_lids) in zip(EYES, GLR_EYES, strict=True):
         width = float(np.linalg.norm(points_478[ids[0]] - points_478[ids[8]]))
         doubt = float(np.mean(sigmas[list(iris_ids)])) / max(width, 1e-3)
         trusted = math.isfinite(doubt)
@@ -3013,6 +3013,7 @@ def _detect_glr_eyes(
     return points, weights
 
 
+@torch.no_grad()
 def apply(
     rgb: torch.Tensor,
     params: dict[str, Any],
@@ -3236,6 +3237,6 @@ def apply(
     except Exception as exc:  # noqa: BLE001
         _log_once(
             "model-error",
-            f"Correction skipped ({type(exc).__name__}: {str(exc)[:150]}). Check FaceLandmark478.",
+            f"Correction skipped ({type(exc).__name__}: {str(exc)[:150]}). Check the eye landmark model.",
         )
         return rgb

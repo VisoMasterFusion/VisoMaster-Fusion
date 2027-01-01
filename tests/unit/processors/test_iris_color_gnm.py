@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 import torch
 
+from app.helpers.landmark_lines import LANDMARK_LINES
 from app.processors import iris_color
 
 CENTERS = ((180.0, 210.0), (332.0, 210.0))
@@ -14,21 +15,24 @@ RING = 13.0
 
 def _glr_points(lid_ry: float = 16.0, iris_dx: float = 0.0) -> np.ndarray:
     points = np.zeros((729, 2), dtype=np.float32)
-    for (cx, cy), (iris_ids, lid_ids) in zip(CENTERS, iris_color.GLR_EYES, strict=True):
+    for (cx, cy), (iris_ids, upper_ids, lower_ids) in zip(
+        CENTERS, iris_color.GLR_EYES, strict=True
+    ):
         ring = np.linspace(0.0, 2.0 * np.pi, len(iris_ids), endpoint=False)
         points[list(iris_ids)] = np.stack(
             (cx + iris_dx + RING * np.cos(ring), cy + RING * np.sin(ring)), axis=1
         )
-        lid = np.linspace(0.0, 2.0 * np.pi, len(lid_ids), endpoint=False)
-        points[list(lid_ids)] = np.stack(
-            (cx + 34.0 * np.cos(lid), cy + lid_ry * np.sin(lid)), axis=1
-        )
+        for lid_ids, side in ((upper_ids, -1.0), (lower_ids, 1.0)):
+            lid = np.linspace(np.pi, 0.0, len(lid_ids))
+            points[list(lid_ids)] = np.stack(
+                (cx + 34.0 * np.cos(lid), cy + side * lid_ry * np.sin(lid)), axis=1
+            )
     return points
 
 
 def _sigmas(left: float = 0.8, right: float = 0.8) -> np.ndarray:
     sigmas = np.full(729, 0.8, dtype=np.float32)
-    for value, (iris_ids, _lid_ids) in zip((left, right), iris_color.GLR_EYES):
+    for value, (iris_ids, *_lids) in zip((left, right), iris_color.GLR_EYES):
         sigmas[list(iris_ids)] = value
     return sigmas
 
@@ -86,6 +90,17 @@ def test_button_is_off_by_default_and_follows_iris_color():
     assert option["parentToggle"] == "IrisColorEnableToggle"
 
 
+def test_eye_points_are_the_eyelid_and_iris_outlines_of_the_model():
+    lines = {frozenset(line) for line in LANDMARK_LINES[729]}
+    for iris_ids, upper_ids, lower_ids in iris_color.GLR_EYES:
+        assert (upper_ids[0], upper_ids[-1]) == (lower_ids[0], lower_ids[-1])
+        lids = (*upper_ids, *lower_ids[-2:0:-1])
+        assert len(set(lids)) == len(lids) == 18
+        for ring in (lids, iris_ids):
+            closed = zip(ring, (*ring[1:], ring[0]), strict=True)
+            assert all(frozenset(line) in lines for line in closed)
+
+
 def test_points_are_written_in_the_478_layout():
     points = iris_color.glr_to_478(_glr_points(iris_dx=6.0))
     for (cx, cy), (index, ids) in zip(CENTERS, iris_color.EYES, strict=True):
@@ -124,6 +139,41 @@ def test_points_follow_a_tilted_head():
     ]
     expected = (straight[used] - 256.0) @ rotation.T + 256.0
     np.testing.assert_allclose(tilted[used], expected, atol=0.1)
+
+
+def test_eyelids_keep_their_shape_when_the_eye_looks_down():
+    """The upper lid can go lower than the line between the two corners."""
+    points = _glr_points()
+    for (cx, cy), (_iris, upper_ids, lower_ids) in zip(CENTERS, iris_color.GLR_EYES):
+        for lid_ids, depth in ((upper_ids, 2.0), (lower_ids, 9.0)):
+            lid = np.linspace(np.pi, 0.0, len(lid_ids))
+            points[list(lid_ids)] = np.stack(
+                (cx + 34.0 * np.cos(lid), cy + depth * np.sin(lid)), axis=1
+            )
+    written = iris_color.glr_to_478(points)
+    for (_cx, cy), (_index, ids) in zip(CENTERS, iris_color.EYES):
+        lid = written[list(ids)]
+        assert lid[4, 1] == pytest.approx(cy + 2.0, abs=0.1)
+        assert lid[12, 1] == pytest.approx(cy + 9.0, abs=0.1)
+        assert (lid[9:, 1] > lid[7:0:-1, 1]).all()
+
+
+def test_points_that_are_not_numbers_skip_the_eye():
+    points = _glr_points()
+    points[iris_color.GLR_EYES[0][1][0]] = np.nan
+    worker, _calls = _worker((points, _sigmas()))
+    face = _face()
+    first, second = _painted(face, iris_color.apply(face, _params(), worker))
+    assert first == 0.0 and second > 100.0
+
+
+def test_no_gradient_is_kept():
+    worker, calls = _worker((_glr_points(), _sigmas()))
+    face = _face().requires_grad_()
+    out = iris_color.apply(face, _params(), worker)
+    assert calls == ["gnm"]
+    assert not out.requires_grad
+    assert min(_painted(face.detach(), out)) > 100.0
 
 
 @pytest.mark.parametrize("auto_fit", [False, True])
