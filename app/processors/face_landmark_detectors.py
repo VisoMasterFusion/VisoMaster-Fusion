@@ -526,6 +526,14 @@ class FaceLandmarkDetectors:
                 "model_name": "FaceLandmarkHRFFA",
                 "function": self.detect_face_landmark_hrffa,
             },
+            "glr729_small": {
+                "model_name": "FaceLandmarkGLRSmall",
+                "function": self.detect_face_landmark_glr729_small,
+            },
+            "glr729_large": {
+                "model_name": "FaceLandmarkGLRLarge",
+                "function": self.detect_face_landmark_glr729_large,
+            },
         }
 
     @torch.no_grad()
@@ -1372,37 +1380,38 @@ class FaceLandmarkDetectors:
         det_kpss: np.ndarray | None,
         crop_scale: float,
         fallback_roll_deg: float | None = None,
+        target_size: int = 256,
     ) -> tuple[torch.Tensor | None, np.ndarray | None]:
         """
-        Crop for TUFA / ORFormer: an upright square of side ``crop_scale * max(w, h)``
-        centred on the bbox centre, resized to 256.
+        Crop for TUFA / ORFormer / GLR: an upright square of side ``crop_scale * max(w, h)``
+        centred on the bbox centre, resized to ``target_size`` (256 for TUFA/ORFormer,
+        448 for GLR-Small).
 
-        Both models were trained on exactly this shape of crop (TUFA:
+        These models were trained on axis-aligned square face crops (TUFA:
         ``utils/Detector.py:crop_img``, 1.15x the detector box; ORFormer:
         ``Dataloader/heatmapDataset.py`` + ``cfg.WFLW.FRACTION``, 1.20x the landmark
-        box). Neither has ever seen a 5-point similarity warp onto a frontal ArcFace
-        template, so the ``from_points`` path is deliberately not used for them — the
-        caller's flag is ignored rather than silently producing an out-of-distribution
-        crop. See onnx-export-notes.md §4.
+        box; GLR: ``expansion_factor = 0.2``, 1.20x the detector box). None has seen
+        a 5-point similarity warp onto a frontal ArcFace template, so the
+        ``from_points`` path is deliberately not used for them — the caller's flag is
+        ignored rather than silently producing an out-of-distribution crop.
 
         Roll correction from the eye keypoints (or vertical eye->mouth fallback on
         rolled profiles) IS kept (``_prepare_crop`` does this for the bbox path):
-        both models trained with +-15 deg rotation augmentation, so uprighting keeps
-        the face inside that range, whereas a heavily rolled face would be far
-        outside it.
+        uprighting keeps heavily rolled faces well within each model's training roll
+        distribution.
         """
         aimg, _M, IM = self._prepare_crop(
             img,
             bbox,
             det_kpss,
             from_points=False,
-            target_size=256,
+            target_size=target_size,
             scale=crop_scale,
             fallback_roll_deg=fallback_roll_deg,
         )
         if aimg is None:
             return None, None
-        # Both graphs fold ImageNet normalisation internally and expect RGB in [0, 1].
+        # All three graphs fold ImageNet normalisation internally and expect RGB in [0, 1].
         aimg = torch.div(aimg.to(dtype=torch.float32), 255.0).unsqueeze(0).contiguous()
         return aimg, IM
 
@@ -1913,3 +1922,95 @@ class FaceLandmarkDetectors:
             pred, visibility, use_mean_eyes=use_mean_eyes
         )
         return landmark_5, pred, visibility
+
+    # Reference standard deviation (in 448x448 crop pixels) mapping GLR's
+    # calibrated per-landmark pixel variance into a [0, 1] confidence score via
+    # ``1 / (1 + var / sigma_ref^2)``. At sigma_ref = 12 px (~2.7% of crop width):
+    # clean faces (sigma ~ 1-2 px) score ~0.96-0.99, half-occluded/profile faces
+    # score ~0.75-0.88, and misaligned/non-face crops (sigma > 25 px) drop < 0.20.
+    GLR_CONFIDENCE_SIGMA_REF_PX = 12.0
+
+    def _detect_face_landmark_glr729(
+        self,
+        model_name: str,
+        img,
+        bbox,
+        det_kpss,
+        from_points=False,
+        **kwargs,
+    ):
+        """
+        Shared runner for Google GNM Landmark Regressor (GLR v4.0) 729-point models
+        (``FaceLandmarkGLRSmall`` and ``FaceLandmarkGLRLarge``).
+
+        Uses ``crop_scale=1.20`` matching upstream GLR's ``expansion_factor=0.2`` on
+        a 448x448 upright crop. Output ``landmarks_pixel`` is already in 448-crop
+        pixel coordinates, and ``landmarks_variances`` (px^2) is converted into a
+        calibrated ``[0, 1]`` per-point confidence vector so
+        ``LandmarkDetectScoreSlider`` and ``FaceDetectors.should_replace_kps5`` work
+        accurately.
+        """
+        use_mean_eyes = kwargs.get("use_mean_eyes", False)
+        aimg, IM = self._prepare_upright_square_crop(
+            img,
+            bbox,
+            det_kpss,
+            1.20,
+            fallback_roll_deg=kwargs.get("fallback_roll_deg"),
+            target_size=448,
+        )
+        if aimg is None:
+            return [], [], []
+
+        net_outs = self._run_onnx_binding(
+            model_name,
+            {"image": aimg},
+            ["landmarks_pixel", "landmarks_variances"],
+        )
+        if not net_outs or len(net_outs) < 2:
+            return [], [], []
+
+        pred = np.asarray(net_outs[0], dtype=np.float32).reshape((-1, 2))
+        variances = np.asarray(net_outs[1], dtype=np.float32).reshape((-1,))
+        if (
+            pred.shape[0] != 729
+            or variances.shape[0] != 729
+            or not np.isfinite(pred).all()
+        ):
+            return [], [], []
+
+        safe_var = np.where(np.isfinite(variances), np.maximum(variances, 0.0), 1e6)
+        sigma_ref_sq = self.GLR_CONFIDENCE_SIGMA_REF_PX**2
+        scores = (1.0 / (1.0 + safe_var / sigma_ref_sq)).astype(np.float32)
+
+        pred = faceutil.trans_points2d(pred, IM)
+        landmark_5, _ = faceutil.convert_face_landmark_729_to_5(
+            pred, scores, use_mean_eyes=use_mean_eyes
+        )
+        return landmark_5, pred, scores
+
+    def detect_face_landmark_glr729_small(
+        self, img, bbox, det_kpss, from_points=False, **kwargs
+    ):
+        """Google GNM Landmark Regressor Small (ViT Edge XXS, 729 pts @ 448x448)."""
+        return self._detect_face_landmark_glr729(
+            "FaceLandmarkGLRSmall",
+            img,
+            bbox,
+            det_kpss,
+            from_points=from_points,
+            **kwargs,
+        )
+
+    def detect_face_landmark_glr729_large(
+        self, img, bbox, det_kpss, from_points=False, **kwargs
+    ):
+        """Google GNM Landmark Regressor Large (ViT-L/14 TIPSv2, 729 pts @ 448x448)."""
+        return self._detect_face_landmark_glr729(
+            "FaceLandmarkGLRLarge",
+            img,
+            bbox,
+            det_kpss,
+            from_points=from_points,
+            **kwargs,
+        )

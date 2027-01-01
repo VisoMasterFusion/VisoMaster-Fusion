@@ -1691,6 +1691,79 @@ def convert_face_landmark_314_to_5(
     return face_landmark_5, face_landmark_5_score
 
 
+# GNM Landmark Regressor (GLR v4.0) 729-point topology -> canonical 5-point ArcFace
+# anchors. Indices are derived directly from Google's official gnm_head.npz template
+# (mesh vertex correspondences + mirror_indices symmetry table, verified 100% mirror-
+# symmetric: 647..654 <-> 291..298, 547/557 <-> 176/186, 1 <-> 1, 510 <-> 135).
+# Note: in viewer image coordinates, viewer-left is the subject's anatomical right eye.
+LANDMARK_729_EYE_LEFT_IRIS = [647, 648, 649, 650, 651, 652, 653, 654]
+LANDMARK_729_EYE_RIGHT_IRIS = [291, 292, 293, 294, 295, 296, 297, 298]
+LANDMARK_729_NOSE_TIP = 1
+LANDMARK_729_LIP_LEFT = 510
+LANDMARK_729_LIP_RIGHT = 135
+# Rigid eye corners (outer + inner canthi), used only for the use_mean_eyes variant.
+LANDMARK_729_EYE_LEFT_CORNERS = [547, 557]  # outer, inner (viewer-left)
+LANDMARK_729_EYE_RIGHT_CORNERS = [186, 176]  # inner, outer (viewer-right)
+
+
+def convert_face_landmark_729_to_5(
+    face_landmark_729: np.ndarray,
+    face_landmark_729_score: np.ndarray,
+    use_mean_eyes: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Converts GLR v4.0 729-point dense landmarks to canonical 5-point ArcFace layout."""
+    nose = face_landmark_729[LANDMARK_729_NOSE_TIP]
+    lip_left = face_landmark_729[LANDMARK_729_LIP_LEFT]
+    lip_right = face_landmark_729[LANDMARK_729_LIP_RIGHT]
+
+    if use_mean_eyes:
+        eye_left = np.mean(face_landmark_729[LANDMARK_729_EYE_LEFT_CORNERS], axis=0)
+        eye_right = np.mean(face_landmark_729[LANDMARK_729_EYE_RIGHT_CORNERS], axis=0)
+        eye_left, eye_right = _compensate_eye_corner_offset(
+            eye_left, eye_right, lip_left, lip_right
+        )
+        eye_left_score = (
+            float(np.mean(face_landmark_729_score[LANDMARK_729_EYE_LEFT_CORNERS]))
+            if len(face_landmark_729_score) > 0
+            else 0.0
+        )
+        eye_right_score = (
+            float(np.mean(face_landmark_729_score[LANDMARK_729_EYE_RIGHT_CORNERS]))
+            if len(face_landmark_729_score) > 0
+            else 0.0
+        )
+    else:
+        eye_left = np.mean(face_landmark_729[LANDMARK_729_EYE_LEFT_IRIS], axis=0)
+        eye_right = np.mean(face_landmark_729[LANDMARK_729_EYE_RIGHT_IRIS], axis=0)
+        eye_left_score = (
+            float(np.mean(face_landmark_729_score[LANDMARK_729_EYE_LEFT_IRIS]))
+            if len(face_landmark_729_score) > 0
+            else 0.0
+        )
+        eye_right_score = (
+            float(np.mean(face_landmark_729_score[LANDMARK_729_EYE_RIGHT_IRIS]))
+            if len(face_landmark_729_score) > 0
+            else 0.0
+        )
+
+    face_landmark_5 = np.array([eye_left, eye_right, nose, lip_left, lip_right])
+
+    if len(face_landmark_729_score) > 0:
+        face_landmark_5_score = np.array(
+            [
+                eye_left_score,
+                eye_right_score,
+                face_landmark_729_score[LANDMARK_729_NOSE_TIP],
+                face_landmark_729_score[LANDMARK_729_LIP_LEFT],
+                face_landmark_729_score[LANDMARK_729_LIP_RIGHT],
+            ]
+        )
+    else:
+        face_landmark_5_score = np.array([])
+
+    return face_landmark_5, face_landmark_5_score
+
+
 def convert_face_landmark_106_to_5(face_landmark_106, use_mean_eyes: bool = False):
     nose = face_landmark_106[86]
     lip_left = face_landmark_106[52]
@@ -1786,6 +1859,12 @@ def convert_face_landmark_x_to_5(pts, **kwargs):
         pt5, _ = convert_face_landmark_314_to_5(
             face_landmark_314=pts,
             face_landmark_314_score=pts_score,
+            use_mean_eyes=use_mean_eyes,
+        )
+    elif pts.shape[0] == 729:
+        pt5, _ = convert_face_landmark_729_to_5(
+            face_landmark_729=pts,
+            face_landmark_729_score=pts_score,
             use_mean_eyes=use_mean_eyes,
         )
     elif pts.shape[0] == 106:
@@ -2328,6 +2407,27 @@ def parse_pt2_from_pt314(pt314, use_lip=True, use_mean_eyes=False):
     return pt2
 
 
+def parse_pt2_from_pt729(pt729, use_lip=True, use_mean_eyes=False):
+    """Parse 2 roll-cancelling reference points from GLR v4.0's 729-point topology."""
+    if use_mean_eyes:
+        pt_left_eye = np.mean(pt729[LANDMARK_729_EYE_LEFT_CORNERS], axis=0)
+        pt_right_eye = np.mean(pt729[LANDMARK_729_EYE_RIGHT_CORNERS], axis=0)
+    else:
+        pt_left_eye = np.mean(pt729[LANDMARK_729_EYE_LEFT_IRIS], axis=0)
+        pt_right_eye = np.mean(pt729[LANDMARK_729_EYE_RIGHT_IRIS], axis=0)
+
+    if use_lip:
+        pt_center_eye = (pt_left_eye + pt_right_eye) / 2
+        pt_center_lip = (
+            pt729[LANDMARK_729_LIP_LEFT] + pt729[LANDMARK_729_LIP_RIGHT]
+        ) / 2
+        pt2 = np.stack([pt_center_eye, pt_center_lip], axis=0)
+    else:
+        pt2 = np.stack([pt_left_eye, pt_right_eye], axis=0)
+
+    return pt2
+
+
 def parse_pt2_from_pt68(pt68, use_lip=True):
     """
     parsing the 2 points according to the 68 points, which cancels the roll
@@ -2419,6 +2519,8 @@ def parse_pt2_from_pt_x(pts, use_lip=True, use_mean_eyes=False):
         pt2 = parse_pt2_from_pt478(pts, use_lip=use_lip, use_mean_eyes=use_mean_eyes)
     elif pts.shape[0] == 314:
         pt2 = parse_pt2_from_pt314(pts, use_lip=use_lip, use_mean_eyes=use_mean_eyes)
+    elif pts.shape[0] == 729:
+        pt2 = parse_pt2_from_pt729(pts, use_lip=use_lip, use_mean_eyes=use_mean_eyes)
     elif pts.shape[0] > 101:
         # take the first 101 points
         pt2 = parse_pt2_from_pt101(pts[:101], use_lip=use_lip)

@@ -60,6 +60,8 @@ GROUPED_MODELS = frozenset(
         "FaceLandmarkORFormer98",
         "FaceLandmarkTUFA98",
         "FaceLandmarkTUFA314",
+        "FaceLandmarkGLRSmall",
+        "FaceLandmarkGLRLarge",
         "YoloFace8n",
         "YoloFace12nVR180",
         "LivePortraitMotionExtractor",

@@ -26,6 +26,7 @@ alphaface_repo = (
 tufa_repo = "https://github.com/Glat0s/TUFA-onnx/releases/download/v0.0.1"
 orformer_repo = "https://github.com/Glat0s/ORFormer-onnx/releases/download/v0.0.1"
 osdface_repo = "https://github.com/Glat0s/OSDFace-onnx/releases/download/v0.0.1"
+glr_repo = "https://github.com/Glat0s/GNM-onnx/releases/download/v4.0-onnx-v1"
 # HRFFA and its DEIMv2-Wholebody49 head detector are linked straight at the
 # author's release instead of being re-hosted like tufa_repo / orformer_repo.
 # HRFFA ships the students under MIT but asks distributors to check the
@@ -256,6 +257,11 @@ landmark_model_mapping = {
     # and is deliberately NOT in this table (it is not a landmark model and must not
     # become the value control_actions loads/unloads for the mode).
     "hrffa": "FaceLandmarkHRFFA",
+    # Google GNM Landmark Regressor (GLR v4.0), dense 729-point facial + intraoral
+    # topology with calibrated per-point pixel variances (Apache 2.0). Both share the
+    # same 448x448 crop and 729 -> 5 converter (faceutil.convert_face_landmark_729_to_5).
+    "glr729_small": "FaceLandmarkGLRSmall",
+    "glr729_large": "FaceLandmarkGLRLarge",
 }
 
 # Point count per landmark_model_mapping key. The mode string used to double as the
@@ -273,6 +279,8 @@ landmark_point_counts = {
     "orformer98": 98,
     "tufa314": 314,
     "hrffa": 68,
+    "glr729_small": 729,
+    "glr729_large": 729,
 }
 
 # Mapping of composite pipelines to their constituent ONNX session identifiers.
@@ -363,6 +371,8 @@ fp16_safe_models_list = [
     "FaceLandmark106",
     "FaceLandmark478",
     "FaceLandmarkHRFFA",
+    "FaceLandmarkGLRSmall",
+    "FaceLandmarkGLRLarge",
     # --- Face Restorers (GFPGAN*, GPEN* & OSDFacePromptEncoder excluded) ---
     "CodeFormer",  # Minor Drift — optional (default FP32)
     "VQFRv2",
@@ -522,6 +532,8 @@ trt_rtx_models: dict[str, str] = {
     "FaceLandmarkORFormer98": "fp32",
     "FaceLandmarkTUFA98": "fp16",
     "FaceLandmarkTUFA314": "fp16",
+    "FaceLandmarkGLRSmall": "fp16",
+    "FaceLandmarkGLRLarge": "fp16",
     "LivePortraitStitching": "fp32",
     "LivePortraitStitchingEye": "fp32",
     "LivePortraitStitchingLip": "fp32",
@@ -877,6 +889,32 @@ models_list: list[dict[str, Any]] = [
         "local_path": f"{models_dir}/hrffa_vitt_ibug68_1x3x256x256.onnx",
         "hash": "f849af432427ae6d2e9fc1ce2d9bd27134af6e2e3a00060d0d7d312ccfc1d602",
         "url": f"{hrffa_repo}/hrffa_vitt_ibug68_1x3x256x256.onnx",
+    },
+    {
+        # Google GNM Landmark Regressor Small (GLR v4.0, ViT Edge XXS, Apache 2.0).
+        # 729 dense facial + intraoral landmarks with calibrated isotropic pixel
+        # variances on a 448x448 upright square face crop (1.20x bbox).
+        # Input "image": RGB float32 [0,1], NCHW 1x3x448x448 (ImageNet normalisation
+        # is folded internally). Outputs: "landmarks_pixel" (1,729,2) in 448-crop
+        # pixels and "landmarks_variances" (1,729,1) in px^2.
+        # FP16-safe on Classic TRT and TRT-RTX (~0.65 ms/face TRT-RTX FP16+CG,
+        # 0.12 px avg error); BF16 drifts (~1.14 px avg) and stays excluded.
+        "model_name": "FaceLandmarkGLRSmall",
+        "local_path": f"{models_dir}/glr_head_small_v4_0.onnx",
+        "hash": "84149d9855f79ec1c0bdbb3b18fd3ffdd70d08b8e1405bacc9cf22f2572d1788",
+        "url": f"{glr_repo}/glr_head_small_v4_0.onnx",
+    },
+    {
+        # Google GNM Landmark Regressor Large (GLR v4.0, ViT-L/14 TIPSv2, Apache 2.0).
+        # Same 729-point topology and 448x448 RGB [0,1] NCHW interface as GLR-Small,
+        # with nearly 2x tighter uncertainty (~0.6 px median sigma vs ~1.0-1.1 px).
+        # FP16-safe on Classic TRT (16.6 ms, 0.30 px avg) and TRT-RTX (~12.5 ms/face
+        # FP16+CG, kps_5 <= 0.49 px); BF16 drifts severely (~2.4 px avg / 18.8 px max)
+        # and stays excluded.
+        "model_name": "FaceLandmarkGLRLarge",
+        "local_path": f"{models_dir}/glr_head_large_v4_0.onnx",
+        "hash": "bc7870061bdd9507f59d7f8841d420bc3aa56e380e83a3322b8a8fec15da74f5",
+        "url": f"{glr_repo}/glr_head_large_v4_0.onnx",
     },
     {
         # DEIMv2-Wholebody49 head detector — not a face detector and deliberately
