@@ -1,4 +1,4 @@
-"""Focused unit tests for Google GNM Landmark Regressor (GLR-Small & GLR-Large v4.0, 729 pts)."""
+"""Focused unit tests for Google GNM Landmark Regressor Small (GLR v4.0, 729 pts)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ import numpy as np
 import onnx
 from onnx import TensorProto, helper, numpy_helper
 import onnxruntime as ort
-import pytest
 import torch
 
 from app.processors.face_detectors import FaceDetectors
@@ -28,11 +27,6 @@ from app.processors.utils import coreml, coreml_graph, faceutil, grouped_launch,
 
 IDENTITY_IM = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
 
-GLR_VARIANTS = (
-    ("glr729_small", "FaceLandmarkGLRSmall", "glr_head_small_v4_0.onnx"),
-    ("glr729_large", "FaceLandmarkGLRLarge", "glr_head_large_v4_0.onnx"),
-)
-
 
 def _detectors() -> FaceLandmarkDetectors:
     inst = FaceLandmarkDetectors.__new__(FaceLandmarkDetectors)
@@ -43,13 +37,9 @@ def _detectors() -> FaceLandmarkDetectors:
     inst.active_landmark_models = set()
     inst._cache_lock = threading.Lock()
     inst.detector_map = {
-        "glr729_small": {
+        "glr729": {
             "model_name": "FaceLandmarkGLRSmall",
-            "function": inst.detect_face_landmark_glr729_small,
-        },
-        "glr729_large": {
-            "model_name": "FaceLandmarkGLRLarge",
-            "function": inst.detect_face_landmark_glr729_large,
+            "function": inst.detect_face_landmark_glr729,
         },
     }
     return inst
@@ -74,24 +64,29 @@ def _stub_crop(inst: FaceLandmarkDetectors, calls: list) -> None:
 # --------------------------------------------------------------------------------
 # Registry, precision safety, CUDA graphs, and CoreML defaults
 # --------------------------------------------------------------------------------
-@pytest.mark.parametrize(("mode", "model_name", "filename"), GLR_VARIANTS)
-def test_glr_models_are_registered_with_valid_metadata(mode, model_name, filename):
-    entries = [m for m in models_list if m["model_name"] == model_name]
+def test_glr_small_is_registered_with_valid_metadata_and_large_is_absent():
+    entries = [m for m in models_list if m["model_name"] == "FaceLandmarkGLRSmall"]
     assert len(entries) == 1
     entry = entries[0]
-    assert entry["local_path"].endswith(filename)
-    assert entry["url"].endswith(f"/{filename}")
+    assert entry["local_path"].endswith("glr_head_small_v4_0.onnx")
+    assert entry["url"].endswith("/glr_head_small_v4_0.onnx")
     assert len(entry["hash"]) == 64
-    assert landmark_model_mapping[mode] == model_name
-    assert landmark_point_counts[mode] == 729
+    assert landmark_model_mapping["glr729"] == "FaceLandmarkGLRSmall"
+    assert landmark_point_counts["glr729"] == 729
 
-    cat = get_trt_model_entry(model_name)
+    # GLR-Large was intentionally omitted (too heavy for interactive video swap).
+    assert not any(m["model_name"] == "FaceLandmarkGLRLarge" for m in models_list)
+    assert "glr729_large" not in landmark_model_mapping
+    assert "FaceLandmarkGLRLarge" not in trt_rtx_models
+
+    cat = get_trt_model_entry("FaceLandmarkGLRSmall")
     assert cat is not None
     assert cat.audit.trt_fp16_ms is not None
+    assert get_trt_model_entry("FaceLandmarkGLRLarge") is None
 
 
-@pytest.mark.parametrize(("_mode", "model_name", "_filename"), GLR_VARIANTS)
-def test_glr_provider_and_precision_lists(_mode, model_name, _filename):
+def test_glr_provider_and_precision_lists():
+    model_name = "FaceLandmarkGLRSmall"
     assert model_name in fp16_safe_models_list
     assert model_name not in bf16_safe_models_list
     assert trt_rtx_models[model_name] == "fp16"
@@ -162,12 +157,9 @@ def test_parse_pt2_from_pt729_handles_729_without_falling_back_to_101():
 
 
 # --------------------------------------------------------------------------------
-# Detector behavior
+# Detector behavior & VR / profile threshold bypass
 # --------------------------------------------------------------------------------
-@pytest.mark.parametrize(("mode", "model_name", "_filename"), GLR_VARIANTS)
-def test_glr729_uses_448_crop_scale_1_20_and_ignores_from_points(
-    mode, model_name, _filename
-):
+def test_glr729_uses_448_crop_scale_1_20_and_ignores_from_points():
     inst = _detectors()
     calls: list = []
     _stub_crop(inst, calls)
@@ -181,8 +173,7 @@ def test_glr729_uses_448_crop_scale_1_20_and_ignores_from_points(
         ]
 
     inst._run_onnx_binding = fake_run  # type: ignore[method-assign]
-    fn = inst.detector_map[mode]["function"]
-    kps5, kps, scores = fn(
+    kps5, kps, scores = inst.detect_face_landmark_glr729(
         torch.zeros(3, 512, 512),
         np.array([50, 50, 350, 350], dtype=np.float32),
         det_kpss=np.zeros((5, 2), dtype=np.float32),
@@ -200,7 +191,7 @@ def test_glr729_uses_448_crop_scale_1_20_and_ignores_from_points(
     ]
     assert seen == [
         (
-            model_name,
+            "FaceLandmarkGLRSmall",
             ["image"],
             ["landmarks_pixel", "landmarks_variances"],
             (1, 3, 448, 448),
@@ -213,57 +204,43 @@ def test_glr729_uses_448_crop_scale_1_20_and_ignores_from_points(
     np.testing.assert_allclose(scores, 1.0 / (1.0 + 4.0 / 144.0), atol=1e-5)
 
 
-@pytest.mark.parametrize(("mode", "_model_name", "_filename"), GLR_VARIANTS)
-def test_glr729_forwards_use_mean_eyes_and_handles_high_or_inf_variance(
-    mode, _model_name, _filename
-):
+def test_glr729_bypasses_mean_score_threshold_for_vr_and_occluded_faces():
+    """Regression test: high/inf per-point variance across occluded, profile, or
+    un-uprighted VR crops must NOT cause run_detect_landmark or should_replace_kps5
+    to drop the face (matching tufa98 / tufa314 / orformer98 / hrffa / 203)."""
     inst = _detectors()
     _stub_crop(inst, [])
 
-    # High / +inf variance (e.g., FP16 overflow on blank noise) maps safely to near-0
-    # confidence and is cleanly rejected when LandmarkDetectScoreSlider is 0.5.
-    bad_vars = np.full((1, 729, 1), 2500.0, dtype=np.float32)
-    bad_vars[0, :15, 0] = np.inf
+    high_vars = np.full((1, 729, 1), 2500.0, dtype=np.float32)
+    high_vars[0, :15, 0] = np.inf
     inst._run_onnx_binding = lambda *a, **k: [  # type: ignore[method-assign]
         np.full((1, 729, 2), 200.0, dtype=np.float32),
-        bad_vars,
+        high_vars,
     ]
-    kps5_bad, kps_bad, scores_bad = inst.run_detect_landmark(
-        torch.zeros(3, 512, 512),
-        np.array([50, 50, 350, 350], dtype=np.float32),
-        None,
-        detect_mode=mode,
-        score=0.5,
-    )
-    assert len(kps5_bad) == 0 and len(kps_bad) == 0 and len(scores_bad) == 0
 
-    # Low variance (sigma = 1.5 px -> var = 2.25 -> score ~= 0.985) passes even at 0.9
-    # and passes FaceDetectors.should_replace_kps5.
-    inst._run_onnx_binding = lambda *a, **k: [  # type: ignore[method-assign]
-        np.full((1, 729, 2), 200.0, dtype=np.float32),
-        np.full((1, 729, 1), 2.25, dtype=np.float32),
-    ]
     with patch(
         "app.processors.face_landmark_detectors.faceutil.convert_face_landmark_729_to_5",
         wraps=faceutil.convert_face_landmark_729_to_5,
     ) as spy:
-        kps5_ok, kps_ok, scores_ok = inst.run_detect_landmark(
+        kps5, kps, scores = inst.run_detect_landmark(
             torch.zeros(3, 512, 512),
             np.array([50, 50, 350, 350], dtype=np.float32),
             None,
-            detect_mode=mode,
-            score=0.9,
+            detect_mode="glr729",
+            score=0.95,
             use_mean_eyes=True,
         )
         assert spy.call_count == 1
         assert spy.call_args.kwargs.get("use_mean_eyes") is True
-    assert len(kps5_ok) == 5 and len(kps_ok) == 729
-    assert float(np.mean(scores_ok)) > 0.95
-    assert FaceDetectors.should_replace_kps5(mode, scores_ok) is True
-    assert (
-        FaceDetectors.should_replace_kps5(mode, np.full(729, 0.05, dtype=np.float32))
-        is False
-    )
+
+    assert len(kps5) == 5
+    assert len(kps) == 729
+    assert len(scores) == 729
+    assert np.isfinite(scores).all()
+    assert float(np.mean(scores)) < 0.1
+    # FaceDetectors.should_replace_kps5 also ignores glr729's mean variance score,
+    # relying on spatial geometry checks (same as orformer98 / 478 / hrffa).
+    assert FaceDetectors.should_replace_kps5("glr729", scores) is True
 
 
 # --------------------------------------------------------------------------------

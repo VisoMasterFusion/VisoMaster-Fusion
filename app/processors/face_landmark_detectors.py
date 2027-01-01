@@ -526,13 +526,9 @@ class FaceLandmarkDetectors:
                 "model_name": "FaceLandmarkHRFFA",
                 "function": self.detect_face_landmark_hrffa,
             },
-            "glr729_small": {
+            "glr729": {
                 "model_name": "FaceLandmarkGLRSmall",
-                "function": self.detect_face_landmark_glr729_small,
-            },
-            "glr729_large": {
-                "model_name": "FaceLandmarkGLRLarge",
-                "function": self.detect_face_landmark_glr729_large,
+                "function": self.detect_face_landmark_glr729,
             },
         }
 
@@ -693,7 +689,13 @@ class FaceLandmarkDetectors:
             # per-point visibility derived from ORFormer's internal codebook blend
             # weight, which hovers near 0.5 even on a clean, fully visible face. Passing
             # it through the threshold would reject good faces at any slider above ~50.
-            if has_scores and detect_mode not in ["478", "orformer98"]:
+            # 'glr729' is excluded for the same reason: its scores come from per-point
+            # isotropic variance across 729 dense landmarks (including ears, intraoral
+            # teeth/tongue, and the occluded far side of the face), so on strong
+            # profiles, occlusions, or un-uprighted VR crops the 729-point mean drops
+            # well below LandmarkDetectScoreSlider and causes VR/standard skips even
+            # when the visible landmarks are usable (matching tufa98/tufa314/hrffa/203).
+            if has_scores and detect_mode not in ["478", "orformer98", "glr729"]:
                 # If the model supports scoring (e.g., 5, 68, 98), we apply the threshold filter.
                 if np.mean(scores) >= score:
                     return kpss_5, kpss, scores
@@ -1924,15 +1926,14 @@ class FaceLandmarkDetectors:
         return landmark_5, pred, visibility
 
     # Reference standard deviation (in 448x448 crop pixels) mapping GLR's
-    # calibrated per-landmark pixel variance into a [0, 1] confidence score via
-    # ``1 / (1 + var / sigma_ref^2)``. At sigma_ref = 12 px (~2.7% of crop width):
-    # clean faces (sigma ~ 1-2 px) score ~0.96-0.99, half-occluded/profile faces
-    # score ~0.75-0.88, and misaligned/non-face crops (sigma > 25 px) drop < 0.20.
+    # per-landmark pixel variance into a [0, 1] per-point certainty signal via
+    # ``1 / (1 + var / sigma_ref^2)``. Returned in the scores slot for per-point
+    # inspection, and excluded from the mean-score threshold filter in
+    # run_detect_landmark / FaceDetectors.should_replace_kps5 (same as orformer98).
     GLR_CONFIDENCE_SIGMA_REF_PX = 12.0
 
-    def _detect_face_landmark_glr729(
+    def detect_face_landmark_glr729(
         self,
-        model_name: str,
         img,
         bbox,
         det_kpss,
@@ -1940,15 +1941,14 @@ class FaceLandmarkDetectors:
         **kwargs,
     ):
         """
-        Shared runner for Google GNM Landmark Regressor (GLR v4.0) 729-point models
-        (``FaceLandmarkGLRSmall`` and ``FaceLandmarkGLRLarge``).
+        Google GNM Landmark Regressor Small (GLR v4.0, ViT Edge XXS), 729 dense
+        facial + intraoral landmarks on a 448x448 upright square face crop.
 
-        Uses ``crop_scale=1.20`` matching upstream GLR's ``expansion_factor=0.2`` on
-        a 448x448 upright crop. Output ``landmarks_pixel`` is already in 448-crop
-        pixel coordinates, and ``landmarks_variances`` (px^2) is converted into a
-        calibrated ``[0, 1]`` per-point confidence vector so
-        ``LandmarkDetectScoreSlider`` and ``FaceDetectors.should_replace_kps5`` work
-        accurately.
+        Uses ``crop_scale=1.20`` matching upstream GLR's ``expansion_factor=0.2``.
+        Output ``landmarks_pixel`` is already in 448-crop pixel coordinates, and
+        ``landmarks_variances`` (px^2) is converted into a ``[0, 1]`` per-point
+        certainty vector (excluded from ``LandmarkDetectScoreSlider`` gating so
+        profile/occluded/VR crops pass through like TUFA/ORFormer/HRFFA/203).
         """
         use_mean_eyes = kwargs.get("use_mean_eyes", False)
         aimg, IM = self._prepare_upright_square_crop(
@@ -1963,7 +1963,7 @@ class FaceLandmarkDetectors:
             return [], [], []
 
         net_outs = self._run_onnx_binding(
-            model_name,
+            "FaceLandmarkGLRSmall",
             {"image": aimg},
             ["landmarks_pixel", "landmarks_variances"],
         )
@@ -1988,29 +1988,3 @@ class FaceLandmarkDetectors:
             pred, scores, use_mean_eyes=use_mean_eyes
         )
         return landmark_5, pred, scores
-
-    def detect_face_landmark_glr729_small(
-        self, img, bbox, det_kpss, from_points=False, **kwargs
-    ):
-        """Google GNM Landmark Regressor Small (ViT Edge XXS, 729 pts @ 448x448)."""
-        return self._detect_face_landmark_glr729(
-            "FaceLandmarkGLRSmall",
-            img,
-            bbox,
-            det_kpss,
-            from_points=from_points,
-            **kwargs,
-        )
-
-    def detect_face_landmark_glr729_large(
-        self, img, bbox, det_kpss, from_points=False, **kwargs
-    ):
-        """Google GNM Landmark Regressor Large (ViT-L/14 TIPSv2, 729 pts @ 448x448)."""
-        return self._detect_face_landmark_glr729(
-            "FaceLandmarkGLRLarge",
-            img,
-            bbox,
-            det_kpss,
-            from_points=from_points,
-            **kwargs,
-        )

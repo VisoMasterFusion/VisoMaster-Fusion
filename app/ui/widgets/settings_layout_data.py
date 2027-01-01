@@ -795,8 +795,7 @@ SETTINGS_LAYOUT_DATA: Any = {
                 "tufa314",
                 "orformer98",
                 "hrffa",
-                "glr729_small",
-                "glr729_large",
+                "glr729",
             ],
             "default": "203",
             "parentToggle": "LandmarkDetectToggle",
@@ -819,17 +818,13 @@ SETTINGS_LAYOUT_DATA: Any = {
                 "costs one extra inference per frame; if that model is missing it falls "
                 "back to a head box estimated from the face box and gets less "
                 "accurate.\n"
-                "glr729_small - Google GNM Landmark Regressor Small (v4.0, ViT Edge XXS), "
-                "729 dense facial and intraoral points at 448x448 with calibrated "
-                "per-point uncertainty scores. Strong on side profiles, occlusions, and "
-                "fine eye/lip contours. ~0.65 ms/face on TensorRT-RTX (32 MB).\n"
-                "glr729_large - Google GNM Landmark Regressor Large (v4.0, ViT-L/14 "
-                "TIPSv2), same 729-point topology at 448x448 with maximum sub-pixel "
-                "precision (~2x tighter uncertainty). Heavier: ~12.5 ms/face on "
-                "TensorRT-RTX (1.51 GB).\n\n"
-                "All six use their own upright square crop and ignore "
-                "'Detect From Points'. hrffa additionally ignores the 'Landmark Detect "
-                "Score' slider - it reports no per-point confidence."
+                "glr729 - Google GNM Landmark Regressor Small (v4.0, ViT Edge XXS), "
+                "729 dense facial and intraoral points at 448x448 with contour "
+                "connection lines. Strong on side profiles, occlusions, and fine "
+                "eye/lip contours. ~0.65 ms/face on TensorRT-RTX (32 MB).\n\n"
+                "All five use their own upright square crop and ignore "
+                "'Detect From Points'. hrffa, orformer98, and glr729 additionally "
+                "ignore the 'Landmark Detect Score' slider."
             ),
             "exec_function": control_actions.handle_landmark_model_selection_change,
             "exec_function_args": ["LandmarkDetectModelSelection"],

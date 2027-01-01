@@ -57,7 +57,6 @@ TENSORRT_MODELS: frozenset[str] = frozenset(
         "FaceLandmarkTUFA314",
         "FaceLandmarkHRFFA",
         "FaceLandmarkGLRSmall",
-        "FaceLandmarkGLRLarge",
         "FaceBlendShapes",
         "YoloFace8n",
         "YoloFace11nVR180",
