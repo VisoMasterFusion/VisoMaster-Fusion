@@ -1218,294 +1218,283 @@ class FrameEdits:
         driving_kps: np.ndarray | None = None,
         target_kps: np.ndarray | None = None,
     ) -> torch.Tensor:
-        if True:
-            use_mean_eyes = control.get("LandmarkMeanEyesToggle", False)
+        use_mean_eyes = control.get("LandmarkMeanEyesToggle", False)
 
-            mode = parameters.get("RecastModeSelection", "Replacement")
-            if isinstance(mode, str):
-                mode = mode.strip()
-            factor = float(parameters.get("RecastExpressionFactorDecimalSlider", 1.0))
-            region = parameters.get("RecastAnimationRegionSelection", "all")
-            eye_weight = float(
-                parameters.get("RecastEyeDrivingWeightDecimalSlider", 1.0)
+        mode = parameters.get("RecastModeSelection", "Replacement")
+        if isinstance(mode, str):
+            mode = mode.strip()
+        factor = float(parameters.get("RecastExpressionFactorDecimalSlider", 1.0))
+        region = parameters.get("RecastAnimationRegionSelection", "all")
+        eye_weight = float(parameters.get("RecastEyeDrivingWeightDecimalSlider", 1.0))
+        lip_weight = float(parameters.get("RecastLipDrivingWeightDecimalSlider", 1.0))
+        brows_weight = float(
+            parameters.get("RecastBrowsDrivingWeightDecimalSlider", 1.0)
+        )
+        cheeks_weight = float(
+            parameters.get("RecastCheeksDrivingWeightDecimalSlider", 0.20)
+        )
+        jaw_weight = float(parameters.get("RecastJawDrivingWeightDecimalSlider", 0.15))
+        feather_amount = float(
+            parameters.get("RecastPasteBackFeatherDecimalSlider", 0.0)
+        )
+        structural_blend = float(
+            parameters.get("RecastRelativeStructuralBlendDecimalSlider", 0.50)
+        )
+        crop_scale = float(
+            parameters.get(
+                "RecastCropScaleDecimalSlider",
+                parameters.get("FaceExpressionCropScaleBothDecimalSlider", 1.5),
             )
-            lip_weight = float(
-                parameters.get("RecastLipDrivingWeightDecimalSlider", 1.0)
-            )
-            brows_weight = float(
-                parameters.get("RecastBrowsDrivingWeightDecimalSlider", 1.0)
-            )
-            cheeks_weight = float(
-                parameters.get("RecastCheeksDrivingWeightDecimalSlider", 0.20)
-            )
-            jaw_weight = float(
-                parameters.get("RecastJawDrivingWeightDecimalSlider", 0.15)
-            )
-            feather_amount = float(
-                parameters.get("RecastPasteBackFeatherDecimalSlider", 0.0)
-            )
-            structural_blend = float(
-                parameters.get("RecastRelativeStructuralBlendDecimalSlider", 0.50)
-            )
-            crop_scale = float(
-                parameters.get(
-                    "RecastCropScaleDecimalSlider",
-                    parameters.get("FaceExpressionCropScaleBothDecimalSlider", 1.5),
-                )
-            )
-            vy_ratio = float(
-                parameters.get("FaceExpressionVYRatioBothDecimalSlider", -0.125)
-            )
-            t256_face, interp_mode = self._get_transforms()
+        )
+        vy_ratio = float(
+            parameters.get("FaceExpressionVYRatioBothDecimalSlider", -0.125)
+        )
+        t256_face, interp_mode = self._get_transforms()
 
-            # Detection bboxes are derived from the actual tensor size rather
-            # than hardcoded to 512. In VR180 mode the face tensor handed to
-            # Recast is not guaranteed to be exactly 512x512, and a mismatched
-            # bbox produced degenerate landmarks / crops.
-            d_h, d_w = int(driving.shape[-2]), int(driving.shape[-1])
-            t_h, t_w = int(target.shape[-2]), int(target.shape[-1])
-            valid_target_kps5: np.ndarray | None = (
-                target_kps
-                if (
-                    target_kps is not None
-                    and isinstance(target_kps, np.ndarray)
-                    and target_kps.shape == (5, 2)
-                    and np.all(np.isfinite(target_kps))
-                )
-                else None
-            )
-
-            # --- DRIVING FACE (source of expression) ---
+        # Detection bboxes are derived from the actual tensor size rather
+        # than hardcoded to 512. In VR180 mode the face tensor handed to
+        # Recast is not guaranteed to be exactly 512x512, and a mismatched
+        # bbox produced degenerate landmarks / crops.
+        d_h, d_w = int(driving.shape[-2]), int(driving.shape[-1])
+        t_h, t_w = int(target.shape[-2]), int(target.shape[-1])
+        valid_target_kps5: np.ndarray | None = (
+            target_kps
             if (
-                driving_kps is not None
-                and hasattr(driving_kps, "__len__")
-                and len(driving_kps) == 203
-                and not np.all(driving_kps == 0)
-            ):
-                driving_lmk_crop = driving_kps
-            else:
-                driving_lmk_crop = None
-                if valid_target_kps5 is not None and (d_h, d_w) == (t_h, t_w):
-                    _, driving_lmk_crop, _ = self.function_worker.run_detect_landmark(
-                        driving,
-                        bbox=np.array([0, 0, d_w, d_h], dtype=np.float32),
-                        det_kpss=valid_target_kps5,
-                        detect_mode="203",
-                        score=0.5,
-                        from_points=True,
-                        use_mean_eyes=use_mean_eyes,
-                    )
-                if (
-                    driving_lmk_crop is None
-                    or not hasattr(driving_lmk_crop, "__len__")
-                    or len(driving_lmk_crop) != 203
-                ):
-                    _, driving_lmk_crop, _ = self.function_worker.run_detect_landmark(
-                        driving,
-                        bbox=np.array([0, 0, d_w, d_h], dtype=np.float32),
-                        det_kpss=[],
-                        detect_mode="203",
-                        score=0.5,
-                        from_points=False,
-                        use_mean_eyes=use_mean_eyes,
-                    )
-
-            if (
-                driving_lmk_crop is None
-                or not hasattr(driving_lmk_crop, "__len__")
-                or len(driving_lmk_crop) != 203
-            ):
-                return target
-
-            driving_face_512, _, _ = faceutil.warp_face_by_face_landmark_x(
-                driving,
-                driving_lmk_crop,
-                dsize=512,
-                scale=crop_scale,
-                vy_ratio=vy_ratio,
-                interpolation=interp_mode,
-                # Replicate edge pixels instead of filling out-of-bounds samples
-                # with black — prevents all-black face crops when the crop window
-                # extends past the image (the VR180 black-crop bug).
-                padding_mode="border",
-                use_mean_eyes=use_mean_eyes,
+                target_kps is not None
+                and isinstance(target_kps, np.ndarray)
+                and target_kps.shape == (5, 2)
+                and np.all(np.isfinite(target_kps))
             )
-            driving_face_256 = t256_face(driving_face_512)
+            else None
+        )
 
-            x_d_info = self.function_worker.perform_recast_motion(driving_face_256)
-            exp_d = x_d_info["exp"]
-
-            # --- TARGET FACE (identity / pose to preserve) ---
-            target = target.clamp(0, 255).type(torch.uint8)
-            target_det_kpss5: np.ndarray | None = valid_target_kps5
-            if target_det_kpss5 is None and (t_h, t_w) == (d_h, d_w):
-                derived_5 = faceutil.convert_face_landmark_203_to_5(
-                    driving_lmk_crop, use_mean_eyes=use_mean_eyes
-                )
-                if (
-                    isinstance(derived_5, np.ndarray)
-                    and derived_5.shape == (5, 2)
-                    and np.all(np.isfinite(derived_5))
-                ):
-                    target_det_kpss5 = derived_5
-
-            source_lmk = None
-            if target_det_kpss5 is not None:
-                _, source_lmk, _ = self.function_worker.run_detect_landmark(
-                    target,
-                    bbox=np.array([0, 0, t_w, t_h], dtype=np.float32),
-                    det_kpss=target_det_kpss5,
+        # --- DRIVING FACE (source of expression) ---
+        if (
+            driving_kps is not None
+            and hasattr(driving_kps, "__len__")
+            and len(driving_kps) == 203
+            and not np.all(driving_kps == 0)
+        ):
+            driving_lmk_crop = driving_kps
+        else:
+            driving_lmk_crop = None
+            if valid_target_kps5 is not None and (d_h, d_w) == (t_h, t_w):
+                _, driving_lmk_crop, _ = self.function_worker.run_detect_landmark(
+                    driving,
+                    bbox=np.array([0, 0, d_w, d_h], dtype=np.float32),
+                    det_kpss=valid_target_kps5,
                     detect_mode="203",
                     score=0.5,
                     from_points=True,
                     use_mean_eyes=use_mean_eyes,
                 )
             if (
-                source_lmk is None
-                or not hasattr(source_lmk, "__len__")
-                or len(source_lmk) != 203
+                driving_lmk_crop is None
+                or not hasattr(driving_lmk_crop, "__len__")
+                or len(driving_lmk_crop) != 203
             ):
-                _, source_lmk, _ = self.function_worker.run_detect_landmark(
-                    target,
-                    bbox=np.array([0, 0, t_w, t_h], dtype=np.float32),
-                    det_kpss=None,
+                _, driving_lmk_crop, _ = self.function_worker.run_detect_landmark(
+                    driving,
+                    bbox=np.array([0, 0, d_w, d_h], dtype=np.float32),
+                    det_kpss=[],
                     detect_mode="203",
                     score=0.5,
                     from_points=False,
                     use_mean_eyes=use_mean_eyes,
                 )
-            if (
-                source_lmk is None
-                or not hasattr(source_lmk, "__len__")
-                or len(source_lmk) != 203
-            ):
-                return target.type(torch.float32)
 
-            target_face_512, M_o2c, M_c2o = faceutil.warp_face_by_face_landmark_x(
-                target,
-                source_lmk,
-                dsize=512,
-                scale=crop_scale,
-                vy_ratio=vy_ratio,
-                interpolation=interp_mode,
-                padding_mode="border",
+        if (
+            driving_lmk_crop is None
+            or not hasattr(driving_lmk_crop, "__len__")
+            or len(driving_lmk_crop) != 203
+        ):
+            return target.to(dtype=torch.float32)
+
+        driving_face_512, _, _ = faceutil.warp_face_by_face_landmark_x(
+            driving,
+            driving_lmk_crop,
+            dsize=512,
+            scale=crop_scale,
+            vy_ratio=vy_ratio,
+            interpolation=interp_mode,
+            # Replicate edge pixels instead of filling out-of-bounds samples
+            # with black — prevents all-black face crops when the crop window
+            # extends past the image (the VR180 black-crop bug).
+            padding_mode="border",
+            use_mean_eyes=use_mean_eyes,
+        )
+        driving_face_256 = t256_face(driving_face_512)
+
+        x_d_info = self.function_worker.perform_recast_motion(driving_face_256)
+        exp_d = x_d_info["exp"]
+
+        # --- TARGET FACE (identity / pose to preserve) ---
+        # Preserve float32 precision for paste-back blending and fallback returns;
+        # only quantize a separate uint8 view for landmark detection / cropping.
+        target_float = target.clamp(0, 255).to(dtype=torch.float32)
+        target_uint8 = target_float.to(dtype=torch.uint8)
+        target_det_kpss5: np.ndarray | None = valid_target_kps5
+        if target_det_kpss5 is None and (t_h, t_w) == (d_h, d_w):
+            derived_5 = faceutil.convert_face_landmark_203_to_5(
+                driving_lmk_crop, use_mean_eyes=use_mean_eyes
+            )
+            if (
+                isinstance(derived_5, np.ndarray)
+                and derived_5.shape == (5, 2)
+                and np.all(np.isfinite(derived_5))
+            ):
+                target_det_kpss5 = derived_5
+
+        source_lmk = None
+        if target_det_kpss5 is not None:
+            _, source_lmk, _ = self.function_worker.run_detect_landmark(
+                target_uint8,
+                bbox=np.array([0, 0, t_w, t_h], dtype=np.float32),
+                det_kpss=target_det_kpss5,
+                detect_mode="203",
+                score=0.5,
+                from_points=True,
                 use_mean_eyes=use_mean_eyes,
             )
-            target_face_256 = t256_face(target_face_512)
-
-            # Source motion + appearance. Appearance (F) takes the 512 crop.
-            x_s_info = self.function_worker.perform_recast_motion(target_face_256)
-            source_info = self.function_worker.perform_recast_build_source_info(
-                x_s_info
+        if (
+            source_lmk is None
+            or not hasattr(source_lmk, "__len__")
+            or len(source_lmk) != 203
+        ):
+            _, source_lmk, _ = self.function_worker.run_detect_landmark(
+                target_uint8,
+                bbox=np.array([0, 0, t_w, t_h], dtype=np.float32),
+                det_kpss=None,
+                detect_mode="203",
+                score=0.5,
+                from_points=False,
+                use_mean_eyes=use_mean_eyes,
             )
-            f_s = self.function_worker.perform_recast_extract_appearance(
-                target_face_512
-            )
+        if (
+            source_lmk is None
+            or not hasattr(source_lmk, "__len__")
+            or len(source_lmk) != 203
+        ):
+            return target_float
 
-            # --- COMPOSE + GENERATE ---
-            x_d_i = self.function_worker.perform_recast_compose_driven_keypoints(
-                source_info,
-                exp_d,
-                mode=mode,
-                factor=factor,
-                region=region,
-                eye_driving_weight=eye_weight,
-                lip_driving_weight=lip_weight,
-                brows_driving_weight=brows_weight,
-                cheeks_driving_weight=cheeks_weight,
-                jaw_driving_weight=jaw_weight,
-                structural_blend=structural_blend,
-            )
-            out = self.function_worker.perform_recast_warp_decode(
-                f_s, source_info["x_s"], x_d_i
-            )
-            out = torch.squeeze(out)
+        target_face_512, M_o2c, M_c2o = faceutil.warp_face_by_face_landmark_x(
+            target_uint8,
+            source_lmk,
+            dsize=512,
+            scale=crop_scale,
+            vy_ratio=vy_ratio,
+            interpolation=interp_mode,
+            padding_mode="border",
+            use_mean_eyes=use_mean_eyes,
+        )
+        target_face_256 = t256_face(target_face_512)
 
-            # --- DEGENERATE-OUTPUT GUARD ---
-            # The PerformRecast generator can emit an all-black (or NaN/Inf)
-            # frame when it is fed an out-of-distribution crop (e.g. a too-tight
-            # crop scale, or an extreme keypoint pose that overflows the fp16
-            # warp). Rather than paste a black face into the result, fall back to
-            # the un-recast swap for this frame so the output stays clean.
-            if not torch.isfinite(out).all() or ((out < 0.02).float().mean() > 0.9):
-                return target.type(torch.float32)
-            out = out.clamp_(0, 1)
+        # Source motion + appearance. Appearance (F) takes the 512 crop.
+        x_s_info = self.function_worker.perform_recast_motion(target_face_256)
+        source_info = self.function_worker.perform_recast_build_source_info(x_s_info)
+        f_s = self.function_worker.perform_recast_extract_appearance(target_face_512)
 
-            # --- PASTE BACK ---
-            # Optionally feather the crop border so the recast face blends into
-            # the surrounding swap instead of showing a hard 512-crop seam. The
-            # border falls back to the underlying swapped-face crop (not black),
-            # so this only affects the edge transition, never identity.
-            recast_lock = getattr(self, "_recast_cache_lock", None)
-            if recast_lock is None:
-                recast_lock = threading.Lock()
-                self._recast_cache_lock = recast_lock
-            dev_key = str(out.device)
+        # --- COMPOSE + GENERATE ---
+        x_d_i = self.function_worker.perform_recast_compose_driven_keypoints(
+            source_info,
+            exp_d,
+            mode=mode,
+            factor=factor,
+            region=region,
+            eye_driving_weight=eye_weight,
+            lip_driving_weight=lip_weight,
+            brows_driving_weight=brows_weight,
+            cheeks_driving_weight=cheeks_weight,
+            jaw_driving_weight=jaw_weight,
+            structural_blend=structural_blend,
+        )
+        out = self.function_worker.perform_recast_warp_decode(
+            f_s, source_info["x_s"], x_d_i
+        )
+        out = torch.squeeze(out)
 
-            if feather_amount > 0.0:
-                fade = max(1, int(round(feather_amount * 256)))
-                feather_key = (fade, dev_key)
+        # --- DEGENERATE-OUTPUT GUARD ---
+        # The PerformRecast generator can emit an all-black (or NaN/Inf) frame
+        # when fed an out-of-distribution crop. Combine both predicates into a
+        # single device boolean so we incur only one host sync and no 3 MB float cast.
+        dark_limit = int(out.numel() * 0.9)
+        is_degenerate = (~torch.isfinite(out).all()) | ((out < 0.02).sum() > dark_limit)
+        if bool(is_degenerate.item()):
+            return target_float
+        out = out.clamp_(0, 1)
 
-                # 1. Fetch or Create Cached Mask (device-keyed & bounded)
-                with recast_lock:
-                    paste_mask = self._recast_feather_masks.get(feather_key)
-                    if paste_mask is not None and isinstance(
-                        self._recast_feather_masks, OrderedDict
-                    ):
-                        self._recast_feather_masks.move_to_end(feather_key)
-                if paste_mask is None:
-                    # The SPADE generator output is always strictly 512x512
-                    new_mask = faceutil.create_faded_inner_mask(
-                        (512, 512),
-                        border_thickness=0,
-                        fade_thickness=fade,
-                        blur_radius=3,
-                        device=out.device,
-                    ).unsqueeze(0)
-                    max_entries = getattr(self, "_recast_feather_masks_max_size", 16)
-                    with recast_lock:
-                        self._recast_feather_masks[feather_key] = new_mask
-                        if isinstance(self._recast_feather_masks, OrderedDict):
-                            self._recast_feather_masks.move_to_end(feather_key)
-                            while len(self._recast_feather_masks) > max_entries:
-                                self._recast_feather_masks.popitem(last=False)
-                        paste_mask = new_mask
+        # --- PASTE BACK ---
+        # Optionally feather the crop border so the recast face blends into
+        # the surrounding swap instead of showing a hard 512-crop seam. The
+        # border falls back to the underlying swapped-face crop (not black),
+        # so this only affects the edge transition, never identity.
+        recast_lock = getattr(self, "_recast_cache_lock", None)
+        if recast_lock is None:
+            recast_lock = threading.Lock()
+            self._recast_cache_lock = recast_lock
+        dev_key = str(out.device)
 
-                tgt01 = (target_face_512.to(out.dtype) / 255.0).clamp_(0, 1)
+        if feather_amount > 0.0:
+            fade = max(1, int(round(feather_amount * 256)))
+            feather_key = (fade, dev_key)
 
-                # 2. Fused Hardware Lerp (Eliminates intermediate temporary tensors)
-                out = torch.lerp(tgt01, out, paste_mask)
-
-            # --- PASTE BACK ---
-            dsize = (target.shape[1], target.shape[2])
-
-            # 1. OPTIMIZED: Cache the base 512x512 tracking mask per device.
-            # Avoids running torch.zeros() and slicing every single frame.
-            base_masks = getattr(self, "_recast_base_warp_masks", None)
-            if base_masks is None:
-                base_masks = {}
-                self._recast_base_warp_masks = base_masks
+            # 1. Fetch or Create Cached Mask (device-keyed & bounded)
             with recast_lock:
-                base_mask = base_masks.get(dev_key)
-            if base_mask is None:
-                base_mask = torch.zeros(
-                    (1, 512, 512), dtype=torch.float32, device=out.device
-                )
-                base_mask[:, 2:-2, 2:-2] = 1.0
+                paste_mask = self._recast_feather_masks.get(feather_key)
+                if paste_mask is not None and isinstance(
+                    self._recast_feather_masks, OrderedDict
+                ):
+                    self._recast_feather_masks.move_to_end(feather_key)
+            if paste_mask is None:
+                # The SPADE generator output is always strictly 512x512
+                new_mask = faceutil.create_faded_inner_mask(
+                    (512, 512),
+                    border_thickness=0,
+                    fade_thickness=fade,
+                    blur_radius=3,
+                    device=out.device,
+                ).unsqueeze(0)
+                max_entries = getattr(self, "_recast_feather_masks_max_size", 16)
                 with recast_lock:
-                    base_masks[dev_key] = base_mask
+                    self._recast_feather_masks[feather_key] = new_mask
+                    if isinstance(self._recast_feather_masks, OrderedDict):
+                        self._recast_feather_masks.move_to_end(feather_key)
+                        while len(self._recast_feather_masks) > max_entries:
+                            self._recast_feather_masks.popitem(last=False)
+                    paste_mask = new_mask
 
-            warp_mask = self._apply_kornia_warp(base_mask, M_c2o, dsize)
+            tgt01 = (target_face_512.to(out.dtype) / 255.0).clamp_(0, 1)
 
-            # 2. Warp the edited face back to the target's coordinate space
-            out = self._apply_kornia_warp(out, M_c2o, dsize)
-            out = out.mul_(255.0).clamp_(0, 255)
+            # 2. Fused Hardware Lerp (Eliminates intermediate temporary tensors)
+            out = torch.lerp(tgt01, out, paste_mask)
 
-            # 3. OPTIMIZED: Hardware-Fused Lerp Compositing
-            # Eliminates 3 full-frame tensor allocations (no `1.0 - mask`, no multiple math tensors).
-            # This directly frees up the CUDA memory bus for the worker threads.
-            target_float = target.to(dtype=torch.float32, non_blocking=True)
-            out = torch.lerp(target_float, out, warp_mask)
+        # --- PASTE BACK ---
+        dsize = (target_float.shape[1], target_float.shape[2])
+
+        # 1. OPTIMIZED: Cache the base 512x512 tracking mask per device.
+        # Avoids running torch.zeros() and slicing every single frame.
+        base_masks = getattr(self, "_recast_base_warp_masks", None)
+        if base_masks is None:
+            base_masks = {}
+            self._recast_base_warp_masks = base_masks
+        with recast_lock:
+            base_mask = base_masks.get(dev_key)
+        if base_mask is None:
+            base_mask = torch.zeros(
+                (1, 512, 512), dtype=torch.float32, device=out.device
+            )
+            base_mask[:, 2:-2, 2:-2] = 1.0
+            with recast_lock:
+                base_masks[dev_key] = base_mask
+
+        warp_mask = self._apply_kornia_warp(base_mask, M_c2o, dsize)
+
+        # 2. Warp the edited face back to the target's coordinate space
+        out = self._apply_kornia_warp(out, M_c2o, dsize)
+        out = out.mul_(255.0).clamp_(0, 255)
+
+        # 3. OPTIMIZED: Hardware-Fused Lerp Compositing
+        out = torch.lerp(target_float, out, warp_mask)
 
         return out
 

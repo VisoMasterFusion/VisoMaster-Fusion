@@ -537,6 +537,9 @@ trt_rtx_models: dict[str, str] = {
     "XSeg": "fp32",
     "MODNet": "fp16",
     "LivePortraitMotionExtractor": "fp32",
+    "PerformRecastAppearanceFeatureExtractor": "fp16",
+    "PerformRecastMotionExtractor": "fp32",
+    "PerformRecastSpadeGenerator": "fp16",
     "PerformRecastWarpingModule": "fp16",
     "RefLDMVAEEncoder": "fp16",
     "RefLDMVAEDecoder": "fp16",
@@ -624,16 +627,19 @@ trt_context_memory_sharing_models = [
 # chains PyTorch generates are what defeat plain inference here, so the symbolic
 # pass is required.
 #
-# GPEN gets the same kind of sidecar, but rewritten (see ``gpen_fp32``): its engine
-# runs 15 to 20 % faster and gives the same pictures.
+# GPEN and PerformRecast get the same kind of sidecar, rewritten to a faster
+# static-weight / static-shape form (see ``gpen_fp32`` and ``performrecast_*_fp32``).
 tensorrt_rewritten_models = [
     "GPENBFR256",
     "GPENBFR512",
     "GPENBFR1024",
     "GPENBFR2048",
+    "PerformRecastAppearanceFeatureExtractor",
+    "PerformRecastMotionExtractor",
+    "PerformRecastSpadeGenerator",
+    "PerformRecastWarpingModule",
 ]
 tensorrt_shape_infer_models = [
-    "PerformRecastWarpingModule",
     "AlphaFace",
     *tensorrt_rewritten_models,
 ]
@@ -1219,26 +1225,26 @@ models_list: list[dict[str, Any]] = [
     {
         "model_name": "PerformRecastAppearanceFeatureExtractor",
         "local_path": f"{models_dir}/performrecast_onnx/appearance_feature_extractor.onnx",
-        "hash": "208e4f848b430cbfa71a36dab7ec25a5b345882f846dbb27288abcfb2ae89a96",
-        "url": "https://github.com/Glat0s/PerformRecast-onnx/releases/download/onnx-v1/appearance_feature_extractor.onnx",
+        "hash": "27309d92b26dffdcaeb6e13e25d0bc548f5332ac50742a1fc7720605f694fbd3",
+        "url": "https://github.com/Glat0s/PerformRecast-onnx/releases/download/onnx-v2/appearance_feature_extractor.onnx",
     },
     {
         "model_name": "PerformRecastMotionExtractor",
         "local_path": f"{models_dir}/performrecast_onnx/motion_extractor.onnx",
-        "hash": "b1b26c1b6d7520eb8020175050f0381c4f402ccaa6afbaebee259da4ff9dcb6c",
-        "url": "https://github.com/Glat0s/PerformRecast-onnx/releases/download/onnx-v1/motion_extractor.onnx",
+        "hash": "6f87f43e0bff9b2d49ecdfcb0c17ca409d5976706db70fc0af257595d8f81349",
+        "url": "https://github.com/Glat0s/PerformRecast-onnx/releases/download/onnx-v2/motion_extractor.onnx",
     },
     {
         "model_name": "PerformRecastWarpingModule",
         "local_path": f"{models_dir}/performrecast_onnx/warping_module.onnx",
-        "hash": "92d8a1414a31a4117237bbfb667be02e71831a085af6697c9c3465200228a0ce",
-        "url": "https://github.com/Glat0s/PerformRecast-onnx/releases/download/onnx-v1/warping_module.onnx",
+        "hash": "ab3f8927dca51915a86c2551c874ffa56a1a9c4d660912dfdc19e2f658be48be",
+        "url": "https://github.com/Glat0s/PerformRecast-onnx/releases/download/onnx-v2/warping_module.onnx",
     },
     {
         "model_name": "PerformRecastSpadeGenerator",
         "local_path": f"{models_dir}/performrecast_onnx/spade_generator.onnx",
-        "hash": "4d8127313b1c2f6b53320b65208dafc22db260550f690cfa114dec646c7a8f5f",
-        "url": "https://github.com/Glat0s/PerformRecast-onnx/releases/download/onnx-v1/spade_generator.onnx",
+        "hash": "95f8bb5223e31a9bc1841c07f458465deda1f2e1f2932fdbb283bfc8a0b0453a",
+        "url": "https://github.com/Glat0s/PerformRecast-onnx/releases/download/onnx-v2/spade_generator.onnx",
     },
     {
         "model_name": "RefLDMVAEEncoder",

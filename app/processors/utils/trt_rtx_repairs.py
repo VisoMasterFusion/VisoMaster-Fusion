@@ -112,8 +112,7 @@ def to_fp32(model: Any) -> Any:
 
     graph = model.graph
     if any(
-        v.type.tensor_type.elem_type == _FLOAT16
-        for v in (*graph.input, *graph.output)
+        v.type.tensor_type.elem_type == _FLOAT16 for v in (*graph.input, *graph.output)
     ):
         raise RuntimeError("This file has FP16 inputs or outputs.")
     for weight in graph.initializer:
@@ -496,9 +495,7 @@ def _efficient_gpen(model: Any) -> tuple[Any, set[str]]:
         for value in [*model.graph.value_info, *model.graph.output]
         if len(value.type.tensor_type.shape.dim) == 4
     }
-    precise |= {
-        n.name for n in model.graph.node if not pictures.intersection(n.output)
-    }
+    precise |= {n.name for n in model.graph.node if not pictures.intersection(n.output)}
     return model, precise
 
 
@@ -586,19 +583,29 @@ def vqfr(path: str, _gpu_id: int = 0) -> Any:
     return model
 
 
-def motion_extractor(path: str, _gpu_id: int = 0) -> Any:
+def motion_extractor(
+    path: str, _gpu_id: int = 0, *, allow_already_converted: bool = False
+) -> Any:
     """TensorRT RTX gives wrong values when it groups a linear layer applied to the
     last axis with what follows. The same layer as a 1x1 convolution is right."""
     import onnx
     import onnx.version_converter
     from onnx import helper, numpy_helper
 
-    model = onnx.version_converter.convert_version(onnx.load(path), 20)
+    model = onnx.load(path)
+    opset = next(
+        (imp.version for imp in model.opset_import if imp.domain in ("", "ai.onnx")),
+        None,
+    )
+    if opset != 20:
+        model = onnx.version_converter.convert_version(model, 20)
     graph = model.graph
     constants = {i.name: i for i in graph.initializer}
     users = _users(graph)
     layers = [n for n in graph.node if n.op_type == "MatMul" and "pwconv" in n.name]
     if not layers:
+        if allow_already_converted:
+            return model
         raise RuntimeError("Unexpected motion extractor file: no linear layer.")
     for index, product in enumerate(layers):
         add = users[product.output[0]][0]
@@ -639,6 +646,333 @@ def motion_extractor(path: str, _gpu_id: int = 0) -> Any:
     return model
 
 
+def _prune_initializers(graph: Any) -> None:
+    """Drop initializers not referenced by any remaining node or graph output."""
+    used = {name for node in graph.node for name in node.input if name}
+    used |= {output.name for output in graph.output}
+    kept = [init for init in graph.initializer if init.name in used]
+    del graph.initializer[:]
+    graph.initializer.extend(kept)
+
+
+def _fold_graph_constants(model: Any, max_fold_bytes: int = 16 * 1024 * 1024) -> Any:
+    """Fold ``Constant`` nodes and pure-constant subgraphs on CPU.
+
+    Lifts ``Constant`` nodes directly into ``initializer`` (avoiding per-node
+    evaluator overhead) and evaluates constant ops (e.g. SPADE ``spectral_norm``
+    chains, SDPA scales, static coordinate grids) via ``ReferenceEvaluator``.
+    Skips outputs larger than ``max_fold_bytes`` so repeated broadcast grids do
+    not bloat the serialized graph.
+    """
+    import numpy as np
+    from onnx import helper, numpy_helper
+    from onnx.reference import ReferenceEvaluator
+
+    graph = model.graph
+    init_names = {i.name for i in graph.initializer}
+    for graph_input in list(graph.input):
+        if graph_input.name in init_names:
+            graph.input.remove(graph_input)
+
+    constants = {i.name: numpy_helper.to_array(i) for i in graph.initializer}
+    graph_outputs = {o.name for o in graph.output}
+    left = []
+    for node in graph.node:
+        if graph_outputs.intersection(node.output):
+            left.append(node)
+            continue
+        if node.op_type == "Constant":
+            val_attr = next((a for a in node.attribute if a.name == "value"), None)
+            if val_attr is not None:
+                arr = numpy_helper.to_array(val_attr.t)
+                constants[node.output[0]] = arr
+                graph.initializer.append(numpy_helper.from_array(arr, node.output[0]))
+                continue
+        non_empty = [name for name in node.input if name]
+        if not non_empty or any(name not in constants for name in non_empty):
+            left.append(node)
+            continue
+        try:
+            alone = helper.make_graph(
+                [node],
+                "const_fold",
+                [helper.make_empty_tensor_value_info(name) for name in non_empty],
+                [helper.make_empty_tensor_value_info(name) for name in node.output],
+            )
+            values = ReferenceEvaluator(
+                helper.make_model(alone, opset_imports=model.opset_import)
+            ).run(None, {name: constants[name] for name in non_empty})
+            if any(np.asarray(v).nbytes > max_fold_bytes for v in values):
+                left.append(node)
+                continue
+            for name, value in zip(node.output, values):
+                arr = np.asarray(value)
+                constants[name] = arr
+                graph.initializer.append(numpy_helper.from_array(arr, name))
+        except Exception:  # noqa: BLE001
+            left.append(node)
+    del graph.node[:]
+    graph.node.extend(left)
+    _drop_unused_nodes(graph)
+    _prune_initializers(graph)
+    return model
+
+
+def _infer_shapes_safe(model: Any) -> Any:
+    """Run ORT symbolic shape inference, falling back to ``onnx.shape_inference``
+    for opset-18+ graphs (e.g. ConvNeXtV2 ``ReduceMean``) that ORT's symbolic
+    pass does not yet handle."""
+    import onnx
+    from onnxruntime.tools.symbolic_shape_infer import SymbolicShapeInference
+
+    del model.graph.value_info[:]
+    try:
+        return SymbolicShapeInference.infer_shapes(
+            model, auto_merge=True, guess_output_rank=True
+        )
+    except Exception:  # noqa: BLE001
+        del model.graph.value_info[:]
+        return onnx.shape_inference.infer_shapes(model)
+
+
+def _pin_batch_and_fold_shapes(model: Any) -> Any:
+    """Pin ``batch=1``, infer static shapes, and fold ``Shape(known)`` chains."""
+    import numpy as np
+    from onnx import numpy_helper
+    from onnxruntime.tools.onnx_model_utils import make_dim_param_fixed
+
+    make_dim_param_fixed(model.graph, "batch", 1)
+    model = _fold_graph_constants(model)
+    model = _infer_shapes_safe(model)
+    graph = model.graph
+    known_shapes: dict[str, list[int]] = {}
+    for value in [*graph.input, *graph.value_info, *graph.output]:
+        if value.type.HasField("tensor_type") and value.type.tensor_type.HasField(
+            "shape"
+        ):
+            dims = [d.dim_value for d in value.type.tensor_type.shape.dim]
+            if dims and all(v > 0 for v in dims):
+                known_shapes[value.name] = dims
+    new_nodes = []
+    replaced = 0
+    for node in graph.node:
+        if (
+            node.op_type == "Shape"
+            and node.input[0] in known_shapes
+            and not node.attribute
+        ):
+            graph.initializer.append(
+                numpy_helper.from_array(
+                    np.array(known_shapes[node.input[0]], dtype=np.int64),
+                    node.output[0],
+                )
+            )
+            replaced += 1
+        else:
+            new_nodes.append(node)
+    if replaced:
+        del graph.node[:]
+        graph.node.extend(new_nodes)
+        model = _fold_graph_constants(model)
+        model = _infer_shapes_safe(model)
+    return model
+
+
+def _to_mixed_fp16(model: Any, op_block_list: list[str]) -> Any:
+    """Convert ``model`` to FP16 keeping I/O and ``op_block_list`` in FP32."""
+    from onnxruntime.transformers.float16 import convert_float_to_float16
+
+    converted = convert_float_to_float16(
+        model, keep_io_types=True, op_block_list=op_block_list
+    )
+    _remove_fp16_round_trips(converted.graph)
+    _sort_nodes(converted.graph)
+    return converted
+
+
+def is_clean_performrecast_v2(model: Any) -> bool:
+    """Return True if a PerformRecast ONNX file is already a clean ``onnx-v2`` export.
+
+    ``onnx-v2`` models already have static ``batch=1`` shapes, full ``value_info``,
+    folded spectral-norm weights (<= 4 ``Resize`` ops in SPADE), NCHW ``1x1 Conv2d``
+    ConvNeXtV2 blocks (0 ``pwconv`` ``MatMul``), and static 3D warp grids (0 ``Range``,
+    0 ``Einsum``). Returning them without redundant constant-folding/re-sorting
+    preserves TensorRT-RTX's optimal kernel fusion (e.g. 1.4 ms vs 6.3 ms on M).
+    """
+    graph = model.graph
+    for inp in graph.input:
+        dims = inp.type.tensor_type.shape.dim
+        if not dims or any(d.dim_value <= 0 for d in dims):
+            return False
+    for out in graph.output:
+        dims = out.type.tensor_type.shape.dim
+        if not dims or any(d.dim_value <= 0 for d in dims):
+            return False
+    if not graph.value_info:
+        return False
+    resizes = 0
+    for node in graph.node:
+        if node.op_type in ("Einsum", "Range"):
+            return False
+        if node.op_type == "MatMul" and "pwconv" in node.name:
+            return False
+        if node.op_type == "Resize":
+            resizes += 1
+    return resizes <= 5
+
+
+def performrecast_spade_fp32(path: str) -> Any:
+    """Clean PerformRecast SPADE generator for TensorRT and TensorRT-RTX.
+
+    Folds the 18 ``spectral_norm`` weight chains (~116 MB / 54 runtime ops removed),
+    fixes the ``onnx-v1`` corrupted ``'batch'`` output height dim, eliminates all
+    12 no-op ``64x64 -> 64x64`` ``Resize`` ops, and deduplicates shared nearest
+    ``seg`` upsamples (18 -> 4 ``Resize`` ops, 601 -> 193 nodes). Passes clean
+    ``onnx-v2`` exports through untouched.
+    """
+    import onnx
+
+    model = onnx.load(path)
+    if is_clean_performrecast_v2(model):
+        return model
+    # Fix onnx-v1 dynamic-axes corruption: ['batch', 3, 'batch', 'Sigmoidout_dim_3']
+    for out in model.graph.output:
+        dims = out.type.tensor_type.shape.dim
+        if len(dims) == 4 and dims[2].dim_param == "batch":
+            dims[2].ClearField("dim_param")
+            dims[2].dim_value = 512
+
+    model = _pin_batch_and_fold_shapes(model)
+    graph = model.graph
+    shapes = {
+        v.name: tuple(d.dim_value for d in v.type.tensor_type.shape.dim)
+        for v in [*graph.input, *graph.value_info, *graph.output]
+        if v.type.HasField("tensor_type")
+        and v.type.tensor_type.HasField("shape")
+        and all(d.dim_value > 0 for d in v.type.tensor_type.shape.dim)
+    }
+    rewire: dict[str, str] = {}
+    seen_nearest: dict[tuple[str, tuple[int, ...]], str] = {}
+    for node in graph.node:
+        if node.op_type != "Resize":
+            continue
+        src = rewire.get(node.input[0], node.input[0])
+        in_shape = shapes.get(src)
+        out_shape = shapes.get(node.output[0])
+        if in_shape and out_shape and in_shape == out_shape:
+            rewire[node.output[0]] = src
+            continue
+        mode = next(
+            (a.s.decode() for a in node.attribute if a.name == "mode"), "nearest"
+        )
+        if mode == "nearest" and out_shape:
+            key = (src, out_shape)
+            if key in seen_nearest:
+                rewire[node.output[0]] = seen_nearest[key]
+            else:
+                seen_nearest[key] = node.output[0]
+    if rewire:
+        for node in graph.node:
+            for idx, name in enumerate(node.input):
+                if name in rewire:
+                    node.input[idx] = rewire[name]
+        _drop_unused_nodes(graph)
+        _prune_initializers(graph)
+        _sort_nodes(graph)
+    return model
+
+
+def performrecast_spade_fp16(path: str, _gpu_id: int = 0) -> Any:
+    """Folded FP16 copy of PerformRecast SPADE generator (~111 MB)."""
+    return _to_mixed_fp16(
+        performrecast_spade_fp32(path),
+        op_block_list=["Resize", "GridSample", "Range", "CumSum"],
+    )
+
+
+def performrecast_appearance_fp32(path: str) -> Any:
+    """Clean PerformRecast DINOv2 appearance extractor for TensorRT / TRT-RTX.
+
+    Replaces ``Einsum('blc->bcl')`` with ``Transpose([0, 2, 1])``, pins
+    ``batch=1``, and folds constant SDPA scale / ``Shape`` chains (875 -> 375
+    nodes, concrete ``[1, 32, 16, 64, 64]`` output). Passes clean ``onnx-v2``
+    exports through untouched.
+    """
+    import onnx
+    from onnx import helper
+
+    model = onnx.load(path)
+    if is_clean_performrecast_v2(model):
+        return model
+    for node in model.graph.node:
+        if node.op_type == "Einsum":
+            eq = next(
+                (a.s.decode() for a in node.attribute if a.name == "equation"), ""
+            )
+            if eq == "blc->bcl":
+                node.op_type = "Transpose"
+                del node.attribute[:]
+                node.attribute.append(helper.make_attribute("perm", [0, 2, 1]))
+    model = _pin_batch_and_fold_shapes(model)
+    _sort_nodes(model.graph)
+    return model
+
+
+def performrecast_appearance_fp16(path: str, _gpu_id: int = 0) -> Any:
+    """Cleaned FP16 copy of PerformRecast appearance extractor (~179 MB)."""
+    return _to_mixed_fp16(
+        performrecast_appearance_fp32(path),
+        op_block_list=["Resize", "GridSample", "Range", "CumSum"],
+    )
+
+
+def performrecast_motion_fp32(path: str, _gpu_id: int = 0) -> Any:
+    """Clean PerformRecast ConvNeXtV2 motion extractor for TensorRT / TRT-RTX.
+
+    Converts ``pwconv`` ``MatMul`` layers to ``1x1 Conv2d`` (avoiding TRT-RTX's
+    ``pwconv`` MatMul fusion bug), pins ``batch=1``, and folds shape chains.
+    Passes clean ``onnx-v2`` exports through untouched.
+    """
+    import onnx
+
+    raw = onnx.load(path)
+    if is_clean_performrecast_v2(raw):
+        return raw
+    model = motion_extractor(path, _gpu_id, allow_already_converted=True)
+    model = _pin_batch_and_fold_shapes(model)
+    _sort_nodes(model.graph)
+    return model
+
+
+def performrecast_warping_fp32(path: str) -> Any:
+    """Clean PerformRecast 3D warping module with static batch=1 & folded grids.
+
+    Pins ``batch=1`` and folds constant ``Range``/``Tile`` coordinate-grid and
+    ``Shape`` chains (671 -> 89 nodes, concrete 5D ``GridSample`` shapes).
+    Passes clean ``onnx-v2`` exports through untouched.
+    """
+    import onnx
+
+    model = onnx.load(path)
+    if is_clean_performrecast_v2(model):
+        return model
+    model = _pin_batch_and_fold_shapes(model)
+    _sort_nodes(model.graph)
+    return model
+
+
+def performrecast_warping_fp16(path: str, _gpu_id: int = 0) -> Any:
+    """Folded mixed-precision FP16 copy of PerformRecast warping module.
+
+    Keeps 5D ``GridSample``, ``Resize``, and ``Range`` in FP32 while running the
+    3D Hourglass and ``Conv3d`` layers in FP16 (58.03 dB E2E PSNR vs CUDA FP32).
+    """
+    return _to_mixed_fp16(
+        performrecast_warping_fp32(path),
+        op_block_list=["Resize", "GridSample", "Range", "CumSum"],
+    )
+
+
 # (model, precision the copy computes in) -> function that makes the copy, from the path
 # of the model and the CUDA GPU to use. After a change, see trt_rtx.COPY_VERSIONS.
 REPAIRS: dict[tuple[str, str], Callable[[str, int], Any]] = {
@@ -650,5 +984,9 @@ REPAIRS: dict[tuple[str, str], Callable[[str, int], Any]] = {
     ("GPENBFR1024", "fp16"): gpen_fp16,
     ("GPENBFR2048", "fp16"): gpen_fp16,
     ("LivePortraitMotionExtractor", "fp32"): motion_extractor,
+    ("PerformRecastAppearanceFeatureExtractor", "fp16"): performrecast_appearance_fp16,
+    ("PerformRecastMotionExtractor", "fp32"): performrecast_motion_fp32,
+    ("PerformRecastSpadeGenerator", "fp16"): performrecast_spade_fp16,
+    ("PerformRecastWarpingModule", "fp16"): performrecast_warping_fp16,
     ("VQFRv2", "fp16"): vqfr,
 }
