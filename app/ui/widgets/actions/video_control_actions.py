@@ -1,9 +1,10 @@
-from typing import Any, TYPE_CHECKING, cast
+from typing import Any, TYPE_CHECKING, TypedDict, cast
 
 import copy
 from functools import partial
 import os
 from pathlib import Path
+import time
 import traceback
 
 from PySide6.QtCore import QPoint
@@ -2137,6 +2138,7 @@ def _prepare_recording_recovery(
     main_window: "MainWindow", job_context: bool, batch_processing: bool
 ) -> bool:
     from app.processors.video_utils.recovery_bridge import begin_recording
+    from app.processors.video_utils.recording_checkpoint import CheckpointError
 
     try:
         main_window.video_processor.recovery_state = begin_recording(
@@ -2144,6 +2146,9 @@ def _prepare_recording_recovery(
         )
         return True
     except Exception as exc:
+        from app.processors.video_utils.recovery_session import exit_on_cuda_error
+
+        exit_on_cuda_error(exc)
         print(f"[ERROR] Could not prepare recording recovery: {exc}")
         traceback.print_exc()
         main_window.buttonMediaRecord.blockSignals(True)
@@ -2157,6 +2162,10 @@ def _prepare_recording_recovery(
         if job_context:
             main_window.job_manager_initiated_record = False
             main_window.video_processor.processing_stopped_signal.emit()
+        elif isinstance(exc, CheckpointError) and getattr(
+            main_window, "_recoverable_media_item", None
+        ):
+            raise
         return False
 
 
@@ -2727,6 +2736,7 @@ APPLICATION_CONTROL_KEYS = frozenset(
 )
 
 PROTECTED_MARKER_CONTROL_KEYS = APPLICATION_CONTROL_KEYS | {
+    "FindFacesMergeSimilarToggle",
     "TrackMarkersToggle",
     "AutoSwapToggle",
     "ProvidersPrioritySelection",
@@ -3072,7 +3082,29 @@ def save_current_frame_to_file(main_window: "MainWindow"):
         )
 
 
-def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
+class _BatchImageOptions(TypedDict, total=False):
+    quality: int
+
+
+def media_processing_active(main_window: "MainWindow") -> bool:
+    """Guard both queue entry points, including before a journal is created."""
+    processor = main_window.video_processor
+    depth = getattr(processor, "_finalizing_depth", 0)
+    return (
+        getattr(main_window, "is_batch_processing", False) is True
+        or getattr(processor, "recording", False) is True
+        or getattr(processor, "is_processing_segments", False) is True
+        or (isinstance(depth, int) and depth > 0)
+    )
+
+
+def process_batch_images(
+    main_window: "MainWindow",
+    process_all_faces: bool,
+    *,
+    recovery_queue=None,
+    recovery_options=None,
+):
     """
     Processes a batch of images and/or videos from the target list.
 
@@ -3085,11 +3117,35 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
     - Images: Applies current UI settings (target faces, inputs) to the image.
     - Videos: Applies current UI settings (markers, inputs, etc.) by running a full 'record' operation.
     """
+    from app.processors.video_utils.job_recovery_queue import JobRecoveryQueue
+    from app.processors.video_utils.recording_checkpoint import (
+        CheckpointError,
+        RecoveryDependencyUnavailable,
+    )
+    from app.processors.video_utils.recovery_session import (
+        MEDIA_RETRY_EXIT_CODE,
+        RECOVERY_DEFERRED_EXIT_CODE,
+        exit_on_cuda_error,
+        recovery_directory,
+    )
+    from app.ui.widgets.actions import list_view_actions
+
+    job_processor = getattr(main_window, "job_processor", None)
+    if media_processing_active(main_window) or (
+        job_processor is not None and job_processor.isRunning()
+    ):
+        if recovery_options is not None:
+            raise RecoveryDependencyUnavailable("Media processor is busy")
+        return
     if block_if_issue_scan_active(main_window, "batch process media"):
+        if recovery_options is not None:
+            raise RecoveryDependencyUnavailable("Issue scan is active")
         return
 
     # 1. Check if output folder is set
     if not main_window.outputFolderLineEdit.text():
+        if recovery_options is not None:
+            raise CheckpointError("Missing batch output folder")
         common_widget_actions.create_and_show_messagebox(
             main_window,
             "No Output Folder Selected",
@@ -3106,7 +3162,9 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
     num_videos = 0
 
     # Iterate through the TargetVideosList to find items
-    for i in range(main_window.targetVideosList.count()):
+    for i in range(
+        main_window.targetVideosList.count() if recovery_queue is None else 0
+    ):
         item = main_window.targetVideosList.item(i)
         widget = (
             item.cardButton()
@@ -3134,7 +3192,13 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
                 num_videos += 1
 
     # 3. Check if any media files were found
+    if recovery_queue is not None:
+        media_files_to_process = [
+            (item["media"], item["type"]) for item in recovery_queue.data["jobs"]
+        ]
     if not media_files_to_process:
+        if recovery_options is not None:
+            raise CheckpointError("Empty recovery queue")
         common_widget_actions.create_and_show_messagebox(
             main_window,
             "No Media Found",
@@ -3150,19 +3214,38 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
             saved_current_parameters = main_window.current_widget_parameters.copy()
 
     # Get the currently selected source faces and embeddings (for both modes)
-    from app.ui.widgets.actions import list_view_actions
-
+    embeddings = list_view_actions.get_all_merged_embeddings(main_window)
     saved_input_faces = [
         face for face in main_window.input_faces.values() if face.isChecked()
     ]
-    saved_embeddings = [
-        embed
-        for embed in list_view_actions.get_all_merged_embeddings(main_window).values()
-        if embed.isChecked()
-    ]
+    saved_embeddings = [embed for embed in embeddings.values() if embed.isChecked()]
+    if recovery_options is not None:
+        for key, assets in (
+            ("assigned_input_faces", main_window.input_faces),
+            ("assigned_merged_embeddings", embeddings),
+        ):
+            missing = [item for item in recovery_options[key] if item not in assets]
+            if missing:
+                raise CheckpointError(f"Missing batch {key}: {missing}")
+        saved_input_faces = [
+            main_window.input_faces[face_id]
+            for face_id in recovery_options["assigned_input_faces"]
+        ]
+        saved_embeddings = [
+            embeddings[embedding_id]
+            for embedding_id in recovery_options["assigned_merged_embeddings"]
+        ]
+        parameters = recovery_options["parameters"]
+        saved_current_parameters = (
+            misc_helpers.ParametersDict(parameters, main_window.default_parameters.data)
+            if parameters is not None
+            else None
+        )
 
     # Check if at least one source is selected (for both modes)
     if not saved_input_faces and not saved_embeddings:
+        if recovery_options is not None:
+            raise CheckpointError("No saved batch face assignments")
         common_widget_actions.create_and_show_messagebox(
             main_window,
             "No Input Faces",
@@ -3189,16 +3272,54 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
             "Proceed with batch swap?"
         )
 
-    reply = QtWidgets.QMessageBox.question(
-        main_window,
-        confirm_title,
-        confirm_msg,
-        QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-        QtWidgets.QMessageBox.No,
-    )
+    if recovery_queue is None:
+        reply = QtWidgets.QMessageBox.question(
+            main_window,
+            confirm_title,
+            confirm_msg,
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+            QtWidgets.QMessageBox.No,
+        )
 
-    if reply == QtWidgets.QMessageBox.No:
-        return
+        if reply == QtWidgets.QMessageBox.No:
+            return
+
+        directory = recovery_directory()
+        if directory is not None:
+            from app.processors.video_utils.recovery_bridge import begin_media_batch
+            from app.ui.widgets.actions import job_manager_actions
+
+            try:
+                parameters = (
+                    job_manager_actions.convert_parameters_to_job_type(
+                        main_window, saved_current_parameters, dict
+                    )
+                    if saved_current_parameters is not None
+                    else None
+                )
+                options = {
+                    "all_faces": process_all_faces,
+                    "assigned_input_faces": [
+                        str(key)
+                        for key, face in main_window.input_faces.items()
+                        if face.isChecked()
+                    ],
+                    "assigned_merged_embeddings": [
+                        str(key)
+                        for key, embed in embeddings.items()
+                        if embed.isChecked()
+                    ],
+                    "parameters": parameters,
+                }
+                recovery_queue = begin_media_batch(
+                    main_window, media_files_to_process, options
+                )
+            except Exception as exc:
+                traceback.print_exc()
+                common_widget_actions.create_and_show_messagebox(
+                    main_window, "Batch Recovery Error", str(exc), main_window
+                )
+                return
 
     # 5. Store original state to restore it later
     original_media_path = main_window.video_processor.media_path
@@ -3270,13 +3391,20 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
     progress_dialog.setValue(0)
     progress_dialog.show()
 
-    processed_count = 0
-    failed_count = 0
+    completed = recovery_queue.data["completed"] if recovery_queue else []
+    failed_count = sum(item.get("incomplete") is True for item in completed)
+    processed_count = len(completed) - failed_count
+    batch_error: Exception | None = None
+    loading_resumed_video = False
+    cancel_timed_out = False
     main_window.is_batch_processing = True
+    if recovery_queue:
+        from app.processors.video_utils.recovery_bridge import finish_batch_item
 
     try:
         # 7. Processing Loop
-        for i, (media_path, file_type) in enumerate(media_files_to_process):
+        for i in range(len(completed), len(media_files_to_process)):
+            media_path, file_type = media_files_to_process[i]
             # Update progress and check for cancellation
             progress_dialog.setValue(i)
             progress_dialog.setLabelText(f"Processing: {os.path.basename(media_path)}")
@@ -3285,6 +3413,12 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
             if progress_dialog.confirmedCanceled():
                 break
 
+            if recovery_queue:
+                main_window._recoverable_media_item = recovery_queue.data["jobs"][i]
+                if file_type == "image" and recovery_queue.finish_prepared_image():
+                    processed_count += 1
+                    continue
+            image_to_publish = None
             try:
                 # --- PROCESSING LOGIC ---
 
@@ -3317,6 +3451,12 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
                         main_window.videoSeekSlider.blockSignals(prev_blocked)
 
                 elif file_type == "video":
+                    # Only an existing recording needs a retry on input failure.
+                    # A bad new video must not block the rest of the batch.
+                    loading_resumed_video = (
+                        recovery_queue is not None
+                        and recovery_queue.data["current_recording"] is not None
+                    )
                     # Get rotation for batch processing
                     rotation_angle = get_video_rotation(media_path)
                     main_window.video_processor.media_rotation = rotation_angle
@@ -3340,6 +3480,10 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
 
                     main_window.video_processor.media_capture = media_capture
                     max_frames = int(media_capture.get(cv2.CAP_PROP_FRAME_COUNT)) - 1
+                    if loading_resumed_video and max_frames <= 0:
+                        raise RuntimeError(
+                            f"Cannot determine video length: {media_path}"
+                        )
                     main_window.video_processor.max_frame_number = max_frames
                     main_window.video_processor.fps = media_capture.get(
                         cv2.CAP_PROP_FPS
@@ -3358,6 +3502,7 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
                             f"Could not read first frame from: {media_path}"
                         )
                     misc_helpers.seek_frame(media_capture, 0)
+                    loading_resumed_video = False
 
                 if frame_bgr is None:
                     raise RuntimeError(f"Could not read image: {media_path}")
@@ -3373,12 +3518,20 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
                         card_actions.clear_target_faces(
                             main_window, refresh_frame=False
                         )
+                        if saved_current_parameters is not None:
+                            main_window.current_widget_parameters = (
+                                saved_current_parameters.copy()
+                            )
                         card_actions.find_target_faces(main_window)
                         for target_face in main_window.target_faces.values():
                             if saved_current_parameters:
                                 main_window.parameters[target_face.face_id] = (
                                     saved_current_parameters.copy()
                                 )
+                            # Find Faces may have copied checked UI sources onto
+                            # the new card. Use only the batch's saved selection.
+                            target_face.assigned_input_faces.clear()
+                            target_face.assigned_merged_embeddings.clear()
                             for input_face in saved_input_faces:
                                 target_face.assigned_input_faces[input_face.face_id] = (
                                     input_face.embedding_store
@@ -3389,29 +3542,16 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
                                 ] = embed.embedding_store
                             target_face.calculate_assigned_input_embedding()
 
-                        main_window.video_processor.process_current_frame(
-                            synchronous=True
-                        )
-
-                    else:
-                        # --- "CURRENT CONFIG" LOGIC (Image) ---
-                        main_window.video_processor.process_current_frame(
-                            synchronous=True
-                        )
-
-                    # --- Get and save the processed image ---
-                    frame = main_window.video_processor.current_frame
+                    # Single-frame workers can fail without emitting a result.
+                    # Never commit a raw preview or the previous frame as output.
+                    processor = main_window.video_processor
+                    processor.current_frame = None
+                    processor.process_current_frame(
+                        synchronous=True, suppress_raw_preview=True
+                    )
+                    frame = processor.current_frame
                     if not isinstance(frame, numpy.ndarray) or frame.size == 0:
-                        frame_bgr_fallback = frame_bgr
-                        if frame_bgr_fallback is not None:
-                            print(
-                                f"[WARN] Processing returned an empty frame for {media_path}. Saving original image instead."
-                            )
-                            frame = frame_bgr_fallback  # Use BGR
-                        else:
-                            raise Exception(
-                                "Processing returned an invalid frame and original could not be read."
-                            )
+                        raise RuntimeError("Image processing produced no frame")
 
                     image_format = "image"
                     if main_window.control["ImageFormatToggle"]:
@@ -3425,16 +3565,28 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
                     )
 
                     if save_filename:
-                        # 'frame' is BGR (from processor or fallback read)
-                        # PIL needs RGB
+                        image_format_name = (
+                            "JPEG" if image_format == "jpegimage" else "PNG"
+                        )
+                        save_options: _BatchImageOptions = (
+                            {"quality": 95} if image_format_name == "JPEG" else {}
+                        )
+                        # The processor emits BGR and Pillow expects RGB.
                         pil_image = Image.fromarray(
                             frame[..., ::-1]
                         )  # Convert BGR -> RGB for PIL
-                        if main_window.control["ImageFormatToggle"]:
-                            pil_image.save(save_filename, "JPEG", quality=95)
+                        if recovery_queue:
+                            image_to_publish = (
+                                pil_image,
+                                image_format_name,
+                                save_options,
+                                save_filename,
+                            )
                         else:
-                            pil_image.save(save_filename, "PNG")
-                        processed_count += 1
+                            pil_image.save(
+                                save_filename, image_format_name, **save_options
+                            )
+                            processed_count += 1
                     else:
                         raise Exception("Could not generate output filename.")
 
@@ -3455,26 +3607,31 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
                     # 2. Trigger the recording. This will start the async process.
                     record_video(main_window, True)
 
-                    # 3. Wait for the processing to finish.
-                    # This loop now checks for cancellation
+                    # Cancellation can be queued while the muxer owns the capture.
+                    processor = main_window.video_processor
+                    cancel_deadline = None
+                    stop_requested = False
                     while (
-                        main_window.video_processor.processing
-                        or main_window.video_processor.is_processing_segments
+                        processor.processing
+                        or processor.is_processing_segments
+                        or getattr(processor, "_finalizing_depth", 0)
                     ):
-                        QtWidgets.QApplication.processEvents()  # Process UI events (like cancel button)
-
-                        # Check for cancellation *inside* the video wait loop
+                        QtWidgets.QApplication.processEvents()
                         if progress_dialog.confirmedCanceled():
-                            print(
-                                f"[WARN] Cancel detected during video processing: {media_path}. Aborting..."
-                            )
-                            # Call the 'abort' function
-                            main_window.video_processor.stop_processing()
-                            # 'stop_processing' sets .processing to False,
-                            # so the loop will exit.
-                            break
-
-                        QtCore.QThread.msleep(1)  # 1ms sleep
+                            if cancel_deadline is None:
+                                cancel_deadline = time.monotonic() + 180
+                            elif time.monotonic() >= cancel_deadline:
+                                cancel_timed_out = True
+                                batch_error = TimeoutError("Video teardown timed out")
+                                break
+                            if not stop_requested and not getattr(
+                                processor, "_finalizing_depth", 0
+                            ):
+                                stop_requested = True
+                                processor.stop_processing()
+                        QtCore.QThread.msleep(1)
+                    if cancel_timed_out:
+                        break
 
                     # 4. At this point, record_video has completed (or been aborted)
                     # We must check *again* if the loop was exited due to cancellation
@@ -3490,23 +3647,43 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
                             False,
                         )
                     ):
-                        failed_count += 1
+                        if not recovery_queue:
+                            failed_count += 1
                         print(
                             f"[WARN] Batch: {media_path}: {error or 'Incomplete video'}. Continuing."
                         )
-                    elif not progress_dialog.confirmedCanceled():
+                    elif not progress_dialog.confirmedCanceled() and not recovery_queue:
                         print(f"[INFO] Finished processing video: {media_path}")
                         processed_count += 1
-                    else:
+                    elif progress_dialog.confirmedCanceled():
                         print(
                             f"[WARN] Video processing was cancelled for: {media_path}"
                         )
 
             except Exception as e:
+                if loading_resumed_video:
+                    # Leave the journal untouched. The outer handler checks for
+                    # fatal CUDA errors before scheduling a watchdog restart.
+                    raise
+                exit_on_cuda_error(e)
+                # A failed resume check must not be committed as a skipped video.
+                if (
+                    recovery_queue
+                    and file_type == "video"
+                    and (
+                        isinstance(e, RecoveryDependencyUnavailable)
+                        or (
+                            isinstance(e, CheckpointError)
+                            and recovery_queue.data["current_recording"]
+                        )
+                    )
+                ):
+                    raise
                 # Log the error for this specific file and continue
                 print(f"[ERROR] Failed to process {media_path}: {e}")
                 traceback.print_exc()
-                failed_count += 1
+                if not recovery_queue:
+                    failed_count += 1
                 # Ensure processing is stopped if an error occurred
                 if (
                     main_window.video_processor.processing
@@ -3514,13 +3691,74 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
                 ):
                     main_window.video_processor.stop_processing()
 
+            if recovery_queue and not progress_dialog.confirmedCanceled():
+                name = main_window._recoverable_media_item["name"]
+                if file_type == "image":
+                    succeeded = image_to_publish is not None
+                    if image_to_publish is not None:
+                        pil_image, format_name, save_options, filename = (
+                            image_to_publish
+                        )
+                        if recovery_queue.data["current_recording"] is None:
+                            recovery_queue.begin(
+                                {
+                                    "job_name": name,
+                                    "strategy": "restart",
+                                    "media": media_path,
+                                    "output": filename,
+                                }
+                            )
+                        staged = recovery_queue.image_stage_path()
+                        try:
+                            with staged.open("wb") as stream:
+                                pil_image.save(stream, format_name, **save_options)
+                                stream.flush()
+                                os.fsync(stream.fileno())
+                        except Exception as exc:
+                            exit_on_cuda_error(exc)
+                            print(f"[ERROR] Failed to save {media_path}: {exc}")
+                            traceback.print_exc()
+                            try:
+                                staged.unlink(missing_ok=True)
+                            except OSError as cleanup_error:
+                                print(f"[WARN] Cannot remove {staged}: {cleanup_error}")
+                            succeeded = False
+                        else:
+                            # Publication and journal errors must keep the item active.
+                            recovery_queue.publish_image()
+                    if not succeeded:
+                        recovery_queue.skip_incomplete(name)
+                else:
+                    # The recorder may have already committed this video.
+                    succeeded = finish_batch_item(name)
+                    recovery_queue = JobRecoveryQueue.load(recovery_queue.directory)
+                    if succeeded:
+                        print(f"[INFO] Finished processing video: {media_path}")
+                if succeeded:
+                    processed_count += 1
+                else:
+                    failed_count += 1
+
+        if recovery_queue and not cancel_timed_out:
+            JobRecoveryQueue.load(recovery_queue.directory).finish(
+                cancelled=progress_dialog.confirmedCanceled()
+            )
+    except Exception as exc:
+        exit_on_cuda_error(exc)
+        if recovery_queue is None:
+            raise
+        batch_error = exc
+        traceback.print_exc()
     finally:
-        main_window.is_batch_processing = False
+        main_window._recoverable_media_item = None
         # 8. Close the progress dialog
         progress_dialog.close_without_confirmation()
 
         # 9. Show completion message
-        if progress_dialog.confirmedCanceled():
+        if batch_error is not None:
+            kept = " Recovery progress was kept." if recovery_queue else ""
+            result_msg = f"Batch interrupted.{kept}\n\n{batch_error}"
+        elif progress_dialog.confirmedCanceled():
             result_msg = (
                 f"Batch processing cancelled.\n\n"
                 f"Processed: {processed_count}\n"
@@ -3533,154 +3771,211 @@ def process_batch_images(main_window: "MainWindow", process_all_faces: bool):
                 f"Failed to process: {failed_count}"
             )
 
-        common_widget_actions.create_and_show_messagebox(
-            main_window, "Batch Complete", result_msg, main_window
+        restart_for_retry = (
+            loading_resumed_video and os.environ.get("VISOMASTER_WATCHDOG_CHILD") == "1"
         )
+        defer_recovery = (
+            batch_error is not None
+            and recovery_queue is not None
+            and not restart_for_retry
+            and (
+                recovery_options is not None
+                or os.environ.get("VISOMASTER_WATCHDOG_CHILD") == "1"
+            )
+        )
+        if restart_for_retry or defer_recovery:
+            print(f"[WARN] {result_msg}", flush=True)
 
-        # 10. Restore original state
-
-        # Clear faces from the last processed image IF we were in 'all faces' mode,
-        # then rebuild any pre-existing target faces from the pre-batch snapshot (M-24).
-        if process_all_faces:
-            card_actions.clear_target_faces(main_window, refresh_frame=False)
-            for (
-                fid,
-                cropped_copy,
-                emb_store_copy,
-                assigned_inputs,
-                assigned_embeds,
-                params_copy,
-                aged_emb_copy,
-                aged_kv_copy,
-            ) in original_target_face_snapshots:
-                try:
-                    pixmap = (
-                        common_widget_actions.get_pixmap_from_frame(
-                            main_window, cropped_copy
-                        )
-                        if cropped_copy is not None
-                        else QtGui.QPixmap()
-                    )
-                    list_view_actions.add_media_thumbnail_to_target_faces_list(
-                        main_window, cropped_copy, emb_store_copy, pixmap, fid
-                    )
-                    restored_tf = main_window.target_faces.get(fid)
-                    if params_copy is not None:
-                        main_window.parameters[fid] = params_copy
-                    if restored_tf is not None:
-                        restored_tf.assigned_input_faces = dict(assigned_inputs)
-                        restored_tf.assigned_merged_embeddings = dict(assigned_embeds)
-                        restored_tf.calculate_assigned_input_embedding()
-                        if aged_emb_copy:
-                            restored_tf.aged_input_embedding = dict(aged_emb_copy)
-                        if aged_kv_copy is not None:
-                            restored_tf.aged_kv_map = aged_kv_copy
-                except Exception as restore_exc:
-                    print(
-                        f"[WARN] Failed to restore target face '{fid}' after batch: {restore_exc}"
-                    )
-            if (
-                original_selected_target_face_id is not None
-                and original_selected_target_face_id in main_window.target_faces
-            ):
-                main_window.selected_target_face_id = original_selected_target_face_id
-                restored_btn = main_window.target_faces[
-                    original_selected_target_face_id
-                ]
-                main_window.cur_selected_target_face_button = restored_btn
-                face_set_actions.sync_active_face_set(main_window)
-                if hasattr(restored_btn, "setChecked"):
-                    prev_blk = restored_btn.blockSignals(True)
+        def restore_original_state() -> None:
+            # Clear faces from the last processed image IF we were in 'all faces' mode,
+            # then rebuild any pre-existing target faces from the pre-batch snapshot (M-24).
+            if process_all_faces:
+                card_actions.clear_target_faces(main_window, refresh_frame=False)
+                for (
+                    fid,
+                    cropped_copy,
+                    emb_store_copy,
+                    assigned_inputs,
+                    assigned_embeds,
+                    params_copy,
+                    aged_emb_copy,
+                    aged_kv_copy,
+                ) in original_target_face_snapshots:
                     try:
-                        restored_btn.setChecked(True)
-                    finally:
-                        restored_btn.blockSignals(prev_blk)
-                if original_selected_target_face_id in main_window.parameters:
-                    main_window.current_widget_parameters = main_window.parameters[
+                        pixmap = (
+                            common_widget_actions.get_pixmap_from_frame(
+                                main_window, cropped_copy
+                            )
+                            if cropped_copy is not None
+                            else QtGui.QPixmap()
+                        )
+                        list_view_actions.add_media_thumbnail_to_target_faces_list(
+                            main_window, cropped_copy, emb_store_copy, pixmap, fid
+                        )
+                        restored_tf = main_window.target_faces.get(fid)
+                        if params_copy is not None:
+                            main_window.parameters[fid] = params_copy
+                        if restored_tf is not None:
+                            restored_tf.assigned_input_faces = dict(assigned_inputs)
+                            restored_tf.assigned_merged_embeddings = dict(
+                                assigned_embeds
+                            )
+                            restored_tf.calculate_assigned_input_embedding()
+                            if aged_emb_copy:
+                                restored_tf.aged_input_embedding = dict(aged_emb_copy)
+                            if aged_kv_copy is not None:
+                                restored_tf.aged_kv_map = aged_kv_copy
+                    except Exception as restore_exc:
+                        print(
+                            f"[WARN] Failed to restore target face '{fid}' after batch: {restore_exc}"
+                        )
+                if (
+                    original_selected_target_face_id is not None
+                    and original_selected_target_face_id in main_window.target_faces
+                ):
+                    main_window.selected_target_face_id = (
                         original_selected_target_face_id
-                    ].copy()
-                common_widget_actions.set_widgets_values_using_face_id_parameters(
-                    main_window, original_selected_target_face_id
-                )
-            elif saved_current_parameters is not None:
-                main_window.current_widget_parameters = saved_current_parameters.copy()
-                common_widget_actions.set_widgets_values_using_face_id_parameters(
-                    main_window, None
-                )
-        else:
-            # Otherwise, restore the original target faces
-            main_window.target_faces = original_target_faces
-
-        # Release the last media capture from the batch
-        if main_window.video_processor.media_capture:
-            misc_helpers.release_capture(main_window.video_processor.media_capture)
-
-        main_window.video_processor.media_path = original_media_path
-        main_window.video_processor.file_type = original_file_type
-        main_window.video_processor.current_frame_number = original_frame_num
-        main_window.video_processor.fps = original_fps
-        main_window.video_processor.media_rotation = original_media_rotation
-
-        # Do not restore the old capture object
-        main_window.video_processor.media_capture = None  # original_media_capture
-
-        # Restore the view to its original state
-        if main_window.video_processor.media_path:
-            # Reload and re-process the frame that was active before the batch
-            if main_window.video_processor.file_type == "video":
-                # --- Re-open the original video capture ---
-                print(f"[INFO] Restoring original video capture: {original_media_path}")
-                new_capture = misc_helpers.open_video_capture(
-                    original_media_path,
-                    prefer_gpu=bool(
-                        main_window.control.get("PyNvVideoCodecDecodeToggle", False)
-                    ),
-                    gpu_id=getattr(
-                        getattr(main_window, "models_processor", None),
-                        "gpu_id",
-                        None,
-                    ),
-                )
-                # Explicitly enable OpenCV's auto-rotation ---
-                if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
-                    new_capture.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
-                if new_capture and new_capture.isOpened():
-                    main_window.video_processor.media_capture = new_capture
-                    # Set the slider max back to the original video's max
-                    original_max_frames = (
-                        int(new_capture.get(cv2.CAP_PROP_FRAME_COUNT)) - 1
                     )
-                    main_window.videoSeekSlider.blockSignals(True)
-                    main_window.videoSeekSlider.setMaximum(original_max_frames)
-                    main_window.videoSeekSlider.setValue(original_frame_num)
-                    main_window.videoSeekSlider.blockSignals(False)
-                    main_window.video_processor.max_frame_number = original_max_frames
-                else:
+                    restored_btn = main_window.target_faces[
+                        original_selected_target_face_id
+                    ]
+                    main_window.cur_selected_target_face_button = restored_btn
+                    face_set_actions.sync_active_face_set(main_window)
+                    if hasattr(restored_btn, "setChecked"):
+                        prev_blk = restored_btn.blockSignals(True)
+                        try:
+                            restored_btn.setChecked(True)
+                        finally:
+                            restored_btn.blockSignals(prev_blk)
+                    if original_selected_target_face_id in main_window.parameters:
+                        main_window.current_widget_parameters = main_window.parameters[
+                            original_selected_target_face_id
+                        ].copy()
+                    common_widget_actions.set_widgets_values_using_face_id_parameters(
+                        main_window, original_selected_target_face_id
+                    )
+                elif saved_current_parameters is not None:
+                    main_window.current_widget_parameters = (
+                        saved_current_parameters.copy()
+                    )
+                    common_widget_actions.set_widgets_values_using_face_id_parameters(
+                        main_window, None
+                    )
+            else:
+                # Otherwise, restore the original target faces
+                main_window.target_faces = original_target_faces
+
+            # A broken decoder must not turn a retry into a cancelled recovery.
+            if main_window.video_processor.media_capture:
+                try:
+                    misc_helpers.release_capture(
+                        main_window.video_processor.media_capture
+                    )
+                except Exception as exc:
+                    if not loading_resumed_video and not defer_recovery:
+                        raise
                     print(
-                        f"[ERROR] Failed to re-open original media capture: {original_media_path}"
+                        f"[WARN] Failed to release the video capture: {exc}", flush=True
                     )
 
-                main_window.video_processor.process_current_frame(synchronous=True)
+            main_window.video_processor.media_path = original_media_path
+            main_window.video_processor.file_type = original_file_type
+            main_window.video_processor.current_frame_number = original_frame_num
+            main_window.video_processor.fps = original_fps
+            main_window.video_processor.media_rotation = original_media_rotation
 
-            elif main_window.video_processor.file_type == "image":
-                # Correctly restore the slider for the image
+            # Do not restore the old capture object
+            main_window.video_processor.media_capture = None  # original_media_capture
+
+            # Never reopen the failed source for a preview while exiting.
+            if restart_for_retry:
+                QtWidgets.QApplication.exit(MEDIA_RETRY_EXIT_CODE)
+            elif defer_recovery:
+                QtWidgets.QApplication.exit(RECOVERY_DEFERRED_EXIT_CODE)
+            elif main_window.video_processor.media_path and not (
+                loading_resumed_video
+                and os.path.normcase(os.path.normpath(original_media_path))
+                == os.path.normcase(os.path.normpath(media_path))
+            ):
+                # Reload and re-process the frame that was active before the batch
+                if main_window.video_processor.file_type == "video":
+                    # --- Re-open the original video capture ---
+                    print(
+                        f"[INFO] Restoring original video capture: {original_media_path}"
+                    )
+                    new_capture = misc_helpers.open_video_capture(
+                        original_media_path,
+                        prefer_gpu=bool(
+                            main_window.control.get("PyNvVideoCodecDecodeToggle", False)
+                        ),
+                        gpu_id=getattr(
+                            getattr(main_window, "models_processor", None),
+                            "gpu_id",
+                            None,
+                        ),
+                    )
+                    # Explicitly enable OpenCV's auto-rotation ---
+                    if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
+                        new_capture.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
+                    if new_capture and new_capture.isOpened():
+                        main_window.video_processor.media_capture = new_capture
+                        # Set the slider max back to the original video's max
+                        original_max_frames = (
+                            int(new_capture.get(cv2.CAP_PROP_FRAME_COUNT)) - 1
+                        )
+                        main_window.videoSeekSlider.blockSignals(True)
+                        main_window.videoSeekSlider.setMaximum(original_max_frames)
+                        main_window.videoSeekSlider.setValue(original_frame_num)
+                        main_window.videoSeekSlider.blockSignals(False)
+                        main_window.video_processor.max_frame_number = (
+                            original_max_frames
+                        )
+                    else:
+                        print(
+                            f"[ERROR] Failed to re-open original media capture: {original_media_path}"
+                        )
+
+                    main_window.video_processor.process_current_frame(synchronous=True)
+
+                elif main_window.video_processor.file_type == "image":
+                    # Correctly restore the slider for the image
+                    main_window.videoSeekSlider.blockSignals(True)
+                    main_window.videoSeekSlider.setMaximum(0)
+                    main_window.videoSeekSlider.setValue(0)
+                    main_window.videoSeekSlider.blockSignals(False)
+                    main_window.video_processor.max_frame_number = 0
+                    main_window.video_processor.process_current_frame(synchronous=True)
+            else:
+                # If no media was loaded, clear the scene
+                main_window.scene.clear()
+                # Manually update graphics view to show nothing
+                graphics_view_actions.update_graphics_view(
+                    main_window, QtGui.QPixmap(), 0
+                )
+                # Reset the slider
                 main_window.videoSeekSlider.blockSignals(True)
                 main_window.videoSeekSlider.setMaximum(0)
                 main_window.videoSeekSlider.setValue(0)
                 main_window.videoSeekSlider.blockSignals(False)
                 main_window.video_processor.max_frame_number = 0
-                main_window.video_processor.process_current_frame(synchronous=True)
-        else:
-            # If no media was loaded, clear the scene
-            main_window.scene.clear()
-            # Manually update graphics view to show nothing
-            graphics_view_actions.update_graphics_view(main_window, QtGui.QPixmap(), 0)
-            # Reset the slider
-            main_window.videoSeekSlider.blockSignals(True)
-            main_window.videoSeekSlider.setMaximum(0)
-            main_window.videoSeekSlider.setValue(0)
-            main_window.videoSeekSlider.blockSignals(False)
-            main_window.video_processor.max_frame_number = 0
+
+        try:
+            if cancel_timed_out:
+                # The recorder still owns the capture and its journal.
+                if defer_recovery:
+                    QtWidgets.QApplication.exit(RECOVERY_DEFERRED_EXIT_CODE)
+            else:
+                restore_original_state()
+        finally:
+            main_window.is_batch_processing = False
+
+        if not restart_for_retry and not defer_recovery:
+            common_widget_actions.create_and_show_messagebox(
+                main_window,
+                "Batch Interrupted" if batch_error is not None else "Batch Complete",
+                result_msg,
+                main_window,
+            )
 
 
 def toggle_live_sound(main_window: "MainWindow", toggle_value: bool):

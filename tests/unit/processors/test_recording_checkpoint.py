@@ -759,6 +759,42 @@ def test_audio_cuts_support_ffmpeg_versions_before_7(
     assert used == options
 
 
+@pytest.mark.parametrize("filter_first", [True, False])
+def test_mux_retries_unsupported_options_in_either_order(
+    checkpoint, tmp_path, monkeypatch, filter_first
+):
+    from app.processors.video_utils import recording_checkpoint as module
+
+    for index in range(2):
+        part = _part(checkpoint, index)
+        _make_segment(part, 3)
+        checkpoint.commit_segment(part, [index * 4 + 1])
+    monkeypatch.setattr(module, "_source_audio_timing", lambda _path: (True, 0.0))
+    monkeypatch.setattr(
+        module, "_source_input_options", lambda _: ["-ignore_chapters", "1"]
+    )
+    calls = []
+
+    def mux(args, _progress):
+        has_filter = "-/filter_complex" in args
+        has_chapters = "-ignore_chapters" in args
+        calls.append((has_filter, has_chapters))
+        if len(calls) > 3:
+            pytest.fail("unexpected additional retry")
+        if has_filter and (filter_first or not has_chapters):
+            error = "Unrecognized option '/filter_complex'."
+        elif has_chapters:
+            error = "Option ignore_chapters not found."
+        else:
+            error = "mock stop after both retries"
+        return subprocess.CompletedProcess(args, 1, stderr=error)
+
+    monkeypatch.setattr(module, "_run_mux", mux)
+    with pytest.raises(CheckpointError, match="mock stop after both retries"):
+        checkpoint.finalize(tmp_path / "output.mp4", 5)
+    assert calls == [(True, True), (not filter_first, filter_first), (False, False)]
+
+
 def test_skipped_frame_preserves_delayed_source_audio(tmp_path):
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         pytest.skip("ffmpeg and ffprobe are required")
@@ -1319,4 +1355,3 @@ def test_source_input_options_checks_container_header_and_retries_ignore_chapter
     with pytest.raises(CheckpointError, match="mock stop after retry"):
         checkpoint.finalize(tmp_path / "output.mp4", 5)
     assert seen_ignore == [True, False]
-

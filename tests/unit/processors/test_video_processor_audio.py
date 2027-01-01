@@ -1866,6 +1866,10 @@ def test_cpu_and_videotoolbox_fallback_when_no_cuda(codec, platform, expected_en
         patch("torch.cuda.is_available", return_value=False),
         patch("app.processors.video_utils.video_encoding.sys.platform", platform),
         patch(
+            "app.processors.utils.platform_support.has_videotoolbox_encoder",
+            return_value=(platform == "darwin"),
+        ),
+        patch(
             "app.processors.video_utils.video_encoding.subprocess.Popen",
             side_effect=fake_popen,
         ),

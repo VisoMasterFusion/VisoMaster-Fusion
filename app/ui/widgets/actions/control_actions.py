@@ -14,8 +14,8 @@ if TYPE_CHECKING:
     from app.ui.main_ui import MainWindow
     from app.ui.widgets.widget_components import TargetFaceCardButton
 from app.helpers.miscellaneous import (
+    INPUT_FACE_DETECTOR_MODE,
     resolve_detector_input_size,
-    resolve_kps5_detector_mode,
 )
 from app.processors.restorer_updater import RestorerUpdater, cancel_restorer_update
 from app.processors.utils import platform_support
@@ -1155,7 +1155,7 @@ def apply_face_reaging(main_window: "MainWindow", *_args) -> None:
         aged_kps_5 = None
         try:
             control = getattr(main_window, "control", None)
-            detect_mode = resolve_kps5_detector_mode(control) or "RetinaFace"
+            detect_mode = INPUT_FACE_DETECTOR_MODE
             detector_input_size = resolve_detector_input_size(control, detect_mode)
             _, det_kpss_5, _ = function_worker.run_detect(
                 aged_chw_dev,

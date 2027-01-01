@@ -78,7 +78,13 @@ SERIALIZE_LIMIT = 1_900_000_000  # bytes of weights; protobuf stops at 2 GB
 
 # Raise the number of a kind when the code that makes it changes its result: the copies
 # on users' disks are then made again. Version 1 has no mark in the file name.
-COPY_VERSIONS = {"fp16": 1, "fp16_repaired": 6, "fp32": 1, "fp32_repaired": 2}
+COPY_VERSIONS = {
+    "coreml": 1,  # see coreml.py
+    "fp16": 1,
+    "fp16_repaired": 6,
+    "fp32": 1,
+    "fp32_repaired": 2,
+}
 
 # Sizes that are variable in the file but constant in VisoMaster (512 px faces).
 # TensorRT RTX refuses these graphs, or crashes, while they are left variable.

@@ -486,3 +486,39 @@ def test_face_detailer_prefilters_before_allocating_float_copy():
         },
     )
     assert out is img
+
+
+@pytest.mark.parametrize(
+    ("selected_detector", "expected_detector"),
+    [
+        ("RetinaFace", "RetinaFace"),
+        ("SCRFD", "SCRFD"),
+        ("Yolov8", "Yolov8"),
+        ("Yunet", "Yunet"),
+        ("Yolov11 VR180", "RetinaFace"),
+        ("Yolov12 VR180", "RetinaFace"),
+    ],
+)
+def test_face_detailer_uses_kps5_detector_for_reference_alignment(
+    selected_detector, expected_detector
+):
+    seen_modes: list[str] = []
+
+    def _fake_detect(_img, detect_mode, *_a, **_kw):
+        seen_modes.append(detect_mode)
+        return (
+            np.empty((0, 4), dtype=np.float32),
+            np.empty((0, 5, 2), dtype=np.float32),
+            None,
+        )
+
+    fd = FaceDetailer(SimpleNamespace(), SimpleNamespace(run_detect=_fake_detect))  # type: ignore[arg-type]
+    img = torch.zeros((3, 64, 64), dtype=torch.uint8)
+    fd.apply(
+        img,
+        {
+            "FaceDetailerEnableToggle": True,
+            "DetectorModelSelection": selected_detector,
+        },
+    )
+    assert seen_modes == [expected_detector]

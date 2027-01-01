@@ -12,12 +12,16 @@ from app.processors.video_utils.recording_checkpoint import (
     CheckpointError,
     RecoveryDependencyUnavailable,
     _resolve_path,
+    _source_identity,
+    _verify_source_identity,
     _write_json_atomic,
 )
 from app.processors.video_utils.job_recovery_queue import JobRecoveryQueue
 from app.processors.video_utils.recovery_session import (
+    JOB_RECORDING_SETTINGS,
     KEEP_RECOVERY_FILES,
     MANUAL_RECOVERY_ENV,
+    RECORDING_SETTINGS,
     RECOVERY_DEFERRED_EXIT_CODE,
     load_session,
     load_snapshot,
@@ -55,6 +59,49 @@ def _same_kv_payload(actual, expected) -> bool:
             )
         )
     return actual == expected
+
+
+def _changed_keys(actual: dict, expected: dict) -> list[str]:
+    return sorted(
+        (actual.keys() ^ expected.keys())
+        | {
+            key
+            for key in actual.keys() & expected.keys()
+            if actual[key] != expected[key]
+        }
+    )
+
+
+def _verify_target_faces(
+    main_window, restored: dict | None, saved: dict | None
+) -> None:
+    """Accept new face parameters only at the defaults used by the workspace loader."""
+    if restored is None and saved is None:
+        return
+    error = "Recovery job settings changed: target_faces_data"
+    if restored is None or saved is None or restored.keys() != saved.keys():
+        raise CheckpointError(f"{error} (face IDs)")
+    for face_id, expected in saved.items():
+        actual = restored[face_id]
+        changes = _changed_keys(actual, expected)
+        if (
+            "parameters" in changes
+            and isinstance(actual.get("parameters"), dict)
+            and isinstance(expected.get("parameters", {}), dict)
+        ):
+            # Keep all saved keys so removal or a change to an existing value
+            # cannot be hidden by sanitizing both sides against the new schema.
+            parameters = {
+                **main_window.default_parameters.data,
+                **expected.get("parameters", {}),
+            }
+            changes.remove("parameters")
+            changes.extend(
+                f"parameters.{key}"
+                for key in _changed_keys(actual["parameters"], parameters)
+            )
+        if changes:
+            raise CheckpointError(f"{error} ({face_id}: {', '.join(changes)})")
 
 
 def _verify_recovery_assets(main_window, restored: dict, expected: dict) -> None:
@@ -112,6 +159,135 @@ def _verify_recovery_assets(main_window, restored: dict, expected: dict) -> None
 
 
 @synchronized
+def begin_media_batch(
+    main_window, media_files, options: dict
+) -> JobRecoveryQueue | None:
+    directory = recovery_directory()
+    if directory is None:
+        return None
+    existing = load_session(directory)
+    if existing and existing["status"] == "active":
+        raise CheckpointError("A recovery session is already active")
+
+    from app.ui.widgets.actions import job_manager_actions
+
+    snapshot = job_manager_actions._serialize_job_data(
+        main_window, recovery_kv_dir=directory / "kv"
+    )
+    aged_faces = {}
+    for face_id, face in main_window.target_faces.items():
+        embeddings = getattr(face, "aged_input_embedding", None) or {}
+        kv_map = getattr(face, "aged_kv_map", None)
+        if not embeddings and not kv_map:
+            continue
+        path = None
+        if kv_map:
+            import torch
+
+            kv_directory = directory / "kv"
+            kv_directory.mkdir(parents=True, exist_ok=True)
+            path = kv_directory / f"aged-{uuid.uuid4().hex}.pt"
+            torch.save(kv_map, path)
+        aged_faces[str(face_id)] = {
+            "embeddings": {
+                model: value.tolist() for model, value in embeddings.items()
+            },
+            "kv_map": str(path) if path is not None else None,
+        }
+    snapshot["media_batch"] = {
+        **options,
+        "aged_faces": aged_faces,
+        "removed_embeddings": [
+            value.tolist()
+            for value in (
+                getattr(main_window, "_removed_target_face_embeddings", None) or []
+            )
+        ],
+    }
+    return JobRecoveryQueue.create_media(
+        directory, media_files, save_snapshot(directory, snapshot)
+    )
+
+
+def _media_setting(key: str, value):
+    # Match JSON's string keys and arrays when comparing live settings with disk.
+    if value and key == "markers":
+        return {str(position): marker for position, marker in value.items()}
+    if value and key == "job_marker_pairs":
+        return [list(pair) for pair in value]
+    return value
+
+
+def _media_video_workspace(directory: Path, recording: dict, base: dict) -> dict:
+    # Older media queues saved a complete workspace for each video.
+    if "media_settings" not in recording:
+        saved = load_snapshot(
+            directory, recording["snapshot"], media_batch_source=recording["media"]
+        )
+        return {**saved, "media_batch": base["media_batch"]}
+    source = recording["media_source"]
+    if source["path"] != recording["media"]:
+        raise CheckpointError("Recovery video source does not match the recording")
+    try:
+        _verify_source_identity(source)
+    except (OSError, CheckpointError) as exc:
+        # A temporarily missing or replaced source must not cancel the queue
+        # and discard the only reference to the active video's checkpoint.
+        raise RecoveryDependencyUnavailable(str(exc)) from exc
+    changes = recording["media_settings"]
+    if changes.keys() - set(RECORDING_SETTINGS):
+        raise CheckpointError("Unexpected media recording settings")
+    return {**base, **changes}
+
+
+def _restore_media_batch(main_window, snapshot: dict) -> None:
+    import numpy as np
+
+    from app.ui.widgets.actions import job_manager_actions, video_control_actions
+
+    directory = recovery_directory()
+    if directory is None:
+        raise CheckpointError("Recovery directory is unavailable")
+    queue = JobRecoveryQueue.load(directory)
+    current = queue.data["current_recording"]
+    if current and queue.data["jobs"][len(queue.data["completed"])]["type"] == "video":
+        snapshot = _media_video_workspace(directory, current, snapshot)
+    job_manager_actions._restore_workspace_from_snapshot(
+        main_window, snapshot, strict=True, refresh_preview=False
+    )
+    options = snapshot["media_batch"]
+    main_window._removed_target_face_embeddings = [
+        np.asarray(value, dtype=np.float32)
+        for value in options.get("removed_embeddings", [])
+    ]
+    aged_faces = options.get("aged_faces", {})
+    if aged_faces:
+        import torch
+
+        for face_id, saved in aged_faces.items():
+            face = main_window.target_faces.get(face_id)
+            if face is None:
+                print(f"[WARN] Recovery: skipping obsolete aged face {face_id}.")
+                continue
+            face.aged_input_embedding = {
+                model: np.asarray(value, dtype=np.float32)
+                for model, value in saved["embeddings"].items()
+            }
+            if saved["kv_map"]:
+                face.aged_kv_map = torch.load(
+                    saved["kv_map"],
+                    map_location=main_window.models_processor.device,
+                    weights_only=True,
+                )
+    video_control_actions.process_batch_images(
+        main_window,
+        options["all_faces"],
+        recovery_queue=queue,
+        recovery_options=options,
+    )
+
+
+@synchronized
 def begin_recording(
     main_window, *, job_context: bool, batch_processing: bool
 ) -> dict | None:
@@ -144,14 +320,29 @@ def begin_recording(
         and existing["status"] == "active"
         else None
     )
+    name = getattr(main_window, "current_job_name", None)
+    media_batch = batch is not None and batch.get("queue_type") == "media"
     if batch is not None:
-        if not job_context:
+        if media_batch:
+            item = getattr(main_window, "_recoverable_media_item", None)
+            index = len(batch["completed"])
+            if (
+                item is None
+                or not batch_processing
+                or job_context
+                or index >= len(batch["jobs"])
+                or item != batch["jobs"][index]
+                or item["type"] != "video"
+                or _resolve_path(item["media"])
+                != _resolve_path(main_window.video_processor.media_path)
+            ):
+                raise CheckpointError("Recording does not match the active media item")
+            name = item["name"]
+        elif not job_context:
             raise CheckpointError("A batch is already active")
         previous = batch.get("current_recording")
         if previous is not None:
-            if previous.get("job_name") != getattr(
-                main_window, "current_job_name", None
-            ):
+            if previous.get("job_name") != name:
                 raise CheckpointError("Recovery batch has a different active job")
             if previous.get("status") != "active":
                 raise CheckpointError("Recovery batch job was already finalized")
@@ -162,7 +353,11 @@ def begin_recording(
             )
             processor = getattr(main_window, "job_processor", None)
             cached = getattr(processor, "restored_recording_snapshot", None)
-            if (
+            if media_batch:
+                expected = _media_video_workspace(
+                    directory, previous, load_snapshot(directory, batch["snapshot"])
+                )
+            elif (
                 processor is not None
                 and isinstance(cached, tuple)
                 and cached[0] == previous["snapshot"]
@@ -185,18 +380,13 @@ def begin_recording(
                 != _resolve_path(previous["media"])
             ):
                 raise CheckpointError("Recovery job source video changed")
-            for key in (
-                "selected_media_id",
-                "selected_target_face_id",
-                "target_faces_data",
-                "control",
-                "markers",
-                "job_marker_pairs",
-                "dropped_frames",
-                "swap_faces_enabled",
-                "edit_faces_enabled",
-            ):
+            settings_keys = (
+                RECORDING_SETTINGS if media_batch else JOB_RECORDING_SETTINGS
+            )
+            for key in settings_keys:
                 actual_value, expected_value = restored.get(key), expected.get(key)
+                if media_batch:
+                    actual_value = _media_setting(key, actual_value)
                 if key == "control":
                     actual_value = actual_value or {}
                     expected_value = expected_value or {}
@@ -212,6 +402,9 @@ def begin_recording(
                         raise CheckpointError(
                             f"Recovery job settings changed: control ({', '.join(changed)})"
                         )
+                    continue
+                if key == "target_faces_data":
+                    _verify_target_faces(main_window, actual_value, expected_value)
                     continue
                 if key == "markers":
                     actual_value = {
@@ -253,14 +446,37 @@ def begin_recording(
         "[INFO] Recovery: saving the workspace and validating source dependencies.",
         flush=True,
     )
-    snapshot = job_manager_actions._serialize_job_data(
-        main_window, recovery_kv_dir=directory / "kv", assigned_kv_only=True
-    )
-    reference = save_snapshot(directory, snapshot)
-    snapshot_elapsed = time.perf_counter() - preparation_started
     media = _resolve_path(vp.media_path, strict=True)
+    media_state = {}
+    if batch is not None and media_batch:
+        # Keep immutable assets in the batch snapshot. Only the active recording
+        # needs the effective settings that may have changed since batch start.
+        reference = batch["snapshot"]
+        try:
+            snapshot = load_snapshot(directory, reference)
+        except CheckpointError as exc:
+            # The same snapshot is required by every remaining video.
+            raise RecoveryDependencyUnavailable(str(exc)) from exc
+        live = job_manager_actions._serialize_job_data(main_window, save_kv_maps=False)
+        settings = {
+            key: _media_setting(key, live.get(key)) for key in RECORDING_SETTINGS
+        }
+        media_state = {
+            "media_source": _source_identity(media),
+            "media_settings": {
+                key: value
+                for key, value in settings.items()
+                if value != snapshot.get(key)
+            },
+        }
+    else:
+        snapshot = job_manager_actions._serialize_job_data(
+            main_window, recovery_kv_dir=directory / "kv", assigned_kv_only=True
+        )
+        reference = save_snapshot(directory, snapshot)
+    snapshot_elapsed = time.perf_counter() - preparation_started
     folder = video_control_actions.resolve_output_folder(main_window, str(media))
-    job_name = getattr(main_window, "current_job_name", None) if job_context else None
+    job_name = name if job_context else None
     use_job_name = (
         bool(getattr(main_window, "use_job_name_for_output", False))
         if job_context
@@ -292,6 +508,7 @@ def begin_recording(
     if output in protected or output.is_relative_to(directory):
         raise CheckpointError("Recording output would overwrite a recovery dependency")
     state = {
+        **media_state,
         "version": 1,
         "status": "active",
         "kind": "recording",
@@ -305,12 +522,12 @@ def begin_recording(
         "job_context": bool(job_context),
         "batch_processing": bool(batch_processing),
         "checkpoint_path": str(directory / f"{uuid.uuid4().hex}.json"),
-        "job_name": getattr(main_window, "current_job_name", None),
+        "job_name": name,
         "use_job_name": bool(getattr(main_window, "use_job_name_for_output", False)),
         "output_name": getattr(main_window, "output_file_name", None),
     }
     if batch is not None:
-        JobRecoveryQueue(directory, batch).begin(state)
+        state = JobRecoveryQueue(directory, batch).begin(state)
     else:
         save_session(directory, state)
     print(
@@ -475,7 +692,10 @@ def restore_recording(main_window) -> None:
         main_window.control[key] = bool(snapshot.get("control", {}).get(key))
         main_window.control["ConfirmRecordingRecoveryToggle"] = bool(confirm_recovery)
         if state.get("kind") == "batch":
-            restore_batch(main_window, snapshot)
+            if state.get("queue_type") == "media":
+                _restore_media_batch(main_window, snapshot)
+            else:
+                restore_batch(main_window, snapshot)
             return
         if state.get("kind") != "recording":
             raise CheckpointError("Unsupported recovery task")
@@ -510,7 +730,9 @@ def restore_recording(main_window) -> None:
         QApplication.exit(RECOVERY_DEFERRED_EXIT_CODE)
     except Exception as exc:
         import traceback
+        from app.processors.video_utils.recovery_session import exit_on_cuda_error
 
+        exit_on_cuda_error(exc)
         traceback.print_exc()
         try:
             cancel_recovery(preserve=True)
