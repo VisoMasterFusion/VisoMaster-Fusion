@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 
 from app.processors import iris_color
@@ -1585,3 +1586,51 @@ def test_478_bounds_validation_fallback_and_pale_iris_warm_sclera_contrast():
     regs = iris_color.analyze_eyes(img, good_pts, scale=1.0, auto_fit=True)
     assert len(regs) == 2
     assert regs[0].cx > 181.5 and regs[1].cx > 333.5
+
+
+@pytest.mark.parametrize(
+    "selected_detector",
+    [
+        "RetinaFace",
+        "SCRFD",
+        "Yolov8",
+        "Yunet",
+        "Yolov11 VR180",
+        "Yolov12 VR180",
+    ],
+)
+def test_analyze_image_file_profile_uses_retinaface_and_auto_rotation(
+    tmp_path, selected_detector
+):
+    import cv2
+
+    img_path = tmp_path / f"iris_ref_{selected_detector.replace(' ', '_')}.png"
+    assert cv2.imwrite(str(img_path), np.full((128, 128, 3), 120, dtype=np.uint8))
+
+    detect_calls: list[dict] = []
+
+    def _fake_run_detect(_img, detect_mode, **kwargs):
+        detect_calls.append({"detect_mode": detect_mode, **kwargs})
+        return (
+            np.empty((0, 4), dtype=np.float32),
+            np.empty((0, 5, 2), dtype=np.float32),
+            None,
+        )
+
+    worker = SimpleNamespace(
+        face_landmark_detectors=_fake_478_fld(lambda _t: None),
+        run_detect=_fake_run_detect,
+        models_processor=SimpleNamespace(device=torch.device("cpu")),
+    )
+    iris_color.analyze_image_file_profile(
+        str(img_path),
+        worker,
+        control={
+            "DetectorModelSelection": selected_detector,
+            "AutoRotationToggle": True,
+        },
+    )
+    assert len(detect_calls) == 1
+    assert detect_calls[0]["detect_mode"] == "RetinaFace"
+    assert detect_calls[0]["rotation_angles"] == [0, 90, 180, 270]
+    assert detect_calls[0]["bypass_bytetrack"] is True

@@ -2134,8 +2134,13 @@ def analyze_image_file_profile(
                 if isinstance(control, dict)
                 else dict(getattr(mw, "control", None) or {})
             )
-            detect_mode = str(ctrl.get("DetectorModelSelection", "RetinaFace"))
+            detect_mode = misc_helpers.INPUT_FACE_DETECTOR_MODE
             det_size = misc_helpers.resolve_detector_input_size(ctrl, detect_mode)
+            detect_rot_angles = (
+                [0, 90, 180, 270]
+                if bool(ctrl.get("AutoRotationToggle", False))
+                else [0]
+            )
             _, det_kpss_5, _ = fw.run_detect(
                 img_chw,
                 detect_mode,
@@ -2143,6 +2148,7 @@ def analyze_image_file_profile(
                 score=0.35,
                 input_size=det_size,
                 use_landmark_detection=False,
+                rotation_angles=detect_rot_angles,
                 bypass_bytetrack=True,
             )
             if det_kpss_5 is not None and len(det_kpss_5) > 0:
