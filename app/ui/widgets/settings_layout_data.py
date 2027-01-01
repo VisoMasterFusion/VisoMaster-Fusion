@@ -583,6 +583,12 @@ SETTINGS_LAYOUT_DATA: Any = {
             "default": False,
             "help": "Keep found faces and their swap assignments when switching target media.",
         },
+        "FindFacesMergeSimilarToggle": {
+            "level": 1,
+            "label": "Merge Similar Faces in Find Faces",
+            "default": False,
+            "help": "Use the Swap Similarity Threshold to keep one target card for similar faces in Find Faces. Similar-looking people may be merged.",
+        },
         "SwapOnlyBestMatchEnableToggle": {
             "level": 1,
             "label": "Swap Input Face only once",

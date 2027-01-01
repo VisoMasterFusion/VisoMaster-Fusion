@@ -1887,6 +1887,41 @@ def test_find_target_faces_adds_both_similar_faces_in_same_frame(qapp):
     assert len(main_window.target_faces) == 2
 
 
+def test_merge_suppresses_all_matching_detections_of_a_removed_face():
+    from app.ui.widgets.actions.card_actions import select_new_faces_for_target_list
+
+    faces = [[None, "left"], [None, "right"]]
+    worker = SimpleNamespace(findCosineDistance=lambda *_: 70.0)
+    args = (faces, {}, {}, {}, ["removed"], "model", worker)
+    assert not select_new_faces_for_target_list(*args, merge_similarity_threshold=65)
+    assert (
+        select_new_faces_for_target_list(*args, merge_similarity_threshold=80) == faces
+    )
+    assert len(select_new_faces_for_target_list(*args)) == 1
+
+
+def test_find_faces_merge_uses_live_threshold_for_existing_cards():
+    from app.ui.widgets.actions.card_actions import select_new_faces_for_target_list
+
+    emb, other, *_ = _make_similar_two_face_find_env()
+    target = SimpleNamespace(face_id="t", get_embedding=lambda _model: emb)
+    params = {"t": {"SimilarityThresholdSlider": 60}}
+    args = (
+        [[None, other]],
+        {"t": target},
+        params,
+        {},
+        [],
+        "model",
+        SimpleNamespace(findCosineDistance=lambda *_: 70.0),
+    )
+    assert (
+        len(select_new_faces_for_target_list(*args, merge_similarity_threshold=80)) == 1
+    )
+    assert not select_new_faces_for_target_list(*args)
+    assert params["t"]["SimilarityThresholdSlider"] == 60
+
+
 def test_find_target_faces_adds_second_similar_face_when_first_already_exists(qapp):
     from unittest.mock import patch
     from app.ui.widgets.actions import card_actions

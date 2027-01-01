@@ -88,6 +88,9 @@ def video_actions_env():
         "app.ui.widgets.actions.layout_actions": _stub(
             "app.ui.widgets.actions.layout_actions"
         ),
+        "app.ui.widgets.actions.list_view_actions": _stub(
+            "app.ui.widgets.actions.list_view_actions"
+        ),
     }
     saved_modules = {
         name: sys.modules.get(name)
@@ -127,6 +130,11 @@ def video_actions_env():
         stubbed_modules["app.helpers"].miscellaneous = stubbed_modules[
             "app.helpers.miscellaneous"
         ]
+        stubbed_modules[
+            "app.ui.widgets.actions.list_view_actions"
+        ].get_all_merged_embeddings = lambda window: getattr(
+            window, "merged_embeddings", {}
+        )
         for module_name, module in stubbed_modules.items():
             parent_name, _, attr_name = module_name.rpartition(".")
             parent_module = sys.modules.get(parent_name)
@@ -1404,11 +1412,16 @@ def _make_batch_main_window(*widgets):
         fps=0,
         processing=False,
         is_processing_segments=False,
-        process_current_frame=MagicMock(side_effect=lambda synchronous=True: None),
+        process_current_frame=MagicMock(),
         read_target_image=MagicMock(return_value=frame),
         _clear_single_frame_preview_caches=MagicMock(),
         stop_processing=MagicMock(side_effect=lambda *_args, **_kwargs: None),
     )
+
+    def render(**_kwargs):
+        video_processor.current_frame = _FakeBatchFrame()
+
+    video_processor.process_current_frame.side_effect = render
     return SimpleNamespace(
         outputFolderLineEdit=_FakeOutputLineEdit("E:/output"),
         targetVideosList=_FakeBatchList(widgets),
@@ -1428,6 +1441,21 @@ def _make_batch_main_window(*widgets):
         scene=SimpleNamespace(clear=MagicMock()),
         is_batch_processing=False,
     )
+
+
+@pytest.mark.parametrize("active", ["job", "recording", "media_batch"])
+def test_media_batch_does_not_interrupt_active_work(video_actions_env, active):
+    window = _make_batch_main_window(
+        _FakeBatchMediaWidget("image", "E:/media/source.png")
+    )
+    window.job_processor = SimpleNamespace(isRunning=lambda: active == "job")
+    window.video_processor.recording = active == "recording"
+    window.is_batch_processing = active == "media_batch"
+    question = video_actions_env.module.QtWidgets.QMessageBox.question
+    video_actions_env.module.process_batch_images(window, False)
+    question.assert_not_called()
+    window.video_processor.stop_processing.assert_not_called()
+    window.video_processor.read_target_image.assert_not_called()
 
 
 def test_process_batch_images_all_faces_uses_non_confirming_close(
@@ -1463,15 +1491,29 @@ def test_process_batch_images_all_faces_uses_non_confirming_close(
         "get_output_file_path",
         lambda *_args, **_kwargs: "E:/output/image_1.png",
     )
+
+    def clear_cards(mw, refresh_frame=False):
+        mw.target_faces.clear()
+        mw.current_widget_parameters = {}
+
+    def detect(mw):
+        assert mw.current_widget_parameters == {"Strength": 50}
+        face = _FakeBatchTargetFace()
+        # The clicked target can inherit stale checked sources during Find Faces.
+        face.assigned_input_faces["stale"] = {}
+        face.assigned_merged_embeddings["stale"] = {}
+        mw.target_faces["target_1"] = face
+        detected.append(face)
+
+    detected = []
+
     monkeypatch.setattr(
-        video_actions_env.module.card_actions,
-        "clear_target_faces",
-        lambda mw, refresh_frame=False: mw.target_faces.clear(),
+        video_actions_env.module.card_actions, "clear_target_faces", clear_cards
     )
     monkeypatch.setattr(
         video_actions_env.module.card_actions,
         "find_target_faces",
-        lambda mw: mw.target_faces.update({"target_1": _FakeBatchTargetFace()}),
+        detect,
     )
 
     video_actions_env.process_batch_images(main_window, process_all_faces=True)
@@ -1486,6 +1528,270 @@ def test_process_batch_images_all_faces_uses_non_confirming_close(
     )
     assert "Batch processing complete." in message
     assert "Successfully processed: 1" in message
+    assert list(detected[0].assigned_input_faces) == ["face_1"]
+    assert not detected[0].assigned_merged_embeddings
+
+
+@pytest.mark.parametrize("jpeg", [False, True])
+@pytest.mark.parametrize("fail_first", [None, "encode", "render", "publish"])
+def test_resumed_media_batch_skips_committed_video_and_saves_image(
+    jpeg,
+    fail_first,
+    monkeypatch,
+    video_actions_env,
+    tmp_path,
+):
+    from app.processors.video_utils import recovery_session
+    from app.processors.video_utils.job_recovery_queue import JobRecoveryQueue
+
+    module = video_actions_env.module
+    directory = tmp_path / "recovery"
+    monkeypatch.setenv("VISOMASTER_RECOVERY_DIR", str(directory))
+    video = tmp_path / "first.mp4"
+    image = tmp_path / "second.png"
+    completed_video = tmp_path / "output.mp4"
+    output_image = tmp_path / ("output.jpg" if jpeg else "output.png")
+    queue = JobRecoveryQueue.create_media(
+        directory,
+        [(video, "video")] + [(image, "image")] * (2 if fail_first else 1),
+        {"path": str(tmp_path / "snapshot.json")},
+    )
+    queue.begin(
+        {
+            "job_name": "0",
+            "strategy": "restart",
+            "media": str(video),
+            "output": str(completed_video),
+        }
+    )
+    completed_video.write_bytes(b"finished video")
+    queue.complete("0", published_frames=2)
+
+    window = _make_batch_main_window()
+    window.control["ImageFormatToggle"] = jpeg
+    _FakeProgressDialog.instances = []
+    _FakeProgressDialog.confirmed_sequence = [False]
+    monkeypatch.setattr(module.widget_components, "ProgressDialog", _FakeProgressDialog)
+    monkeypatch.setattr(module.numpy, "ndarray", _FakeBatchFrame, raising=False)
+    monkeypatch.setattr(module, "resolve_output_folder", lambda *_args: str(tmp_path))
+    monkeypatch.setattr(
+        module.misc_helpers,
+        "get_output_file_path",
+        lambda *_a, **_kw: str(output_image),
+    )
+    monkeypatch.setattr(module, "record_video", MagicMock())
+
+    if fail_first == "publish":
+        exit_app = MagicMock()
+        monkeypatch.setattr(module.QtWidgets.QApplication, "exit", exit_app)
+        monkeypatch.setattr(
+            queue, "publish_image", MagicMock(side_effect=OSError("offline"))
+        )
+
+    if fail_first == "render":
+        render = window.video_processor.process_current_frame.side_effect
+
+        def fail_first_render(**kwargs):
+            if window.video_processor.read_target_image.call_count > 1:
+                render(**kwargs)
+
+        window.video_processor.process_current_frame.side_effect = fail_first_render
+
+    def save(stream, image_format, **options):
+        assert image_format == ("JPEG" if jpeg else "PNG")
+        assert options == ({"quality": 95} if jpeg else {})
+        if (
+            fail_first == "encode"
+            and window.video_processor.read_target_image.call_count == 1
+        ):
+            stream.write(b"partial")
+            raise OSError("failed encoding")
+        stream.write(b"finished image")
+
+    pil_image = SimpleNamespace(save=save)
+    monkeypatch.setattr(module.Image, "fromarray", lambda _array: pil_image)
+
+    module.process_batch_images(
+        window,
+        process_all_faces=False,
+        recovery_queue=queue,
+        recovery_options={
+            "assigned_input_faces": ["face_1"],
+            "assigned_merged_embeddings": [],
+            "parameters": None,
+        },
+    )
+
+    module.record_video.assert_not_called()
+    module.QtWidgets.QMessageBox.question.assert_not_called()
+    window.video_processor.read_target_image.assert_called_with(str(image))
+    if fail_first == "publish":
+        exit_app.assert_called_once_with(recovery_session.RECOVERY_DEFERRED_EXIT_CODE)
+        journal = JobRecoveryQueue.load(directory).data
+        assert journal["status"] == "active"
+        assert len(journal["completed"]) == 1
+        assert journal["current_recording"]["job_name"] == "1"
+        assert not window.is_batch_processing
+        return
+    if fail_first:
+        assert JobRecoveryQueue.load(directory).data["completed"][1]["incomplete"]
+        assert not list(tmp_path.glob("*.part"))
+    assert output_image.read_bytes() == b"finished image"
+    assert JobRecoveryQueue.load(directory).data["status"] == "completed"
+    message = video_actions_env.common_widget_actions.create_and_show_messagebox.call_args.args[
+        2
+    ]
+    assert "Successfully processed: 2" in message
+
+
+@pytest.mark.parametrize(
+    "failure,active,supervised",
+    [
+        ("open", True, True),
+        ("decode", True, True),
+        ("exception", True, True),
+        ("length", True, True),
+        ("decode", True, False),
+        ("decode", False, True),
+    ],
+)
+def test_media_batch_retries_read_errors_only_for_active_video(
+    monkeypatch, video_actions_env, tmp_path, failure, active, supervised
+):
+    from app.processors.video_utils import recovery_session
+    from app.processors.video_utils.job_recovery_queue import JobRecoveryQueue
+
+    module = video_actions_env.module
+    window = _make_batch_main_window()
+    directory = tmp_path / "recovery"
+    monkeypatch.setenv("VISOMASTER_RECOVERY_DIR", str(directory))
+    monkeypatch.setenv("VISOMASTER_WATCHDOG_CHILD", "1" if supervised else "0")
+    video = tmp_path / "source.mp4"
+    queue = JobRecoveryQueue.create_media(
+        directory,
+        [(video, "video"), (tmp_path / "later.jpg", "image")],
+        {"path": str(directory / "snapshot.json")},
+    )
+    if active:
+        queue.begin(
+            {
+                "job_name": "0",
+                "strategy": "resume",
+                "status": "active",
+                "media": str(video),
+                "output": str(tmp_path / "out.mp4"),
+            }
+        )
+    before = JobRecoveryQueue.load(directory).data
+    _FakeProgressDialog.confirmed_sequence = [False]
+    monkeypatch.setattr(module.widget_components, "ProgressDialog", _FakeProgressDialog)
+    monkeypatch.setattr(module, "get_video_rotation", lambda *_: 0)
+    capture = _FakeCapture()
+    capture.opened = failure != "open"
+    if failure == "length":
+        monkeypatch.setattr(capture, "get", lambda _: 0)
+    opener = MagicMock(return_value=capture)
+    if failure == "exception":
+        opener.side_effect = OSError("network offline")
+    monkeypatch.setattr(module.misc_helpers, "open_video_capture", opener)
+    module.misc_helpers.read_frame.return_value = (
+        (False, None) if failure == "decode" else (True, _FakeBatchFrame())
+    )
+    module.cv2.CAP_PROP_FRAME_COUNT = "frame_count"
+    module.cv2.CAP_PROP_FPS = "fps"
+    monkeypatch.setattr(module, "record_video", MagicMock())
+    exit_app = MagicMock()
+    monkeypatch.setattr(module.QtWidgets.QApplication, "exit", exit_app)
+    if failure == "decode" and active and supervised:
+        module.misc_helpers.release_capture.side_effect = RuntimeError(
+            "decoder offline"
+        )
+    if active:
+        # Do not open the failed source again for a preview.
+        window.video_processor.media_path = str(video)
+        window.video_processor.file_type = "video"
+    window.video_processor.read_target_image.return_value = None
+
+    module.process_batch_images(window, False, recovery_queue=queue)
+
+    journal = JobRecoveryQueue.load(directory).data
+    module.record_video.assert_not_called()
+    opener.assert_called_once()
+    assert not window.is_batch_processing
+    assert window._recoverable_media_item is None
+    if active:
+        assert journal == before
+        window.video_processor.read_target_image.assert_not_called()
+    else:
+        assert journal["status"] == "completed"
+        assert journal["completed"][0] == {"name": "0", "incomplete": True}
+        window.video_processor.read_target_image.assert_called_once()
+    if active and supervised:
+        exit_app.assert_called_once_with(recovery_session.MEDIA_RETRY_EXIT_CODE)
+        module.common_widget_actions.create_and_show_messagebox.assert_not_called()
+        window.video_processor.process_current_frame.assert_not_called()
+    else:
+        exit_app.assert_not_called()
+
+
+def test_media_batch_does_not_skip_a_video_after_failed_resume_validation(
+    monkeypatch, video_actions_env, tmp_path
+):
+    from app.processors.video_utils import recovery_bridge, recovery_session
+    from app.processors.video_utils.job_recovery_queue import JobRecoveryQueue
+    from app.processors.video_utils.recording_checkpoint import CheckpointError
+
+    module = video_actions_env.module
+    window = _make_batch_main_window()
+    window.buttonMediaRecord = MagicMock()
+    window.job_marker_pairs = []
+    directory = tmp_path / "recovery"
+    monkeypatch.setenv("VISOMASTER_RECOVERY_DIR", str(directory))
+    video = tmp_path / "source.mp4"
+    queue = JobRecoveryQueue.create_media(
+        directory,
+        [(video, "video"), (tmp_path / "later.jpg", "image")],
+        {"path": str(directory / "snapshot.json")},
+    )
+    current = queue.begin(
+        {
+            "job_name": "0",
+            "media": str(video),
+            "strategy": "resume",
+            "output": str(tmp_path / "output.mp4"),
+        }
+    )
+    _FakeProgressDialog.confirmed_sequence = [False]
+    monkeypatch.setattr(module.widget_components, "ProgressDialog", _FakeProgressDialog)
+    monkeypatch.setattr(module, "get_video_rotation", lambda *_: 0)
+    module.misc_helpers.open_video_capture.return_value = _FakeCapture()
+    module.misc_helpers.read_frame.return_value = (True, _FakeBatchFrame())
+    module.cv2.CAP_PROP_FRAME_COUNT = "frame_count"
+    module.cv2.CAP_PROP_FPS = "fps"
+    begin = MagicMock(side_effect=CheckpointError("Recovery job settings changed"))
+    monkeypatch.setattr(recovery_bridge, "begin_recording", begin)
+
+    exit_app = MagicMock()
+    monkeypatch.setattr(module.QtWidgets.QApplication, "exit", exit_app)
+    module.process_batch_images(
+        window,
+        False,
+        recovery_queue=queue,
+        recovery_options={
+            "assigned_input_faces": ["face_1"],
+            "assigned_merged_embeddings": [],
+            "parameters": None,
+        },
+    )
+    exit_app.assert_called_once_with(recovery_session.RECOVERY_DEFERRED_EXIT_CODE)
+
+    begin.assert_called_once()
+    journal = JobRecoveryQueue.load(directory).data
+    assert journal["status"] == "active"
+    assert journal["completed"] == []
+    assert journal["current_recording"] == current
+    window.video_processor.read_target_image.assert_not_called()
+    assert not window.is_batch_processing
 
 
 @pytest.mark.parametrize("first_frame_ok", [True, False])
@@ -1603,6 +1909,7 @@ def test_process_batch_images_cancelled_video_is_not_counted_completed(
     )
 
     def _stop_processing(*_args, **_kwargs):
+        assert main_window.video_processor._finalizing_depth == 0
         main_window.video_processor.processing = False
 
     main_window.video_processor.stop_processing = MagicMock(
@@ -1668,14 +1975,16 @@ def test_process_batch_images_cancelled_video_is_not_counted_completed(
     )
 
     def _record_video(mw, _checked):
+        mw.video_processor._finalizing_depth = 1
         mw.video_processor.processing = True
         mw.video_processor.is_processing_segments = False
 
     monkeypatch.setattr(video_actions_env.module, "record_video", _record_video)
-    monkeypatch.setattr(
-        video_actions_env.module.QtCore.QThread, "msleep", lambda *_args: None
-    )
 
+    def finish_mux(*_args):
+        main_window.video_processor._finalizing_depth = 0
+
+    monkeypatch.setattr(video_actions_env.module.QtCore.QThread, "msleep", finish_mux)
     video_actions_env.process_batch_images(main_window, process_all_faces=False)
 
     main_window.video_processor.stop_processing.assert_called_once()
@@ -1704,6 +2013,7 @@ def test_merge_marker_state_unscales_callable_defaults_and_preserves_protected()
         "DecSlider": 2.5,
         "DynChoice": "old",
         "IntSlider": 99,
+        "FindFacesMergeSimilarToggle": True,
         "DetectorScoreSlider": 50,
         "OutputMediaFolder": "C:/exports",
         "TrackMarkersToggle": True,
@@ -1725,6 +2035,7 @@ def test_merge_marker_state_unscales_callable_defaults_and_preserves_protected()
             "DecSlider": dec_widget,
             "DynChoice": callable_widget,
             "IntSlider": int_widget,
+            "FindFacesMergeSimilarToggle": SimpleNamespace(default_value=False),
         },
         default_params={"StrengthAmountSlider": 100},
         active_face_ids=["1"],
@@ -1732,6 +2043,7 @@ def test_merge_marker_state_unscales_callable_defaults_and_preserves_protected()
     assert merged_ctrl["DecSlider"] == pytest.approx(1.5)
     assert merged_ctrl["DynChoice"] == "auto_val"
     assert merged_ctrl["IntSlider"] == 42
+    assert merged_ctrl["FindFacesMergeSimilarToggle"] is True
     assert merged_ctrl["DetectorScoreSlider"] == 80
     assert merged_ctrl["OutputMediaFolder"] == "C:/exports"
     assert merged_ctrl["TrackMarkersToggle"] is True

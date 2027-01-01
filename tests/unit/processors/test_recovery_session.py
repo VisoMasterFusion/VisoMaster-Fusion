@@ -91,6 +91,221 @@ def _window(tmp_path, monkeypatch):
     return window, snapshot
 
 
+def test_legacy_media_video_only_requires_selection_when_it_is_the_source(tmp_path):
+    selected = tmp_path / "selection.jpg"
+    selected.write_bytes(b"original")
+    saved = {
+        "selected_media_id": "s",
+        "target_medias_data": [{"media_id": "s", "media_path": str(selected)}],
+        "control": {"Strength": 77},
+    }
+    reference = recovery_session.save_snapshot(tmp_path, saved)
+    selected.unlink()
+    base = {"media_batch": {"all_faces": False}}
+    video = {"snapshot": reference, "media": str(tmp_path / "queued.mp4")}
+    effective = recovery_bridge._media_video_workspace(tmp_path, video, base)
+    assert effective == {**saved, **base}
+    with pytest.raises(CheckpointError):
+        recovery_session.load_snapshot(tmp_path, reference)
+    video["media"] = str(selected)
+    with pytest.raises(CheckpointError):
+        recovery_bridge._media_video_workspace(tmp_path, video, base)
+
+
+def test_media_video_restores_live_settings_without_original_selection(
+    tmp_path, monkeypatch
+):
+    from app.ui.widgets.actions import job_manager_actions, video_control_actions
+
+    window, live = _window(tmp_path, monkeypatch)
+    window.target_faces = {}
+    directory = tmp_path / "recovery"
+    monkeypatch.setenv("VISOMASTER_RECOVERY_DIR", str(directory))
+    from app.helpers.miscellaneous import ParametersDict
+
+    window.default_parameters = ParametersDict({}, {})
+    live["markers"] = {0: {"parameters": {}, "control": {}}}
+    live["job_marker_pairs"] = [(10, 12)]
+    original = tmp_path / "old.jpg"
+    original.write_bytes(b"old")
+    live["target_medias_data"][0]["media_path"] = str(original)
+    source = Path(window.video_processor.media_path)
+    queue = recovery_bridge.begin_media_batch(
+        window, [(source, "video")], {"all_faces": False}
+    )
+    original.unlink()
+    window._recoverable_media_item = queue.data["jobs"][0]
+    live["control"] = {"Strength": 90}
+    live["target_faces_data"] = {"f": {"embedding_store": {"extra": [1.0]}}}
+    recording = recovery_bridge.begin_recording(
+        window, job_context=False, batch_processing=True
+    )
+    assert recording["snapshot"] == queue.data["snapshot"]
+    assert set(recording["media_settings"]) == {"control", "target_faces_data"}
+    restored = MagicMock()
+    monkeypatch.setattr(
+        job_manager_actions, "_restore_workspace_from_snapshot", restored
+    )
+    monkeypatch.setattr(video_control_actions, "process_batch_images", MagicMock())
+    base = recovery_session.load_snapshot(directory, queue.data["snapshot"])
+    # A removed target may still have an aged embedding in the batch snapshot.
+    base["media_batch"]["aged_faces"] = {"obsolete": {"embeddings": {}}}
+    recovery_bridge._restore_media_batch(window, base)
+    effective = restored.call_args.args[1]
+    assert effective["control"] == live["control"]
+    assert effective["target_faces_data"] == live["target_faces_data"]
+    assert base["control"] == {}
+    live["selected_media_id"] = None
+    assert (
+        recovery_bridge.begin_recording(
+            window, job_context=False, batch_processing=True
+        )
+        == recording
+    )
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    source.write_bytes(b"replacement")
+    close = MagicMock()
+    monkeypatch.setattr(QApplication, "exit", close)
+    monkeypatch.setattr(QMessageBox, "critical", MagicMock())
+    monkeypatch.delenv(recovery_session.MANUAL_RECOVERY_ENV, raising=False)
+    restored.reset_mock()
+    recovery_bridge.restore_recording(window)
+    close.assert_called_once_with(recovery_session.RECOVERY_DEFERRED_EXIT_CODE)
+    restored.assert_not_called()
+    assert JobRecoveryQueue.load(directory).data["current_recording"] == recording
+
+
+def test_missing_shared_snapshot_does_not_advance_media_queue(tmp_path, monkeypatch):
+    window, _ = _window(tmp_path, monkeypatch)
+    window.target_faces = {}
+    directory = tmp_path / "recovery"
+    monkeypatch.setenv("VISOMASTER_RECOVERY_DIR", str(directory))
+    queue = recovery_bridge.begin_media_batch(
+        window, [(window.video_processor.media_path, "video")], {"all_faces": False}
+    )
+    window._recoverable_media_item = queue.data["jobs"][0]
+    Path(queue.data["snapshot"]["path"]).unlink()
+    with pytest.raises(recovery_session.RecoveryDependencyUnavailable):
+        recovery_bridge.begin_recording(
+            window, job_context=False, batch_processing=True
+        )
+    assert JobRecoveryQueue.load(directory).data == queue.data
+
+
+def test_media_batch_recovers_image_video_and_remaining_image(tmp_path, monkeypatch):
+    import numpy as np
+    import torch
+
+    from app.ui.widgets.actions import job_manager_actions, video_control_actions
+
+    window, snapshot = _window(tmp_path, monkeypatch)
+    directory = tmp_path / "recovery"
+    monkeypatch.setenv("VISOMASTER_RECOVERY_DIR", str(directory))
+    monkeypatch.setenv("VISOMASTER_WATCHDOG_CHILD", "1")
+    monkeypatch.delenv(recovery_session.MANUAL_RECOVERY_ENV, raising=False)
+    aged_kv = {"layer": {"k": torch.tensor([3.0])}}
+    window.target_faces = {
+        "face": SimpleNamespace(
+            aged_input_embedding={"model": np.asarray([1.0, 2.0], dtype=np.float32)},
+            aged_kv_map=aged_kv,
+        )
+    }
+    window.models_processor = SimpleNamespace(device="cpu")
+    window._removed_target_face_embeddings = [np.array([0.2, 0.4], dtype=np.float32)]
+    image = tmp_path / "照片.jpg"
+    image.write_bytes(b"image")
+    queue = recovery_bridge.begin_media_batch(
+        window,
+        [
+            (image, "image"),
+            (window.video_processor.media_path, "video"),
+            (image, "image"),
+        ],
+        {"all_faces": False},
+    )
+    assert any(
+        path["path"].endswith(".pt") for path in queue.data["snapshot"]["dependencies"]
+    )
+    exit_process = MagicMock()
+    monkeypatch.setattr(recovery_session.os, "_exit", exit_process)
+    recovery_session.exit_on_cuda_error(RuntimeError("CUDA illegal memory access"))
+    exit_process.assert_called_once_with(recovery_session.CUDA_FATAL_EXIT_CODE)
+
+    target = tmp_path / "image-output.jpg"
+    reservation = queue.begin(
+        {
+            "job_name": "0",
+            "strategy": "restart",
+            "media": str(image),
+            "output": str(target),
+        }
+    )
+    queue = JobRecoveryQueue.load(directory)
+    assert queue.data["current_recording"] == reservation
+    target.write_bytes(b"published image")
+    queue.complete("0", published_frames=None)
+
+    window._recoverable_media_item = queue.data["jobs"][1]
+    video = recovery_bridge.begin_recording(
+        window, job_context=False, batch_processing=True
+    )
+    assert video["snapshot"] == queue.data["snapshot"]
+    assert video["media_settings"] == {}
+    assert len(list(directory.glob("snapshot-*.json"))) == 1
+    window._removed_target_face_embeddings = []
+    assert video["job_name"] == "1"
+    assert video["strategy"] == "resume"
+    assert (
+        recovery_bridge.begin_recording(
+            window, job_context=False, batch_processing=True
+        )
+        == video
+    )
+
+    restored_face = SimpleNamespace(aged_input_embedding={}, aged_kv_map=None)
+
+    def replace_faces(*_args, **_kwargs):
+        window.target_faces = {"face": restored_face}
+
+    restore_workspace = MagicMock(side_effect=replace_faces)
+    resume_media = MagicMock()
+    monkeypatch.setattr(
+        job_manager_actions, "_restore_workspace_from_snapshot", restore_workspace
+    )
+    monkeypatch.setattr(video_control_actions, "process_batch_images", resume_media)
+    recovery_bridge.restore_recording(window)
+    restore_workspace.assert_called_once_with(
+        window, snapshot, strict=True, refresh_preview=False
+    )
+    np.testing.assert_array_equal(
+        restored_face.aged_input_embedding["model"], [1.0, 2.0]
+    )
+    assert torch.equal(restored_face.aged_kv_map["layer"]["k"], aged_kv["layer"]["k"])
+    np.testing.assert_allclose(window._removed_target_face_embeddings, [[0.2, 0.4]])
+    resumed = resume_media.call_args.kwargs["recovery_queue"]
+    assert resumed.data["completed"] == [{"name": "0", "output": str(target)}]
+    assert resumed.data["current_recording"] == video
+    assert resumed.data["jobs"][2]["type"] == "image"
+
+    Path(video["output"]).write_bytes(b"published video")
+    recovery_bridge.end_recording(published_frames=5)
+    final_queue = JobRecoveryQueue.load(directory)
+    last_image = final_queue.begin(
+        {
+            "job_name": "2",
+            "strategy": "restart",
+            "media": str(image),
+            "output": str(target),
+        }
+    )
+    assert last_image["output"] != str(target)
+    Path(last_image["output"]).write_bytes(b"last image")
+    final_queue.complete("2", published_frames=None)
+    final_queue.finish()
+    assert not recovery_session.has_active_recovery(directory)
+
+
 def test_restore_preserves_files_when_checkpoint_path_is_missing(tmp_path, monkeypatch):
     from PySide6.QtWidgets import QMessageBox
 
@@ -573,6 +788,78 @@ def test_resume_checks_recording_controls_and_reports_changed_keys(
 
     snapshot["control"]["OutputFpsCapEnableToggle"] = False
     with pytest.raises(CheckpointError, match=r"control \(OutputFpsCapEnableToggle\)"):
+        recovery_bridge.begin_recording(window, job_context=True, batch_processing=True)
+
+
+def test_resume_rejects_malformed_saved_parameters():
+    with pytest.raises(CheckpointError, match="parameters"):
+        recovery_bridge._verify_target_faces(
+            SimpleNamespace(),
+            {"face": {"parameters": {}}},
+            {"face": {"parameters": None}},
+        )
+
+
+def test_resume_allows_new_face_defaults_but_rejects_changed_settings(
+    tmp_path, monkeypatch
+):
+    from app.helpers.miscellaneous import ParametersDict
+
+    directory = tmp_path / "recovery"
+    monkeypatch.setenv("VISOMASTER_RECOVERY_DIR", str(directory))
+    window, snapshot = _window(tmp_path, monkeypatch)
+    defaults = {
+        "StrengthSlider": 50,
+        "NewBlendSlider": 0.7,
+        "NewFeatureToggle": False,
+        "NewModeSelection": "Auto",
+    }
+    window.default_parameters = ParametersDict(defaults, {})
+    face = {
+        "parameters": {"StrengthSlider": 75},
+        "assigned_input_embedding": {"model": [1.0]},
+    }
+    snapshot["target_faces_data"] = {"face": face}
+    recorded = {
+        "status": "active",
+        "job_name": "first",
+        "strategy": "resume",
+        "snapshot": recovery_session.save_snapshot(directory, snapshot),
+    }
+    recovery_session.save_session(
+        directory,
+        {
+            "version": recovery_session.BATCH_VERSION,
+            "kind": "batch",
+            "status": "active",
+            "current_recording": recorded,
+        },
+    )
+    params = face["parameters"] = {**defaults, **face["parameters"]}
+    assert (
+        recovery_bridge.begin_recording(window, job_context=True, batch_processing=True)
+        == recorded
+    )
+
+    for name, changed in (
+        ("StrengthSlider", 50),
+        ("NewBlendSlider", 0.2),
+        ("NewFeatureToggle", True),
+        ("NewModeSelection", "Manual"),
+    ):
+        original = params[name]
+        params[name] = changed
+        with pytest.raises(CheckpointError, match=f"parameters[.]{name}"):
+            recovery_bridge.begin_recording(
+                window, job_context=True, batch_processing=True
+            )
+        params[name] = original
+    del params["StrengthSlider"]
+    with pytest.raises(CheckpointError, match="parameters[.]StrengthSlider"):
+        recovery_bridge.begin_recording(window, job_context=True, batch_processing=True)
+    params["StrengthSlider"] = 75
+    face["assigned_input_embedding"] = {"model": [0.99]}
+    with pytest.raises(CheckpointError, match="assigned_input_embedding"):
         recovery_bridge.begin_recording(window, job_context=True, batch_processing=True)
 
 
