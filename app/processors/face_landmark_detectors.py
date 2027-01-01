@@ -1928,8 +1928,9 @@ class FaceLandmarkDetectors:
     # Reference standard deviation (in 448x448 crop pixels) mapping GLR's
     # per-landmark pixel variance into a [0, 1] per-point certainty signal via
     # ``1 / (1 + var / sigma_ref^2)``. Returned in the scores slot for per-point
-    # inspection, and excluded from the mean-score threshold filter in
-    # run_detect_landmark / FaceDetectors.should_replace_kps5 (same as orformer98).
+    # inspection, and excluded from the slider's mean-score filter in
+    # run_detect_landmark (same as orformer98). FaceDetectors.should_replace_kps5
+    # only applies its own low fixed floor to their mean.
     GLR_CONFIDENCE_SIGMA_REF_PX = 12.0
 
     def detect_face_landmark_glr729(

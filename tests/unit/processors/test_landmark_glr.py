@@ -206,7 +206,7 @@ def test_glr729_uses_448_crop_scale_1_20_and_ignores_from_points():
 
 def test_glr729_bypasses_mean_score_threshold_for_vr_and_occluded_faces():
     """Regression test: high/inf per-point variance across occluded, profile, or
-    un-uprighted VR crops must NOT cause run_detect_landmark or should_replace_kps5
+    un-uprighted VR crops must NOT cause run_detect_landmark
     to drop the face (matching tufa98 / tufa314 / orformer98 / hrffa / 203)."""
     inst = _detectors()
     _stub_crop(inst, [])
@@ -238,9 +238,29 @@ def test_glr729_bypasses_mean_score_threshold_for_vr_and_occluded_faces():
     assert len(scores) == 729
     assert np.isfinite(scores).all()
     assert float(np.mean(scores)) < 0.1
-    # FaceDetectors.should_replace_kps5 also ignores glr729's mean variance score,
-    # relying on spatial geometry checks (same as orformer98 / 478 / hrffa).
-    assert FaceDetectors.should_replace_kps5("glr729", scores) is True
+
+
+def test_glr729_keeps_detector_points_only_when_the_face_is_lost():
+    """A low fixed floor, whatever the slider says: side views and hidden faces keep
+    the GLR points, a lost face keeps the detector's 5 points."""
+
+    def replaced(mean: float, slider: float) -> bool:
+        return FaceDetectors.should_replace_kps5(
+            "glr729",
+            np.full(729, mean, dtype=np.float32),
+            refined_kps5=np.array(
+                [[40, 40], [60, 40], [50, 50], [42, 62], [58, 62]], dtype=np.float32
+            ),
+            face_bbox=np.array([20, 20, 80, 80], dtype=np.float32),
+            min_landmark_score=slider,
+        )
+
+    for slider in (0.2, 0.5, 0.95):
+        assert replaced(0.57, slider) is True
+        assert replaced(0.35, slider) is True
+        assert replaced(0.25, slider) is False
+    lost = np.full(729, 0.05, dtype=np.float32)
+    assert FaceDetectors.should_replace_kps5("glr729", lost) is False
 
 
 # --------------------------------------------------------------------------------
