@@ -348,6 +348,17 @@ def _sync_cuda_devices(
         raise first_err
 
 
+def _clone_on_one_core(host: torch.Tensor) -> torch.Tensor:
+    """Same result as ``host.clone()`` for a contiguous CPU tensor.
+
+    From 32768 values, PyTorch shares even a plain copy between all the cores, and they
+    keep spinning for a while afterwards. With one such copy per frame in each worker
+    thread, the whole processor is busy for nothing and the card waits for its orders.
+    """
+    raw = host.reshape(-1).view(torch.uint8).numpy().copy()
+    return torch.from_numpy(raw).view(host.dtype).view(host.shape)
+
+
 def copy_to_cpu(tensor: torch.Tensor) -> torch.Tensor:
     """Same result as ``tensor.cpu()``, without holding up the other worker threads.
 
@@ -376,7 +387,7 @@ def copy_to_cpu(tensor: torch.Tensor) -> torch.Tensor:
         finally:
             if copy_started:
                 _sync_cuda_devices({dev_idx}, on_error_slot=slot)
-        return view.clone()
+        return _clone_on_one_core(view)
     host = torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=True)
     copy_started = False
     try:
@@ -429,7 +440,7 @@ def copy_many_to_cpu(*tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
             if pending_devices:
                 _sync_cuda_devices(pending_devices, on_error_slot=slot)
         for idx, _t, view in staged_views:
-            results[idx] = view.clone()
+            results[idx] = _clone_on_one_core(view)
     else:
         hosts: list[tuple[int, torch.Tensor, torch.Tensor]] = [
             (idx, t, torch.empty(t.shape, dtype=t.dtype, pin_memory=True))

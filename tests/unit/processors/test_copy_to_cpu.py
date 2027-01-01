@@ -3,7 +3,11 @@
 import pytest
 import torch
 
-from app.processors.utils.platform_support import copy_many_to_cpu, copy_to_cpu
+from app.processors.utils.platform_support import (
+    _clone_on_one_core,
+    copy_many_to_cpu,
+    copy_to_cpu,
+)
 
 
 @pytest.mark.parametrize(
@@ -24,6 +28,19 @@ def test_same_values_shape_and_type(device, dtype):
         assert copy.device.type == "cpu" and copy.dtype == dtype
         assert torch.equal(copy, tensor.cpu())
         assert copy.numpy().shape == tuple(tensor.shape)
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.uint8, torch.bool, torch.float16, torch.float32, torch.int64]
+)
+@pytest.mark.parametrize("shape", [(), (7,), (120, 280, 3)])
+def test_clone_on_one_core_is_an_independent_copy(dtype, shape):
+    host = (torch.rand(shape) * 255).to(dtype)
+    expected = host.clone()
+    copy = _clone_on_one_core(host)
+    host.zero_()
+    assert copy.dtype == dtype and copy.shape == expected.shape
+    assert torch.equal(copy, expected)
 
 
 @pytest.mark.parametrize("size", [0, 3])
