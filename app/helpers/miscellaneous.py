@@ -31,6 +31,8 @@ import json
 import torch
 from PIL import Image, PngImagePlugin
 
+from app.helpers.landmark_lines import LANDMARK_LINES, paint_landmark_lines
+
 if TYPE_CHECKING:
     from skimage import transform as trans
 
@@ -2509,7 +2511,9 @@ def paint_landmarks_on_image(img: torch.Tensor, landmarks_data: list) -> torch.T
     for item in landmarks_data:
         keypoints = item["kps"]
         kcolor = item["color"]
-        if keypoints is not None:
+        if keypoints is not None and len(keypoints) in LANDMARK_LINES:
+            paint_landmark_lines(img_out_hwc, keypoints)
+        elif keypoints is not None:
             # Create color tensor once per face (shape: [3]).
             # PyTorch will automatically broadcast this across the [y, x] slice in the (H, W, C) tensor.
             kcolor_tensor = torch.tensor(kcolor, device=img.device, dtype=img.dtype)
