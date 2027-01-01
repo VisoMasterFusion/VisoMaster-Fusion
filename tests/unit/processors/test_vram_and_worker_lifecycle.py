@@ -973,9 +973,12 @@ def test_platform_support_clear_all_vram_caches_and_empty_cache_init_guard():
 # ---------------------------------------------------------------------------
 
 
-def test_get_gpu_memory_prefers_nvml_then_nvidia_smi_then_cuda_mem_get_info():
+def test_get_gpu_memory_prefers_nvml_then_nvidia_smi_then_cuda_mem_get_info(
+    monkeypatch,
+):
     from app.processors.utils import gpu_memory
 
+    monkeypatch.setattr("app.processors.utils.platform_support.IS_MACOS", False)
     mp = ModelsProcessor.__new__(ModelsProcessor)
     mp.gpu_id = 0
     mp._nvidia_smi_missing = False
@@ -2589,7 +2592,8 @@ def test_models_processor_stream_attachment_ctx_fallback_and_unload_order(tmp_pa
     assert mp.get_session_cuda_stream(fake_sess) is None
 
 
-def test_models_processor_nvidia_smi_backoff_and_deferred_unloads_jit():
+def test_models_processor_nvidia_smi_backoff_and_deferred_unloads_jit(monkeypatch):
+    monkeypatch.setattr("app.processors.utils.platform_support.IS_MACOS", False)
     mp = ModelsProcessor.__new__(ModelsProcessor)
     mp.gpu_id = 0
     mp._nvidia_smi_missing = False

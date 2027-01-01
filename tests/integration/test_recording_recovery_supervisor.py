@@ -19,6 +19,83 @@ from app.processors.video_utils.recovery_session import (
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows watchdog is required")
+def test_watchdog_resumes_mixed_batch_across_image_and_video_failures(tmp_path):
+    from app.processors.video_utils.job_recovery_queue import JobRecoveryQueue
+
+    directory = tmp_path / "recovery"
+    JobRecoveryQueue.create_media(
+        directory,
+        [
+            (str(tmp_path / name), kind)
+            for name, kind in (
+                ("a.jpg", "image"),
+                ("b.mp4", "video"),
+                ("c.jpg", "image"),
+            )
+        ],
+        {"path": str(directory / "snapshot.json")},
+    )
+    script = textwrap.dedent(
+        """
+        import os
+        from pathlib import Path
+        from app.recording_watchdog import wait_for_watchdog
+        from app.processors.video_utils.job_recovery_queue import JobRecoveryQueue
+        from app.processors.video_utils.recovery_session import (
+            RECORDING_TEARDOWN_EXIT_CODE, exit_on_cuda_error, recovery_directory,
+        )
+        wait_for_watchdog()
+        directory = recovery_directory()
+        queue = JobRecoveryQueue.load(directory)
+        if os.environ.get("VISOMASTER_RESUME_RECORDING") != "1":
+            # Image CUDA failures can occur before an output has been reserved.
+            exit_on_cuda_error(RuntimeError("CUDA illegal memory access"))
+            # A clean exit leaves the journal active and fails the assertions below.
+            raise SystemExit(0)
+        index = len(queue.data["completed"])
+        for job in queue.data["jobs"][index:]:
+            name = job["name"]
+            output = directory.parent / (name + ".out")
+            if queue.data["current_recording"] is None:
+                queue.begin({
+                    "job_name": name, "media": job["media"],
+                    "output": str(output), "strategy": "restart",
+                })
+                if job["type"] == "video":
+                    os._exit(RECORDING_TEARDOWN_EXIT_CODE)
+            if job["type"] == "image":
+                queue.image_stage_path().write_bytes(name.encode())
+                queue.publish_image()
+            else:
+                assert index == 1 and queue.data["current_recording"]["job_name"] == name
+                output.write_bytes(name.encode())
+                queue.complete(name, published_frames=1)
+        queue.finish()
+        """
+    )
+    environment = {
+        **os.environ,
+        "VISOMASTER_WATCHDOG_CHILD": "1",
+        "VISOMASTER_RECOVERY_DIR": str(directory),
+    }
+    result = supervise(
+        [sys.executable, "-c", script],
+        environment,
+        directory,
+        lambda: has_active_recovery(directory),
+        max_restarts=2,
+        max_stalled_restarts=1,
+    )
+    assert result == 0
+    assert not directory.exists()
+    assert sorted(path.read_bytes() for path in tmp_path.glob("*.out")) == [
+        b"0",
+        b"1",
+        b"2",
+    ]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows watchdog is required")
 @pytest.mark.parametrize("source_container", ["mp4", "mpegts"])
 @pytest.mark.parametrize("manual_restart", [False, True])
 def test_watchdog_restarts_from_interrupted_fragmented_video(

@@ -85,7 +85,8 @@ def test_supervisor_restarts_native_crash_with_active_checkpoint(tmp_path, monke
     assert launches[1]["VISOMASTER_RESUME_RECORDING"] == "1"
 
 
-def test_startup_deferral_keeps_session_available(tmp_path, monkeypatch):
+@pytest.mark.parametrize("resume_on_start", [False, True])
+def test_deferral_keeps_session_available(tmp_path, monkeypatch, resume_on_start):
     from app.processors.video_utils.recovery_session import (
         RECOVERY_DEFERRED_EXIT_CODE,
         has_active_recovery,
@@ -99,7 +100,7 @@ def test_startup_deferral_keeps_session_available(tmp_path, monkeypatch):
     def defer(_command, environment, _directory):
         launches.append(
             (
-                environment["VISOMASTER_RESUME_RECORDING"],
+                environment.get("VISOMASTER_RESUME_RECORDING"),
                 environment.get(recording_watchdog.MANUAL_RECOVERY_ENV),
             )
         )
@@ -113,11 +114,11 @@ def test_startup_deferral_keeps_session_available(tmp_path, monkeypatch):
             {},
             directory,
             lambda: has_active_recovery(directory),
-            resume_on_start=True,
+            resume_on_start=resume_on_start,
         )
         == RECOVERY_DEFERRED_EXIT_CODE
     )
-    assert launches == [("1", "1")]
+    assert launches == ([("1", "1")] if resume_on_start else [(None, None)])
     assert has_active_recovery(directory)
 
 

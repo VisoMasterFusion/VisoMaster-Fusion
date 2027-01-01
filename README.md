@@ -20,6 +20,7 @@ The project builds on the original VisoMaster work by **@argenspin** and **@Aluc
 - [Download Portable Launcher](https://github.com/VisoMasterFusion/VisoMaster-Fusion/releases/latest/download/Start_Portable.bat)
 - [Quick Start Guide](./docs/quickstart.md)
 - [User Manual](./docs/user_manual.md)
+- [macOS Setup Guide](./docs/macos.md)
 - [Join Discord](https://discord.gg/5rx4SQuDbp)
 
 ## 🚀 Quick Start
@@ -58,12 +59,12 @@ The first launch downloads the portable runtime, dependencies, FFmpeg, and model
 ### 🛠️ Launcher & Maintenance
 
 - Portable launcher with update, repair, dependency check, model check, launcher self-update, and version rollback tools.
-- Providers include CUDA, TensorRT, TensorRT-Engine, and CPU, with TensorRT as the default.
+- Providers include TensorRT-RTX, TensorRT, TensorRT-Engine, CUDA, CoreML (macOS), and CPU.
 - Built-in themes include True-Dark, OLED-Black, Windows11-Dark, Dark, Dark-Blue, Light, Solarized, Dracula, Nord, Gruvbox, and Monokai.
 
 ## 💻 System Requirements
 
-- **Operating system:** Windows 10 or Windows 11, 64-bit
+- **Operating system:** Windows 10 or Windows 11 (64-bit), or macOS (Apple Silicon with macOS 14 Sonoma+ for CoreML GPU/Neural Engine acceleration, or Intel Mac on CPU)
 - **GPU:** Nvidia GPU recommended (CUDA 13.2 / PyTorch 2.15 requires Compute Capability `>= 7.5` — GTX 16-series / RTX 20-series or newer; older Pascal cards such as GTX 1060/1080 must use CPU mode)
 - **VRAM:** 6 GB minimum for basic use; 8-12 GB or more recommended for heavier workflows
 - **Driver:** Nvidia driver `>=595` recommended (`>=580` minimum) for CUDA 13.2 support
@@ -154,10 +155,24 @@ uv pip install -r requirements_cu13.txt
 python download_models.py
 ```
 
+### 🍎 macOS Installation
+
+On macOS (Apple Silicon with macOS 14+ for CoreML acceleration, or Intel on CPU):
+
+```sh
+brew install uv ffmpeg
+git clone https://github.com/VisoMasterFusion/VisoMaster-Fusion
+cd VisoMaster-Fusion
+./Start_mac.sh
+```
+
+The first launch installs Python 3.12, `requirements_mac.txt`, and the required models automatically. See the [macOS Setup Guide](./docs/macos.md) for CoreML acceleration details, benchmarks, updates (`./Start_mac.sh --update`), and permissions.
+
 ## 📖 More Documentation
 
 - For a practical first-run guide, see [Quick Start Guide](./docs/quickstart.md).
 - For detailed workflows, settings, and feature coverage, see [User Manual](./docs/user_manual.md).
+- For macOS setup, CoreML acceleration, and troubleshooting, see [macOS Setup Guide](./docs/macos.md).
 
 ## 🧪 Development
 
@@ -233,6 +248,7 @@ VisoMaster-Fusion would not be possible without the incredible work of:
 - **VR180/Ref-ldm Mod**: Glat0s (https://github.com/Glat0s/VisoMaster/tree/dev-vr180)
 - **Many Optimizations**: Nyny (https://github.com/Elricfae/VisoMaster---Modded)
 - **Launcher**: Tenka (https://github.com/t3nka)
+- **macOS Apple Silicon & CoreML Acceleration**: Peyton / phend0 (https://github.com/phend0/VisoMaster-Fusion)
 
 ### argenspin
 

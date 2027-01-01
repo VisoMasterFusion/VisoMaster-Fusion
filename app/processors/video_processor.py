@@ -2623,12 +2623,8 @@ class VideoProcessor(QObject):
             self.ffmpeg_input_prefetched_frame = None
             return
 
-        try:
-            if proc.stdout and not proc.stdout.closed:
-                proc.stdout.close()
-        except Exception:
-            pass
-
+        # Stop the producer before closing buffered stdout. A decoder thread
+        # blocked in read() can hold the stream lock until FFmpeg exits.
         try:
             if proc.poll() is None:
                 proc.terminate()
@@ -2639,6 +2635,12 @@ class VideoProcessor(QObject):
                 proc.wait(timeout=2.0)
             except Exception:
                 pass
+        except Exception:
+            pass
+
+        try:
+            if proc.poll() is not None and proc.stdout and not proc.stdout.closed:
+                proc.stdout.close()
         except Exception:
             pass
 

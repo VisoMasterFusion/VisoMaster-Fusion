@@ -414,12 +414,15 @@ class TargetMediaLoaderWorker(qtc.QThread):
             )
 
     def load_webcams(self):
+        from app.processors.utils import platform_support
         from app.ui.widgets.settings_layout_data import CAMERA_BACKENDS
 
         self.placeholder_update.emit(self.main_window.targetVideosList, True)
-        camera_backend = CAMERA_BACKENDS[
-            self.control_snapshot.get("WebcamBackendSelection", "DirectShow")
-        ]
+        default_backend = "Default" if platform_support.IS_MACOS else "DirectShow"
+        camera_backend = CAMERA_BACKENDS.get(
+            self.control_snapshot.get("WebcamBackendSelection", default_backend),
+            CAMERA_BACKENDS["Default"],
+        )
         max_no = int(self.control_snapshot.get("WebcamMaxNoSelection", 1))
 
         for i in range(max_no):
@@ -819,13 +822,13 @@ class InputFacesLoaderWorker(qtc.QThread):
                     frame = None
                     img = img.permute(2, 0, 1)
 
-                    # Always use the face detector's native 5-point kps_5 (no target-video
-                    # landmark refinement, no ByteTrack) so input face ArcFace embeddings
-                    # and Denoiser K/V crops stay consistent regardless of target-video
-                    # landmark/tracking settings.
-                    detect_mode = str(
-                        control.get("DetectorModelSelection", "RetinaFace")
-                    )
+                    # Always use RetinaFace's native 5-point kps_5 (no target-video
+                    # landmark refinement, no ByteTrack) so input face auto-rotation,
+                    # ArcFace embeddings, and Denoiser K/V crops stay identical and
+                    # accurate regardless of the selected target-video detector
+                    # (SCRFD, Yolov8, Yunet, Yolov11/12 VR180) or landmark/tracking
+                    # settings. Runs once per input photo, not per video frame.
+                    detect_mode = misc_helpers.INPUT_FACE_DETECTOR_MODE
                     detector_input_size = misc_helpers.resolve_detector_input_size(
                         control, detect_mode
                     )

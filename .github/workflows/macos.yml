@@ -1,0 +1,73 @@
+name: macOS
+
+on:
+  pull_request:
+    paths:
+      - "app/**"
+      - "tests/**"
+      - "main.py"
+      - "requirements_mac.txt"
+      - "Start_mac.sh"
+      - ".github/workflows/macos.yml"
+  workflow_dispatch:
+    inputs:
+      run_model_benchmark:
+        description: "Download core models and run CoreML vs CPU accuracy check"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apple-silicon:
+    runs-on: macos-15
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install
+        run: |
+          brew install uv ffmpeg
+          uv venv --python 3.12 .venv
+          uv pip install --no-config --python .venv/bin/python -r requirements_mac.txt pytest pytest-mock
+          bash -n Start_mac.sh
+
+      - name: macOS and CoreML Tests
+        run: |
+          .venv/bin/python -m pytest tests/unit/processors/test_coreml.py tests/unit/processors/test_coreml_graph.py tests/unit/processors/test_sdr_encoder.py tests/unit/helpers/test_power_throttling.py
+          .venv/bin/python -m pytest -s tests/integration/test_app_startup.py
+
+      - name: Download core models (manual dispatch only)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_model_benchmark == true }}
+        run: |
+          .venv/bin/python - <<'PY'
+          import sys
+          from app.helpers.downloader import download_file
+          from app.processors.models_data import models_list
+
+          wanted = {
+              "RetinaFace", "FaceLandmark203", "Inswapper128ArcFace", "Inswapper128",
+              "InStyleSwapper256 Version A", "Occluder", "XSeg", "FaceParser",
+              "GFPGANv1.4", "GPENBFR256", "CodeFormer", "RestoreFormerPlusPlus",
+              "RealEsrganx2Plus",
+          }
+          ok = [
+              download_file(m["model_name"], m["local_path"], m["hash"], m["url"])
+              for m in models_list
+              if m["model_name"] in wanted
+          ]
+          sys.exit(not all(ok))
+          PY
+
+      # Hosted runners are virtual machines without a Neural Engine and with a
+      # slow virtual GPU. Correctness and the number of pieces are meaningful
+      # here; the timings are not representative of a real Mac.
+      - name: CoreML output matches CPU (manual dispatch only)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_model_benchmark == true }}
+        run: .venv/bin/python -m app.tools.benchmark_macos --units ALL CPUAndGPU --seconds 1 --max-error 0.02

@@ -16,6 +16,11 @@ import uuid
 # rebuild, e.g. PYTORCH_CUDA_ALLOC_CONF="max_split_size_mb:512,garbage_collection_threshold:0.8"
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "garbage_collection_threshold:0.8")
 
+# On macOS a secondary thread only has a 512 KB stack: the multi-threaded OpenBLAS of
+# numpy overflows it (crash when input faces are loaded). MUST be set BEFORE numpy.
+if sys.platform == "darwin":
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
 
 def _write_crash_log(exc: BaseException) -> Path:
     """Persist a full traceback to disk so the diagnostic survives even if the
@@ -60,7 +65,12 @@ def _run_app() -> int:
     # Same processing speed whether the window is in front, behind or minimized.
     applied, reason = disable_power_throttling()
     if applied:
-        print("[INFO] Windows power throttling disabled for VisoMaster.")
+        if sys.platform == "darwin":
+            print(f"[INFO] {reason} for VisoMaster.")
+        else:
+            print("[INFO] Windows power throttling disabled for VisoMaster.")
+    elif sys.platform == "darwin":
+        print(f"[INFO] App Nap unchanged: {reason}")
     elif reason != "not Windows":
         print(f"[INFO] Windows power throttling unchanged: {reason}")
 

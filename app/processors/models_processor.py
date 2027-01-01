@@ -41,6 +41,8 @@ import onnx
 from torchvision.transforms import v2
 
 from app.processors.step_times import step_times
+from app.processors.utils import coreml
+from app.processors.utils import coreml_graph
 from app.processors.utils import faceutil
 from app.processors.utils import gpu_memory
 from app.processors.utils import grouped_launch
@@ -138,6 +140,9 @@ if TYPE_CHECKING:
 
 onnxruntime.set_default_logger_severity(4)
 onnxruntime.set_default_logger_verbosity(0)
+
+# Rewritten graphs and compiled CoreML models (macOS). Safe to delete; rebuilt on demand.
+COREML_CACHE_DIR = os.path.abspath("coreml-cache")
 
 
 # --- Isolated Process Worker ---
@@ -406,8 +411,8 @@ class ModelsProcessor(QtCore.QObject):
         self._deferred_unload_lock = threading.Lock()
 
         # Default CoreML options (macOS). MLProgram is the modern model format and
-        # is required for fp16 compute; ALL lets CoreML place ops on the Neural
-        # Engine / GPU / CPU as it sees fit.
+        # is required for fp16 compute. prepare_coreml_model() sets the compute
+        # units for each model.
         #
         # RequireStaticInputShapes is not optional. Several models here (RetinaFace
         # / det_10g among them) have dynamic dimensions, and CoreML silently
@@ -417,7 +422,7 @@ class ModelsProcessor(QtCore.QObject):
         # is both correct and, for those specific graphs, no slower.
         self.coreml_ep_options: Dict[str, Any] = {
             "ModelFormat": "MLProgram",
-            "MLComputeUnits": "ALL",
+            "MLComputeUnits": coreml_graph.compute_units(""),
             "RequireStaticInputShapes": "1",
             "AllowLowPrecisionAccumulationOnGPU": "1",
         }
@@ -3726,6 +3731,15 @@ class ModelsProcessor(QtCore.QObject):
 
                 def _create_ort_session() -> tuple[Any, Any]:
                     nonlocal session_cuda_stream, session_load_path
+                    if provider_name_snapshot == "CoreML":
+                        return (
+                            self._create_coreml_session(
+                                canonical_name,
+                                onnx_path,
+                                session_options,
+                            ),
+                            None,
+                        )
                     if is_grouped_load and session_cuda_stream is not None:
                         try:
                             return (
@@ -4177,6 +4191,81 @@ class ModelsProcessor(QtCore.QObject):
                 pass
         return session_options
 
+    def prepare_coreml_model(self, model_name: str, onnx_path: str) -> tuple[str, list]:
+        """Return the graph path and provider list to load ``model_name`` on CoreML."""
+        prepared_path = coreml_graph.prepare_model(
+            model_name, onnx_path, COREML_CACHE_DIR
+        )
+        options = dict(self.coreml_ep_options)
+        options["MLComputeUnits"] = coreml_graph.compute_units(model_name)
+        if prepared_path != onnx_path:
+            # Only a prepared graph carries the COREML_CACHE_KEY identifying its
+            # weights. Without one ONNX Runtime can reuse a stale compiled model.
+            compiled_dir = os.path.join(COREML_CACHE_DIR, "compiled")
+            os.makedirs(compiled_dir, exist_ok=True)
+            options["ModelCacheDirectory"] = compiled_dir
+        return prepared_path, [
+            ("CoreMLExecutionProvider", options),
+            "CPUExecutionProvider",
+        ]
+
+    def _create_coreml_session(
+        self,
+        model_name: str,
+        source_path: str,
+        session_options: Any,
+    ) -> Any:
+        """Create a CoreML session, degrading cleanly to basic opt then CPU.
+
+        ONNX Runtime's extended CPU optimizer rejects some fp16 graphs outright,
+        and CoreML can refuse a model at compile time. Neither should make a
+        model unusable, so retry with basic optimization and finally fall back
+        to the original graph on CPUExecutionProvider.
+        """
+        if coreml.handles(model_name):
+            try:
+                options = onnxruntime.SessionOptions()
+                options.log_severity_level = 3
+                self._configure_session_options(options, self.providers)
+                return coreml.open_model(
+                    model_name, source_path, options, self.providers
+                )
+            except Exception as err:
+                print(f"[WARN] {model_name} has no CoreML copy of its own ({err}).")
+        prepared_path, coreml_providers = self.prepare_coreml_model(
+            model_name, source_path
+        )
+        attempts = [
+            (prepared_path, coreml_providers, False),
+            (prepared_path, coreml_providers, True),
+            (source_path, ["CPUExecutionProvider"], True),
+        ]
+        for index, (path, attempt_providers, basic_only) in enumerate(attempts):
+            opts = session_options
+            if basic_only:
+                opts = onnxruntime.SessionOptions()
+                opts.log_severity_level = 3
+                self._configure_session_options(opts, attempt_providers)
+                opts.graph_optimization_level = (
+                    onnxruntime.GraphOptimizationLevel.ORT_ENABLE_BASIC
+                )
+            try:
+                session = onnxruntime.InferenceSession(
+                    path, sess_options=opts, providers=attempt_providers
+                )
+                if path != source_path:
+                    signature = os.path.basename(path).split(".")[-2]
+                    coreml.share_weights(
+                        os.path.join(COREML_CACHE_DIR, "compiled", signature)
+                    )
+                return session
+            except Exception as err:
+                if index == len(attempts) - 1:
+                    raise
+                print(
+                    f"[WARN] Loading {model_name} on CoreML failed ({err}). Retrying..."
+                )
+
     def check_and_clear_pending_build(self, model_name: str) -> bool:
         """
         Checks if a model is pending its first-run lazy build.
@@ -4236,9 +4325,8 @@ class ModelsProcessor(QtCore.QObject):
                     providers_snapshot = copy.deepcopy(self.providers)
                     device_snapshot = self.device
                     gpu_id_snapshot = getattr(self, "gpu_id", 0)
-                    use_rtx = (
-                        getattr(self, "provider_name", None) == trt_rtx.PROVIDER_NAME
-                    )
+                    provider_name_snapshot = getattr(self, "provider_name", None)
+                    use_rtx = provider_name_snapshot == trt_rtx.PROVIDER_NAME
                     clear_epoch = getattr(self, "_dfm_clear_epoch", 0)
                     unload_epoch = getattr(self, "_dfm_unload_epochs", {}).get(
                         dfm_model, 0
@@ -4331,6 +4419,11 @@ class ModelsProcessor(QtCore.QObject):
                 dfm_providers[0] = ("TensorrtExecutionProvider", trt_options)
 
             model_path = self.main_window.dfm_model_manager.get_models_data()[dfm_model]
+            coreml_prepare = (
+                (lambda p: self.prepare_coreml_model(dfm_model, p))
+                if provider_name_snapshot == "CoreML"
+                else None
+            )
             _qapp_dfm_load = QtCore.QCoreApplication.instance()
             _on_gui_dfm_load = (
                 _qapp_dfm_load is not None
@@ -4349,6 +4442,7 @@ class ModelsProcessor(QtCore.QObject):
                             gpu_id_snapshot,
                             function_worker=fw,
                             use_rtx=use_rtx,
+                            coreml_prepare=coreml_prepare,
                         )
                     except BaseException as dfm_err:
                         dfm_outcome["error"] = dfm_err
@@ -4372,6 +4466,7 @@ class ModelsProcessor(QtCore.QObject):
                     gpu_id_snapshot,
                     function_worker=fw,
                     use_rtx=use_rtx,
+                    coreml_prepare=coreml_prepare,
                 )
 
             with self.model_lock:
@@ -5433,7 +5528,8 @@ class ModelsProcessor(QtCore.QObject):
         """
         Returns system-wide GPU memory usage as ``(used_MB, total_MB)``.
 
-        Query order:
+        On macOS the GPU shares system memory, so unified memory is reported.
+        Elsewhere, query order:
         1. In-process NVML (``nvml.dll`` / ``libnvidia-ml.so.1``) — microsecond
            latency, zero subprocess overhead, and reports true system-wide
            physical VRAM usage across all processes (avoiding Windows WDDM
@@ -5446,6 +5542,9 @@ class ModelsProcessor(QtCore.QObject):
 
         Returns ``(0, 0)`` when no GPU is detected.
         """
+        if platform_support.IS_MACOS:
+            return platform_support.unified_memory_mb()
+
         pci_bus_id = gpu_memory.get_cuda_pci_bus_id(self.gpu_id)
 
         # 1. In-process NVML (accurate system-wide VRAM, zero subprocess overhead)

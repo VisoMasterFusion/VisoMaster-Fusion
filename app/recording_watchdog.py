@@ -333,10 +333,8 @@ def supervise(
     )
     while True:
         exit_code = run_child(command, child_env, directory)
-        if (
-            exit_code == RECOVERY_DEFERRED_EXIT_CODE
-            and child_env.get("VISOMASTER_RESUME_RECORDING") == "1"
-        ):
+        # Both a new batch and a resumed batch can explicitly defer recovery.
+        if exit_code == RECOVERY_DEFERRED_EXIT_CODE:
             return exit_code
         if exit_code == 0:
             if not can_resume() and not (directory / KEEP_RECOVERY_FILES).exists():

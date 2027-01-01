@@ -1621,10 +1621,7 @@ def prepare_input_face_pil_512_ffhq(
                     mp = getattr(main_window, "models_processor", None)
                     if fw is not None and mp is not None:
                         control = getattr(main_window, "control", {}) or {}
-                        detect_mode = (
-                            misc_helpers.resolve_kps5_detector_mode(control)
-                            or "RetinaFace"
-                        )
+                        detect_mode = misc_helpers.INPUT_FACE_DETECTOR_MODE
                         detector_input_size = misc_helpers.resolve_detector_input_size(
                             control, detect_mode
                         )
@@ -2973,10 +2970,7 @@ class InputFaceCardButton(CardButton):
                     )
                     if kps_5 is None:
                         control = getattr(self.main_window, "control", {}) or {}
-                        detect_mode = (
-                            misc_helpers.resolve_kps5_detector_mode(control)
-                            or "RetinaFace"
-                        )
+                        detect_mode = misc_helpers.INPUT_FACE_DETECTOR_MODE
                         detector_input_size = misc_helpers.resolve_detector_input_size(
                             control, detect_mode
                         )
