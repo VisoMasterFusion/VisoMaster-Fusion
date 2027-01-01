@@ -3,10 +3,13 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 from app.ui.main_ui import (
     DENOISER_MODE_FULL_RESTORE,
     DENOISER_MODE_FULL_RESTORE_DPM2M,
     DENOISER_MODE_SINGLE_STEP,
+    DENOISER_PASS_TOGGLES,
     MainWindow,
 )
 
@@ -99,3 +102,32 @@ def test_full_restore_dpm2m_mode_shows_steps_and_cfg_and_hides_single_step():
     start_t_widget.row_widget.setVisible.assert_called_once_with(True)
     schedule_widget.row_widget.setVisible.assert_called_once_with(True)
     cfg_scale_widget.row_widget.setVisible.assert_called_once_with(True)
+
+
+@pytest.mark.parametrize("pass_suffix", ["Before", "AfterFirst", "After"])
+@pytest.mark.parametrize(
+    "mode", [DENOISER_MODE_SINGLE_STEP, DENOISER_MODE_FULL_RESTORE_DPM2M]
+)
+def test_settings_stay_hidden_while_the_pass_is_off(pass_suffix, mode):
+    toggle = MagicMock()
+    toggle.isChecked.return_value = False
+    rows = {
+        f"{name}{pass_suffix}": _make_parameter_widget()
+        for name in (
+            "DenoiserSingleStepTimestepSlider",
+            "DenoiserDDIMStepsSlider",
+            "DenoiserFullRestoreStartTimestepSlider",
+            "DenoiserScheduleSelection",
+            "DenoiserCFGScaleDecimalSlider",
+        )
+    }
+    main_window = SimpleNamespace(
+        parameter_widgets={DENOISER_PASS_TOGGLES[pass_suffix]: toggle, **rows}
+    )
+
+    MainWindow.update_denoiser_controls_visibility_for_pass(
+        main_window, pass_suffix, mode
+    )
+
+    for row in rows.values():
+        row.row_widget.setVisible.assert_called_once_with(False)
