@@ -57,6 +57,8 @@ GROUPED_MODELS = frozenset(
         "FaceLandmark106",
         "FaceLandmark203",
         "FaceLandmarkORFormer98",
+        "FaceLandmarkTUFA98",
+        "FaceLandmarkTUFA314",
         "YoloFace8n",
         "YoloFace12nVR180",
         "LivePortraitMotionExtractor",
@@ -79,7 +81,7 @@ SERIALIZE_LIMIT = 1_900_000_000  # bytes of weights; protobuf stops at 2 GB
 COPY_VERSIONS = {
     "coreml": 1,  # see coreml.py
     "fp16": 1,
-    "fp16_repaired": 5,
+    "fp16_repaired": 6,
     "fp32": 1,
     "fp32_repaired": 2,
 }

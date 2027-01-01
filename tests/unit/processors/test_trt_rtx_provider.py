@@ -973,6 +973,250 @@ def test_motion_extractor_does_not_keep_the_weights_twice(tmp_path):
     np.testing.assert_allclose(run(copy.SerializeToString()), run(source), rtol=1e-5)
 
 
+def _recast_like_model(side, small_mask=False):
+    """The part of the PerformRecast warping that gets round sizes, on small volumes."""
+    import numpy as np
+    from onnx import TensorProto, helper, numpy_helper
+
+    random = np.random.default_rng(2)
+    shapes = {
+        "first": (64, 250, 3, 3, 3),
+        "last": (282, 282, 3, 3, 3),
+        "mask": (50, 282, 3, 3, 3) if small_mask else (50, 282, 7, 7, 7),
+        "occlusion": (1, 282 * 16, 7, 7),
+    }
+    weights = [
+        numpy_helper.from_array(value.astype(np.float32) * 0.01, name)
+        for layer, shape in shapes.items()
+        for name, value in (
+            (f"{layer}_weight", random.normal(size=shape)),
+            (f"{layer}_bias", random.normal(size=shape[0])),
+        )
+    ]
+    weights.append(
+        numpy_helper.from_array(np.int64([1, -1, side, side]), "flat_shape")
+    )
+
+    def layer(name, source, result):
+        size = shapes[name][-1]
+        return helper.make_node(
+            "Conv",
+            [source, f"{name}_weight", f"{name}_bias"],
+            [result],
+            name,
+            pads=[size // 2] * 2 * (len(shapes[name]) - 2),
+        )
+
+    volume = [16, side, side]
+    outputs = {
+        "encoded": [1, 64, *volume],
+        "motion": [1, 50, *volume],
+        "seen": [1, 1, side, side],
+    }
+    graph = helper.make_graph(
+        [
+            layer("first", "x", "encoded"),
+            helper.make_node("Concat", ["decoded", "x"], ["joined"], "join", axis=1),
+            layer("last", "joined", "wide"),
+            helper.make_node("Relu", ["wide"], ["active"], "active"),
+            layer("mask", "active", "scores"),
+            helper.make_node("Softmax", ["scores"], ["motion"], "share", axis=1),
+            helper.make_node("Reshape", ["active", "flat_shape"], ["flat"], "flat"),
+            layer("occlusion", "flat", "seen"),
+        ],
+        "g",
+        [
+            helper.make_tensor_value_info(name, TensorProto.FLOAT, [1, size, *volume])
+            for name, size in (("x", 250), ("decoded", 32))
+        ],
+        [
+            helper.make_tensor_value_info(name, TensorProto.FLOAT, shape)
+            for name, shape in outputs.items()
+        ],
+        weights,
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    model.ir_version = 8
+    return model
+
+
+def test_recast_with_round_sizes_gives_the_same_motion():
+    import numpy as np
+    import onnx
+    import onnxruntime
+
+    from app.processors.utils import trt_rtx_repairs
+
+    side = 6
+    before = _recast_like_model(side)
+    after = onnx.ModelProto.FromString(before.SerializeToString())
+    trt_rtx_repairs._round_channels(after.graph, side)
+    onnx.checker.check_model(after)
+    sizes = {tuple(i.dims[:2]) for i in after.graph.initializer if len(i.dims) > 3}
+    assert {(64, 256), (288, 288), (64, 288), (1, 288 * 16)} <= sizes
+    assert not any(282 in size or 50 in size for size in sizes)
+
+    random = np.random.default_rng(3)
+    volume = (16, side, side)
+    inputs = {
+        name: random.normal(size=(1, size, *volume)).astype(np.float32)
+        for name, size in (("x", 250), ("decoded", 32))
+    }
+
+    def run(model):
+        session = onnxruntime.InferenceSession(
+            model.SerializeToString(), providers=["CPUExecutionProvider"]
+        )
+        return session.run(None, inputs)
+
+    for old, new in zip(run(before), run(after)):
+        assert old.shape == new.shape
+        np.testing.assert_allclose(new, old, rtol=1e-4, atol=1e-5)
+
+
+def test_unexpected_recast_file_keeps_its_original_form(monkeypatch, tmp_path, capsys):
+    import onnx
+
+    from app.processors.utils import trt_rtx_repairs
+
+    path = str(tmp_path / "warping.onnx")
+    source = _recast_like_model(6, small_mask=True)
+    onnx.save(source, path)
+    monkeypatch.setattr(trt_rtx_repairs, "_fold_constants", lambda model, gpu_id: model)
+    copy = trt_rtx_repairs.recast_warping(path)
+    assert "PerformRecast keeps its original form" in capsys.readouterr().out
+    assert trt_rtx_repairs.mostly_fp16(copy)
+    kept = {i.name: tuple(i.dims) for i in copy.graph.initializer}
+    assert all(kept[i.name] == tuple(i.dims) for i in source.graph.initializer)
+
+
+def _tensor_types(model):
+    """Precision of what each node gives."""
+    import onnx
+
+    model = onnx.shape_inference.infer_shapes(model)
+    values = [*model.graph.value_info, *model.graph.output]
+    types = {value.name: value.type.tensor_type.elem_type for value in values}
+    return {node.name: types[node.output[0]] for node in model.graph.node}
+
+
+def _save_model(path, nodes, inputs, outputs, weights):
+    import onnx
+    from onnx import TensorProto, helper, numpy_helper
+
+    graph = helper.make_graph(
+        nodes,
+        "g",
+        *(
+            [
+                helper.make_tensor_value_info(name, TensorProto.FLOAT, shape)
+                for name, shape in values.items()
+            ]
+            for values in (inputs, outputs)
+        ),
+        [numpy_helper.from_array(value, name) for name, value in weights.items()],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    model.ir_version = 8
+    onnx.save(model, path)
+
+
+def _results(model, inputs):
+    import onnxruntime
+
+    session = onnxruntime.InferenceSession(
+        model if isinstance(model, str) else model.SerializeToString(),
+        providers=["CPUExecutionProvider"],
+    )
+    return session.run(None, inputs)
+
+
+def test_recast_motion_copy_keeps_its_normalisation_in_fp32(tmp_path):
+    import numpy as np
+    from onnx import TensorProto, helper
+
+    from app.processors.utils import trt_rtx_repairs
+
+    path = str(tmp_path / "motion.onnx")
+    random = np.random.default_rng(4)
+    _save_model(
+        path,
+        [
+            helper.make_node("Conv", ["x", "filter"], ["wide"], "conv"),
+            helper.make_node("ReduceL2", ["wide"], ["size"], "size", axes=[2, 3]),
+            helper.make_node("Div", ["wide", "size"], ["unit"], "unit"),
+            helper.make_node("Flatten", ["unit"], ["flat"], "flat"),
+            helper.make_node("Gemm", ["flat", "weights"], ["exp"], "gemm"),
+        ],
+        {"x": [1, 3, 32, 32]},
+        {"exp": [1, 5]},
+        {
+            "filter": random.normal(size=(4, 3, 1, 1)).astype(np.float32),
+            "weights": random.normal(size=(4 * 32 * 32, 5)).astype(np.float32),
+        },
+    )
+    copy = trt_rtx_repairs.recast_motion(path)
+    types = _tensor_types(copy)
+    assert {types["conv"], types["gemm"]} == {TensorProto.FLOAT16}
+    assert {types["size"], types["unit"]} == {TensorProto.FLOAT}
+
+    # The sum of the squares is far beyond the largest FP16 number.
+    inputs = {"x": 40 * random.normal(size=(1, 3, 32, 32)).astype(np.float32)}
+    (expected,), (result,) = _results(path, inputs), _results(copy, inputs)
+    np.testing.assert_allclose(result, expected, atol=5e-3 * np.abs(expected).max())
+
+
+def test_tufa_copy_keeps_the_attention_of_the_decoder_in_fp32(tmp_path):
+    import numpy as np
+    from onnx import TensorProto, helper
+
+    from app.processors.utils import trt_rtx_repairs
+
+    def attention(part, source, result):
+        name = f"/{part}/attn"
+        return [
+            helper.make_node(
+                "MatMul", [source, f"{part}_q"], [f"{name}_a"], f"{name}/before"
+            ),
+            helper.make_node("Softmax", [f"{name}_a"], [f"{name}_b"], f"{name}/share"),
+            helper.make_node(
+                "MatMul", [f"{name}_b", f"{part}_v"], [result], f"{name}/after"
+            ),
+        ]
+
+    path = str(tmp_path / "tufa.onnx")
+    random = np.random.default_rng(5)
+    parts = ("Encoder", "Decoder")
+
+    def save(first, second):
+        _save_model(
+            path,
+            [*attention(first, "image", "middle"), *attention(second, "middle", "y")],
+            {"image": [1, 6, 8]},
+            {"y": [1, 6, 8]},
+            {
+                f"{part}_{kind}": random.normal(size=(8, 8)).astype(np.float32)
+                for part in {first, second}
+                for kind in "qv"
+            },
+        )
+
+    save(*parts)
+    copy = trt_rtx_repairs.tufa_landmarks(path)
+    types = _tensor_types(copy)
+    for part, expected in zip(parts, (TensorProto.FLOAT16, TensorProto.FLOAT)):
+        for step in ("before", "share", "after"):
+            assert types[f"/{part}/attn/{step}"] == expected, (part, step)
+    inputs = {"image": random.normal(size=(1, 6, 8)).astype(np.float32)}
+    np.testing.assert_allclose(
+        _results(copy, inputs)[0], _results(path, inputs)[0], atol=1e-2
+    )
+
+    save("Encoder", "Other")
+    with pytest.raises(RuntimeError, match="Unexpected TUFA file"):
+        trt_rtx_repairs.tufa_landmarks(path)
+
+
 def test_performrecast_models_registered_for_trt_rtx_and_repairs():
     from app.processors.models_data import (
         tensorrt_rewritten_models,
@@ -982,7 +1226,7 @@ def test_performrecast_models_registered_for_trt_rtx_and_repairs():
 
     expected = {
         "PerformRecastAppearanceFeatureExtractor": "fp16",
-        "PerformRecastMotionExtractor": "fp32",
+        "PerformRecastMotionExtractor": "fp16",
         "PerformRecastSpadeGenerator": "fp16",
         "PerformRecastWarpingModule": "fp16",
     }
@@ -992,6 +1236,11 @@ def test_performrecast_models_registered_for_trt_rtx_and_repairs():
         assert trt_rtx.FIXED_SIZES[name] == {"batch": 1}
         assert (name, precision) in trt_rtx_repairs.REPAIRS
         assert name in tensorrt_rewritten_models
+    assert ("PerformRecastMotionExtractor", "fp32") in trt_rtx_repairs.REPAIRS
+    for tufa_name in ("FaceLandmarkTUFA98", "FaceLandmarkTUFA314"):
+        assert trt_rtx_models[tufa_name] == "fp16"
+        assert tufa_name in trt_rtx.GROUPED_MODELS
+        assert (tufa_name, "fp16") in trt_rtx_repairs.REPAIRS
 
 
 def test_performrecast_repairs_fold_spade_replace_einsum_and_are_idempotent(tmp_path):
