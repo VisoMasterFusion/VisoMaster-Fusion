@@ -21,7 +21,7 @@ from app.helpers.downloader import download_file
 from app.processors.utils.ref_ldm_kv_embedding import KVExtractor
 
 KV_ALIGNMENT_KEY = "kv_alignment"
-KV_ALIGNMENT_VERSION = "ffhq_512_v2"
+KV_ALIGNMENT_VERSION = "ffhq_512_v3_ema"
 
 DENOISER_SCHEDULE_OPTIONS: tuple[str, ...] = (
     "Default",
@@ -465,6 +465,41 @@ class FaceDenoiser:
                     device=self.models_processor.device,
                 )
                 print("[INFO] KV Extractor loaded.")
+                # Precompute and persist the fixed upstream zero-latent EMA
+                # unconditional K/V once while KVExtractor is loaded on GPU so
+                # CFG != 1.0 uses exact ReF-LDM null conditioning without
+                # reloading PyTorch at inference time.
+                uncond_cache_path = os.path.join(base_path, "uncond_kv_v3_ema.pt")
+                if not os.path.isfile(uncond_cache_path) and hasattr(
+                    self.kv_extractor, "extract_uncond_kv"
+                ):
+                    try:
+                        uncond_kv = self.kv_extractor.extract_uncond_kv()
+                        if uncond_kv:
+                            payload = {
+                                k: {
+                                    "k": v["k"].half(),
+                                    "v": v["v"].half(),
+                                }
+                                for k, v in uncond_kv.items()
+                            }
+                            tmp_path = f"{uncond_cache_path}.{os.getpid()}.tmp"
+                            torch.save({"kv_map": payload}, tmp_path)
+                            os.replace(tmp_path, uncond_cache_path)
+                            face_restorers = getattr(
+                                self.models_processor, "face_restorers", None
+                            )
+                            if face_restorers is not None and hasattr(
+                                face_restorers, "clear_ref_ldm_zero_kv_cache"
+                            ):
+                                face_restorers.clear_ref_ldm_zero_kv_cache()
+                            print(
+                                f"[INFO] Cached EMA unconditional K/V to {uncond_cache_path}"
+                            )
+                    except Exception as uncond_err:
+                        print(
+                            f"[WARN] Could not cache unconditional K/V: {uncond_err}"
+                        )
             except Exception as e:
                 print(f"[ERROR] Failed to load KV Extractor: {e}")
                 traceback.print_exc()
@@ -723,21 +758,18 @@ class FaceDenoiser:
         del image_srgb_float_minus1_1_batched
         final_denoised_latent_x0_scaled: Optional[torch.Tensor] = None
 
-        if use_reference_exclusive_path:
-            is_ref_flag_tensor_for_unet: torch.Tensor = torch.ones(
-                1, dtype=torch.bool, device=self.models_processor.device
-            )
-        else:
-            is_ref_flag_tensor_for_unet = torch.zeros(
-                1, dtype=torch.bool, device=self.models_processor.device
-            )
-
-        actual_use_exclusive_path_tensor_for_unet: torch.Tensor = (
-            is_ref_flag_tensor_for_unet
-        )
         false_tensor_for_unet: torch.Tensor = torch.zeros(
             1, dtype=torch.bool, device=self.models_processor.device
         )
+        # Denoising passes always have is_ref=False (is_ref=True is only for
+        # K/V extraction). Legacy v0.0.1 UNet sessions still expect both flags.
+        is_ref_flag_tensor_for_unet: torch.Tensor = false_tensor_for_unet
+        if use_reference_exclusive_path:
+            actual_use_exclusive_path_tensor_for_unet: torch.Tensor = torch.ones(
+                1, dtype=torch.bool, device=self.models_processor.device
+            )
+        else:
+            actual_use_exclusive_path_tensor_for_unet = false_tensor_for_unet
 
         rng: torch.Generator = torch.Generator(device=self.models_processor.device)
         rng.manual_seed(base_seed)
@@ -1160,8 +1192,11 @@ class FaceDenoiser:
             # The condition (LQ image) remains static. Write it to channels 8-15 once.
             ddim_unet_input_16_channel[:, 8:16] = lq_latent_x0_scaled_for_unet
 
-            # Safe latent dynamic envelope for VQGAN (codebook spans [-3.085, +2.916] + continuous tails)
-            LATENT_DYNAMIC_BOUND: float = 3.5
+            # Intermediate early-step pred_x0 bound: wide enough that high-sigma
+            # steps (t near 999) are not compressed toward zero (which washes out
+            # shadows/chroma), while still arresting numerical blowup. Final
+            # decoded latent is clamped to +/-3.5 prior to VQGAN decode.
+            LATENT_DYNAMIC_BOUND: float = 6.0
 
             # Pre-format external K/V tensors and pre-bind local cond/uncond IOBinding
             # instances ONCE for the entire sampling loop. Because all input/output buffers

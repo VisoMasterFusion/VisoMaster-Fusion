@@ -199,6 +199,10 @@ class _Recorded:
     def __init__(self, memory: dict[str, Any], run: Callable[[Any], None]) -> None:
         self.memory = memory
         self.run = run
+        # Tracks (source_data_ptr, weakref_to_source_tensor) for inputs marked
+        # immutable by callers (e.g. static Ref-LDM external K/V buffers across
+        # DDIM/DPM steps) so unchanged multi-megabyte D2D copies are skipped.
+        self.last_immutable: dict[str, tuple[int, weakref.ref[Any]]] = {}
 
     def check(self, name: str, element_type: Any, count: int) -> None:
         """The copies move as many bytes as here, whatever the caller gives."""
@@ -231,8 +235,13 @@ class _Binding:
         self._shapes: dict[str, tuple[int, ...]] = {}
         self._types: dict[str, Any] = {}
         self.inputs: dict[str, int] = {}
+        self.immutable_inputs: dict[str, Any] = {}
         self.cpu_inputs: dict[str, Any] = {}
         self.outputs: dict[str, tuple[int, Any]] = {}
+
+    def mark_immutable(self, name: str, tensor: Any) -> None:
+        """Declare that ``name``'s bound GPU tensor is read-only for reuse across calls."""
+        self.immutable_inputs[name] = tensor
 
     def bind_input(
         self,
@@ -301,6 +310,7 @@ class _Binding:
 
     def clear_binding_inputs(self) -> None:
         self.inputs.clear()
+        self.immutable_inputs.clear()
         self.cpu_inputs.clear()
         self._shapes.clear()
         self._types.clear()
@@ -538,6 +548,7 @@ def group_launches(
                         same = dict(zip(shapes, sizes_of))
                         plain = _record(owner(), gpu_id, same, nullcontext, runs=0)
                         used.memory, used.run = plain.memory, plain.run
+                        used.last_immutable.clear()
                 known.clear()
                 owner().io_binding = lambda: onnxruntime.IOBinding(owner())
                 replaced = True
@@ -556,9 +567,23 @@ def group_launches(
         if used is None:
             raise RuntimeError("The inputs must be bound before the outputs.")
         memory = used.memory
+        last_immutable = used.last_immutable
         for name, address in binding.inputs.items():
-            move(memory[name].data_ptr(), address, memory[name].nbytes)
+            imm_tensor = binding.immutable_inputs.get(name)
+            if imm_tensor is not None:
+                prev = last_immutable.get(name)
+                if prev is not None and prev[0] == address and prev[1]() is imm_tensor:
+                    continue
+                move(memory[name].data_ptr(), address, memory[name].nbytes)
+                try:
+                    last_immutable[name] = (address, weakref.ref(imm_tensor))
+                except TypeError:
+                    last_immutable.pop(name, None)
+            else:
+                last_immutable.pop(name, None)
+                move(memory[name].data_ptr(), address, memory[name].nbytes)
         for name, value in binding.cpu_inputs.items():
+            last_immutable.pop(name, None)
             # A few numbers: the driver has read them when this returns.
             move(memory[name].data_ptr(), value.ctypes.data, value.nbytes, to_card)
         used.run(run_options)

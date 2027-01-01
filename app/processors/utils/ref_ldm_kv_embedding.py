@@ -1309,6 +1309,7 @@ class KVExtractor:
         model_ckpt_path: str = DEFAULT_MODEL_CKPT_PATH,
         vae_ckpt_path: str = DEFAULT_VAE_CKPT_PATH,
         device: str = "cpu",
+        use_ema: bool = True,
     ):
         """
         Initializes the KVExtractor and loads the required models.
@@ -1318,8 +1319,11 @@ class KVExtractor:
             model_ckpt_path (str): Path to the ReF-LDM UNet checkpoint.
             vae_ckpt_path (str): Path to the VQGAN (VAE) checkpoint.
             device (str): The device to run the model on ('cpu' or 'cuda').
+            use_ema (bool): Apply trained ``model_ema.*`` UNet weights (matches
+                official ReF-LDM inference and v0.0.3 EMA ONNX exports).
         """
         self.device = torch.device(device)
+        self.use_ema = bool(use_ema)
         print(f"[INFO] Initializing KVExtractor on device: {self.device}")
 
         self._validate_paths(model_config_path, model_ckpt_path, vae_ckpt_path)
@@ -1363,8 +1367,20 @@ class KVExtractor:
         )
 
         missing, unexpected = self.model.load_state_dict(ldm_state_dict, strict=False)
+        ema_applied = 0
+        if self.use_ema:
+            # Apply LitEma buffers directly onto UNet parameters in-place without
+            # allocating a duplicate 470 MB LitEma shadow copy in VRAM.
+            with torch.no_grad():
+                for param_name, param in self.model.model.named_parameters():
+                    ema_key = "model_ema." + param_name.replace(".", "")
+                    ema_tensor = ldm_state_dict.get(ema_key)
+                    if ema_tensor is not None and ema_tensor.shape == param.shape:
+                        param.copy_(ema_tensor.to(dtype=param.dtype))
+                        ema_applied += 1
         print(
-            f"[WARN] Model loaded. Missing keys: {len(missing)}, Unexpected keys: {len(unexpected)}"
+            f"[INFO] ReF-LDM KVExtractor loaded (EMA weights applied: {ema_applied}, "
+            f"missing: {len(missing)}, unexpected: {len(unexpected)})."
         )
 
         self.model.to(self.device)
@@ -1548,6 +1564,42 @@ class KVExtractor:
         print(
             f"[INFO] Successfully extracted K/V for {len(extracted_kv_map)} attention layers."
         )
+        return extracted_kv_map
+
+    @torch.no_grad()
+    def extract_uncond_kv(self) -> Dict[str, Dict[str, torch.Tensor]]:
+        """Extract exact upstream ReF-LDM unconditional K/V from a zero latent.
+
+        Matches ``inference.py`` where CFG null conditioning sets
+        ``uc['ref_image'] = torch.zeros_like(c['ref_image'])`` (1x 64x64 latent)
+        so attention layers receive the UNet's true bias-induced null K/V with
+        the exact same 1-source token lengths (1024/256/64) as conditional K/V.
+        """
+        extracted_kv_map: Dict[str, Dict[str, torch.Tensor]] = {}
+        cache_kv_module.mode = "save"
+        cache_kv_module.clear_cache()
+        try:
+            dummy_timesteps = torch.zeros(1, device=self.device, dtype=torch.long)
+            in_ch = int(self.unet_model.in_channels or 16)
+            zero_latent = torch.zeros(
+                (1, in_ch, 64, 64), device=self.device, dtype=torch.float32
+            )
+            is_ref_tensor = torch.tensor(True, device=self.device, dtype=torch.bool)
+            _ = self.unet_model(
+                zero_latent, dummy_timesteps, context=None, is_ref=is_ref_tensor
+            )
+            for name, module in self.unet_model.named_modules():
+                if isinstance(module, QKVAttentionLegacy):
+                    k_list = cache_kv_module.k.get(id(module), [])
+                    v_list = cache_kv_module.v.get(id(module), [])
+                    if k_list and v_list:
+                        extracted_kv_map[name] = {
+                            "k": k_list[0].detach().cpu().contiguous(),
+                            "v": v_list[0].detach().cpu().contiguous(),
+                        }
+        finally:
+            cache_kv_module.clear_cache()
+            cache_kv_module.mode = None
         return extracted_kv_map
 
 

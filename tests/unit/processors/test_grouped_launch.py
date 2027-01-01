@@ -356,3 +356,65 @@ def test_recording_and_replacing_take_their_locks_in_the_same_order(monkeypatch)
             assert "models" not in held or "recording" in held
         held.remove(name[1:]) if name[0] == "/" else held.append(name)
     assert taken.count("models") >= 2
+
+
+def test_immutable_inputs_skip_redundant_d2d_copies(monkeypatch):
+    """Static external K/V buffers marked immutable copy once instead of every step."""
+    copy_calls: list[tuple[int, int, int]] = []
+
+    class Session:
+        def __init__(self):
+            self._sess = SimpleNamespace()
+
+        def get_inputs(self):
+            return [_value("x", [1, 4]), _value("kv", [1, 8])]
+
+        def get_outputs(self):
+            return [_value("y", [1, 4])]
+
+    def record(session, gpu_id, given, alone, runs=4, open_plain=None, outputs=None):
+        return grouped_launch._Recorded(
+            {
+                "x": torch.zeros(1, 4),
+                "kv": torch.zeros(1, 8),
+                "y": torch.zeros(1, 4),
+            },
+            lambda options: None,
+        )
+
+    def copy(dst, src, nbytes, stream):
+        copy_calls.append((dst, src, nbytes))
+        return 0
+
+    monkeypatch.setattr(grouped_launch, "_copies", lambda: (copy, copy))
+    monkeypatch.setattr(grouped_launch, "_record", record)
+    session = Session()
+    grouped_launch.group_launches(session, 0, 1)
+
+    x_buf = torch.zeros(1, 4)
+    kv_a = torch.ones(1, 8)
+    kv_b = torch.ones(1, 8) * 2.0
+    y_buf = torch.zeros(1, 4)
+
+    b1 = session.io_binding()
+    b1.bind_input("x", "cuda", 0, np.float32, [1, 4], x_buf.data_ptr())
+    b1.bind_input("kv", "cuda", 0, np.float32, [1, 8], kv_a.data_ptr())
+    b1.mark_immutable("kv", kv_a)
+    b1.bind_output("y", "cuda", 0, np.float32, [1, 4], y_buf.data_ptr())
+
+    # First run copies x, kv_a, and y (3 copies); second run skips kv_a (2 copies)
+    session.run_with_iobinding(b1)
+    assert len(copy_calls) == 3
+    session.run_with_iobinding(b1)
+    assert len(copy_calls) == 5  # only x + y
+
+    # Switching to a different immutable tensor (e.g. uncond K/V) copies again once
+    b2 = session.io_binding()
+    b2.bind_input("x", "cuda", 0, np.float32, [1, 4], x_buf.data_ptr())
+    b2.bind_input("kv", "cuda", 0, np.float32, [1, 8], kv_b.data_ptr())
+    b2.mark_immutable("kv", kv_b)
+    b2.bind_output("y", "cuda", 0, np.float32, [1, 4], y_buf.data_ptr())
+    session.run_with_iobinding(b2)
+    assert len(copy_calls) == 8  # x + kv_b + y
+    session.run_with_iobinding(b2)
+    assert len(copy_calls) == 10  # only x + y

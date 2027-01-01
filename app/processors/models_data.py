@@ -545,6 +545,7 @@ trt_rtx_models: dict[str, str] = {
     "PerformRecastWarpingModule": "fp16",
     "RefLDMVAEEncoder": "fp16",
     "RefLDMVAEDecoder": "fp16",
+    "RefLDM_UNET_EXTERNAL_KV": "fp16",
     "Occluder": "fp16",
     "YoloFace8n": "fp32",
 }
@@ -1251,20 +1252,20 @@ models_list: list[dict[str, Any]] = [
     {
         "model_name": "RefLDMVAEEncoder",
         "local_path": f"{models_dir}/ref_ldm_vae_encoder.onnx",
-        "hash": "b88d18e79bb0dc2a0d2763e4fd806d6ce7f885a6503a828ab862a7c284d456fc",
-        "url": "https://github.com/Glat0s/ref-ldm-onnx/releases/download/v0.0.1/ref_ldm_vae_encoder.onnx",
+        "hash": "ef7e47a49bbd797745fa975bc2b285d9b231526e39553feef78184e5a09cef30",
+        "url": "https://github.com/Glat0s/ref-ldm-onnx/releases/download/v0.0.3/ref_ldm_vae_encoder.onnx",
     },
     {
         "model_name": "RefLDMVAEDecoder",
         "local_path": f"{models_dir}/ref_ldm_vae_decoder.onnx",
-        "hash": "eca3065e6a40f4f73a0a14bc810769d07563a351964a0830ad59a481aa00b4f5",
-        "url": "https://github.com/Glat0s/ref-ldm-onnx/releases/download/v0.0.1/ref_ldm_vae_decoder.onnx",
+        "hash": "b102053c45e6d3656a2cb1c007ceb71df7a753c23c2d0a94cdc730bdb8629434",
+        "url": "https://github.com/Glat0s/ref-ldm-onnx/releases/download/v0.0.3/ref_ldm_vae_decoder.onnx",
     },
     {
         "model_name": "RefLDM_UNET_EXTERNAL_KV",
         "local_path": f"{models_dir}/ref_ldm_unet_external_kv.onnx",
-        "hash": "56edbea2aaf0361607645bbe0f35ce07ff8ddce80ee0ef617af305d50d251154",
-        "url": "https://github.com/Glat0s/ref-ldm-onnx/releases/download/v0.0.1/ref_ldm_unet_external_kv.onnx",
+        "hash": "6922733c1b16345438f83d93f8d04d369fc3fc98e092ab63ee1fd14a685606d0",
+        "url": "https://github.com/Glat0s/ref-ldm-onnx/releases/download/v0.0.3/ref_ldm_unet_external_kv.onnx",
     },
     {
         "model_name": "RefLdm",

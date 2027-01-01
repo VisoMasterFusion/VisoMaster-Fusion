@@ -603,3 +603,68 @@ def test_prepare_input_face_pil_512_ffhq_vr180_bounds_and_inter_area_predownscal
     assert pil_hi.size == (512, 512)
     assert cv2.INTER_AREA in resize_interps
     assert warp_flags == [cv2.INTER_CUBIC]
+
+
+def test_ref_ldm_unet_iobinding_supports_v3_without_bool_flags_and_matches_kv_shapes():
+    """v0.0.3 UNet omits legacy bool flags and resolves dynamic KV shapes to 1-source sizes."""
+
+    class _RecordingIOBinding:
+        def __init__(self) -> None:
+            self.bound_inputs: dict[str, tuple[int, ...]] = {}
+            self.immutable: list[str] = []
+
+        def bind_input(self, **kwargs) -> None:
+            self.bound_inputs[kwargs["name"]] = tuple(kwargs["shape"])
+
+        def bind_output(self, **kwargs) -> None:
+            pass
+
+        def mark_immutable(self, name: str, _tensor) -> None:
+            self.immutable.append(name)
+
+    class _V3UnetSession:
+        def get_inputs(self):
+            return [
+                SimpleNamespace(name="x_noisy_plus_lq_latent", shape=[1, 16, 64, 64]),
+                SimpleNamespace(name="timesteps", shape=[1]),
+                SimpleNamespace(
+                    name="input_blocks_4_1_attention_k_ext",
+                    shape=[1, 10, 32, "kv_len_32"],
+                ),
+                SimpleNamespace(
+                    name="input_blocks_4_1_attention_v_ext",
+                    shape=[1, 10, 32, "kv_len_32"],
+                ),
+                SimpleNamespace(
+                    name="middle_block_1_attention_k_ext",
+                    shape=[1, 20, 32, "kv_len_8"],
+                ),
+                SimpleNamespace(
+                    name="middle_block_1_attention_v_ext",
+                    shape=[1, 20, 32, "kv_len_8"],
+                ),
+            ]
+
+        def io_binding(self):
+            return _RecordingIOBinding()
+
+    mp = SimpleNamespace(device="cpu", device_type="cpu", binding_device_id=0)
+    fr = FaceRestorers(mp, None)  # type: ignore[arg-type]
+    sess = _V3UnetSession()
+
+    # Empty prepared_kv_tensors (unconditional CFG pass) must use 1024 / 64 shapes
+    # so cond and uncond share the exact same CUDA graph shape key.
+    io, _ka = fr.build_ref_ldm_unet_iobinding(
+        sess,
+        x_noisy_plus_lq_latent=torch.zeros(1, 16, 64, 64),
+        timesteps_tensor=torch.zeros(1, dtype=torch.int64),
+        is_ref_flag_tensor=torch.zeros(1, dtype=torch.bool),
+        use_reference_exclusive_path_globally_tensor=torch.zeros(1, dtype=torch.bool),
+        prepared_kv_tensors={},
+        output_unet_tensor=torch.zeros(1, 8, 64, 64),
+    )
+    assert "is_ref_flag_input" not in io.bound_inputs
+    assert "use_reference_exclusive_path_globally_input" not in io.bound_inputs
+    assert io.bound_inputs["input_blocks_4_1_attention_k_ext"] == (1, 10, 32, 1024)
+    assert io.bound_inputs["middle_block_1_attention_k_ext"] == (1, 20, 32, 64)
+    assert len(io.immutable) == 4

@@ -1,5 +1,6 @@
 import json
 import math
+import os
 import threading
 import weakref
 from pathlib import Path
@@ -42,6 +43,9 @@ class FaceRestorers:
         self._slot_lock = threading.Lock()
         self._warned_models: set[str] = set()
         self._ref_ldm_cache_lock = threading.Lock()
+        self._ref_ldm_input_name_cache: weakref.WeakKeyDictionary = (
+            weakref.WeakKeyDictionary()
+        )
         self._ref_ldm_kv_spec_cache: weakref.WeakKeyDictionary = (
             weakref.WeakKeyDictionary()
         )
@@ -891,33 +895,105 @@ class FaceRestorers:
         self._run_model_with_lazy_build_check(model_name, ort_session, io_binding)
         return True
 
-    def _get_ref_ldm_kv_specs(self, ort_session: Any) -> Dict[str, Tuple[int, ...]]:
-        """Caches RefLDM UNet external K/V input name -> static shape mapping per ORT session."""
+    def clear_ref_ldm_zero_kv_cache(self) -> None:
+        """Invalidate cached unconditional/zero K/V tensors (e.g. after writing EMA uncond cache)."""
         cache_lock = getattr(self, "_ref_ldm_cache_lock", None)
+        zero_cache = getattr(self, "_ref_ldm_zero_kv_cache", None)
+        if cache_lock is not None and zero_cache is not None:
+            with cache_lock:
+                zero_cache.clear()
+
+    def _get_ref_ldm_session_inputs(
+        self, ort_session: Any
+    ) -> Tuple[frozenset[str], Dict[str, Tuple[int, ...]]]:
+        """Inspects ``ort_session.get_inputs()`` once and caches both input names and K/V specs."""
+        cache_lock = getattr(self, "_ref_ldm_cache_lock", None)
+        name_cache = getattr(self, "_ref_ldm_input_name_cache", None)
         spec_cache = getattr(self, "_ref_ldm_kv_spec_cache", None)
-        if cache_lock is not None and spec_cache is not None:
+        if cache_lock is not None and name_cache is not None and spec_cache is not None:
             try:
                 with cache_lock:
-                    cached = spec_cache.get(ort_session)
-                if cached is not None:
-                    return cached
+                    cached_names = name_cache.get(ort_session)
+                    cached_specs = spec_cache.get(ort_session)
+                if cached_names is not None and cached_specs is not None:
+                    return cached_names, cached_specs
             except TypeError:
                 pass
 
         onnx_model_inputs = ort_session.get_inputs()
-        specs: Dict[str, Tuple[int, ...]] = {
-            inp.name: tuple(
-                dim if isinstance(dim, int) and dim > 0 else 1 for dim in inp.shape
-            )
-            for inp in onnx_model_inputs
-            if inp.name.endswith("_k_ext") or inp.name.endswith("_v_ext")
-        }
-        if cache_lock is not None and spec_cache is not None:
+        names = frozenset(inp.name for inp in onnx_model_inputs)
+        specs: Dict[str, Tuple[int, ...]] = {}
+        for inp in onnx_model_inputs:
+            if not (inp.name.endswith("_k_ext") or inp.name.endswith("_v_ext")):
+                continue
+            resolved: list[int] = []
+            for idx, dim in enumerate(inp.shape):
+                if isinstance(dim, int) and dim > 0:
+                    resolved.append(dim)
+                elif idx == 3:
+                    resolved.append(self._ref_ldm_single_source_tokens(inp.name))
+                else:
+                    resolved.append(1)
+            specs[inp.name] = tuple(resolved)
+
+        if cache_lock is not None:
             try:
                 with cache_lock:
-                    spec_cache[ort_session] = specs
+                    if name_cache is not None:
+                        name_cache[ort_session] = names
+                    if spec_cache is not None:
+                        spec_cache[ort_session] = specs
             except TypeError:
                 pass
+        return names, specs
+
+    def _get_ref_ldm_input_names(self, ort_session: Any) -> frozenset[str]:
+        """Caches all input names of a RefLDM UNet session for v0.0.1 / v0.0.3 compatibility."""
+        names, _ = self._get_ref_ldm_session_inputs(ort_session)
+        return names
+
+    @staticmethod
+    def _ref_ldm_single_source_tokens(onnx_kv_name: str) -> int:
+        """Return 1-source spatial token count for a RefLDM external K/V layer (64x64 latent)."""
+        if any(
+            p in onnx_kv_name
+            for p in (
+                "input_blocks_4_1",
+                "input_blocks_5_1",
+                "output_blocks_6_1",
+                "output_blocks_7_1",
+                "output_blocks_8_1",
+            )
+        ):
+            return 1024
+        if any(
+            p in onnx_kv_name
+            for p in (
+                "input_blocks_7_1",
+                "input_blocks_8_1",
+                "output_blocks_3_1",
+                "output_blocks_4_1",
+                "output_blocks_5_1",
+            )
+        ):
+            return 256
+        if any(
+            p in onnx_kv_name
+            for p in (
+                "input_blocks_10_1",
+                "input_blocks_11_1",
+                "middle_block_1",
+                "output_blocks_0_1",
+                "output_blocks_1_1",
+                "output_blocks_2_1",
+            )
+        ):
+            return 64
+        return 1
+
+    def _get_ref_ldm_kv_specs(self, ort_session: Any) -> Dict[str, Tuple[int, ...]]:
+        """Caches RefLDM UNet external K/V input name -> 1-source default shape mapping per ORT session."""
+        _, specs = self._get_ref_ldm_session_inputs(ort_session)
         return specs
 
     def prepare_ref_ldm_kv_tensors(
@@ -1002,6 +1078,8 @@ class FaceRestorers:
         bind_device = self.models_processor.device
         bind_device_id = self.models_processor.binding_device_id
 
+        session_input_names = self._get_ref_ldm_input_names(ort_session)
+
         io_binding.bind_input(
             name="x_noisy_plus_lq_latent",
             device_type=bind_device_type,
@@ -1018,22 +1096,24 @@ class FaceRestorers:
             shape=tuple(timesteps_tensor.shape),
             buffer_ptr=timesteps_tensor.data_ptr(),
         )
-        io_binding.bind_input(
-            name="is_ref_flag_input",
-            device_type=bind_device_type,
-            device_id=bind_device_id,
-            element_type=np.bool_,
-            shape=tuple(is_ref_flag_tensor.shape),
-            buffer_ptr=is_ref_flag_tensor.data_ptr(),
-        )
-        io_binding.bind_input(
-            name="use_reference_exclusive_path_globally_input",
-            device_type=bind_device_type,
-            device_id=bind_device_id,
-            element_type=np.bool_,
-            shape=tuple(use_reference_exclusive_path_globally_tensor.shape),
-            buffer_ptr=use_reference_exclusive_path_globally_tensor.data_ptr(),
-        )
+        if "is_ref_flag_input" in session_input_names:
+            io_binding.bind_input(
+                name="is_ref_flag_input",
+                device_type=bind_device_type,
+                device_id=bind_device_id,
+                element_type=np.bool_,
+                shape=tuple(is_ref_flag_tensor.shape),
+                buffer_ptr=is_ref_flag_tensor.data_ptr(),
+            )
+        if "use_reference_exclusive_path_globally_input" in session_input_names:
+            io_binding.bind_input(
+                name="use_reference_exclusive_path_globally_input",
+                device_type=bind_device_type,
+                device_id=bind_device_id,
+                element_type=np.bool_,
+                shape=tuple(use_reference_exclusive_path_globally_tensor.shape),
+                buffer_ptr=use_reference_exclusive_path_globally_tensor.data_ptr(),
+            )
 
         onnx_kv_input_names_to_shape = self._get_ref_ldm_kv_specs(ort_session)
         zero_kv_tensors: Optional[Dict[str, torch.Tensor]] = None
@@ -1056,6 +1136,7 @@ class FaceRestorers:
         if zero_kv_tensors:
             keep_alive_tensors.extend(zero_kv_tensors.values())
 
+        mark_immutable = getattr(io_binding, "mark_immutable", None)
         for onnx_kv_name in onnx_kv_input_names_to_shape:
             tensor_to_bind = prepared_kv_tensors.get(onnx_kv_name)
             if tensor_to_bind is None:
@@ -1068,6 +1149,8 @@ class FaceRestorers:
                 shape=tuple(tensor_to_bind.shape),
                 buffer_ptr=tensor_to_bind.data_ptr(),
             )
+            if callable(mark_immutable):
+                mark_immutable(onnx_kv_name, tensor_to_bind)
 
         io_binding.bind_output(
             name=onnx_output_name,
@@ -1109,10 +1192,39 @@ class FaceRestorers:
 
         built_tensors: Dict[str, torch.Tensor] = {}
         built_entries: Dict[str, Any] = {}
+        disk_uncond_kv: Dict[str, torch.Tensor] = {}
+        try:
+            uncond_cache_path = os.path.join(
+                "model_assets", "ref-ldm_embedding", "uncond_kv_v3_ema.pt"
+            )
+            if os.path.isfile(uncond_cache_path):
+                payload = torch.load(
+                    uncond_cache_path, map_location="cpu", weights_only=True
+                )
+                kv_map = payload.get("kv_map", payload) if isinstance(payload, dict) else {}
+                for pt_name, pair in kv_map.items():
+                    if not isinstance(pair, dict):
+                        continue
+                    base = pt_name.replace(".", "_")
+                    for suf, key in (("k_ext", "k"), ("v_ext", "v")):
+                        ten = pair.get(key)
+                        if isinstance(ten, torch.Tensor):
+                            disk_uncond_kv[f"{base}_{suf}"] = (
+                                ten.unsqueeze(0) if ten.ndim == 3 else ten
+                            )
+        except Exception:
+            disk_uncond_kv = {}
+
         for onnx_kv_name, expected_shape in onnx_kv_input_names_to_shape.items():
-            t = torch.zeros(
-                expected_shape, dtype=torch.float32, device=bind_device
-            ).contiguous()
+            cached_t = disk_uncond_kv.get(onnx_kv_name)
+            if cached_t is not None and tuple(cached_t.shape) == expected_shape:
+                t = cached_t.to(
+                    device=bind_device, dtype=torch.float32, non_blocking=True
+                ).contiguous()
+            else:
+                t = torch.zeros(
+                    expected_shape, dtype=torch.float32, device=bind_device
+                ).contiguous()
             built_tensors[onnx_kv_name] = t
             built_entries[onnx_kv_name] = faceutil._cache_record_ready(t)
 
@@ -1169,6 +1281,8 @@ class FaceRestorers:
         bind_device = self.models_processor.device
         bind_device_id = self.models_processor.binding_device_id
 
+        session_input_names = self._get_ref_ldm_input_names(ort_session)
+
         # Bind standard inputs
         io_binding.bind_input(
             name="x_noisy_plus_lq_latent",
@@ -1186,22 +1300,24 @@ class FaceRestorers:
             shape=tuple(timesteps_tensor.shape),
             buffer_ptr=timesteps_tensor.data_ptr(),
         )
-        io_binding.bind_input(
-            name="is_ref_flag_input",
-            device_type=bind_device_type,
-            device_id=bind_device_id,
-            element_type=np.bool_,
-            shape=tuple(is_ref_flag_tensor.shape),
-            buffer_ptr=is_ref_flag_tensor.data_ptr(),
-        )
-        io_binding.bind_input(
-            name="use_reference_exclusive_path_globally_input",
-            device_type=bind_device_type,
-            device_id=bind_device_id,
-            element_type=np.bool_,
-            shape=tuple(use_reference_exclusive_path_globally_tensor.shape),
-            buffer_ptr=use_reference_exclusive_path_globally_tensor.data_ptr(),
-        )
+        if "is_ref_flag_input" in session_input_names:
+            io_binding.bind_input(
+                name="is_ref_flag_input",
+                device_type=bind_device_type,
+                device_id=bind_device_id,
+                element_type=np.bool_,
+                shape=tuple(is_ref_flag_tensor.shape),
+                buffer_ptr=is_ref_flag_tensor.data_ptr(),
+            )
+        if "use_reference_exclusive_path_globally_input" in session_input_names:
+            io_binding.bind_input(
+                name="use_reference_exclusive_path_globally_input",
+                device_type=bind_device_type,
+                device_id=bind_device_id,
+                element_type=np.bool_,
+                shape=tuple(use_reference_exclusive_path_globally_tensor.shape),
+                buffer_ptr=use_reference_exclusive_path_globally_tensor.data_ptr(),
+            )
 
         onnx_kv_input_names_to_shape = self._get_ref_ldm_kv_specs(ort_session)
 
@@ -1229,6 +1345,7 @@ class FaceRestorers:
         if zero_kv_tensors:
             keep_alive_tensors.extend(zero_kv_tensors.values())
 
+        mark_immutable = getattr(io_binding, "mark_immutable", None)
         for onnx_kv_name in onnx_kv_input_names_to_shape:
             tensor_to_bind = actual_kv_tensors_for_binding.get(onnx_kv_name)
             if tensor_to_bind is None:
@@ -1242,6 +1359,8 @@ class FaceRestorers:
                 shape=tuple(tensor_to_bind.shape),
                 buffer_ptr=tensor_to_bind.data_ptr(),
             )
+            if callable(mark_immutable):
+                mark_immutable(onnx_kv_name, tensor_to_bind)
 
         io_binding.bind_output(
             name=onnx_output_name,

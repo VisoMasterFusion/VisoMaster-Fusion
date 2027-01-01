@@ -3691,6 +3691,9 @@ class ModelsProcessor(QtCore.QObject):
                             alone=partial(gate, exclusive=True)
                             if callable(gate)
                             else nullcontext,
+                            profile_options=self.get_trt_dynamic_profile_options(
+                                canonical_name
+                            ),
                         )
 
                 def _create_grouped_session(stream: Any) -> Any:
