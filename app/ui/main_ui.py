@@ -81,6 +81,12 @@ DENOISER_FULL_RESTORE_MODES = (
     DENOISER_MODE_FULL_RESTORE,
     DENOISER_MODE_FULL_RESTORE_DPM2M,
 )
+# The switch of each denoiser pass
+DENOISER_PASS_TOGGLES = {
+    "Before": "DenoiserUNetEnableBeforeRestorersToggle",
+    "AfterFirst": "DenoiserAfterFirstRestorerToggle",
+    "After": "DenoiserAfterRestorersToggle",
+}
 
 ParametersWidgetTypes = dict[
     str,
@@ -1698,7 +1704,7 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
     ):
         """
         Updates visibility of denoiser controls for a specific pass (Before, AfterFirst, After)
-        based on the provided current_mode_text.
+        based on the provided current_mode_text. They stay hidden while the pass is off.
         """
         current_mode = current_mode_text  # Use the passed text directly
 
@@ -1725,12 +1731,15 @@ class MainWindow(QtWidgets.QMainWindow, Ui_MainWindow):
                     widget_instance, is_visible
                 )
 
+        pass_toggle = self.parameter_widgets.get(DENOISER_PASS_TOGGLES[pass_suffix])
+        is_pass_on = pass_toggle is None or pass_toggle.isChecked()
+
         # Set visibility for Single Step controls
-        is_single_step_mode = current_mode == DENOISER_MODE_SINGLE_STEP
+        is_single_step_mode = is_pass_on and current_mode == DENOISER_MODE_SINGLE_STEP
         set_widget_visibility(single_step_widget, is_single_step_mode)
 
         # Set visibility for Full Restore (DDIM / DPM++ 2M) controls
-        is_full_restore_mode = current_mode in DENOISER_FULL_RESTORE_MODES
+        is_full_restore_mode = is_pass_on and current_mode in DENOISER_FULL_RESTORE_MODES
         set_widget_visibility(ddim_steps_widget, is_full_restore_mode)
         set_widget_visibility(start_timestep_widget, is_full_restore_mode)
         set_widget_visibility(schedule_widget, is_full_restore_mode)
